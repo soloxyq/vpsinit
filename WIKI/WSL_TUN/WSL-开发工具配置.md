@@ -4,6 +4,8 @@
 
 源机器在 2026-11-13 使用 Node.js `24.15.0`、Codex `0.169.0`、Claude Code `2.1.325`。这些是核对用的版本快照，新机器可以使用官方当前版本。源机器的 Claude 来自 npm；本指南使用官方推荐的原生安装方式。
 
+2026-11-27 核对（只读）：源机器为 Node.js `v24.15.0`、npm `12.2.3`、uv/uvx `0.11.8`、Codex（codex-cli）`0.172.0`、Claude Code `2.1.332`，Codex 和 Claude Code 已随更新变化，仍只作核对参考。没有残留的按应用代理设置：进程环境中没有 `*_proxy` 变量，git、npm、apt、pip、curl/wget、`systemctl --user` 的环境以及 Codex、Claude Code 的配置里也没有代理项；代理只由 WSL TUN 在网络层提供，与第 1 节一致。
+
 ## 1. 准备下载环境
 
 ```bash

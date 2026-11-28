@@ -96,6 +96,17 @@ async function main() {
     } else if (mode === "sweep") {
       const deleted = await sweepOrphanAttachments(env.DB, kv, { minAgeMs: 0 })
       console.log(`RESULT ${JSON.stringify({ deleted })}`)
+    } else if (mode === "block-mark-read") {
+      await env.DB.prepare(
+        `CREATE TRIGGER IF NOT EXISTS fail_mark_read_test BEFORE UPDATE OF read_at ON message
+         BEGIN
+           SELECT RAISE(ABORT, 'simulated read_at write failure');
+         END`
+      ).run()
+      console.log(`RESULT ${JSON.stringify({ ok: true })}`)
+    } else if (mode === "unblock-mark-read") {
+      await env.DB.prepare("DROP TRIGGER IF EXISTS fail_mark_read_test").run()
+      console.log(`RESULT ${JSON.stringify({ ok: true })}`)
     } else {
       throw new Error(`未知命令 ${mode}`)
     }

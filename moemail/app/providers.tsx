@@ -11,7 +11,7 @@ export function Providers({
   session?: Session | null
 }) {
   return (
-    <SessionProvider session={session} refetchOnWindowFocus={false}>
+    <SessionProvider session={session}>
       {children}
     </SessionProvider>
   )

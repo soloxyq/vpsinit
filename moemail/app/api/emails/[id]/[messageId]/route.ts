@@ -69,31 +69,42 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
     const { userId } = guard
 
     // 邮箱归属校验、读取邮件内容（拿读取前的 read_at）与标记已读放在同一次 D1 batch 往返内顺序执行：
-    // 既把 3 次跨区串行查询压成 1 次，又保证邮件不属于当前用户时 EXISTS 为假、不会误读或误标已读。
+    // 正常路径只需 1 次跨区往返，且邮件不属于当前用户时 EXISTS 为假、不会误读或误标已读；
+    // 若标记已读写入失败，则退回带归属校验的只读查询，保证不影响看信。
     const ownedEmailExists = sql`EXISTS (SELECT 1 FROM ${emails} WHERE ${emails.id} = ${id} AND ${emails.userId} = ${userId})`
-    const [emailRows, messageRows] = await db.batch([
-      db
-        .select({ id: emails.id })
-        .from(emails)
-        .where(and(eq(emails.id, id), eq(emails.userId, userId)))
-        .limit(1),
-      db
-        .select()
-        .from(messages)
-        .where(and(eq(messages.id, messageId), eq(messages.emailId, id), ownedEmailExists))
-        .limit(1),
-      db
-        .update(messages)
-        .set({ readAt: new Date() })
-        .where(
-          and(
-            eq(messages.id, messageId),
-            eq(messages.emailId, id),
-            isNull(messages.readAt),
-            ownedEmailExists
-          )
-        ),
-    ])
+    const selectEmail = db
+      .select({ id: emails.id })
+      .from(emails)
+      .where(and(eq(emails.id, id), eq(emails.userId, userId)))
+      .limit(1)
+    const selectMessage = db
+      .select()
+      .from(messages)
+      .where(and(eq(messages.id, messageId), eq(messages.emailId, id), ownedEmailExists))
+      .limit(1)
+
+    let emailRows: { id: string }[]
+    let messageRows: (typeof messages.$inferSelect)[]
+    try {
+      ;[emailRows, messageRows] = await db.batch([
+        selectEmail,
+        selectMessage,
+        db
+          .update(messages)
+          .set({ readAt: new Date() })
+          .where(
+            and(
+              eq(messages.id, messageId),
+              eq(messages.emailId, id),
+              isNull(messages.readAt),
+              ownedEmailExists
+            )
+          ),
+      ])
+    } catch (error) {
+      console.error('Failed to mark message as read:', error)
+      ;[emailRows, messageRows] = await db.batch([selectEmail, selectMessage])
+    }
 
     if (!emailRows[0]) {
       return NextResponse.json(

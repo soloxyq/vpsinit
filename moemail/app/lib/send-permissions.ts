@@ -22,10 +22,7 @@ export async function getSendPermissionAndLimit(
   knownRoles?: Role[]
 ): Promise<SendLimitCheckResult> {
   const env = getRequestContext().env
-  const [enabled, roleLimitsStr] = await Promise.all([
-    env.SITE_CONFIG.get("EMAIL_SERVICE_ENABLED"),
-    env.SITE_CONFIG.get("EMAIL_ROLE_LIMITS"),
-  ])
+  const enabled = await env.SITE_CONFIG.get("EMAIL_SERVICE_ENABLED")
 
   if (enabled !== "true") {
     return {
@@ -34,7 +31,7 @@ export async function getSendPermissionAndLimit(
     }
   }
 
-  const dailyLimit = await getUserDailyLimit(userId, knownRoles, roleLimitsStr)
+  const dailyLimit = await getUserDailyLimit(userId, knownRoles)
   if (dailyLimit === -1) {
     return {
       canSend: false,
@@ -185,8 +182,7 @@ export async function checkSendPermission(
 
 async function getUserDailyLimit(
   userId: string,
-  knownRoles?: Role[],
-  preloadedRoleLimitsStr?: string | null
+  knownRoles?: Role[]
 ): Promise<number> {
   let userRoleNames: string[]
   if (knownRoles) {
@@ -202,10 +198,16 @@ async function getUserDailyLimit(
     userRoleNames = userRoleData.map(r => r.roleName)
   }
 
-  const roleLimitsStr =
-    preloadedRoleLimitsStr !== undefined
-      ? preloadedRoleLimitsStr
-      : await getRequestContext().env.SITE_CONFIG.get("EMAIL_ROLE_LIMITS")
+  if (userRoleNames.includes("emperor")) {
+    return EMAIL_CONFIG.DEFAULT_DAILY_SEND_LIMITS.emperor
+  }
+  if (!userRoleNames.includes("duke") && !userRoleNames.includes("knight")) {
+    return userRoleNames.includes("civilian")
+      ? EMAIL_CONFIG.DEFAULT_DAILY_SEND_LIMITS.civilian
+      : -1
+  }
+
+  const roleLimitsStr = await getRequestContext().env.SITE_CONFIG.get("EMAIL_ROLE_LIMITS")
 
   let customLimits: { duke?: number; knight?: number } = {}
   if (roleLimitsStr) {
@@ -216,24 +218,10 @@ async function getUserDailyLimit(
     }
   }
 
-  const finalLimits = {
-    emperor: EMAIL_CONFIG.DEFAULT_DAILY_SEND_LIMITS.emperor,
-    duke: customLimits.duke !== undefined ? customLimits.duke : EMAIL_CONFIG.DEFAULT_DAILY_SEND_LIMITS.duke,
-    knight: customLimits.knight !== undefined ? customLimits.knight : EMAIL_CONFIG.DEFAULT_DAILY_SEND_LIMITS.knight,
-    civilian: EMAIL_CONFIG.DEFAULT_DAILY_SEND_LIMITS.civilian,
+  if (userRoleNames.includes("duke")) {
+    return customLimits.duke !== undefined ? customLimits.duke : EMAIL_CONFIG.DEFAULT_DAILY_SEND_LIMITS.duke
   }
-
-  if (userRoleNames.includes("emperor")) {
-    return finalLimits.emperor
-  } else if (userRoleNames.includes("duke")) {
-    return finalLimits.duke
-  } else if (userRoleNames.includes("knight")) {
-    return finalLimits.knight
-  } else if (userRoleNames.includes("civilian")) {
-    return finalLimits.civilian
-  }
-
-  return -1
+  return customLimits.knight !== undefined ? customLimits.knight : EMAIL_CONFIG.DEFAULT_DAILY_SEND_LIMITS.knight
 }
 
 export async function checkBasicSendPermission(

@@ -34,6 +34,11 @@ export interface RequestAuthSnapshot {
 }
 
 function getReqStore(): Record<symbol, unknown> | null {
+  // next dev 的 setupDevPlatform() 在可复用的 Edge VM 上只初始化一次上下文对象，不按请求隔离；
+  // 开发模式直接跳过请求级缓存，避免撤销权限、删号或改密码后仍命中旧结果。
+  if (process.env.NODE_ENV === "development") {
+    return null
+  }
   try {
     const reqCtx = getOptionalRequestContext()
     if (reqCtx) {

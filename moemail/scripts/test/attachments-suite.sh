@@ -244,6 +244,16 @@ check "API Key 也能查未读数" "$(unread_of - "$UBOX" "X-API-Key: $KEY")" 1
 req - GET "/api/emails/$UBOX" -H "X-API-Key: $KEY"; UMSG2=$(jq -r '.messages[0].id // empty' "$T/body")
 req - GET "/api/emails/$UBOX/$UMSG2" -H "X-API-Key: $KEY"; expect "用 API Key 读新邮件" 200
 check "用 API Key 读过也算已读" "$(unread_of owner "$UBOX")" 0
+deliver sender@example.com "$UADDR" "$T/plain.eml" >/dev/null
+req - GET "/api/emails/$UBOX" -H "X-API-Key: $KEY"; UMSG3=$(jq -r '.messages[0].id // empty' "$T/body")
+harness block-mark-read >/dev/null
+req other GET "/api/emails/$UBOX/$UMSG3"; expect "标记已读失败回退时别人依然读不到" 403
+req owner GET "/api/emails/$UBOX/$UMSG3"; expect "标记已读写入失败时主人仍能正常读信" 200
+check "回退读信仍返回完整正文" "$(jq -r '.message.content | length > 0' "$T/body")" true
+check "写入失败后邮件仍保持未读" "$(unread_of owner "$UBOX")" 1
+harness unblock-mark-read >/dev/null
+req owner GET "/api/emails/$UBOX/$UMSG3"; expect "恢复写入后再次读信成功标已读" 200
+check "恢复写入后未读数清零" "$(unread_of owner "$UBOX")" 0
 deliver sender@example.com "$UADDR" "$T/plain.eml" 11 >/dev/null
 req owner GET "/api/emails/$UBOX"; check "一次投 11 封都到了" "$(jq -r '[.messages[] | select(.read_at == null)] | length' "$T/body")" 11
 check "未读数每个邮箱最多数到 10" "$(unread_of owner "$UBOX")" 10

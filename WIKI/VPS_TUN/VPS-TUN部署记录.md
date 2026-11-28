@@ -46,7 +46,7 @@ xq_tun start
 | 应用 DNS 文件 | 专属 resolver/NSS 生效，DNS 指向 `172.30.255.2` |
 | DNS UDP/TCP | Python 协议查询均成功，经 sing-box DoH/SOCKS 出站 |
 | 系统域名解析 | 隔离应用的 `socket.getaddrinfo` 成功 |
-| 忽略代理变量的 HTTPS | 成功，公网出口 `179.255.139.228` |
+| 忽略代理变量的 HTTPS | 成功，公网出口 `<代理出口 IP>` |
 | IPv6 | 隔离应用 IPv6 公网连接失败，符合首期设计 |
 | 停止核心 | 同一个已运行的隔离进程无法建立公网 TCP 连接，DNS UDP/TCP 查询均失败 |
 | 恢复核心 | 同一个隔离进程的新 HTTPS 和 DNS 查询恢复成功 |
@@ -92,11 +92,11 @@ xq_tun start
 | A 开启、B 保持普通终端 | A 进入 TUN，B 仍在宿主 namespace |
 | A 重复 ON、在其中执行 `xq_tun shell` | shell PID 不变，没有嵌套 |
 | A 内 `xq_tun run /usr/bin/id` | 正常执行，UID/GID 为 `1006:1006` |
-| A 内忽略代理变量的 HTTPS | 出口为 `179.255.139.228` |
+| A 内忽略代理变量的 HTTPS | 出口为 `<代理出口 IP>` |
 | 手动嵌套 Bash 和括号子 shell 中 OFF | 拒绝，外层 TUN shell 保留 |
 | 有运行或暂停作业时 OFF | 拒绝退出，不终止任务 |
 | A 切换工作目录后 OFF | 返回原宿主 namespace 与进入前工作目录，旧代理变量已清空 |
-| B 独立 ON，随后 A OFF | B 的 shell PID 和 TUN namespace 保持，HTTPS 仍经 `179.255.139.228` |
+| B 独立 ON，随后 A OFF | B 的 shell PID 和 TUN namespace 保持，HTTPS 仍经 `<代理出口 IP>` |
 | 宿主误执行 OFF | 终端保留，核心继续运行 |
 | 新指定程序入口 | `xq_tun run claude --version` 返回 `2.1.325 (Claude Code)` |
 

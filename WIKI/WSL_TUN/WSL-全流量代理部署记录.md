@@ -535,7 +535,7 @@ TCP DNS 也有一处收尾被拒：客户端先关闭被改写的 TCP DNS 连接
 | 测试 | 结果 |
 | --- | --- |
 | 离线网络命名空间中的 nft 拒绝规则 | 通过 |
-| 去掉所有应用层代理变量，并使用 curl 的 `--proxy '' --noproxy '*'` | 在 TUN 和 guard 已启用的条件下，出口仍为 `179.255.139.228`，识别为 US |
+| 去掉所有应用层代理变量，并使用 curl 的 `--proxy '' --noproxy '*'` | 在 TUN 和 guard 已启用的条件下，出口仍为 `<代理出口 IP>`，识别为 US |
 | DNS UDP 查询 | 已被接管并通过代理 DoH 查询成功 |
 | 普通 UDP STUN | 转发成功 |
 | 停止核心，再强制绑定物理接口访问 HTTPS | guard 仍在，curl 失败，退出码 7；随后恢复核心并重新附加路由 |
@@ -558,7 +558,7 @@ TCP DNS 也有一处收尾被拒：客户端先关闭被改写的 TCP DNS 连接
 
 ### 实际 OFF 联网检查
 
-用户反馈新终端 DNS 失败时，日志显示仍是部署前已启动的同一次 WSL 运行，且 TUN 仍处于此前保留的 ON。随后实际执行 OFF，确认 `ip.sb`、`baidu.com` DNS 正常，`http://ip.sb`、`https://www.baidu.com`、`https://icanhazip.com` 返回 HTTP 200，直连出口 `223.73.5.58`；TUN 设备消失，自有策略路由清除。那次处理后保持 OFF；后续用户又手动开启并完成了 [ON 审查](../WSL_TUN/2026-11-13-ON状态复查.md)。以上为用户要求的普通 OFF 联网验收，不是绕过 ON 保护的测试。
+用户反馈新终端 DNS 失败时，日志显示仍是部署前已启动的同一次 WSL 运行，且 TUN 仍处于此前保留的 ON。随后实际执行 OFF，确认 `ip.sb`、`baidu.com` DNS 正常，`http://ip.sb`、`https://www.baidu.com`、`https://icanhazip.com` 返回 HTTP 200，直连出口 `<直连出口 IP>`；TUN 设备消失，自有策略路由清除。那次处理后保持 OFF；后续用户又手动开启并完成了 [ON 审查](../WSL_TUN/2026-11-13-ON状态复查.md)。以上为用户要求的普通 OFF 联网验收，不是绕过 ON 保护的测试。
 
 ### 状态检查与 DNS 恢复改进
 
@@ -575,7 +575,7 @@ TCP DNS 也有一处收尾被拒：客户端先关闭被改写的 TCP DNS 连接
 
 本次安装前真实状态检查发现：TUN 和 guard 仍在，但 resolver 已变回 WSL 原 DNS。新命令报告了 `ON，但配置异常` 和具体 DNS 问题。手动重新应用 ON 后恢复。此改进会诊断外部覆盖，不阻止外部组件再次修改 resolver，也没有增加自动重试机制。
 
-验证结果：29 项离线回归测试通过；受保护的实际测试确认错误 DNS 和缺失规则返回异常、损坏的 DNS 备份可安全恢复、无标记/guard 的 DNS 残留可由 OFF 清理、再次 ON 不会误保存残留 DNS。验收结束保持 ON，HTTPS 出口 `179.255.139.228`，地区 US。
+验证结果：29 项离线回归测试通过；受保护的实际测试确认错误 DNS 和缺失规则返回异常、损坏的 DNS 备份可安全恢复、无标记/guard 的 DNS 残留可由 OFF 清理、再次 ON 不会误保存残留 DNS。验收结束保持 ON，HTTPS 出口 `<代理出口 IP>`，地区 US。
 
 控制器更新前备份：`/var/backups/xq-proxy-before-dns-reliability-muj3aj8z`。
 

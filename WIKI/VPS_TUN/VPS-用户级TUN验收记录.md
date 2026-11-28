@@ -34,7 +34,7 @@ xq_tun run claude
 | 当前 shell 的 ON | 真实交互调用成功，Bash PID、网络命名空间和工作目录均不变 |
 | 现有 UID1006 进程 | 在原宿主 namespace 中，通过代理访问 HTTPS 成功 |
 | 新 UID1006 进程 | 自动沿用用户级代理，未进入子 namespace |
-| 公网出口 | 忽略代理变量的 HTTPS 返回 `179.255.139.228` |
+| 公网出口 | 忽略代理变量的 HTTPS 返回 `<代理出口 IP>` |
 | 默认 DNS | UDP/TCP 协议查询及 libc `getaddrinfo` 成功 |
 | 显式 DNS 查询 | `dig @192.168.5.2 example.com` 与 `dig @1.1.1.1 example.com` 均返回 `NOERROR`；前者按 LAN 例外直连，后者按公网 DNS 规则接管 |
 | 局域网 | xuqian ping `192.168.5.34`，1 发 1 收，无丢包 |

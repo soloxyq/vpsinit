@@ -49,7 +49,7 @@
 
 - 用户级核心 PID `2607788` → `780699`，`NRestarts=0`；`xq-tun.service` 的 PID `2460344` 未变。
 - `check` 通过；核心监听 `127.0.0.1:40`（TCP 和 UDP），`1053` 不再有监听；conntrack 中没有指向旧入口的映射；启动记录与磁盘配置一致。
-- xuqian 的默认 DNS、直接发往 `1.1.1.1` 的 UDP 和 TCP 查询、发往 `127.0.0.53` 的 TCP 查询都得到正确应答；发往公网 DNS 的连接在 conntrack 中未被改写、带 owner 标记。发往局域网 DNS `192.168.5.2` 的 UDP 查询直连，公网 ping 仍被阻断。HTTPS 出口仍是 `179.255.139.228`。
+- xuqian 的默认 DNS、直接发往 `1.1.1.1` 的 UDP 和 TCP 查询、发往 `127.0.0.53` 的 TCP 查询都得到正确应答；发往公网 DNS 的连接在 conntrack 中未被改写、带 owner 标记。发往局域网 DNS `192.168.5.2` 的 UDP 查询直连，公网 ping 仍被阻断。HTTPS 出口仍是 `<代理出口 IP>`。
 - 本功能之外的 nft 表、策略规则、路由和 `/etc/resolv.conf` 前后一致。
 - 被动抓包对比（`tcpdump -ni ens160 host 9.9.9.10`，期间以 xuqian 身份向 `9.9.9.10` 发出 10 次 UDP 和 10 次 TCP 查询并立即关闭 socket）：升级前物理网卡上出现 80 个包（10 个带应答内容的 ICMP 端口不可达，70 个 TCP RST）；升级后 0 个。
 - 升级日志里“直接查询公网 DNS 1.1.1.1 得到 0.0.0.0”一行是验证脚本解析应答的错误（把应答末尾的 EDNS 记录当成了地址）。该项的判定依据是连接未被改写且带 owner 标记，不受影响；实际应答已用 `dig` 核实，脚本已修正。
@@ -72,7 +72,7 @@
 
 2026-11-14 已完成[固定值与权限审计](../../VPS-TUN固定值与访问权限审计.md)：本机地址/接口和出口动态获取，私有 DNS 与 TUN 出口限制 owner 使用；root/其他 UID 的普通入口调用被拒。真正的 root 管理员仍可修改规则或切换 UID，不能据此声称可防管理员绕过。
 
-修复后已完成不停服验收，保持 ON，出口为 `179.255.139.228`。真实交互测试确认 `xq_proxyon` 返回原 shell，PID、namespace 和工作目录不变，新终端自动沿用用户状态。其他 UID 不被本功能接管；结果与限制见[最终验收记录](../../VPS-用户级TUN验收记录.md)。
+修复后已完成不停服验收，保持 ON，出口为 `<代理出口 IP>`。真实交互测试确认 `xq_proxyon` 返回原 shell，PID、namespace 和工作目录不变，新终端自动沿用用户状态。其他 UID 不被本功能接管；结果与限制见[最终验收记录](../../VPS-用户级TUN验收记录.md)。
 
 ## 2026-11-15 第三批修改：去掉回复方向的直接出网例外
 
@@ -88,7 +88,7 @@
 
 - `check` 前后都通过；`target_output` 和 `target_route` 中 `ct direction reply` 规则数由 1、1 变为 0、0；表的其余部分不变。
 - 用户级核心 PID `780699` 未变，`NRestarts=0`；`xq-tun.service` 的 PID `2460344` 未变。
-- xuqian 的默认 DNS、`dig @1.1.1.1`（UDP 和 TCP）、发往局域网 DNS `192.168.5.2` 的 UDP 查询都正常；HTTPS 出口仍是 `179.255.139.228`。
+- xuqian 的默认 DNS、`dig @1.1.1.1`（UDP 和 TCP）、发往局域网 DNS `192.168.5.2` 的 UDP 查询都正常；HTTPS 出口仍是 `<代理出口 IP>`。
 - `192.168.5.2` 的 53/TCP 对 root 和 xuqian 都立即拒绝连接（`connection refused`）。root 不受本功能管辖，xuqian 发往该地址的包按局域网规则直连，所以这是该网关本身不提供 TCP 的 DNS，与 TUN 无关。
 - 替换前的控制器备份在 `/var/backups/xq-user-proxyctl-before-reply-fix-20261115-213230`（含当时的规则表 `*.nft-before.txt`）。回退：`cp -a` 该备份回原路径再执行 `xq_proxyon`。
 
@@ -96,7 +96,7 @@
 
 ### codex 的真机复核与一处更正
 
-规则生效后 codex 在真机上复核：两条例外已删除，两个核心的 PID 未变；默认及公网 DNS、两套 HTTPS 正常，出口均为 `179.255.139.228`；root 和其他测试 UID 的原 DNS 和本地通信正常，访问私有 DNS 入口被拒绝。抓包：10 次 UDP 加 10 次 TCP 的 DNS 提前关闭、5 次非 DNS UDP 探测期间，物理接口出站 0 包，同期 TUN 上 128 包，抓包校准成功、内核丢包 0。
+规则生效后 codex 在真机上复核：两条例外已删除，两个核心的 PID 未变；默认及公网 DNS、两套 HTTPS 正常，出口均为 `<代理出口 IP>`；root 和其他测试 UID 的原 DNS 和本地通信正常，访问私有 DNS 入口被拒绝。抓包：10 次 UDP 加 10 次 TCP 的 DNS 提前关闭、5 次非 DNS UDP 探测期间，物理接口出站 0 包，同期 TUN 上 128 包，抓包校准成功、内核丢包 0。
 
 更正：提交 `1a58d33` 的说明和本节最初的文字写的是“预置记录只会让这类包经代理发出”，指南里写的是“连接照常可用”。后半句没有实测，也不成立。用真实核心在隔离命名空间里实测（owner 向一个公网地址发 DNS 查询，核心在 TUN 内应答）：
 
@@ -129,7 +129,7 @@
 - 替换前后 `check` 都通过，`xq_proxystatus` 返回 0。新控制器接受已加载的规则：规则表的摘要与状态记录一致，状态里的规则版本记录就是新控制器现在会生成的版本。
 - `/run/xq-user-proxy/state.json` 和 `core.json` 没有被改写，修改时间仍是当天 18:40:17。
 - 用户级核心 PID `1742943` 未变，`NRestarts=0`；`xq-tun.service` 的 PID `2460344` 未变。
-- xuqian 的默认 DNS 正常，出口仍是 `179.255.139.228`。
+- xuqian 的默认 DNS 正常，出口仍是 `<代理出口 IP>`。
 - 替换前的控制器备份在 `/var/backups/xq-user-proxyctl-before-dns-cleanup-fix-20261122-195045`，与提交 `cf48933` 的文件一致。回退：把该备份 `sudo cp -a` 回原路径；规则没有变，不需要重载。
 
 用户级核心的 PID 与上文的 `780699` 不同，是因为当天 18:40 为验证开关执行过一次 `xq_proxyoff` 和 `xq_proxyon`，与本批修改无关。
@@ -140,7 +140,7 @@
 
 23:39:25（服务器时间），在 `/usr/local/sbin` 内原子替换 `xq-user-proxyctl`。原先的 `09ed7b4` 已备份至 `/var/backups/xq-user-proxyctl-before-b98369d-20261122-233925`。安装后的 SHA256 为 `a0ef06a68b7eb742f98e312ccd96e630a645a7a1bc97e43e4edee00dd5cbe4ea`，与 `b98369dbc` 中的文件一致。
 
-替换前后 `check` 均通过。替换后 `status` 返回 0，开关为 ON。核心 PID 均为 `1742943`，`NRestarts=0`。分别比对已加载 nft 表的规则摘要、`state.json` 和 `core.json` 的文件摘要，三项均与替换前一致。xuqian 两次均能通过默认 DNS 解析 `example.com`，关闭 curl 的显式代理后访问 `api.ipify.org` 均得到 HTTP 200，出口为 `179.255.139.228`。
+替换前后 `check` 均通过。替换后 `status` 返回 0，开关为 ON。核心 PID 均为 `1742943`，`NRestarts=0`。分别比对已加载 nft 表的规则摘要、`state.json` 和 `core.json` 的文件摘要，三项均与替换前一致。xuqian 两次均能通过默认 DNS 解析 `example.com`，关闭 curl 的显式代理后访问 `api.ipify.org` 均得到 HTTP 200，出口为 `<代理出口 IP>`。
 
 本次改善的是 `off` 或修复式 `on` 遇到 DNS 映射集中到期时的清理成功率。部署验收检查了正在运行的代理，清理负载的对照数据见[验证记录](../../VPS-用户级TUN一键部署-验证记录.md#2026-11-15-至-2026-11-22-的四批修改)。
 
@@ -148,7 +148,7 @@
 
 06:20:41（服务器时间），在 `/usr/local/sbin` 内原子替换 `xq-user-proxyctl`。原先的 `b98369dbc` 已备份至 `/var/backups/xq-user-proxyctl-before-e0d3d24-20261123-062041`。安装后的 SHA256 为 `565305898c33e7d2bb08618b1c94dbd800b7d6b798d9acb8e9aa7dbdeb986e8d`，与 `e0d3d24` 中的文件一致。
 
-替换之前，新控制器先以临时文件名对运行中的系统执行 `check`，通过后才改名。替换前后 `check` 均通过。替换后 `status` 返回 0，开关为 ON。核心 PID 均为 `1742943`，`NRestarts=0`；`xq-tun.service` 的 PID `2460344` 未变。分别比对已加载 nft 表的规则摘要、`state.json` 和 `core.json` 的文件摘要、策略规则和 20261 路由表，各项均与替换前一致；`state.json` 和 `core.json` 的修改时间仍是 2026-11-22 18:40:17，服务日志里没有启动或停止的记录。xuqian 两次均能通过默认 DNS 解析 `example.com`，关闭 curl 的显式代理后访问 `example.com` 均得到 HTTP 200，经 `api.ipify.org` 查得的出口两次均为 `179.255.139.228`。
+替换之前，新控制器先以临时文件名对运行中的系统执行 `check`，通过后才改名。替换前后 `check` 均通过。替换后 `status` 返回 0，开关为 ON。核心 PID 均为 `1742943`，`NRestarts=0`；`xq-tun.service` 的 PID `2460344` 未变。分别比对已加载 nft 表的规则摘要、`state.json` 和 `core.json` 的文件摘要、策略规则和 20261 路由表，各项均与替换前一致；`state.json` 和 `core.json` 的修改时间仍是 2026-11-22 18:40:17，服务日志里没有启动或停止的记录。xuqian 两次均能通过默认 DNS 解析 `example.com`，关闭 curl 的显式代理后访问 `example.com` 均得到 HTTP 200，经 `api.ipify.org` 查得的出口两次均为 `<代理出口 IP>`。
 
 本次生效的是两处：给 TUN 添加路由之前先等它启用；`check` 和 `xq_proxystatus` 先核对已加载规则的摘要，再报告核心和 TUN 的状态。新旧控制器生成的规则逐字节相同，没有重载规则，也没有重启核心。
 

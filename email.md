@@ -36,6 +36,7 @@
 | Email Routing | 目标地址（Destination addresses） | 账号级的已验证邮箱。Worker 只能转发到这里验证过的地址，`FORWARD_TO` 必须是其中之一 |
 | DNS | `mail` 的 CNAME，指向 Pages 项目的 `pages.dev` 子域名，开代理 | 网页端的域名 |
 | DNS | 根域名的 3 条 MX 和 SPF，以及 `cf2024-1._domainkey` 的 DKIM | 收信用，由 Email Routing 生成 |
+| WAF 速率限制 | `MoeMail auth POST rate limit`（`http_ratelimit` 阶段） | 针对 `mail.7879710.xyz` 下 `POST /api/auth/*`（忽略大小写），单 IP 每 10 秒超过 6 次直接边缘返回 429 拦截 10 秒，替代已关闭的 Turnstile 防撞库且不消耗 Worker/D1 额度 |
 
 这个域名上原有的转发规则已经全部删除。从 2026-11-27 起，没在 MoeMail 里建过的地址由收信 Worker 转发到私人邮箱；要让某个地址的信进 MoeMail，在 MoeMail 里建同名的“永久”邮箱。
 
@@ -244,7 +245,7 @@ curl -s -X DELETE -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
 在 Cloudflare 控制台的 API 令牌页创建自定义令牌，建议设过期时间。
 
 - 日常更新：账户级的 Cloudflare Pages、Workers Scripts、D1、Workers KV Storage 四项 Edit。要看收信日志，再加 Workers Tail 的 Read。
-- 用 API 改 DNS 或邮件路由时：再给这一个域名加区域级的 DNS、Email Routing Rules、Zone Settings 三项 Edit。在控制台里手动改的话不需要。
+- 用 API 改 DNS、邮件路由或 WAF 限速规则时：再给这一个域名加区域级的 DNS、Email Routing Rules、Zone Settings、Zone WAF 四项 Edit。在控制台里手动改的话不需要。
 
 这两份清单是按官方文档和实际用到的接口整理的，还没有实测过。wrangler 报权限错误时，先补上 Account Settings、User Details、Memberships 三项 Read。
 
@@ -358,7 +359,7 @@ fi
 
 下面的地址是这套部署的；在别的域名上做，就换成那里的网页端域名。部署脚本跑完以后，注册对所有人开放，谁先做完前两步，谁就是站长，所以网页端域名一生效就马上做前三步。
 
-1. 打开 <https://mail.7879710.xyz/zh-CN/login> ，在“注册”页签建账号。密码请用长的随机密码，因为这套登录没有限速。
+1. 打开 <https://mail.7879710.xyz/zh-CN/login> ，在“注册”页签建账号。密码请用长的随机密码（从零部署尚未配 WAF 速率限制规则前，程序自身对登录没有限速）。
 2. 登录后在同一浏览器访问 <https://mail.7879710.xyz/api/roles/init-emperor> ，看到“登基成功”即可。这个账号从此就是站长。
 3. 点右上角的头像进个人中心，在“网站配置”里把“邮箱域名”改成收信的根域名 `7879710.xyz`，关掉“允许注册新账号”，点“保存配置”。注意邮箱域名不是网页端的 `mail.7879710.xyz`；有多个域名时用英文逗号隔开，不加空格。过几十秒，开一个浏览器无痕窗口打开 <https://mail.7879710.xyz/zh-CN/login> ，确认“注册”页签不见了。已经登录的窗口打开登录页会直接跳回首页，看不到页签。
 4. 回到原来的窗口，先刷新一次页面，再回首页点“进入邮箱”，创建一个邮箱，有效期选“永久”。不刷新的话，页面用的还是保存前的配置，建邮箱时会提示“无效的域名”。

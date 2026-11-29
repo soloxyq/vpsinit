@@ -178,7 +178,7 @@ pnpm exec tsc --noEmit
 pnpm run lint
 pnpm run build:pages
 
-# 2. 本地回归：在本机起一个模拟实例跑全部测试，不连 Cloudflare，不需要凭据
+# 2. 本地回归：自动校验 .vercel/output 是否最新（缺失或改过代码忘构建时会自动重跑 build:pages），不连 Cloudflare
 scripts/test/run-local.sh
 
 # 3. 同步到本仓库（.env 自动脱敏），然后到仓库里提交
@@ -255,7 +255,7 @@ curl -s -X DELETE -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
 
 | 脚本 | 用途 | 说明 |
 | --- | --- | --- |
-| `scripts/test/run-local.sh` | 部署前的本地回归 | 要先 `pnpm run build:pages`。它用 `wrangler pages dev` 在 127.0.0.1 起一个实例（D1 和 KV 都是本地模拟的），依次跑下面三个脚本，结束后自动清理。默认端口 8792，换端口用 `PORT=8795 scripts/test/run-local.sh`；只跑其中几个用 `SUITES="sec live attachments"` 里的名字，比如 `SUITES=attachments`。输出里的“已应用迁移数”和“本地模拟器故障重试 N 次”只是统计，不算失败 |
+| `scripts/test/run-local.sh` | 部署前的本地回归 | 启动前自动校验 `.vercel/output` 是否与当前源码及配置一致，缺失或过期时自动执行 `pnpm run build:pages` 重建（也可传 `FORCE_BUILD=1` 强制重建，或 `BUILD_MODE=check` 仅校验不自动构建）。它用 `wrangler pages dev` 在 127.0.0.1 起一个实例（D1 和 KV 都是本地模拟的），依次跑下面三个脚本，结束后自动清理。默认端口 8792，换端口用 `PORT=8795 scripts/test/run-local.sh`；只跑其中几个用 `SUITES="sec live attachments"` 里的名字，比如 `SUITES=attachments`。输出里的“已应用迁移数”和“本地模拟器故障重试 N 次”只是统计，不算失败 |
 | `scripts/test/sec-suite.sh` | 安全和功能回归 | 只允许对本机实例运行，会注册测试账号、改站点配置。最后一行报告通过和失败的数量，失败数是 0 才算通过 |
 | `scripts/test/attachments-suite.sh` | 附件与转发 | 由 `run-local.sh` 调用。它用 `email-harness.ts` 直接调用收信 Worker 的代码投递测试信（D1 和 KV 是同一个本地实例的），检查附件的保存、下载权限和响应头、未注册地址的转发，删除邮件、邮箱、账号时附件一起删掉，还有未读状态、邮件列表的总数和翻页（同一毫秒的邮件跨页时不重不漏） |
 | `scripts/test/live-verify.sh <地址>` | 部署后的线上验证 | 只发匿名请求。它按仓库里最新的代码检查，并且假定注册已关闭、只有密码登录；线上不是最新版，或者这两项改了，对应的检查会报失败 |

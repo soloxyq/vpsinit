@@ -112,7 +112,8 @@ sys.exit(U.main(['--check', '--root', root, '--user', user], system=U.System(roo
 
 
 # What upgrade.py reads of a revision, through install.py's checks of a fresh installation:
-# its DNS entry port, the tools it runs by absolute path, its guard (both forms) and its routing.
+# its DNS entry port, the tools it runs by absolute path, its guard (both forms), its routing
+# (some of the 2026-11-28 rules, in their shapes) and the routing priorities it reserves.
 INTERFACE = rb"""
 DNS_PORT = 40
 IP, NFT, SS, SYSTEMCTL = '/usr/sbin/ip', '/usr/sbin/nft', '/usr/bin/ss', '/usr/bin/systemctl'
@@ -120,11 +121,16 @@ RUNUSER, PYTHON, CONNTRACK = '/usr/sbin/runuser', '/usr/bin/python3', '/usr/sbin
 TABLE = '20260'
 BLACKHOLE = ('blackhole', 'default', 'metric', '32760')
 UNREACHABLE = ('unreachable', 'default', 'metric', '1024')
+RESERVED = {'-4': frozenset({*range(18388, 18396), 18400, 18401, 18402}), '-6': frozenset({*range(18388, 18393), 18402})}
 
 
 def wanted_rules(s):
-    return (('-4', 18401, ('uidrange', f"{s['uid']}-{s['uid']}", 'lookup', 'main')),
-            ('-4', 18402, ('lookup', TABLE)), ('-6', 18402, ('lookup', TABLE)))
+    return (('-4', 18388, ('iif', 'lo', 'ipproto', 'udp', 'dport', '53', 'lookup', TABLE)),
+            ('-4', 18395, ('iif', 'lo', 'to', '255.255.255.255/32', 'lookup', 'main')),
+            ('-4', 18401, ('uidrange', f"{s['uid']}-{s['uid']}", 'lookup', 'main')),
+            ('-4', 18402, ('iif', 'lo', 'lookup', TABLE)),
+            ('-6', 18389, ('iif', 'lo', 'ipproto', 'tcp', 'dport', '53', 'unreachable')),
+            ('-6', 18402, ('iif', 'lo', 'lookup', TABLE)))
 
 
 def guard_text(s, dns_active=True):
@@ -138,10 +144,19 @@ CTL_1115 = b'#!/usr/bin/python3\n"""Stand-in for the 2026-11-15 controller."""\n
 CTL_NEW = b'#!/usr/bin/python3 -I\n"""Stand-in for the revision being installed."""\nREVISION = "new"\n' + INTERFACE
 TOOLS = ('/usr/sbin/ip', '/usr/sbin/nft', '/usr/bin/ss', '/usr/bin/systemctl', '/usr/sbin/runuser', '/usr/bin/python3',
          '/usr/sbin/conntrack')
+# What a core unit that is to be installed must have, and the stand-ins as sources have: the
+# core's capabilities, and the controller's prepare before the core and attach once it runs, as root.
+CAPABILITIES = b'CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE'
+PREPARE = b'ExecStartPre=+/usr/local/sbin/xq-proxyctl prepare\n'
+ATTACH = b'ExecStartPost=+/usr/local/sbin/xq-proxyctl attach\n'
 SERVICE_OLD = (b'[Unit]\nDescription=stand-in core\nConditionPathExists=/var/lib/xq-proxy/enabled\n\n'
-               b'[Service]\nExecStart=/usr/bin/sing-box run -c /etc/xq-proxy/sing-box.json\n'
-               b'ExecStartPost=+/usr/local/sbin/xq-proxyctl attach\n\n[Install]\nWantedBy=multi-user.target\n')
+               b'[Service]\nAmbientCapabilities=' + CAPABILITIES + b'\nCapabilityBoundingSet=' + CAPABILITIES + b'\n'
+               + PREPARE + b'ExecStart=/usr/bin/sing-box run -c /etc/xq-proxy/sing-box.json\n'
+               + ATTACH + b'\n[Install]\nWantedBy=multi-user.target\n')
 SERVICE_NEW = SERVICE_OLD.replace(b'\n\n[Install]\nWantedBy=multi-user.target\n', b'\n')
+# A core unit as the releases before 2026-11-28 had it: no prepare, and (before 2026-11-27) no
+# capability for the DNS entry.
+SERVICE_UNPREPARED = SERVICE_OLD.replace(PREPARE, b'').replace(b' CAP_NET_BIND_SERVICE', b'')
 BOOT_OLD = (b'[Unit]\nDescription=stand-in boot reset\n\n[Service]\nType=oneshot\n'
             b'ExecStart=/usr/local/sbin/xq-proxyctl boot-off\nRemainAfterExit=yes\n\n'
             b'[Install]\nWantedBy=multi-user.target\n')
@@ -175,6 +190,21 @@ ON_RULES = {'-4': [{'priority': 18400, 'src': 'all', 'iif': 'xq-tun', 'table': '
                    {'priority': 18401, 'src': 'all', 'uid_start': 999, 'uid_end': 999, 'table': 'main'},
                    {'priority': 18402, 'src': 'all', 'table': '20260'}],
             '-6': [{'priority': 18402, 'src': 'all', 'table': '20260'}]}
+# The rules the 2026-11-28 revision adds ahead of 18400, as `ip -j rule show` lists them (iproute2 6.1,
+# observed in a user and network namespace of its own): main and the transport by name, the IPv6 DNS
+# rules with the action unreachable and no table, and no dstlen for the host-length 255.255.255.255.
+ADDED_RULES = {
+    '-4': [{'priority': 18388, 'src': 'all', 'iif': 'lo', 'ipproto': 'udp', 'dport': 53, 'table': '20260'},
+           {'priority': 18389, 'src': 'all', 'iif': 'lo', 'ipproto': 'tcp', 'dport': 53, 'table': '20260'},
+           *({'priority': priority, 'src': 'all', 'dst': dst, 'dstlen': length, 'iif': 'lo', 'table': 'main'}
+             for priority, dst, length in ((18390, '10.0.0.0', 8), (18391, '172.16.0.0', 12), (18392, '192.168.0.0', 16),
+                                           (18393, '169.254.0.0', 16), (18394, '224.0.0.0', 4))),
+           {'priority': 18395, 'src': 'all', 'dst': '255.255.255.255', 'iif': 'lo', 'table': 'main'}],
+    '-6': [{'priority': 18388, 'src': 'all', 'iif': 'lo', 'ipproto': 'udp', 'dport': 53, 'action': 'unreachable'},
+           {'priority': 18389, 'src': 'all', 'iif': 'lo', 'ipproto': 'tcp', 'dport': 53, 'action': 'unreachable'},
+           *({'priority': priority, 'src': 'all', 'dst': dst, 'dstlen': length, 'iif': 'lo', 'table': 'main'}
+             for priority, dst, length in ((18390, 'fc00::', 7), (18391, 'fe80::', 10), (18392, 'ff00::', 8)))],
+}
 # As `ip -N -j route show table all` prints them on this host: main has no table key, local is 255.
 FOREIGN_ROUTES = {
     '-4': [{'dst': 'default', 'gateway': '172.21.32.1', 'dev': 'eth0', 'flags': []},
@@ -254,6 +284,42 @@ MAIN_ROUTES = [{'dst': 'default', 'gateway': '172.21.32.1', 'dev': 'eth0', 'flag
                 'prefsrc': '172.21.38.15', 'flags': []}]
 LISTENERS = ['ss', '-H', '-l', '-n', '-t', '-u', '-p', 'sport', '=', ':40']
 PROBE = ['unshare', '--net', '--', '/bin/sh', '-c']
+# The core unit as systemd has it loaded, as --install reads it once the files are in place: what the
+# new controller's ON reads of it before its first change.
+LOADED_SHOW = ['systemctl', 'show', SERVICE,
+               '--property=AmbientCapabilities,CapabilityBoundingSet,NeedDaemonReload,ExecStartPreEx,ExecStartPostEx']
+# The bounding set of a unit that does not narrow it, as systemctl show prints it (systemd 255).
+EVERY_CAPABILITY = ('cap_chown cap_dac_override cap_dac_read_search cap_fowner cap_fsetid cap_kill cap_setgid '
+                    'cap_setuid cap_setpcap cap_linux_immutable cap_net_bind_service cap_net_broadcast cap_net_admin '
+                    'cap_net_raw cap_ipc_lock cap_ipc_owner cap_sys_module cap_sys_rawio cap_sys_chroot cap_sys_ptrace '
+                    'cap_sys_pacct cap_sys_admin cap_sys_boot cap_sys_nice cap_sys_resource cap_sys_time '
+                    'cap_sys_tty_config cap_mknod cap_lease cap_audit_write cap_audit_control cap_setfcap '
+                    'cap_mac_override cap_mac_admin cap_syslog cap_wake_alarm cap_block_suspend cap_audit_read '
+                    'cap_perfmon cap_bpf cap_checkpoint_restore')
+# The prefixes of a command, and the flags systemctl show names them by, in its order.
+EXEC_FLAGS = (('-', 'ignore-failure'), ('+', 'privileged'), ('!', 'no-setuid'), (':', 'no-env-expand'))
+
+
+def loaded_show(text):
+    """The lines systemctl show prints of LOADED_SHOW, NeedDaemonReload aside, for a core unit with this
+    text, as systemd 255 does: one per command of each Exec*Ex property (none without a command; an
+    empty assignment empties the list), the capability names in lower case, and every capability in
+    the bounding set of a unit that does not narrow it."""
+    lines = []
+    for key in ('ExecStartPre', 'ExecStartPost'):
+        for command in re.findall(rf'^{key}=(.*)$', text, re.M):
+            if not command.strip():
+                lines = [line for line in lines if not line.startswith(f'{key}Ex=')]
+                continue
+            prefix = re.match(r'[-+!:@]*', command).group()
+            argv = command[len(prefix):].strip()
+            flags = ' '.join(name for mark, name in EXEC_FLAGS if mark in prefix)
+            lines.append(f'{key}Ex={{ path={argv.split()[0]} ; argv[]={argv} ; flags={flags} ; start_time=[n/a] ; '
+                         'stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }')
+    for key, unset in (('CapabilityBoundingSet', EVERY_CAPABILITY), ('AmbientCapabilities', '')):
+        values = re.findall(rf'^{key}=(.*)$', text, re.M)
+        lines.append(f'{key}=' + (values[-1].strip().lower() if values else unset))
+    return lines
 
 
 def read_only(args):
@@ -286,6 +352,7 @@ class Host:
         self.fragment = {unit: str(U.UNIT_DIR / unit) for unit in U.UNITS}
         self.dropins = {SERVICE: '', BOOT: ''}
         self.loaded = {unit: LAYOUTS[layout][unit] for unit in U.UNITS}   # what systemd read last
+        self.stamps = {unit: self.stamp(unit) for unit in U.UNITS}        # and each file's inode and mtime then
         self.version = VERSION
         self.identity = []
         self.calls = []
@@ -325,6 +392,25 @@ class Host:
         self.main_pid[SERVICE] = 0
         self.listeners = ''
 
+    def stamp(self, unit):
+        """A unit file's inode and mtime, or None without the file. systemd 255 sets NeedDaemonReload once
+        the file's mtime is newer than when it read it, or the file is gone, never by its bytes
+        (unit_need_daemon_reload()): a file written again with the same content counts. The first file
+        renamed over the one read has another inode, whatever the clock's resolution."""
+        try:
+            info = self.box.path(U.UNIT_DIR / unit).stat()
+        except FileNotFoundError:
+            return None
+        return info.st_ino, info.st_mtime_ns
+
+    def stale(self, unit):
+        return self.stamp(unit) != self.stamps.get(unit)
+
+    def read_units(self):
+        """What a daemon-reload does: each unit file read again, and its inode and mtime noted."""
+        self.loaded = {unit: self.box.path(U.UNIT_DIR / unit).read_bytes() for unit in U.UNITS}
+        self.stamps = {unit: self.stamp(unit) for unit in U.UNITS}
+
     def answer(self, args, data):
         self.calls.append(args)
         key = tuple(args)
@@ -358,16 +444,18 @@ class Host:
                         f'conntrack v1.4.8 (conntrack-tools): {len(self.zone)} flow entries have been shown.\n')
         if len(args) == 4 and args[:2] == ['systemctl', 'show'] and args[3] == UNIT_SHOW:
             unit = args[2]
-            path = self.box.path(U.UNIT_DIR / unit)
-            stale = path.exists() and path.read_bytes() != self.loaded.get(unit)
             values = {'LoadState': self.load[unit], 'ActiveState': self.active[unit][0],
                       'SubState': self.active[unit][1], 'UnitFileState': self.enabled[unit],
                       'FragmentPath': self.fragment[unit], 'DropInPaths': self.dropins[unit],
-                      'NeedDaemonReload': 'yes' if stale else 'no', 'MainPID': str(self.main_pid[unit])}
+                      'NeedDaemonReload': 'yes' if self.stale(unit) else 'no', 'MainPID': str(self.main_pid[unit])}
             return done(0, ''.join(f'{name}={value}\n' for name, value in values.items()))
+        if args == LOADED_SHOW:
+            lines = (loaded_show(self.loaded[SERVICE].decode())
+                     + [f'NeedDaemonReload={"yes" if self.stale(SERVICE) else "no"}'])
+            return done(0, ''.join(line + '\n' for line in lines))
         if args == ['systemctl', 'daemon-reload']:
             self.reloads += 1
-            self.loaded = {unit: self.box.path(U.UNIT_DIR / unit).read_bytes() for unit in U.UNITS}
+            self.read_units()
             return done()
         if args[:2] == ['systemd-analyze', 'verify']:
             self.verified.append(args[2:])
@@ -544,13 +632,16 @@ class ReleaseAndSourceTests(Rehearsal):
         known = {
             'xq-proxyctl': {'6bf4c30a0fd4e5bb42d519aa7ddf586a09ebd1fe2ed65eec55d8b6a136880708': '2026-11-14',
                             '73c988924fb669fa28512e2b0153d7e996c5a3708105dbc4311ae8ace282e1f3': '2026-11-15',
-                            '13d565953691edf55f28845e2d86b415f7b9db5cfc37bc9631aa9bfadeb6be5e': '2026-11-27'},
+                            '13d565953691edf55f28845e2d86b415f7b9db5cfc37bc9631aa9bfadeb6be5e': '2026-11-27',
+                            'a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78': '2026-11-28'},
             SERVICE: {'c1d5352ada541ee0eccfbe8381181e83c451b5f3cf44c3788ceb0573ce412a37': '2026-11-14、2026-11-15',
-                      'bb58a34dfd8f4df94b5624baf4b4ef5ace20f92ff71964f5de992a404a3b97e0': '2026-11-27'},
+                      'bb58a34dfd8f4df94b5624baf4b4ef5ace20f92ff71964f5de992a404a3b97e0': '2026-11-27',
+                      '0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6': '2026-11-28'},
             BOOT: {'5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4':
-                   '2026-11-14、2026-11-15、2026-11-27'},
+                   '2026-11-14、2026-11-15、2026-11-27、2026-11-28'},
             'proxy.bash': {'7497fe2cdac850694e68e4b23867b87223638bf9c46433db33c58f6ba5928799':
-                           '2026-11-14、2026-11-15、2026-11-27'},
+                           '2026-11-14、2026-11-15、2026-11-27',
+                           'b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c': '2026-11-28'},
         }
         self.assertEqual(sorted(PUBLISHED), sorted(U.NAMES))
         for name, revisions in known.items():
@@ -645,6 +736,65 @@ class ReleaseAndSourceTests(Rehearsal):
         self.assert_unchanged(box, before, code, out)
         self.assertIn('bash -n', out)
 
+    def test_a_core_unit_that_does_not_run_prepare_and_attach_as_root_is_refused(self):
+        """The new controller attaches routes only to a core start its prepare recorded: the source unit runs
+        prepare before the core and attach once it runs, as root (+), neither allowed to fail, each once."""
+        prepare = '源 xq-proxy.service 不是以 root 执行 prepare 和 attach 的版本（ExecStartPre= 应只设一次，为 ' \
+                  '+/usr/local/sbin/xq-proxyctl prepare）'
+        attach = '源 xq-proxy.service 不是以 root 执行 prepare 和 attach 的版本（ExecStartPost= 应只设一次，为 ' \
+                 '+/usr/local/sbin/xq-proxyctl attach）'
+        cases = {
+            'the unit of 2026-11-27, without prepare': (SERVICE_OLD.replace(PREPARE, b''), prepare),
+            'prepare as the core\'s user': (SERVICE_OLD.replace(PREPARE, PREPARE.replace(b'=+', b'=')), prepare),
+            'prepare allowed to fail': (SERVICE_OLD.replace(PREPARE, PREPARE.replace(b'=+', b'=-+')), prepare),
+            'prepare emptied again': (SERVICE_OLD.replace(PREPARE, PREPARE + b'ExecStartPre=\n'), prepare),
+            'attach twice': (SERVICE_OLD.replace(ATTACH, ATTACH * 2), attach),
+            'attach of another controller': (SERVICE_OLD.replace(ATTACH, ATTACH.replace(b'/local', b'')), attach),
+        }
+        for label, (unit, said) in cases.items():
+            with self.subTest(label):
+                box = self.box(sources={**NEW, SERVICE: unit})
+                before = box.snapshot()
+                code, out = box.main('--install')
+                self.assert_unchanged(box, before, code, out)
+                self.assertIn(said, out)
+                self.assertEqual((box.host.guards, box.host.probes), ([], []), 'nothing of the revision was run')
+
+    def test_the_installers_checks_of_a_core_unit_are_run_on_the_new_one(self):
+        """C3: revision_issues() runs install.py's own checks of an archived core unit on the new revision's:
+        the capability the core needs for the entry, and the controller's prepare and attach as root."""
+        box = self.box(sources=NEW_UNITS)
+        plan = U.examine(box.system, box.source, 'chris')
+        self.assertEqual(plan.revision, [])
+        entry = '新版本的 xq-proxy.service 不让代理核心绑定 DNS 入口 127.0.0.1:40（xq-proxy.service {}），新版控制器会拒绝开启'
+        hooks = ('新版本的 xq-proxy.service 没有以 root 执行新版控制器的 prepare 和 attach（xq-proxy.service must set '
+                 '{0}= exactly once, to +/usr/local/sbin/xq-proxyctl {1}），新版控制器会拒绝开启')
+        bounding = b'CapabilityBoundingSet=' + CAPABILITIES + b'\n'
+        for label, unit, said in (
+                ('the unit before 2026-11-27', SERVICE_NEW.replace(b' CAP_NET_BIND_SERVICE', b''),
+                 entry.format('AmbientCapabilities= lacks CAP_NET_BIND_SERVICE')),
+                ('a bounding set without it', SERVICE_NEW.replace(bounding, b'CapabilityBoundingSet=CAP_NET_ADMIN\n'),
+                 entry.format('CapabilityBoundingSet= lacks CAP_NET_RAW CAP_NET_BIND_SERVICE')),
+                ('an inverted bounding set', SERVICE_NEW.replace(bounding, b'CapabilityBoundingSet=~CAP_SYS_ADMIN\n'),
+                 entry.format('must set CapabilityBoundingSet= exactly once, as a plain list')),
+                ('no prepare', SERVICE_NEW.replace(PREPARE, b''), hooks.format('ExecStartPre', 'prepare')),
+                ('attach allowed to fail', SERVICE_NEW.replace(ATTACH, ATTACH.replace(b'=+', b'=-+')),
+                 hooks.format('ExecStartPost', 'attach'))):
+            with self.subTest(label):
+                plan.sources[SERVICE] = unit
+                self.assertIn(said, U.revision_issues(box.system, plan))
+        cases = {
+            'the unit before 2026-11-27': SERVICE_NEW.replace(b' CAP_NET_BIND_SERVICE', b''),
+            'a bounding set without it': SERVICE_NEW.replace(bounding, b'CapabilityBoundingSet=CAP_NET_ADMIN\n'),
+        }
+        for label, unit in cases.items():                   # as --install meets it: nothing is replaced
+            with self.subTest(f'--install, {label}'):
+                box = self.box(sources={**NEW_UNITS, SERVICE: unit})
+                before = box.snapshot()
+                code, out = box.main('--install')
+                self.assert_unchanged(box, before, code, out)
+                self.assertIn('新版本的 xq-proxy.service 不让代理核心绑定 DNS 入口 127.0.0.1:40', out)
+
 
 class CheckTests(Rehearsal):
     def test_check_plans_the_upgrade_from_each_layout_and_changes_nothing(self):
@@ -706,6 +856,13 @@ class CheckTests(Rehearsal):
             'rule 18400': (setter(rule=('-4', ON_RULES['-4'][0])), 'IPv4 策略路由规则 18400'),
             'rule 18401': (setter(rule=('-4', ON_RULES['-4'][1])), 'IPv4 策略路由规则 18401'),
             'IPv6 rule 18402': (setter(rule=('-6', ON_RULES['-6'][0])), 'IPv6 策略路由规则 18402'),
+            # The rules of the 2026-11-28 revision, at priorities no earlier one uses: this feature's by their shape.
+            'IPv4 DNS rule 18388': (setter(rule=('-4', ADDED_RULES['-4'][0])), '仍有 IPv4 策略路由规则 18388'),
+            'IPv4 broadcast rule 18395': (setter(rule=('-4', ADDED_RULES['-4'][-1])), '仍有 IPv4 策略路由规则 18395'),
+            'IPv6 DNS rule 18389': (setter(rule=('-6', ADDED_RULES['-6'][1])), '仍有 IPv6 策略路由规则 18389'),
+            'IPv6 multicast rule 18392': (setter(rule=('-6', ADDED_RULES['-6'][-1])), '仍有 IPv6 策略路由规则 18392'),
+            'rule 18402 from lo': (setter(rule=('-4', {'priority': 18402, 'src': 'all', 'iif': 'lo', 'table': '20260'})),
+                                   '仍有 IPv4 策略路由规则 18402'),
             'IPv4 route': (setter(route=('-4', ON_ROUTES['-4'])), '路由表 20260 仍有 IPv4 路由：default dev xq-tun'),
             'IPv4 blackhole': (setter(route=('-4', [{'type': '6', 'dst': 'default', 'table': '20260', 'metric': 4278198272,
                                                      'flags': []}])),
@@ -753,7 +910,83 @@ class CheckTests(Rehearsal):
                 code, out = box.main('--install')
                 self.assert_unchanged(box, before, code, out)
                 self.assertIn(expected, out)
+                self.assertNotIn('已被其他规则占用', out)          # this feature's own, never someone else's
                 self.assertEqual(box.backups(), [])
+
+    def test_someone_elses_rule_where_only_the_new_revision_has_rules_stands_in_the_way_of_that_revision(self):
+        """A rule at 18388-18395 (IPv6: 18388-18392) that is not this feature's: no earlier revision used
+        those priorities, so it is no residue, and no OFF removes it. The new revision's ON would refuse
+        over it: installing that revision is refused, and nothing else is."""
+        taken = '已被其他规则占用；新版本开启会拒绝'
+        v4 = f'{taken}（新版本的 IPv4 规则使用 18388–18395、18400–18402，xq-proxyctl off 不删除不属于本功能的规则）。'
+        v6 = f'{taken}（新版本的 IPv6 规则使用 18388–18392、18402，xq-proxyctl off 不删除不属于本功能的规则）。'
+        lan = ADDED_RULES['-4'][2]
+        cases = {
+            'a private range for every input device': ('-4', {k: v for k, v in lan.items() if k != 'iif'},
+                                                       'IPv4 策略路由优先级 18390 ' + v4 + '请先把这些规则移到其他优先级'
+                                                       '（ip -4 rule show 列出它们）'),
+            'another range from lo': ('-4', {**ADDED_RULES['-4'][4], 'dst': '192.168.1.0', 'dstlen': 24},
+                                      'IPv4 策略路由优先级 18392 ' + v4),
+            'DNS over TLS from lo': ('-4', {**ADDED_RULES['-4'][1], 'dport': 853}, 'IPv4 策略路由优先级 18389 ' + v4),
+            'two of them': ('-4', [{**lan, 'table': '100'}, {'priority': 18394, 'src': 'all', 'fwmark': '0x1',
+                                                              'table': '100'}],
+                            'IPv4 策略路由优先级 18390、18394 ' + v4),
+            'IPv6 DNS into a table': ('-6', {**ADDED_RULES['-6'][0], 'table': '20260'}, 'IPv6 策略路由优先级 18388 ' + v6),
+            'an IPv6 mark rule': ('-6', {'priority': 18391, 'src': 'all', 'fwmark': '0x1', 'table': '100'},
+                                  'IPv6 策略路由优先级 18391 ' + v6 + '请先把这些规则移到其他优先级（ip -6 rule show 列出它们）'),
+        }
+        for label, (family, rules, said) in cases.items():
+            with self.subTest(label):
+                box = self.box()
+                box.host.rules[family].extend(rules if isinstance(rules, list) else [rules])
+                before = box.snapshot()
+                code, out = box.main('--install')
+                self.assert_unchanged(box, before, code, out)
+                self.assertIn(said, out)
+                self.assertIn('开关与残留：干净的 OFF', out)
+                self.assertNotIn('xq-proxyctl off 清理', out)
+                self.assertEqual(box.backups(), [])
+        # 18393-18395 are no priority of the new revision for IPv6; with nothing to install, nothing is needed.
+        box = self.box()
+        box.host.rules['-6'].append({'priority': 18393, 'src': 'all', 'fwmark': '0x1', 'table': '100'})
+        code, out = box.main('--check')
+        self.assertEqual(code, 0, out)
+        box = self.box(sources=LAYOUTS['2026-11-14'])
+        box.host.rules['-4'].append({'priority': 18390, 'src': 'all', 'fwmark': '0x1', 'table': '100'})
+        code, out = box.main('--check')
+        self.assertEqual(code, 0, out)
+        self.assertIn('已是本目录的版本', out)
+
+    def test_an_ipv6_rule_at_18400_or_18401_is_someone_elses(self):
+        """No revision has added an IPv6 rule at 18400 or 18401, and the new one reserves neither: a rule there is
+        no residue and in the way of neither --install nor --rollback, as one at a priority no revision uses.
+        At 18400-18402 of IPv4 and 18402 of IPv6 any rule stays residue."""
+        foreign = {'src': 'all', 'fwmark': '0x1', 'table': '100'}
+        for priority in (18400, 18401):
+            with self.subTest(priority=priority):
+                box = self.box()
+                box.host.rules['-6'].append({'priority': priority, **foreign})
+                out = self.install(box)
+                self.assertIn('开关与残留：干净的 OFF', out)
+                self.assertNotIn('IPv6 策略路由', out)
+                (backup,) = box.backups()
+                code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+                self.assertEqual(code, 0, out)
+                self.assertIn('回滚完成：代理保持 OFF', out)
+        for family, priority in (('-4', 18400), ('-4', 18401), ('-4', 18402), ('-6', 18402)):
+            with self.subTest(family=family, priority=priority):
+                box = self.box()
+                box.host.rules[family].append({'priority': priority, **foreign})
+                before = box.snapshot()
+                code, out = box.main('--install')
+                self.assert_unchanged(box, before, code, out)
+                self.assertIn(f'仍有 {"IPv4" if family == "-4" else "IPv6"} 策略路由规则 {priority}', out)
+
+    def test_the_clean_off_names_every_priority_it_was_read_for(self):
+        code, out = self.box().main('--check')
+        self.assertEqual(code, 0, out)
+        self.assertIn('开关与残留：干净的 OFF（没有 ON 标记、防直连规则表、策略路由 18400–18402（IPv6 为 18402）的规则和本功能在 '
+                      '18388–18395 的规则、路由表 20260 的路由、xq-tun 和 conntrack zone 20262 中的连接）', out)
 
     def test_routes_of_other_tables_are_not_residue(self):
         box = self.box()
@@ -977,8 +1210,12 @@ class CheckTests(Rehearsal):
         self.assertEqual(probe.splitlines(), [
             'set -e', '/usr/sbin/ip -4 route add blackhole default metric 32760 table 20260',
             '/usr/sbin/ip -6 route add unreachable default metric 1024 table 20260',
+            '/usr/sbin/ip -4 rule add pref 18388 iif lo ipproto udp dport 53 lookup 20260',
+            '/usr/sbin/ip -4 rule add pref 18395 iif lo to 255.255.255.255/32 lookup main',
             '/usr/sbin/ip -4 rule add pref 18401 uidrange 0-0 lookup main',
-            '/usr/sbin/ip -4 rule add pref 18402 lookup 20260', '/usr/sbin/ip -6 rule add pref 18402 lookup 20260'])
+            '/usr/sbin/ip -4 rule add pref 18402 iif lo lookup 20260',
+            '/usr/sbin/ip -6 rule add pref 18389 iif lo ipproto tcp dport 53 unreachable',
+            '/usr/sbin/ip -6 rule add pref 18402 iif lo lookup 20260'])
         box = self.box()
         box.host.families = ('-4',)
         code, out = box.main('--check')
@@ -1011,6 +1248,56 @@ class CheckTests(Rehearsal):
                 self.assertEqual(U.zone_kind(line), kind)
                 self.assertEqual(controller['own_flow'](line), kind != 'foreign',
                                  f'the controller holds it for {"someone else" if kind != "foreign" else "its own"}')
+
+    def test_the_rules_and_the_core_unit_are_judged_as_the_new_controller_judges_them(self):
+        """upgrade.py reads the kernel and systemd without either controller. What it holds for this feature's
+        rules at the priorities only the 2026-11-28 revision uses, and what it requires of the loaded core unit,
+        are what this directory's controller adds, owns and requires: the same priorities, ranges and
+        transports, the same shapes as ip lists them (with -N or without), the same properties and commands."""
+        installer = U.installer_scope(U.SOURCE, INSTALLER)
+        controller = installer['controller_scope']((U.SOURCE / 'xq-proxyctl').read_bytes())
+        self.assertEqual(U.PRIORITIES, controller['PRIORITIES'])
+        self.assertEqual(U.DNS_RULES, {priority: tuple(names)
+                                       for priority, names in controller['DNS_RULE_PROTOCOLS'].items()})
+        for family, ranges in (('-4', controller['LAN_V4']), ('-6', controller['LAN_V6'])):
+            self.assertEqual(U.LAN_RULES[family], dict(zip(controller['LAN_PRIORITIES'][family], ranges)))
+            self.assertEqual(set(controller['RESERVED'][family]) - set(U.PRIORITIES), {*U.DNS_RULES, *U.LAN_RULES[family]})
+            self.assertEqual(set(controller['RESERVED'][family]) & set(U.PRIORITIES), set(U.FAMILY_PRIORITIES[family]))
+        added = {(family, priority) for family, priority, _ in controller['wanted_rules']({'uid': 999})
+                 if priority not in U.PRIORITIES}
+        self.assertEqual({(family, rule['priority']) for family, rules in ADDED_RULES.items() for rule in rules}, added)
+        numeric = {'main': '254', 'udp': 'ipproto-17', 'tcp': 'ipproto-6', 'unreachable': '7'}
+        for family, rules in ADDED_RULES.items():
+            for rule in rules:
+                with self.subTest(family=family, priority=rule['priority']):
+                    listed = {key: numeric.get(value, value) if isinstance(value, str) else value
+                              for key, value in rule.items()}
+                    others = [dict(rule, iif='eth0'), {key: value for key, value in rule.items() if key != 'iif'},
+                              dict(rule, fwmark='0x1'), dict(rule, src='10.0.0.1', srclen=32),
+                              dict(rule, dst='192.0.2.0', dstlen=24) if 'dst' in rule else dict(rule, dport=853)]
+                    for shape, own in [(rule, True), (listed, True), *((other, False) for other in others)]:
+                        self.assertEqual(U.own_rule(shape, family), own, shape)
+                        self.assertEqual(controller['owned_rule'](shape, {'uid': 999}, family), own, shape)
+        # The loaded core unit: the properties and commands the controller's unit_fault() reads.
+        self.assertEqual(U.LOADED_PROPERTIES, ('AmbientCapabilities', 'CapabilityBoundingSet', 'NeedDaemonReload',
+                                               *(shown for shown, _, _ in controller['UNIT_HOOKS'])))
+        self.assertEqual(list(U.CORE_HOOKS), [(written, action) for _, written, action in controller['UNIT_HOOKS']])
+        self.assertEqual(str(U.CONTROLLER), controller['INSTALLED'])
+        command = ('{{ path={} ; argv[]={} ; flags={} ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; '
+                   'status=0/0 }}')
+        for action in ('prepare', 'attach'):
+            for path, argv, flags in ((U.CONTROLLER, f'{U.CONTROLLER} {action}', 'privileged'),
+                                      (U.CONTROLLER, f'{U.CONTROLLER} {action}', ''),
+                                      (U.CONTROLLER, f'{U.CONTROLLER} {action}', 'ignore-failure privileged'),
+                                      (U.CONTROLLER, f'{U.CONTROLLER} {action}', 'privileged no-env-expand'),
+                                      (U.CONTROLLER, f'{U.CONTROLLER} {action} now', 'privileged'),
+                                      ('/usr/sbin/xq-proxyctl', f'/usr/sbin/xq-proxyctl {action}', 'privileged')):
+                value = command.format(path, argv, flags)
+                with self.subTest(value=value):
+                    self.assertEqual(U.privileged_hook(value, action), controller['privileged_hook'](value, action))
+        shipped = loaded_show((U.SOURCE / SERVICE).read_text()) + ['NeedDaemonReload=no']
+        system = SimpleNamespace(run=lambda args, **options: done(0, ''.join(line + '\n' for line in shipped)))
+        self.assertEqual(U.loaded_core_issues(system), [])
 
     def test_each_kind_of_zone_connection_gets_its_own_remedy(self):
         """DEPLOY-2: only what the installed controller's OFF removes is sent to OFF."""
@@ -1120,7 +1407,7 @@ class InstallTests(Rehearsal):
                 self.assertEqual(box.host.reloads, 0)
                 self.assertEqual(box.host.verified, [])
                 self.assertEqual([args for args in box.host.calls if not read_only(args)],
-                                 [[str(U.CONTROLLER), 'status']])
+                                 [LOADED_SHOW, [str(U.CONTROLLER), 'status']])
                 (backup,) = box.backups()
                 self.assertRegex(backup.name, r'^xq-proxy-before-upgrade-\d{8}T\d{6}Z-[0-9a-f]{8}$')
                 self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o700)
@@ -1162,8 +1449,9 @@ class InstallTests(Rehearsal):
         self.assertEqual(box.host.reloads, 1)
         self.assertEqual(box.host.loaded, {SERVICE: SERVICE_NEW, BOOT: BOOT_NEW})
         changing = [args for args in box.host.calls if not read_only(args)]
+        # The core unit is judged as systemd holds it after the reload, before the new controller runs.
         self.assertEqual(changing, [['systemd-analyze', 'verify', str(U.UNIT_DIR / SERVICE), str(U.UNIT_DIR / BOOT)],
-                                    ['systemctl', 'daemon-reload'], [str(U.CONTROLLER), 'status']])
+                                    ['systemctl', 'daemon-reload'], LOADED_SHOW, [str(U.CONTROLLER), 'status']])
         (backup,) = box.backups()
         self.assertEqual(box.manifest(backup)['units_changed'], [SERVICE, BOOT])
         self.assertIn('有变化，替换后核对并执行 systemctl daemon-reload', out)
@@ -1171,6 +1459,7 @@ class InstallTests(Rehearsal):
     def test_stale_systemd_copy_is_reloaded_without_a_backup(self):
         box = self.box(sources=LAYOUTS['2026-11-14'])
         box.host.loaded[SERVICE] = b'an older copy\n'
+        box.host.stamps[SERVICE] = (0, 0)                      # read from an older file: another inode and mtime
         code, out = box.main('--check')
         self.assertEqual(code, 0, out)
         self.assertIn('NeedDaemonReload=yes', out)
@@ -1405,6 +1694,74 @@ class InstallTests(Rehearsal):
         self.assertEqual(box.installed(U.UNIT_DIR / SERVICE)[0], SERVICE_OLD)
         self.assertEqual(box.installed(U.UNIT_DIR / BOOT)[0], BOOT_OLD)
         self.assertEqual(box.manifest(box.backups()[0])['result'], 'restored')
+
+    def test_the_core_unit_is_judged_as_systemd_holds_it_after_the_reload(self):
+        """C3: the unit systemd held before the upgrade (a release before 2026-11-28: no prepare, no capability
+        for the entry) would fail what the new controller's ON checks; what counts is the unit it holds once
+        the new one is reloaded, read through the command runner after daemon-reload."""
+        releases = {**STAND_IN_RELEASES, SERVICE: {**STAND_IN_RELEASES[SERVICE], sha(SERVICE_UNPREPARED): '2026-11-27'}}
+        self.enterContext(mock.patch.object(U, 'RELEASES', releases))
+        box = self.box(layout='2026-11-15', sources=NEW_UNITS)
+        box.put(U.UNIT_DIR / SERVICE, SERVICE_UNPREPARED, 0o644)
+        box.host.read_units()                                   # systemd has read it as it is now
+        self.assertEqual(U.loaded_core_issues(box.system),
+                         ['AmbientCapabilities 缺少 CAP_NET_BIND_SERVICE', 'CapabilityBoundingSet 缺少 CAP_NET_BIND_SERVICE',
+                          '没有以特权（+）执行的 ExecStartPre=+/usr/local/sbin/xq-proxyctl prepare'])
+        box.host.calls.clear()
+        out = self.install(box)
+        self.assertIn('替换  /etc/systemd/system/xq-proxy.service：2026-11-27 发布版', out)
+        calls = box.host.calls
+        self.assertEqual(calls.count(LOADED_SHOW), 1)
+        self.assertLess(calls.index(['systemctl', 'daemon-reload']), calls.index(LOADED_SHOW))
+        self.assertLess(calls.index(LOADED_SHOW), calls.index([str(U.CONTROLLER), 'status']))
+        self.assertIn('已核对：systemd 加载的 xq-proxy.service 给代理核心所需的能力，并以 root 执行 prepare 和 attach', out)
+        self.assertEqual(U.loaded_core_issues(box.system), [])
+
+    def test_a_core_unit_the_new_controller_would_refuse_fails_the_upgrade(self):
+        """C3: what the new controller's ON checks of the loaded core unit, checked before its status runs: a
+        unit it would refuse puts the backup back, as any failed verification does."""
+        loaded = loaded_show(SERVICE_NEW.decode()) + ['NeedDaemonReload=no']
+
+        def shown(old, new=None):
+            lines = [line if line != old else new for line in loaded if line != old or new is not None]
+            self.assertNotEqual(lines, loaded, old)
+            return done(0, ''.join(line + '\n' for line in lines))
+        (prepare,) = [line for line in loaded if line.startswith('ExecStartPreEx=')]
+        (attach,) = [line for line in loaded if line.startswith('ExecStartPostEx=')]
+        (ambient,) = [line for line in loaded if line.startswith('AmbientCapabilities=')]
+        (bounding,) = [line for line in loaded if line.startswith('CapabilityBoundingSet=')]
+        cases = {
+            'no prepare': (shown(prepare), '没有以特权（+）执行的 ExecStartPre=+/usr/local/sbin/xq-proxyctl prepare'),
+            'prepare as the core\'s user': (shown(prepare, prepare.replace('flags=privileged', 'flags=')),
+                                            '没有以特权（+）执行的 ExecStartPre=+/usr/local/sbin/xq-proxyctl prepare'),
+            'attach allowed to fail': (shown(attach, attach.replace('flags=privileged', 'flags=ignore-failure privileged')),
+                                       '没有以特权（+）执行的 ExecStartPost=+/usr/local/sbin/xq-proxyctl attach'),
+            'attach of another controller': (shown(attach, attach.replace('/usr/local/sbin/', '/usr/sbin/')),
+                                             '没有以特权（+）执行的 ExecStartPost=+/usr/local/sbin/xq-proxyctl attach'),
+            'no capability for the entry': (shown(ambient, 'AmbientCapabilities=cap_net_admin cap_net_raw'),
+                                            'AmbientCapabilities 缺少 CAP_NET_BIND_SERVICE'),
+            'a bounding set without the core\'s': (shown(bounding, 'CapabilityBoundingSet=cap_net_bind_service'),
+                                                   'CapabilityBoundingSet 缺少 CAP_NET_ADMIN CAP_NET_RAW'),
+            'a unit file changed again': (shown('NeedDaemonReload=no', 'NeedDaemonReload=yes'),
+                                          '单元文件已改动、尚未重新载入（NeedDaemonReload=yes）'),
+            'systemd does not answer': (done(1, '', 'Failed to connect to bus: No such file or directory'),
+                                        '无法读取 systemd 加载的 xq-proxy.service 的单元设置：Failed to connect to bus: '
+                                        'No such file or directory'),
+        }
+        for label, (result, said) in cases.items():
+            with self.subTest(label):
+                box = self.box(layout='2026-11-15', sources=NEW_UNITS)
+                box.host.fail[tuple(LOADED_SHOW)] = result
+                code, out = box.main('--install')
+                self.assertEqual(code, 1, out)
+                self.assertIn(f'失败：systemd 加载的 xq-proxy.service 不能按新版控制器的要求启动代理核心：{said}\n', out)
+                self.assertIn('按备份恢复升级前的文件', out)
+                self.assertEqual(box.installed(U.UNIT_DIR / SERVICE)[0], SERVICE_OLD)
+                self.assertEqual(box.host.loaded, {SERVICE: SERVICE_OLD, BOOT: BOOT_OLD}, 'systemd has the old units')
+                self.assertEqual(box.manifest(box.backups()[0])['result'], 'restored')
+                calls = box.host.calls
+                self.assertEqual(calls.count([str(U.CONTROLLER), 'status']), 1, 'only the restored controller ran')
+                self.assertLess(calls.index(LOADED_SHOW), calls.index([str(U.CONTROLLER), 'status']))
 
     def test_a_backup_copy_that_reads_back_wrong_stops_before_any_replacement(self):
         """T5: back_up() re-reads every copy; the manual way back must exist before anything is replaced."""
@@ -1706,11 +2063,14 @@ class InstallTests(Rehearsal):
         code, out = box.main('--check')
         self.assertEqual(code, 0, out)
         self.assertEqual(out.count('重装'), 3, out)
+        self.assertIn('systemd：xq-proxy-boot.service 内容不变、只改权限或属主，写入后仍执行 systemctl daemon-reload', out)
         out = self.install(box)
         self.assertEqual(box.installed(U.CONTROLLER), (CTL_1114, 0o755, 0, 0))
         self.assertEqual(box.installed(U.UNIT_DIR / BOOT), (BOOT_OLD, 0o644, 0, 0))
         self.assertEqual(box.installed(USER_FILE), (BASH_OLD, 0o644, 1000, 1000))
-        self.assertEqual(box.host.reloads, 0, 'same unit bytes: systemd needs no reload')
+        self.assertEqual(box.host.reloads, 1, 'the boot unit was written again: systemd goes by the mtime, not bytes')
+        self.assertEqual(box.host.verified, [], 'the same bytes: nothing new for systemd-analyze verify')
+        self.assertFalse(any(box.host.stale(unit) for unit in U.UNITS))
         (backup,) = box.backups()
         self.assertEqual([(item['name'], item['mode'], item['uid'], item['gid'], item['release'])
                           for item in box.manifest(backup)['files']],
@@ -1721,6 +2081,34 @@ class InstallTests(Rehearsal):
         self.install(unreleased)
         (backup,) = unreleased.backups()
         self.assertEqual(unreleased.manifest(backup)['files'][0]['release'], '本目录版本')
+
+    def test_a_core_unit_written_again_for_its_mode_or_owner_alone_is_reloaded(self):
+        """systemd 255 sets NeedDaemonReload by a unit file's mtime, not its bytes. The core unit written again
+        with the same content and another mode or owner is stale until systemd reads it again, and verify(),
+        like the new controller's ON, refuses a stale core unit: it is reloaded, though not verified again."""
+        for label, apply in (('mode', lambda box: box.path(U.UNIT_DIR / SERVICE).chmod(0o600)),
+                             ('group', lambda box: box.system.owners.__setitem__(str(U.UNIT_DIR / SERVICE), (0, 4)))):
+            with self.subTest(label):
+                box = self.box(sources=LAYOUTS['2026-11-14'])          # every file's content is this directory's
+                apply(box)
+                found = box.installed(U.UNIT_DIR / SERVICE)
+                out = self.install(box)
+                self.assertIn('重装  /etc/systemd/system/xq-proxy.service：内容已是本目录版本', out)
+                self.assertIn('systemd：xq-proxy.service 内容不变、只改权限或属主，写入后仍执行 systemctl daemon-reload', out)
+                self.assertEqual(box.installed(U.UNIT_DIR / SERVICE), (SERVICE_OLD, 0o644, 0, 0))
+                self.assertEqual((box.host.reloads, box.host.verified), (1, []))
+                self.assertEqual([args for args in box.host.calls if not read_only(args)],
+                                 [['systemctl', 'daemon-reload'], LOADED_SHOW, [str(U.CONTROLLER), 'status']])
+                self.assertIn('已核对：systemd 已加载新单元', out)
+                self.assertIn('已核对：systemd 加载的 xq-proxy.service 给代理核心所需的能力，并以 root 执行 prepare 和 attach', out)
+                self.assertIn('; daemon-reload', box.system.events[-1])
+                (backup,) = box.backups()
+                self.assertEqual(box.manifest(backup)['units_changed'], [])
+                code, out = box.main('--rollback', f'/var/backups/{backup.name}')      # its way back is reloaded too
+                self.assertEqual(code, 0, out)
+                self.assertEqual(box.installed(U.UNIT_DIR / SERVICE), found)
+                self.assertEqual(box.host.reloads, 2)
+                self.assertFalse(box.host.stale(SERVICE))
 
     def test_proxy_bash_belongs_to_the_account(self):
         box = self.box(sources={**NEW, 'proxy.bash': BASH_NEW}, state=None)
@@ -1735,6 +2123,32 @@ class InstallTests(Rehearsal):
         self.assertEqual((proxy['path'], proxy['uid'], proxy['gid'], proxy['mode']), (USER_FILE, 1000, 1000, '0644'))
         self.assertEqual(box.owner(U.BACKUPS / backup.name / 'proxy.bash'), (0, 0))
         self.assertEqual(stat.S_IMODE((backup / 'proxy.bash').stat().st_mode), 0o600)
+
+    def test_the_next_steps_start_in_a_new_shell_when_proxy_bash_has_new_content(self):
+        """A shell keeps the xq_proxy* functions of the proxy.bash it read when it started: when the upgrade (or the
+        interrupted one it completes) gives proxy.bash new content, a new shell or source ~/.bashrc comes before the
+        steps that use them. While ON, only public destinations go through the TUN."""
+        lead = '下一步请在自己的终端执行（开启后 WSL 发往公网的流量经过 TUN，私网地址直连；依赖本机网络的会话会受影响）：\n'
+        renewed = (lead + '  1. 新开一个 Bash 终端，或在本终端执行 source ~/.bashrc\n'
+                   '     proxy.bash 已更新，之前打开的终端里仍是旧版 xq_proxy* 函数；下面几步要用新版\n  2. xq_proxyon\n')
+        box = self.box(sources=NEW_ALL)
+        out = self.install(box)
+        self.assertIn(renewed, out)
+        self.assertIn('\n  6. 在 Windows PowerShell 执行 wsl --terminate', out)
+        box = self.box(sources=NEW_ALL)
+        self.interrupted(box, (str(U.CONTROLLER), 'status'))
+        out = self.install(box)
+        self.assertIn('补做上次中断的升级的验证', out)
+        self.assertIn(renewed, out)
+        for label, apply in (('the controller alone', lambda box: None),
+                             ('proxy.bash for its mode alone', lambda box: box.path(USER_FILE).chmod(0o664))):
+            with self.subTest(label):
+                box = self.box(sources=NEW)
+                apply(box)
+                out = self.install(box)
+                self.assertIn(lead + '  1. xq_proxyon\n', out)
+                self.assertIn('\n  5. 在 Windows PowerShell 执行 wsl --terminate', out)
+                self.assertNotIn('source ~/.bashrc', out)
 
 
 class RollbackTests(Rehearsal):
@@ -1838,6 +2252,27 @@ class RollbackTests(Rehearsal):
         self.assertEqual(code, 1, out)
         self.assertIn('OFF 状态仍有本功能的残留：先执行 sudo /usr/local/sbin/xq-proxyctl off 清理', out)
         self.assertNotIn('删不掉', out)
+
+    def test_rollback_is_kept_back_by_the_new_revisions_own_rules_alone(self):
+        """A rule only the 2026-11-28 revision adds, in its shape, is residue of its ON: its OFF removes it, the
+        revision rolled back to would not. Someone else's rule at that priority is in the way of nothing a
+        rollback puts back."""
+        box, logical, backup = self.upgraded(sources=NEW_UNITS)
+        own = ADDED_RULES['-4'][2]
+        box.host.rules['-4'].append(own)
+        before = box.snapshot()
+        code, out = box.main('--rollback', logical)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(box.snapshot(), before)
+        self.assertIn('仍有 IPv4 策略路由规则 18390', out)
+        self.assertIn('OFF 状态仍有本功能的残留：先执行 sudo /usr/local/sbin/xq-proxyctl off 清理', out)
+        box.host.rules['-4'].remove(own)
+        box.host.rules['-4'].append({k: v for k, v in own.items() if k != 'iif'})
+        box.host.rules['-6'].append({'priority': 18391, 'src': 'all', 'fwmark': '0x1', 'table': '100'})
+        code, out = box.main('--rollback', logical)
+        self.assertEqual(code, 0, out)
+        self.assertIn('回滚完成', out)
+        self.assertEqual(box.installed(U.UNIT_DIR / SERVICE)[0], SERVICE_OLD)
 
     def test_rollback_refusals_change_nothing(self):
         def tamper_copy(box, backup):
@@ -2062,6 +2497,37 @@ class FreshNamespaceTests(Rehearsal):
                 self.assertEqual(len(found), 1, found)
                 self.assertIn(expected, found[0])
                 self.assertEqual(self.residue(), [], 'after removal, including a table 20260 that now exists empty')
+
+    def test_the_new_revisions_rules_are_found_by_their_shape(self):
+        """The rules only the 2026-11-28 revision adds, as this directory's controller adds them and the real ip
+        lists them (a /32 without its length, the IPv6 DNS rules unreachable): each one is residue. Someone
+        else's rule at one of those priorities is not, nor an IPv6 rule at 18400 or 18401, where no revision
+        has one. No device is created."""
+        installer = U.installer_scope(U.SOURCE, INSTALLER)
+        controller = installer['controller_scope']((U.SOURCE / 'xq-proxyctl').read_bytes())
+        added = [(family, priority, words) for family, priority, words in controller['wanted_rules']({'uid': 0})
+                 if priority not in U.PRIORITIES]
+        self.assertEqual(len(added), 13)
+        for family, priority, words in added:
+            with self.subTest(family=family, priority=priority):
+                sh(['ip', family, 'rule', 'add', 'pref', str(priority), *words])
+                try:
+                    found = self.residue()
+                finally:
+                    sh(['ip', family, 'rule', 'del', 'pref', str(priority), *words])
+                self.assertEqual(found, [f'仍有 {"IPv4" if family == "-4" else "IPv6"} 策略路由规则 {priority}'])
+        for family, priority, words in (('-4', 18390, ('to', '10.0.0.0/8', 'lookup', 'main')),
+                                        ('-4', 18388, ('iif', 'lo', 'ipproto', 'udp', 'dport', '5353', 'lookup', '20260')),
+                                        ('-6', 18392, ('iif', 'lo', 'to', 'ff02::/16', 'lookup', 'main')),
+                                        ('-6', 18400, ('lookup', 'main')),
+                                        ('-6', 18401, ('uidrange', '0-0', 'lookup', 'main'))):
+            with self.subTest(family=family, priority=priority, foreign=True):
+                sh(['ip', family, 'rule', 'add', 'pref', str(priority), *words])
+                try:
+                    found = self.residue()
+                finally:
+                    sh(['ip', family, 'rule', 'del', 'pref', str(priority), *words])
+                self.assertEqual(found, [])
 
     def test_each_kind_of_connection_in_the_zone_is_found(self):
         """DEPLOY-2, X11, with the real conntrack: a DNS-marked mapping (to :5353 here); this feature's

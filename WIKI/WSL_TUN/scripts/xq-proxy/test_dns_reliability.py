@@ -19,6 +19,7 @@ import errno
 import fcntl
 import hashlib
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -77,7 +78,7 @@ RESIDUE_PROBES = [('systemctl','is-active','--quiet','xq-proxy.service'), ('nft'
                   ('ip','-N','-j','-4','rule','show'), ('ip','-N','-j','-4','route','show','table','all'),
                   ('ip','-N','-j','-6','rule','show'), ('ip','-N','-j','-6','route','show','table','all')]
 PENDING = '开启尚未完成（上一次 xq_proxyon 中断、失败或被拒绝）：'
-BLOCKING = '防直连规则停在只阻断形态：新 DNS 被拒绝，不是直连；其余流量只能经 TUN 走代理，否则被拒绝'
+BLOCKING = '防直连规则停在只阻断形态：新 DNS 被拒绝，不是直连；其余流量除私网地址外只能经 TUN 走代理，否则被拒绝'
 GUARD_LOST_HINT = ('防直连规则表缺失：DNS 和绑定物理网卡的程序可能正在直连。'
                    '请执行 sudo xq-proxyctl on 重建，或执行 sudo xq-proxyctl off 恢复原网络。')
 BLOCKING_WAYS = '。处理好这一项之后请执行 xq_proxyon 继续，或执行 xq_proxyoff 关闭'
@@ -110,16 +111,117 @@ RESET_FAILED = ('systemctl','reset-failed','xq-proxy.service')
 # tool's short name, and fails any command given by a bare name (found through PATH).
 TOOLS = {'/usr/sbin/ip': 'ip', '/usr/sbin/nft': 'nft', '/usr/bin/ss': 'ss',
          '/usr/bin/systemctl': 'systemctl', '/usr/sbin/runuser': 'runuser'}
-UNIT_CAPS = ('systemctl','show','--property=AmbientCapabilities','--property=CapabilityBoundingSet',
+# The one systemctl show of the core unit as systemd has it loaded (unit_fault()).
+UNIT_SHOW = ('systemctl','show','--property=AmbientCapabilities','--property=CapabilityBoundingSet',
+             '--property=NeedDaemonReload','--property=ExecStartPreEx','--property=ExecStartPostEx',
              'xq-proxy.service')
+INVOCATION_SHOW = ('systemctl','show','--property=InvocationID','--value','xq-proxy.service')
 # What systemctl show prints for the unit of this version (lower case, its own order).
 CORE_CAPS = 'cap_net_bind_service cap_net_admin cap_net_raw'
+# One command of an Exec*Ex property as systemd 255 prints it: its path, argv and flags (+ is privileged).
+HOOK = ('{{ path=/usr/local/sbin/xq-proxyctl ; argv[]=/usr/local/sbin/xq-proxyctl {} ; flags={} ; '
+        'start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }}')
+# Rules of a complete ON as ip -N -j lists them (iproute2 6.1, observed in a user and network namespace
+# of its own): main as 254, the transport as ipproto-<number>, the IPv6 DNS rules with action 7 and no
+# table, and no dstlen for the host-length 255.255.255.255.
+LOCAL_RULE = {'priority': 0, 'src': 'all', 'table': '255'}
+MAIN_RULE = {'priority': 32766, 'src': 'all', 'table': '254'}
+DEFAULT_RULE = {'priority': 32767, 'src': 'all', 'table': '253'}
+RULES4 = [LOCAL_RULE,
+          {'priority': 18388, 'src': 'all', 'iif': 'lo', 'ipproto': 'ipproto-17', 'dport': 53, 'table': '20260'},
+          {'priority': 18389, 'src': 'all', 'iif': 'lo', 'ipproto': 'ipproto-6', 'dport': 53, 'table': '20260'},
+          {'priority': 18390, 'src': 'all', 'dst': '10.0.0.0', 'dstlen': 8, 'iif': 'lo', 'table': '254'},
+          {'priority': 18391, 'src': 'all', 'dst': '172.16.0.0', 'dstlen': 12, 'iif': 'lo', 'table': '254'},
+          {'priority': 18392, 'src': 'all', 'dst': '192.168.0.0', 'dstlen': 16, 'iif': 'lo', 'table': '254'},
+          {'priority': 18393, 'src': 'all', 'dst': '169.254.0.0', 'dstlen': 16, 'iif': 'lo', 'table': '254'},
+          {'priority': 18394, 'src': 'all', 'dst': '224.0.0.0', 'dstlen': 4, 'iif': 'lo', 'table': '254'},
+          {'priority': 18395, 'src': 'all', 'dst': '255.255.255.255', 'iif': 'lo', 'table': '254'},
+          {'priority': 18400, 'src': 'all', 'iif': 'xq-tun', 'table': '254'},
+          {'priority': 18401, 'src': 'all', 'uid_start': 999, 'uid_end': 999, 'table': '254'},
+          {'priority': 18402, 'src': 'all', 'iif': 'lo', 'table': '20260'},
+          MAIN_RULE, DEFAULT_RULE]
+RULES6 = [LOCAL_RULE,
+          {'priority': 18388, 'src': 'all', 'iif': 'lo', 'ipproto': 'ipproto-17', 'dport': 53, 'action': '7'},
+          {'priority': 18389, 'src': 'all', 'iif': 'lo', 'ipproto': 'ipproto-6', 'dport': 53, 'action': '7'},
+          {'priority': 18390, 'src': 'all', 'dst': 'fc00::', 'dstlen': 7, 'iif': 'lo', 'table': '254'},
+          {'priority': 18391, 'src': 'all', 'dst': 'fe80::', 'dstlen': 10, 'iif': 'lo', 'table': '254'},
+          {'priority': 18392, 'src': 'all', 'dst': 'ff00::', 'dstlen': 8, 'iif': 'lo', 'table': '254'},
+          {'priority': 18402, 'src': 'all', 'iif': 'lo', 'table': '20260'},
+          MAIN_RULE]
+# Rule 18402 of every controller before 2026-11-28, the same in both families: for every input device.
+LEGACY_RULE = {'priority': 18402, 'src': 'all', 'table': '20260'}
+RESERVED4 = (18388, 18389, 18390, 18391, 18392, 18393, 18394, 18395, 18400, 18401, 18402)
+RESERVED6 = (18388, 18389, 18390, 18391, 18392, 18402)
+# The experiment the fake kernel's rules are checked against (test_the_fake_kernel_keeps_rules_as_the_kernel):
+# these commands in `unshare --user --map-root-user --net` (only lo; uidrange 0-0, the one UID mapped
+# there), then ip -N -j -4 rule show and ip -N -j -6 rule show, as they printed it.
+OBSERVED_ADDS = [
+    '-4 pref 18388 iif lo ipproto udp dport 53 lookup 20260', '-4 pref 18389 iif lo ipproto tcp dport 53 lookup 20260',
+    '-6 pref 18388 iif lo ipproto udp dport 53 unreachable', '-6 pref 18389 iif lo ipproto tcp dport 53 unreachable',
+    '-4 pref 18390 iif lo to 10.0.0.0/8 lookup main', '-4 pref 18391 iif lo to 172.16.0.0/12 lookup main',
+    '-4 pref 18392 iif lo to 192.168.0.0/16 lookup main', '-4 pref 18393 iif lo to 169.254.0.0/16 lookup main',
+    '-4 pref 18394 iif lo to 224.0.0.0/4 lookup main', '-4 pref 18395 iif lo to 255.255.255.255/32 lookup main',
+    '-6 pref 18390 iif lo to fc00::/7 lookup main', '-6 pref 18391 iif lo to fe80::/10 lookup main',
+    '-6 pref 18392 iif lo to ff00::/8 lookup main', '-4 pref 18400 iif xq-tun lookup main',
+    '-4 pref 18401 uidrange 0-0 lookup main', '-4 pref 18402 lookup 20260', '-4 pref 18402 iif lo lookup 20260',
+    '-6 pref 18402 lookup 20260', '-6 pref 18402 iif lo lookup 20260']
+OBSERVED4 = ('[{"priority":0,"src":"all","table":"255"},{"priority":18388,"src":"all","iif":"lo","ipproto":"ipproto-17",'
+             '"dport":53,"table":"20260"},{"priority":18389,"src":"all","iif":"lo","ipproto":"ipproto-6","dport":53,'
+             '"table":"20260"},{"priority":18390,"src":"all","dst":"10.0.0.0","dstlen":8,"iif":"lo","table":"254"},'
+             '{"priority":18391,"src":"all","dst":"172.16.0.0","dstlen":12,"iif":"lo","table":"254"},{"priority":18392,'
+             '"src":"all","dst":"192.168.0.0","dstlen":16,"iif":"lo","table":"254"},{"priority":18393,"src":"all",'
+             '"dst":"169.254.0.0","dstlen":16,"iif":"lo","table":"254"},{"priority":18394,"src":"all","dst":"224.0.0.0",'
+             '"dstlen":4,"iif":"lo","table":"254"},{"priority":18395,"src":"all","dst":"255.255.255.255","iif":"lo",'
+             '"table":"254"},{"priority":18400,"src":"all","iif":"xq-tun","iif_detached":null,"table":"254"},'
+             '{"priority":18401,"src":"all","uid_start":0,"uid_end":0,"table":"254"},{"priority":18402,"src":"all",'
+             '"table":"20260"},{"priority":18402,"src":"all","iif":"lo","table":"20260"},{"priority":32766,"src":"all",'
+             '"table":"254"},{"priority":32767,"src":"all","table":"253"}]')
+OBSERVED6 = ('[{"priority":0,"src":"all","table":"255"},{"priority":18388,"src":"all","iif":"lo","ipproto":"ipproto-17",'
+             '"dport":53,"action":"7"},{"priority":18389,"src":"all","iif":"lo","ipproto":"ipproto-6","dport":53,'
+             '"action":"7"},{"priority":18390,"src":"all","dst":"fc00::","dstlen":7,"iif":"lo","table":"254"},'
+             '{"priority":18391,"src":"all","dst":"fe80::","dstlen":10,"iif":"lo","table":"254"},{"priority":18392,'
+             '"src":"all","dst":"ff00::","dstlen":8,"iif":"lo","table":"254"},{"priority":18402,"src":"all",'
+             '"table":"20260"},{"priority":18402,"src":"all","iif":"lo","table":"20260"},{"priority":32766,"src":"all",'
+             '"table":"254"}]')
+# Deletes as the kernel took them in the same namespace: the rules added (in order), the delete, its exit
+# status, and the rules of that priority left, as ip -N -j listed them.
+OBSERVED_DELETES = (
+    (['-4 pref 18402 lookup 20260', '-4 pref 18402 iif lo lookup 20260'], '-4 pref 18402 lookup 20260', 0,
+     [{'priority': 18402, 'src': 'all', 'iif': 'lo', 'table': '20260'}]),
+    (['-4 pref 18402 lookup 20260', '-4 pref 18402 iif lo lookup 20260'], '-4 pref 18402 iif lo lookup 20260', 0,
+     [LEGACY_RULE]),
+    (['-4 pref 18402 lookup 20260'], '-4 pref 18402 iif lo lookup 20260', 2, [LEGACY_RULE]),
+    (['-4 pref 18402 iif lo lookup 20260', '-4 pref 18402 lookup 20260'], '-4 pref 18402 lookup 20260', 0,
+     [LEGACY_RULE]),
+    (['-4 pref 18395 to 255.255.255.255/32 lookup main', '-4 pref 18395 iif lo to 255.255.255.255/32 lookup main'],
+     '-4 pref 18395 iif lo to 255.255.255.255/32 lookup main', 0,
+     [{'priority': 18395, 'src': 'all', 'dst': '255.255.255.255', 'table': '254'}]),
+    (['-4 pref 18395 iif lo to 255.255.255.255/32 lookup main'], '-4 pref 18395 iif lo to 255.255.255.255 lookup main',
+     0, []),
+    (['-4 pref 18388 iif lo ipproto tcp dport 53 lookup 20260', '-4 pref 18388 iif lo ipproto udp dport 53 lookup 20260'],
+     '-4 pref 18388 iif lo ipproto udp dport 53 lookup 20260', 0,
+     [{'priority': 18388, 'src': 'all', 'iif': 'lo', 'ipproto': 'ipproto-6', 'dport': 53, 'table': '20260'}]),
+    (['-6 pref 18388 iif lo ipproto udp dport 53 lookup 20260', '-6 pref 18388 iif lo ipproto udp dport 53 unreachable'],
+     '-6 pref 18388 iif lo ipproto udp dport 53 unreachable', 0,
+     [{'priority': 18388, 'src': 'all', 'iif': 'lo', 'ipproto': 'ipproto-17', 'dport': 53, 'table': '20260'}]),
+    (['-6 pref 18388 iif lo ipproto udp dport 53 unreachable'], '-6 pref 18388 iif lo ipproto udp dport 53 lookup 20260',
+     2, [{'priority': 18388, 'src': 'all', 'iif': 'lo', 'ipproto': 'ipproto-17', 'dport': 53, 'action': '7'}]),
+    (['-4 pref 18402 iif eth0 lookup 20260', '-4 pref 18402 iif lo lookup 20260'], '-4 pref 18402 iif lo lookup 20260', 0,
+     [{'priority': 18402, 'src': 'all', 'iif': 'eth0', 'iif_detached': None, 'table': '20260'}]),
+    (['-4 pref 18390 iif lo to 10.0.0.0/8 fwmark 1 lookup main', '-4 pref 18390 iif lo to 10.0.0.0/8 lookup main'],
+     '-4 pref 18390 iif lo to 10.0.0.0/8 lookup main', 0,
+     [{'priority': 18390, 'src': 'all', 'dst': '10.0.0.0', 'dstlen': 8, 'iif': 'lo', 'table': '254'}]))
 # The entry of every controller before the one that records it.
 LEGACY_ENTRY = ZONE_ENTRY.replace('sport=40 ', 'sport=1053 ')
 THRESHOLD_FAULT = ('net.ipv4.ip_unprivileged_port_start 为 {}：普通用户可以绑定 DNS 入口 127.0.0.1:40，'
                    '无法保证入口只属于代理核心；请把它恢复为大于 40 的值（内核默认 1024）')
 UNIT_FAULT = ('xq-proxy.service 的 {} 没有 CAP_NET_BIND_SERVICE：代理核心无法监听 DNS 入口 127.0.0.1:40。'
               '请安装本版本的服务单元并执行 systemctl daemon-reload')
+# The same remedy for a unit without its hooks, run as root and failing the start, or not reloaded.
+UNIT_REMEDY = '。请安装本版本的服务单元并执行 systemctl daemon-reload'
+HOOK_MISSING = 'xq-proxy.service 没有以特权（+）执行的 {}=+/usr/local/sbin/xq-proxyctl {}'
+NOT_RELOADED = 'xq-proxy.service 的单元文件已改动、尚未重新载入（NeedDaemonReload={}）'
+
 FOURTH_ONLY = ('默认 resolver 缺少 IPv4 DNS：glibc 只使用前 3 个 nameserver，它们都是被阻断的 IPv6，'
                '后面的 IPv4 不会被查询')
 GLIBC_DEFAULT_NOTE = 'glibc 在 {} 中没有找到可用的 nameserver，使用默认的 127.0.0.1；它的查询同样被接管'
@@ -128,6 +230,11 @@ MOVE_PENDING = ('DNS 入口已改为 127.0.0.1:40，记录中的 DNS 映射仍�
 MOVE_EVENT = ('DNS entry moves from 127.0.0.1:1053 to 127.0.0.1:40: block-only guard loaded, '
               'mappings to the old entry are deleted')
 NOT_COMPLETE = PENDING + '代理核心没有启动完成，或还没有附加路由。请执行 xq_proxyon 继续，或执行 xq_proxyoff 关闭'
+# An ON that did not complete, whose core has since started with its routes attached (attach confirmed it).
+RESTARTED = '上一次 xq_proxyon 没有完成；核心随后已启动并附加路由（systemd 自动重启，或该次开启在确认后被中断）。请执行 xq_proxyon 完成开启'
+NO_RECORD = '没有本次核心启动的加载记录（核心不是由当前版本的服务单元启动的）'
+UNCONFIRMED = '核心的这次启动没有完成确认'
+NOT_RECORDED = '核心启动期间配置或二进制被修改，或核心不是由本版本服务单元启动；guard 保留，拒绝附加路由'
 NEED_ROOT = ('需要 root 权限：请用 sudo 执行（sudo /usr/local/sbin/xq-proxyctl on|off|status），'
              '或在 Bash 中使用 xq_proxyon、xq_proxyoff、xq_proxystatus')
 INCOMPLETE_OFF = ('上一次关闭没有完成，本功能的残留配置仍在：请执行 xq_proxyoff（sudo xq-proxyctl off）完成清理；'
@@ -173,6 +280,74 @@ def sha256(data):
     return hashlib.sha256(data if isinstance(data, bytes) else data.encode()).hexdigest()
 
 
+def invocation(start):
+    """The $INVOCATION_ID systemd gives one start of the core unit: 32 lowercase hexadecimal digits."""
+    return sha256(f'xq-proxy.service start {start}')[:32]
+
+
+# ip -N -j shows tables and transports by number whatever names they were given by.
+TABLE_NUMBERS = {'local': '255', 'main': '254', 'default': '253'}
+PROTOCOL_NUMBERS = {'udp': 'ipproto-17', 'tcp': 'ipproto-6'}
+# The order in which ip prints the attributes of a rule.
+RULE_KEYS = ('priority', 'src', 'dst', 'dstlen', 'fwmark', 'iif', 'uid_start', 'uid_end', 'ipproto', 'dport',
+             'table', 'action')
+
+
+def kernel_rule(family, words):
+    """The rule that the words of an ip rule add or del (from pref on) name, as ip -N -j shows it: in ip's
+    order, the table and transport by number, unreachable as action 7, and a destination of host length
+    without its length."""
+    words, rule = list(words), {'src': 'all'}
+    if words[:1] != ['pref']:
+        raise AssertionError('Unexpected simulated ip rule: ' + repr(words))
+    while words:
+        key = words.pop(0)
+        if key == 'unreachable':
+            rule['action'] = '7'
+            continue
+        if not words:
+            raise AssertionError('Unexpected simulated ip rule selector: ' + repr(key))
+        value = words.pop(0)
+        if key == 'pref':
+            rule['priority'] = int(value)
+        elif key == 'iif':
+            rule['iif'] = value
+        elif key == 'to':
+            network = ipaddress.ip_network(value)
+            if network.version != (4 if family == '-4' else 6):
+                raise AssertionError('simulated ip rule of the other family: ' + repr(value))
+            rule['dst'] = str(network.network_address)
+            if network.prefixlen != network.max_prefixlen:
+                rule['dstlen'] = network.prefixlen
+        elif key == 'uidrange':
+            start, end = value.split('-')
+            rule.update(uid_start=int(start), uid_end=int(end))
+        elif key == 'ipproto':
+            rule['ipproto'] = PROTOCOL_NUMBERS[value]
+        elif key == 'dport':
+            rule['dport'] = int(value)
+        elif key == 'fwmark':
+            rule['fwmark'] = hex(int(value, 0))
+        elif key == 'lookup':
+            rule['table'] = TABLE_NUMBERS.get(value, value)
+        else:
+            raise AssertionError('Unexpected simulated ip rule selector: ' + repr(key))
+    return {key: rule[key] for key in RULE_KEYS if key in rule}
+
+
+def deleted_by(rule, wanted, family):
+    """Whether the kernel's delete of the rule wanted names (kernel_rule()) may take rule: what the delete
+    names has to be equal, a destination by address and length, and everything else is a wildcard."""
+    host = 32 if family == '-4' else 128
+    for key, value in wanted.items():
+        if key == 'dst':
+            if (rule.get('dst'), rule.get('dstlen', host)) != (value, wanted.get('dstlen', host)):
+                return False
+        elif key not in ('src', 'dstlen') and rule.get(key) != value:
+            return False
+    return True
+
+
 class Interrupted(BaseException):
     """The controller stopped where it stood (SIGKILL, a closed terminal): nothing after it runs."""
 
@@ -192,12 +367,12 @@ def original_tuple(entry):
     return (fields[0], *(found.get(key) for key in ('src', 'dst', 'sport', 'dport')))
 
 
-def chains(text):
-    """Map each chain of an nft guard text to its stripped, non-empty lines."""
+def chains(text, kind='chain'):
+    """Map each chain (or set) of an nft guard text to its stripped, non-empty lines."""
     result, current = {}, None
     for line in text.splitlines():
         line = line.strip()
-        if line.startswith('chain ') and line.endswith('{'):
+        if line.startswith(kind + ' ') and line.endswith('{'):
             current = result.setdefault(line.split()[1], [])
         elif line == '}':
             current = None
@@ -374,12 +549,26 @@ class FakeKernel:
         # (no answer in time, no systemctl to run).
         self.system_state = 'starting'
         self.on_call = None             # called with each command before it is answered (an interruption)
-        # The core unit as systemd has loaded it: its capabilities, or (returncode, stderr) of a failing show.
-        self.unit_caps = {'AmbientCapabilities': CORE_CAPS, 'CapabilityBoundingSet': CORE_CAPS}
+        # The core unit as systemd has loaded it, property by property (one value per command it holds),
+        # or (returncode, stderr) of a failing show.
+        self.unit = {'AmbientCapabilities': CORE_CAPS, 'CapabilityBoundingSet': CORE_CAPS, 'NeedDaemonReload': 'no',
+                     'ExecStartPreEx': [HOOK.format('prepare', 'privileged')],
+                     'ExecStartPostEx': [HOOK.format('attach', 'privileged')]}
         self.unit_show_error = None
         self.argv = []                  # every command as the controller gave it, before the short names
+        self.timeouts = []              # (command, timeout) of every command given a timeout of its own
+        # The starts of the core unit: the InvocationID of the last one ('' before the first), and the
+        # path of its ConditionPathExists=, without which a start is skipped.
+        self.starts = 1
+        self.invocation = invocation(self.starts)
+        self.invocation_error = None    # (returncode, stderr) of a show of the InvocationID that fails
+        self.condition = None
+        self.on_prepare = None          # systemd ExecStartPre=+xq-proxyctl prepare
         self.on_restart = None          # systemd ExecStartPost=+xq-proxyctl attach
         self.on_stop = None
+        # Devices other than the TUN; a rule whose iif names none of them is listed as detached.
+        self.devices = {'lo', 'eth0'}
+        self.other_addresses = []       # ip -j -4 address show entries of further devices
         self.main_routes = [{'dst':'default','gateway':'172.21.32.1','dev':'eth0'},
                             {'dst':'172.21.32.0/20','dev':'eth0'}]
         # The Windows Karing SOCKS5 port, as the controller's handshake probe sees it.
@@ -391,21 +580,15 @@ class FakeKernel:
         self.core_check_error = None    # stderr of a failing sing-box check
         self.checked = []               # (path, text) of every configuration given to sing-box check
         self.on_core_check = None
-        self.rules4 = [
-            {'priority': 0, 'src': 'all', 'table': 'local'},
-            {'priority': 18400, 'src': 'all', 'iif': 'xq-tun', 'table': 'main'},
-            {'priority': 18401, 'src': 'all', 'uid_start': 999, 'uid_end': 999, 'table': 'main'},
-            {'priority': 18402, 'src': 'all', 'table': '20260'},
-        ]
-        self.rules6 = [{'priority': 0, 'src': 'all', 'table': 'local'},
-                       {'priority': 18402, 'src': 'all', 'table': '20260'}]
+        # Kept as ip -N -j lists them (kernel_rule()), in the kernel's order.
+        self.rules4, self.rules6 = copy.deepcopy(RULES4), copy.deepcopy(RULES6)
         self.routes4 = [dict(TUN_ROUTE), dict(BLACKHOLE_ROUTE)]
         self.routes6 = [dict(UNREACHABLE_ROUTE)]
 
     def forget_routes(self):
-        """Without any command: no rule at 18400-18402 and an empty table 20260."""
-        self.rules4 = [r for r in self.rules4 if r.get('priority') not in (18400,18401,18402)]
-        self.rules6 = [r for r in self.rules6 if r.get('priority') not in (18400,18401,18402)]
+        """Without any command: no rule at a reserved priority and an empty table 20260."""
+        self.rules4 = [r for r in self.rules4 if r.get('priority') not in RESERVED4]
+        self.rules6 = [r for r in self.rules6 if r.get('priority') not in RESERVED6]
         self.routes4 = []
         self.routes6 = []
 
@@ -434,43 +617,35 @@ class FakeKernel:
         self.loads.clear()
 
     def listed_rules(self, family):
-        """ip -N -j rule show: tables by number, whatever names rt_tables gives them."""
-        rules = copy.deepcopy(self.rules4 if family == '-4' else self.rules6)
-        for rule in rules:
-            rule['table'] = {'local': '255', 'main': '254', 'default': '253'}.get(rule['table'], rule['table'])
-            if rule.get('iif') == 'xq-tun' and not self.link_up:
-                rule['iif_detached'] = None     # how ip prints a rule whose device is gone
-        return rules
+        """ip -N -j rule show: as the kernel keeps them, a rule whose input device does not exist
+        detached (how ip prints a rule whose device is gone)."""
+        present = self.devices | ({'xq-tun'} if self.link_up else set())
+        listed = []
+        for rule in copy.deepcopy(self.rules4 if family == '-4' else self.rules6):
+            shown = {}
+            for key, value in rule.items():
+                shown[key] = value
+                if key == 'iif' and value not in present:
+                    shown['iif_detached'] = None
+            listed.append(shown)
+        return listed
 
     def change_rule(self, family, action, words):
+        """ip rule add or del as the kernel takes it. add refuses only a rule exactly like one there is,
+        and puts the new one behind every rule of its priority; del takes the first rule that what it
+        names matches, everything it leaves out a wildcard (observed: OBSERVED_DELETES)."""
         rules = self.rules4 if family == '-4' else self.rules6
-        if words[0] != 'pref':
-            raise AssertionError('Unexpected simulated ip rule: ' + repr(words))
-        wanted, rest = {'priority': int(words[1])}, list(words[2:])
-        while rest:
-            key, value = rest.pop(0), rest.pop(0)
-            if key == 'iif':
-                wanted['iif'] = value
-            elif key == 'uidrange':
-                start, end = value.split('-')
-                wanted.update(uid_start=int(start), uid_end=int(end))
-            elif key == 'lookup':
-                wanted['table'] = value
-            else:
-                raise AssertionError('Unexpected simulated ip rule selector: ' + repr(words))
-        def named(rule):
-            # The kernel compares only what the request names; anything else is a wildcard.
-            return all(str(rule.get(key)) == str(value) for key, value in wanted.items())
+        wanted = kernel_rule(family, words)
         if action == 'add':
-            if any(named(rule) and set(rule) - {'src'} == set(wanted) for rule in rules):
+            if wanted in rules:
                 return 2, 'RTNETLINK answers: File exists'
-            rules.append({'priority': wanted['priority'], 'src': 'all',
-                          **{key: value for key, value in wanted.items() if key != 'priority'}})
+            rules.insert(next((index for index, rule in enumerate(rules) if rule['priority'] > wanted['priority']),
+                              len(rules)), wanted)
             return 0, ''
         if self.rule_delete_error:
             return self.rule_delete_error
         for index, rule in enumerate(rules):
-            if named(rule):
+            if deleted_by(rule, wanted, family):
                 del rules[index]
                 return 0, ''
         return 2, 'RTNETLINK answers: No such file or directory'
@@ -664,7 +839,55 @@ class FakeKernel:
                 traceback.format_exception(type(exc), exc, exc.__traceback__.tb_next))
         return 0, stderr.getvalue()
 
-    def run(self, args, *, check=True, data=None):
+    def new_start(self):
+        """systemd begins a start of the core unit: the unit's InvocationID, and the start's $INVOCATION_ID."""
+        self.starts += 1
+        self.invocation = invocation(self.starts)
+        return self.invocation
+
+    def restart(self):
+        """systemctl restart xq-proxy.service as systemd runs it: the core stops; then, unless the unit's
+        condition fails (systemctl exits 0 all the same, and the unit keeps the InvocationID of its last
+        start), a new start with its own $INVOCATION_ID: prepare (ExecStartPre=+), a new core process with
+        a new TUN, then attach (ExecStartPost=+). A hook that fails fails the start, and the core stops."""
+        self.core = False
+        self.tun_gone()
+        if self.condition is not None and not self.condition.exists():
+            return 0, ''
+        with mock.patch.dict(os.environ, {'INVOCATION_ID': self.new_start()}):
+            try:
+                if self.on_prepare:
+                    self.on_prepare()
+                self.core = True
+                self.main_pid = str(int(self.main_pid) + 1)
+                self.tun_created()
+                if self.on_restart:
+                    self.on_restart()
+            except RuntimeError:
+                # Real systemd reports only a generic job failure for a failed ExecStartPre or
+                # ExecStartPost; the hook's own reason reaches the journal, not systemctl's stderr.
+                self.core = False
+                self.tun_gone()
+                return 1, ('Job for xq-proxy.service failed because the control process exited with error code.\n'
+                           'See "systemctl status xq-proxy.service" and "journalctl -xeu xq-proxy.service" for details.')
+        return 0, ''
+
+    def addresses(self):
+        """ip -j -4 address show: every device with an IPv4 address, as ip 6.1 prints it."""
+        def device(index, name, flags, *addresses):
+            return {'ifindex': index, 'ifname': name, 'flags': flags, 'mtu': 1500, 'addr_info': [
+                {'family': 'inet', 'local': local, 'prefixlen': prefix, 'scope': scope, 'label': name,
+                 'valid_life_time': 4294967295, 'preferred_life_time': 4294967295}
+                for local, prefix, scope in addresses]}
+        links = [device(1, 'lo', ['LOOPBACK', 'UP', 'LOWER_UP'], ('127.0.0.1', 8, 'host'),
+                        ('10.255.255.254', 32, 'global')),
+                 device(2, 'eth0', ['BROADCAST', 'MULTICAST', 'UP', 'LOWER_UP'], ('172.21.38.15', 20, 'global'))]
+        if self.link_up:
+            links.append(device(7, 'xq-tun', ['POINTOPOINT', 'MULTICAST', 'NOARP', 'UP', 'LOWER_UP'],
+                                ('172.30.255.1', 30, 'global')))
+        return links + self.other_addresses
+
+    def run(self, args, *, check=True, data=None, timeout=None):
         self.argv.append(tuple(args))
         if not os.path.isabs(args[0]) or args[0] in TOOLS.values():
             raise AssertionError('command by a bare name, as PATH would find it: ' + repr(args))
@@ -672,6 +895,8 @@ class FakeKernel:
         if self.on_call:
             self.on_call(a, data)
         self.calls.append(a)
+        if timeout is not None:
+            self.timeouts.append((a, timeout))
         code, stdout, stderr = 0, '', ''
         if self.no_ipv6 and a[:1] == ('ip',) and '-6' in a:
             code, stderr = 2, 'RTNETLINK answers: Address family not supported by protocol'
@@ -694,32 +919,24 @@ class FakeKernel:
                 stdout = self.system_state + '\n'
         elif a == ('systemctl','reset-failed','xq-proxy.service'):
             self.start_limited = False
-        elif a == ('systemctl','restart','xq-proxy.service'):
+        elif a == RESTART:
             if self.start_limited:
                 code, stderr = 1, START_LIMIT_HIT
             else:
-                # A new core process with a new TUN; ExecStartPost=+xq-proxyctl attach follows.
-                self.core = True
-                self.main_pid = str(int(self.main_pid) + 1)
-                self.tun_created()
-                if self.on_restart:
-                    try:
-                        self.on_restart()
-                    except RuntimeError:
-                        # Real systemd reports only a generic job failure for a failed ExecStartPost;
-                        # attach()'s own reason reaches the journal, not systemctl's stderr.
-                        self.core = False
-                        self.tun_gone()
-                        code, stderr = 1, ('Job for xq-proxy.service failed because the control process '
-                                           'exited with error code.\nSee "systemctl status xq-proxy.service" '
-                                           'and "journalctl -xeu xq-proxy.service" for details.')
+                code, stderr = self.restart()
         elif a == ('systemctl','show','--property=MainPID','--value','xq-proxy.service'):
             stdout = (self.main_pid if self.core else '0') + '\n'
-        elif a == UNIT_CAPS:
+        elif a == INVOCATION_SHOW:
+            if self.invocation_error:
+                code, stderr = self.invocation_error
+            else:
+                stdout = self.invocation + '\n'
+        elif a == UNIT_SHOW:
             if self.unit_show_error:
                 code, stderr = self.unit_show_error
             else:
-                stdout = ''.join(f'{key}={value}\n' for key, value in self.unit_caps.items())
+                stdout = ''.join(f'{key}={value}\n' for key, values in self.unit.items()
+                                 for value in ([values] if isinstance(values, str) else values))
         elif a == ('nft','list','table','inet','xq_proxy'):
             code = 0 if self.guard else 1
         elif a == ('nft','--stateless','list','table','inet','xq_proxy'):
@@ -792,7 +1009,7 @@ class FakeKernel:
             self.write_proc()
             stdout = ''.join(line+'\n' for line in self.entry_sockets(processes=a == SS_WITH_PROCESSES))
         elif a in (('ip','-N','-j','-4','rule','show'), ('ip','-N','-j','-6','rule','show')):
-            stdout = json.dumps(self.listed_rules(a[3]))
+            stdout = json.dumps(self.listed_rules(a[3]), separators=(',', ':')) + '\n'
         elif a[:3] in (('ip','-4','rule'), ('ip','-6','rule')) and a[3:4] in (('add',), ('del',)):
             code, stderr = self.change_rule(a[1], a[3], a[4:])
         elif a in (('ip','-N','-j','-4','route','show','table','all'),
@@ -808,6 +1025,8 @@ class FakeKernel:
             stdout = json.dumps([{'flags':['UP']}]) if self.link_up else '[]'
         elif a == ('ip','-j','-4','address','show','dev','xq-tun'):
             code, stdout, stderr = self.tun_addresses()
+        elif a == ('ip','-j','-4','address','show'):
+            stdout = json.dumps(self.addresses(), separators=(',', ':')) + '\n'
         elif a == ('ip','-j','-4','addr','show','dev','eth0'):
             stdout = json.dumps([{'addr_info':[{'family':'inet','local':'172.21.38.15'}]}])
         elif a[:3] == (self.core_path,'check','-c') and len(a) == 4:
@@ -838,8 +1057,14 @@ class ControllerTests(unittest.TestCase):
         mod = runpy.run_path(str(CONTROLLER), run_name='offline_controller_test')
         self.g = mod['on'].__globals__
         # Unpatched functions: run directly or restored by reset().
-        self.original = {name: mod[name] for name in ('attach', 'dns_probe', 'status', 'gateway', 'preflight',
-                                                      'guard_text', 'run', 'main')}
+        self.original = {name: mod[name] for name in ('prepare', 'attach', 'dns_probe', 'status', 'gateway',
+                                                      'preflight', 'guard_text', 'run', 'main')}
+        # $INVOCATION_ID only where the fake systemd gives it (FakeKernel.restart(), self.attach()), never
+        # the one of a unit that may run these tests.
+        environment = mock.patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('INVOCATION_ID', None)
         self.state_dir = self.root/'state'
         self.state_dir.mkdir()
         self.resolv = self.root/'etc'/'resolv.conf'
@@ -878,7 +1103,7 @@ class ControllerTests(unittest.TestCase):
         self.sysctl = self.root/'sysctl'
         shutil.rmtree(self.sysctl, ignore_errors=True)
         for name, value in (('ipv4/conf/all/rp_filter', '2'), ('ipv4/conf/default/rp_filter', '2'),
-                            ('ipv4/ip_unprivileged_port_start', '1024'),
+                            ('ipv4/ip_unprivileged_port_start', '1024'), ('ipv4/ip_forward', '0'),
                             ('ipv4/conf/eth0/rp_filter', '0'), ('ipv6/conf/all/disable_ipv6', '0'),
                             ('ipv6/conf/eth0/disable_ipv6', '0'), ('ipv6/conf/xq-tun/disable_ipv6', '1')):
             (self.sysctl/name).parent.mkdir(parents=True, exist_ok=True)
@@ -890,15 +1115,27 @@ class ControllerTests(unittest.TestCase):
         self.syslog = FakeSyslog()
         self.probe_result, self.probes, self.sleeps = PROBE_OK, [], []
         # Every path the controller uses is one of the temporary ones injected below. The lock
-        # directory is the test user's, as it is root's in /run.
+        # directory is the test user's, as it is root's in /run, and holds the core start record.
         self.lock_dir = self.root/'run-xq-proxyctl'
-        shutil.rmtree(self.lock_dir, ignore_errors=True)
+        self.record = self.lock_dir/'core.json'
+        if os.path.isdir(self.lock_dir) and not os.path.islink(self.lock_dir):
+            shutil.rmtree(self.lock_dir)
+        elif os.path.lexists(self.lock_dir):
+            os.unlink(self.lock_dir)        # a test made it a link or a file
+        # PID 1 and the network namespaces as /proc shows them (host_fault()): systemd, and this
+        # controller in its network namespace.
+        self.host = Path(self.proc_root.name)/'host'
+        shutil.rmtree(self.host, ignore_errors=True)
+        (self.host/'1'/'ns').mkdir(parents=True)
+        (self.host/'1'/'comm').write_text('systemd\n')
+        (self.host/'1'/'ns'/'net').write_text('')
+        (self.host/'self-net').symlink_to(self.host/'1'/'ns'/'net')
         # gateway() and the SOCKS5 preflight are the controller's own: the fake kernel
         # answers their commands and runs the handshake probe against a simulated port.
         self.g.update(STATE=self.state_dir, ENABLED=self.enabled, STATEFILE=self.statefile,
                       RESOLV=self.resolv, WSL_RESOLV=self.wsl, CONF=self.config,
                       CORE=self.core_binary, CONNTRACK=str(self.conntrack), SYSCTL=self.sysctl,
-                      PROC=self.kernel.proc,
+                      PROC=self.kernel.proc, NETNS=self.host/'self-net', PID1=self.host/'1',
                       RUNTIME=self.runtime, LOCK_DIR=self.lock_dir, LOCK_OWNER=os.getuid(),
                       run=self.kernel.run, main=self.original['main'],
                       gateway=self.original['gateway'], preflight=self.original['preflight'],
@@ -907,22 +1144,68 @@ class ControllerTests(unittest.TestCase):
                       status=self.original['status'], dns_probe=self.fake_probe, syslog=self.syslog,
                       time=SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=self.sleeps.append),
                       socket=PureSocket('socket'), subprocess=PureSubprocess('subprocess'))
-        # systemd runs ExecStartPost=+/usr/local/sbin/xq-proxyctl attach after each start.
+        # systemd runs ExecStartPre=+/usr/local/sbin/xq-proxyctl prepare before each start of the core,
+        # and ExecStartPost=+/usr/local/sbin/xq-proxyctl attach after it, unless there is no ON marker.
+        self.kernel.on_prepare = self.original['prepare']
         self.kernel.on_restart = self.original['attach']
+        self.kernel.condition = self.enabled
         self.state = {'phase':'active','host':'172.21.32.1','interface':'eth0',
                       'uid':999,'port':4066,'resolver_before':self.good,'activated_at':1.0}
         self.kernel.table = self.g['guard_text'](self.state)
         self.config.write_text(json.dumps(self.g['config'](self.state), indent=2) + '\n')
         # The entry its mappings lead to is recorded by the full guard's load.
         self.state.update(guard_digest=sha256(self.kernel.table), dns_active=True,
-                          dns_zone=20262, dns_mark=DNS_MARK, dns_port=40,
-                          running_config_digest=sha256(self.config.read_bytes()),
-                          running_core_digest=sha256(self.core_binary.read_bytes()))
+                          dns_zone=20262, dns_mark=DNS_MARK, dns_port=40)
         # What install_guard records beside the digest: this version's text bound to that listing.
         self.state['guard_source'] = sha256(self.kernel.table + self.state['guard_digest'])
         self.enabled.write_text('on\n')
         self.runtime.write_text('on\n')
         self.save(self.state)
+        # The start the core runs in, as prepare recorded it and attach confirmed it.
+        self.lock_dir.mkdir()
+        self.lock_dir.chmod(0o700)
+        self.write_record()
+
+    def write_record(self, **values):
+        """The core start record as prepare and attach write it: for the start systemd runs now, of the
+        configuration and binary on disk, confirmed; values change any of it."""
+        record = {'invocation': self.kernel.invocation, 'config_digest': sha256(self.config.read_bytes()),
+                  'core_digest': sha256(self.core_binary.read_bytes()), 'loaded': True, **values}
+        self.record.write_text(json.dumps(record, indent=2) + '\n')
+        self.record.chmod(0o600)
+
+    def read_record(self):
+        return json.loads(self.record.read_text())
+
+    def replace_rule(self, family, priority, *rules):
+        """In place of this feature's rule at priority: rules, without any command."""
+        listed = self.kernel.rules4 if family == '-4' else self.kernel.rules6
+        index = [rule['priority'] for rule in listed].index(priority)
+        listed[index:index + 1] = rules
+
+    def drop_rule(self, family, priority):
+        self.replace_rule(family, priority)
+
+    def add_rules(self, family, *rules):
+        """Rules someone else added, where the kernel puts them: behind every rule of their priority."""
+        listed = self.kernel.rules4 if family == '-4' else self.kernel.rules6
+        for rule in rules:
+            listed.insert(next((index for index, other in enumerate(listed) if other['priority'] > rule['priority']),
+                               len(listed)), dict(rule))
+
+    def started(self):
+        """systemd starts the core again on its own (Restart=on-failure): a new start, prepare as its
+        ExecStartPre=+, and a new core process with a new TUN; attach (self.attach()) is still to come."""
+        with mock.patch.dict(os.environ, {'INVOCATION_ID': self.kernel.new_start()}):
+            self.original['prepare']()
+        self.kernel.core = True
+        self.kernel.main_pid = str(int(self.kernel.main_pid) + 1)
+        self.kernel.tun_created()
+
+    def attach(self):
+        """attach as ExecStartPost=+ runs it: with the $INVOCATION_ID of the start systemd runs."""
+        with mock.patch.dict(os.environ, {'INVOCATION_ID': self.kernel.invocation}):
+            return self.original['attach']()
 
     def save(self, value):
         self.statefile.write_text(json.dumps(value))
@@ -969,6 +1252,7 @@ class ControllerTests(unittest.TestCase):
         """A clean OFF, as a completed OFF leaves it: nothing of this feature remains."""
         self.enabled.unlink(missing_ok=True)
         self.runtime.unlink(missing_ok=True)
+        self.record.unlink(missing_ok=True)
         self.kernel.clear()
         self.state.update(phase='off', dns_active=False)
         self.save(self.state)
@@ -989,11 +1273,13 @@ class ControllerTests(unittest.TestCase):
             self.wsl.write_bytes(fallback)
 
     def switch_state(self):
-        """What ON and OFF manage: markers, state, guard, core, routes, configuration, resolver."""
+        """What ON and OFF manage: markers, state, guard, core and the record of its start, routes,
+        configuration, resolver."""
         return (self.resolver_identity(),
                 self.statefile.read_bytes() if self.statefile.exists() else None,
                 self.enabled.exists(), self.runtime.exists(),
                 self.kernel.guard, self.kernel.table, self.kernel.core, self.kernel.link_up,
+                self.kernel.invocation, self.record.read_bytes() if self.record.exists() else None,
                 copy.deepcopy(self.kernel.rules4), copy.deepcopy(self.kernel.rules6),
                 copy.deepcopy(self.kernel.routes4), copy.deepcopy(self.kernel.routes6),
                 self.config.read_bytes() if self.config.exists() else None)
@@ -1168,8 +1454,19 @@ class ControllerTests(unittest.TestCase):
     # Guard: DNS interception rules.
 
     def test_guard_intercepts_application_dns_before_conntrack(self):
-        rules = chains(self.g['guard_text'](self.state))
-        self.assertEqual(list(rules), ['dns_zone_output', 'core_mark', 'dns_nat_output', 'output', 'forward'])
+        text = self.g['guard_text'](self.state)
+        rules = chains(text)
+        # Output only: what other network namespaces (containers) forward meets no chain of this table.
+        self.assertEqual(list(rules), ['dns_zone_output', 'core_mark', 'dns_nat_output', 'output'])
+        for form in (text, self.g['guard_text'](self.state, dns_active=False)):
+            for hook in ('forward', 'input', 'prerouting', 'postrouting'):
+                self.assertNotIn('hook ' + hook, form)
+        # The private ranges, one interval set per family.
+        self.assertEqual(chains(text, 'set'), {
+            'lan_v4': ['type ipv4_addr; flags interval;',
+                       'elements = { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, '
+                       '255.255.255.255/32 }'],
+            'lan_v6': ['type ipv6_addr; flags interval;', 'elements = { fc00::/7, fe80::/10, ff00::/8 }']})
         zone = rules['dns_zone_output']
         self.assertEqual(zone[0], 'type filter hook output priority raw; policy accept;')
         # First the entry's replies: only the core's sockets may send them, while the kernel's own
@@ -1206,29 +1503,32 @@ class ControllerTests(unittest.TestCase):
             'ct mark & 0x2000000 != 0 ct direction reply counter accept',
             'meta l4proto { tcp, udp } th dport 53 oifname != "xq-tun" counter reject with icmpx type admin-prohibited',
             'oifname "lo" counter accept'])
-        # The core's sockets reach Karing; every other socket is refused before what follows, which
-        # only takes socketless packets of a flow the core began, to Karing by the physical interface.
+        # IPv4 into the TUN, never IPv6 (the router solicitation of a new TUN). The core's sockets reach
+        # Karing and nothing else; source-routed packets never pass as private; every other UID's
+        # sockets reach the private ranges and nothing else directly. What follows takes only
+        # socketless packets: of a flow the core began, to Karing by the physical interface, and to
+        # the private ranges (closing packets and errors of their flows, IPv6 neighbour discovery).
         self.assertEqual(output[4:], [
             'meta nfproto ipv4 oifname "xq-tun" counter accept',
+            'meta nfproto ipv6 oifname "xq-tun" counter drop',
             'meta skuid 999 ip daddr 172.21.32.1 tcp dport 4066 counter accept',
             'meta skuid 999 ip daddr 172.21.32.1 meta l4proto udp counter accept',
+            'exthdr rt exists counter reject with icmpx type admin-prohibited',
+            'ip option lsrr exists counter reject with icmpx type admin-prohibited',
+            'ip option ssrr exists counter reject with icmpx type admin-prohibited',
+            'meta skuid != 999 ip daddr @lan_v4 counter accept',
+            'meta skuid != 999 ip6 daddr @lan_v6 counter accept',
             'meta skuid != 999 counter reject with icmpx type admin-prohibited',
+            'meta skuid 999 counter reject with icmpx type admin-prohibited',
             'oifname "eth0" ip daddr 172.21.32.1 ct direction original ct mark & 0x4000000 != 0 '
             'tcp dport 4066 counter accept',
             'oifname "eth0" ip daddr 172.21.32.1 ct direction original ct mark & 0x4000000 != 0 '
             'meta l4proto udp counter accept',
             'oifname "eth0" ip daddr 172.21.32.1 ct direction original ct mark & 0x4000000 != 0 '
             'meta l4proto icmp ct state related counter accept',
+            'ip daddr @lan_v4 counter accept',
+            'ip6 daddr @lan_v6 counter accept',
             'counter reject with icmpx type admin-prohibited'])
-        # Forwarded traffic (a LAN behind this WSL, a container bridge): into the TUN only, back
-        # out of it only as part of a flow that went in, and nothing else; never by policy alone.
-        forward = [
-            'type filter hook forward priority -10; policy drop;',
-            'meta nfproto ipv4 oifname "xq-tun" counter accept',
-            'meta nfproto ipv4 iifname "xq-tun" ct state established,related counter accept',
-            'counter reject with icmpx type admin-prohibited']
-        self.assertEqual(rules['forward'], forward)
-        self.assertEqual(chains(self.g['guard_text'](self.state, dns_active=False))['forward'], forward)
         # The two marks are distinct bits.
         self.assertEqual((self.g['CORE_MARK'], self.g['CORE_MARK'] & self.g['DNS_MARK']), (CORE_MARK, 0))
 
@@ -1246,9 +1546,11 @@ class ControllerTests(unittest.TestCase):
             'meta skuid != 999 ip daddr 127.0.0.1 meta l4proto { tcp, udp } th dport 40 '
             'counter reject with icmpx type admin-prohibited'])
         self.assertEqual(zone[3:], active['dns_zone_output'][1:])
-        # The core keeps its way to Karing, socketless closing packets included.
-        for chain in ('core_mark', 'output', 'forward'):
+        # The core keeps its way to Karing, socketless closing packets included, and every other UID
+        # its way to the private ranges.
+        for chain in ('core_mark', 'output'):
             self.assertEqual(stopping[chain], active[chain])
+        self.assertEqual(chains(text, 'set'), chains(self.g['guard_text'](self.state), 'set'))
 
     # ON.
 
@@ -1294,7 +1596,7 @@ class ControllerTests(unittest.TestCase):
         result, output = self.capture('on')
         self.assertEqual(result, 0, output)
         self.assertEqual(self.resolver_identity(), before)
-        self.assertIn('代理状态：已开启（WSL 全流量）', output)
+        self.assertIn('代理状态：已开启（公网经代理；私网直连）', output)
         self.assertIn(DNS_TAKEOVER, output)
         self.assertIn(CHECK_OK, output)
         self.assertIn('默认 DNS 连通性：' + PROBE_OK[1], output)
@@ -1311,8 +1613,14 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual((state['phase'], state['dns_active'], state['dns_zone'], state['dns_mark']),
                          ('active', True, 20262, DNS_MARK))
         self.assertEqual(state['guard_digest'], sha256(self.kernel.table))
-        self.assertEqual(state['running_config_digest'], sha256(self.config.read_bytes()))
-        self.assertEqual(state['running_core_digest'], sha256(self.core_binary.read_bytes()))
+        # What the core loaded is the record of its start, which attach confirmed; the state keeps none of it.
+        self.assertEqual(self.read_record(), {'invocation': self.kernel.invocation,
+                                              'config_digest': sha256(self.config.read_bytes()),
+                                              'core_digest': sha256(self.core_binary.read_bytes()), 'loaded': True})
+        self.assertEqual(os.stat(self.record).st_mode & 0o777, 0o600)
+        self.assertFalse({'running_config_digest', 'running_core_digest'} & set(state))
+        # The restart waits for a stop and both hooks, within the controller's own wait for the lock.
+        self.assertEqual([timeout for call, timeout in self.kernel.timeouts if call == RESTART], [45])
         config = json.loads(self.config.read_text())
         self.assertIn({'type':'direct','tag':'dns-in','listen':'127.0.0.1','listen_port':40}, config['inbounds'])
         self.assertEqual(config['route']['rules'], [{'inbound':'dns-in','action':'hijack-dns'},
@@ -1336,21 +1644,27 @@ class ControllerTests(unittest.TestCase):
                          [(syslog.LOG_INFO, 'on completed: configuration and default DNS healthy; ' + CONTROLLER_ID)])
 
     def test_on_restarts_core_unless_running_version_is_verified(self):
-        cases = (('controller upgrade without running digests',
-                  lambda: [self.state.pop(key) for key in ('running_config_digest', 'running_core_digest')]),
+        digests = {'running_config_digest': sha256(self.config.read_bytes()),
+                   'running_core_digest': sha256(self.core_binary.read_bytes())}
+        cases = (('controller upgrade: no record of the start, only the old digests',
+                  lambda: (self.record.unlink(), self.patch_state(**digests))),
                  ('sing-box binary replaced', lambda: self.core_binary.write_bytes(b'upgraded sing-box\n')),
-                 ('core started before the current config', lambda: self.state.update(running_config_digest='0'*64)))
+                 ('core started before the current config', lambda: self.write_record(config_digest='0'*64)),
+                 ('record of an earlier start', lambda: self.write_record(invocation=invocation(0))),
+                 ('start never confirmed', lambda: self.write_record(loaded=False)))
         for label, change in cases:
             with self.subTest(label):
                 self.reset()
                 change()
-                self.save(self.state)
                 result, output = self.capture('on')
                 self.assertEqual(result, 0, output)
                 self.assertIn(('systemctl','restart','xq-proxy.service'), self.kernel.calls)
-                state = self.load_state()
-                self.assertEqual(state['running_config_digest'], sha256(self.config.read_bytes()))
-                self.assertEqual(state['running_core_digest'], sha256(self.core_binary.read_bytes()))
+                self.assertEqual(self.read_record(), {'invocation': self.kernel.invocation,
+                                                      'config_digest': sha256(self.config.read_bytes()),
+                                                      'core_digest': sha256(self.core_binary.read_bytes()),
+                                                      'loaded': True})
+                # What the controllers before the record kept goes with the first save.
+                self.assertFalse(set(digests) & set(self.load_state()))
 
     def test_on_migrates_legacy_tun_resolver_once(self):
         # Upgraded while ON from the controller that rewrote resolv.conf on attach.
@@ -1565,7 +1879,7 @@ class ControllerTests(unittest.TestCase):
                 self.leftover_in_block_only_window()
                 result, output = self.capture('on')
                 self.assertEqual(result, 0, output)
-                self.assertIn('代理状态：已开启（WSL 全流量）', output)
+                self.assertIn('代理状态：已开启（公网经代理；私网直连）', output)
                 self.assertNotIn('检查异常', output)
                 self.assertEqual(self.syslog.records[-1],
                                  (syslog.LOG_INFO, 'on completed: configuration and default DNS healthy; ' + CONTROLLER_ID))
@@ -1736,7 +2050,7 @@ class ControllerTests(unittest.TestCase):
                 self.kernel.tun_created()
                 self.kernel.calls.clear()
                 with self.assertRaises(RuntimeError) as caught:
-                    self.original['attach']()
+                    self.attach()
                 self.assertEqual(str(caught.exception), said + '；guard 保留，拒绝附加路由')
                 self.assertEqual(self.mutations(), [])
                 self.assertNotIn(TUN_ROUTE, self.kernel.routes4)
@@ -1760,7 +2074,7 @@ class ControllerTests(unittest.TestCase):
                           + ': Cannot open netlink socket: Protocol not supported', output)
 
     def test_attach_refuses_an_intruder_that_binds_while_it_waits(self):
-        self.kernel.tun_created()
+        self.started()
         self.kernel.listening['-u'] = False     # the core has not bound UDP yet
         def meanwhile(seconds):
             self.sleeps.append(seconds)
@@ -1769,12 +2083,13 @@ class ControllerTests(unittest.TestCase):
         self.g['time'] = SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=meanwhile)
         before = self.statefile.read_bytes()
         with self.assertRaises(RuntimeError) as caught:
-            self.original['attach']()
+            self.attach()
         self.assertEqual(str(caught.exception),
                          ENTRY_TAKEN + 'udp 127.0.0.1:40 由 dnsmasq（pid 777）以 uid 0 监听；guard 保留')
         self.assertEqual(self.sleeps, [0.1])
-        # Not recorded as attached: systemd stops this core, and its TUN route goes with its TUN.
+        # Not confirmed: systemd stops this core, and its TUN route goes with its TUN.
         self.assertEqual(self.statefile.read_bytes(), before)
+        self.assertIs(self.read_record()['loaded'], False)
         self.assertEqual(self.syslog.records, [])
 
     def test_on_without_conntrack_refuses_before_any_change(self):
@@ -1980,7 +2295,7 @@ class ControllerTests(unittest.TestCase):
         self.kernel.calls.clear()
         code, out, err = self.run_entry('on')
         self.assertEqual((code, err), (0, ''))
-        self.assertIn('代理状态：已开启（WSL 全流量）', out)
+        self.assertIn('代理状态：已开启（公网经代理；私网直连）', out)
         self.assertNotIn(('systemctl','restart','xq-proxy.service'), self.kernel.calls)
 
     def test_on_over_residue_stays_guard_first(self):
@@ -2025,12 +2340,13 @@ class ControllerTests(unittest.TestCase):
                     self.assertIn('dns_nat_output', chains(self.kernel.table))
 
     def test_on_over_route_residue_is_refused_without_touching_protection(self):
-        for family in ('rules4', 'rules6'):
+        # Rule 18402 as this version adds it, and as the controllers before 2026-11-28 did.
+        for family, left in (('rules4', RULES4[11]), ('rules6', LEGACY_RULE)):
             for guarded in (False, True):
                 with self.subTest(family=family, guarded=guarded):
                     self.reset()
                     self.make_off()
-                    getattr(self.kernel, family).append({'priority': 18402, 'table': 20260})
+                    self.add_rules('-' + family[-1], left)
                     if guarded:     # an OFF that failed before removing routes and guard
                         self.kernel.guard, self.kernel.table = True, self.g['guard_text'](self.state, dns_active=False)
                         self.patch_state(phase='disabling')
@@ -2054,12 +2370,11 @@ class ControllerTests(unittest.TestCase):
         for label, rules4, routes4, said in (
                 # Someone else's objects at the reserved priority or in the table: the conflict
                 # refusal as it always was, word for word, with this feature's own beside them too.
-                ('a rule of someone else at a reserved priority', [{'priority': 18402, 'table': 'main'}], [],
-                 'Reserved policy routing priority is already in use'),
-                ('ours and someone else\'s', [{'priority': 18402, 'table': 20260},
-                                              {'priority': 18401, 'src': 'all', 'table': 'main'}], [],
-                 'Reserved policy routing priority is already in use'),
-                ('a route of someone else in the table', [{'priority': 18402, 'table': 20260}],
+                ('a rule of someone else at a reserved priority', [{'priority': 18402, 'src': 'all', 'table': '254'}], [],
+                 'Reserved policy routing priority is already in use (-4: 18402; reserved: 18388–18395, 18400–18402)'),
+                ('ours and someone else\'s', [LEGACY_RULE, {'priority': 18401, 'src': 'all', 'table': '254'}], [],
+                 'Reserved policy routing priority is already in use (-4: 18401; reserved: 18388–18395, 18400–18402)'),
+                ('a route of someone else in the table', [LEGACY_RULE],
                  [BLACKHOLE_ROUTE, {'dst': '192.0.2.0/24', 'dev': 'eth0', 'scope': 'link', 'flags': []}],
                  'Reserved routing table is already in use'),
                 # This feature's own route alone is an OFF that has not completed as well.
@@ -2069,7 +2384,7 @@ class ControllerTests(unittest.TestCase):
             with self.subTest(label):
                 self.reset()
                 self.make_off()
-                self.kernel.rules4.extend(copy.deepcopy(rules4))
+                self.add_rules('-4', *rules4)
                 self.kernel.routes4.extend(copy.deepcopy(routes4))
                 self.kernel.calls.clear()
                 before = self.world()
@@ -2096,15 +2411,17 @@ class ControllerTests(unittest.TestCase):
         # would go: the ON marker is gone already, the block-only guard is loaded, and every rule
         # and route of this feature is left (the TUN route went with the TUN).
         self.kernel.zone_entries = [ZONE_ENTRY.format(mark=DNS_MARK)]
-        self.interrupt_at(('ip','-4','rule','del','pref','18400','iif','xq-tun','lookup','main'))
+        self.interrupt_at(('ip','-4','rule','del','pref','18388','iif','lo','ipproto','udp','dport','53','lookup','20260'))
         with self.assertRaises(Interrupted):
             self.capture('off')
         self.assertFalse(self.enabled.exists())
         self.assertEqual(self.load_state()['phase'], 'disabling')
         self.assertTrue(self.kernel.guard)
         self.assertFalse(self.kernel.core)
-        self.assertEqual(len(self.kernel.rules4), 4)
-        left = ('上一次 xq_proxyoff 没有完成：本功能的策略路由（-4 3 条、-6 1 条）和路由表 20260 中的路由'
+        self.assertEqual((self.kernel.rules4, self.kernel.rules6), (RULES4, RULES6))
+        # The record of the stopped core's start went with it.
+        self.assertFalse(self.record.exists())
+        left = ('上一次 xq_proxyoff 没有完成：本功能的策略路由（-4 11 条、-6 6 条）和路由表 20260 中的路由'
                 '（-4 1 条、-6 1 条）还在；请先执行 xq_proxyoff，再执行 xq_proxyon')
         with self.subTest('ON refuses, names what is left, and changes nothing'):
             self.kernel.calls.clear()
@@ -2119,7 +2436,7 @@ class ControllerTests(unittest.TestCase):
             result, output = self.capture('status')
             self.assertEqual(result, 1)
             self.assertIn('代理状态：OFF，但存在残留配置', output)
-            self.assertIn('检查异常：OFF 状态仍有 3 条 -4 策略路由残留', output)
+            self.assertIn('检查异常：OFF 状态仍有 11 条 -4 策略路由残留', output)
             self.assertIn('建议执行：xq_proxyoff 清理残留配置', output)
         with self.subTest('the OFF that is suggested completes, and ON then starts'):
             result, output = self.capture('off')
@@ -2230,50 +2547,240 @@ class ControllerTests(unittest.TestCase):
     # attach (ExecStartPost of xq-proxy.service).
 
     def test_attach_routes_tun_without_touching_resolver(self):
-        for key in ('phase', 'running_config_digest', 'running_core_digest'):
-            self.state.pop(key)
-        self.save(self.state)
+        # An ON whose core systemd starts: attach gives it its routes and confirms the start, but only
+        # on() completes the ON (it saves the phase).
+        self.patch_state(phase='starting')
         self.kernel.forget_routes()
-        before = self.resolver_identity()
-        self.original['attach']()
+        self.started()
+        self.assertEqual(self.read_record(), {'invocation': self.kernel.invocation,
+                                              'config_digest': sha256(self.config.read_bytes()),
+                                              'core_digest': sha256(self.core_binary.read_bytes()), 'loaded': False})
+        before, recorded = self.resolver_identity(), self.statefile.read_bytes()
+        self.attach()
         self.assertEqual(self.resolver_identity(), before)
-        state = self.load_state()
-        self.assertEqual(self.g['route_issues'](state), [])
-        self.assertEqual(state['phase'], 'active')
-        self.assertEqual(state['running_config_digest'], sha256(self.config.read_bytes()))
-        self.assertEqual(state['running_core_digest'], sha256(self.core_binary.read_bytes()))
+        self.assertEqual(self.g['route_issues'](self.load_state()), [])
+        self.assertEqual(self.statefile.read_bytes(), recorded)
+        self.assertIs(self.read_record()['loaded'], True)
+        self.assertEqual(os.stat(self.record).st_mode & 0o777, 0o600)
         self.assertEqual(self.syslog.records, [
             (syslog.LOG_INFO, 'attach completed: TUN routes and local DNS TCP/UDP 40 ready; resolver unchanged')])
 
     def test_attach_waits_briefly_for_both_local_dns_listeners(self):
-        for key in ('running_config_digest', 'running_core_digest'):
-            self.state.pop(key)
-        self.save(self.state)
         for label, change in (('UDP missing', lambda: self.kernel.listening.update({'-u': False})),
                               ('TCP missing', lambda: self.kernel.listening.update({'-t': False})),
                               ('not loopback', lambda: setattr(self.kernel, 'dns_bind', '0.0.0.0:40'))):
             with self.subTest(label):
                 self.kernel.listening, self.kernel.dns_bind = {'-t': True, '-u': True}, '127.0.0.1:40'
+                self.started()
                 change()
                 self.sleeps.clear()
                 with self.assertRaisesRegex(RuntimeError, re.escape('本地 DNS TCP/UDP 40 未监听；guard 保留')):
-                    self.original['attach']()
+                    self.attach()
                 self.assertEqual(self.sleeps, [0.1] * 30)
                 self.assertTrue(self.kernel.guard)
-                self.assertNotIn('running_config_digest', self.load_state())
+                self.assertIs(self.read_record()['loaded'], False)
         self.assertEqual(self.syslog.records, [])
 
     def test_attach_refuses_to_route_without_guard_table(self):
         # A core restarted by systemd after "nft flush ruleset" must not re-attach unguarded routes.
         self.kernel.guard, self.kernel.table = False, ''
         self.kernel.forget_routes()
+        self.started()
         self.kernel.calls.clear()
         with self.assertRaisesRegex(RuntimeError, re.escape('防直连规则表 inet xq_proxy 不存在（可能被 nft flush ruleset 清空）；'
                                                             '拒绝附加路由。请执行 xq_proxyon 重建')):
-            self.original['attach']()
+            self.attach()
         self.assertEqual(self.mutations(), [])
-        self.assertEqual((self.kernel.rules4, self.kernel.routes4), ([{'priority': 0, 'src': 'all', 'table': 'local'}], []))
+        self.assertEqual((self.kernel.rules4, self.kernel.routes4), ([LOCAL_RULE, MAIN_RULE, DEFAULT_RULE], []))
+        self.assertIs(self.read_record()['loaded'], False)
         self.assertEqual(self.syslog.records, [])
+
+    # The record of the core's start: prepare (ExecStartPre=+) writes it, attach confirms it, on() requires it.
+
+    def test_prepare_records_what_the_start_loads(self):
+        self.record.unlink()
+        new = self.kernel.new_start()
+        self.kernel.calls.clear()
+        with mock.patch.dict(os.environ, {'INVOCATION_ID': new}):
+            self.original['prepare']()
+        # Files only: nothing is run, nothing of the kernel's is asked.
+        self.assertEqual(self.kernel.calls, [])
+        self.assertEqual(self.record.read_text(), json.dumps(
+            {'invocation': new, 'config_digest': sha256(self.config.read_bytes()),
+             'core_digest': sha256(self.core_binary.read_bytes()), 'loaded': False}, indent=2) + '\n')
+        self.assertEqual((stat.S_IMODE(os.stat(self.record).st_mode), stat.S_IMODE(os.stat(self.lock_dir).st_mode)),
+                         (0o600, 0o700))
+        self.assertEqual(sorted(os.listdir(self.lock_dir)), ['core.json'])
+        # Only for a start of the unit, and only while ON: a refusal fails the start, and writes nothing.
+        for label, environment, change, said in (
+                ('no $INVOCATION_ID', {}, lambda: None,
+                 '没有 systemd 的 $INVOCATION_ID：prepare 只由 xq-proxy.service 的 ExecStartPre 执行；拒绝启动核心'),
+                ('not one of systemd\'s', {'INVOCATION_ID': 'not-an-invocation'}, lambda: None,
+                 '没有 systemd 的 $INVOCATION_ID：prepare 只由 xq-proxy.service 的 ExecStartPre 执行；拒绝启动核心'),
+                ('OFF', {'INVOCATION_ID': new}, self.enabled.unlink, '代理开关为 OFF（没有 ON 标记）；拒绝启动核心'),
+                ('no core binary', {'INVOCATION_ID': new}, self.core_binary.unlink, '代理核心配置或二进制不可检查（')):
+            with self.subTest(label):
+                self.reset()
+                self.record.unlink()
+                change()
+                with mock.patch.dict(os.environ, environment), self.assertRaises(RuntimeError) as caught:
+                    self.original['prepare']()
+                self.assertTrue(str(caught.exception).startswith(said), str(caught.exception))
+                self.assertFalse(self.record.exists())
+        with self.subTest('systemd does not start the core prepare refuses'):
+            self.reset()
+            self.kernel.calls.clear()
+            pid = self.kernel.main_pid
+            self.kernel.on_prepare = lambda: (_ for _ in ()).throw(RuntimeError('prepare refused'))
+            self.kernel.core = False
+            result = self.kernel.run(given(RESTART), check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertFalse(self.kernel.core)
+            self.assertEqual(self.kernel.main_pid, pid)
+
+    def test_attach_routes_only_the_start_prepare_recorded(self):
+        refused = NOT_RECORDED
+        unreadable = f'核心启动记录 {self.record} 无法读取'
+        not_alone = f'核心启动记录 {self.record} 不是 root 专用的普通文件（应为 root 所有、权限 0600）；guard 保留，拒绝附加路由'
+        def fifo():
+            self.record.unlink()
+            os.mkfifo(self.record, 0o600)
+        def linked():
+            elsewhere = self.root/'elsewhere.json'
+            elsewhere.write_bytes(self.record.read_bytes())
+            self.record.unlink()
+            self.record.symlink_to(elsewhere)
+        cases = (
+            # systemd started the core without prepare (a unit of the version before), or a start
+            # prepare did not record: the record is of an earlier start, which attach may have confirmed.
+            ('a start without prepare', lambda: self.kernel.new_start(), refused),
+            ('no record at all', lambda: self.record.unlink(), refused),
+            ('the start already confirmed', lambda: self.write_record(loaded=True), refused),
+            ('the configuration changed since prepare', lambda: self.config.write_text('{}\n'), refused),
+            ('the binary changed since prepare', lambda: self.core_binary.write_bytes(b'upgraded sing-box\n'), refused),
+            ('without $INVOCATION_ID', lambda: os.environ.pop('INVOCATION_ID'), refused),
+            ('not JSON', lambda: self.record.write_text('{"invocation": \n'), unreadable + '（不是 JSON 对象）；guard 保留，拒绝附加路由'),
+            ('not an object', lambda: self.record.write_text('[]\n'), unreadable + '（不是 JSON 对象）；guard 保留，拒绝附加路由'),
+            ('readable by others', lambda: self.record.chmod(0o644), not_alone),
+            ('another owner', lambda: self.g.update(LOCK_OWNER=os.getuid() + 1), None),
+            ('a FIFO', fifo, not_alone),
+            ('a link', linked, unreadable + '（Too many levels of symbolic links）；guard 保留，拒绝附加路由'))
+        for label, change, said in cases:
+            with self.subTest(label):
+                self.reset()
+                self.started()
+                # attach has the $INVOCATION_ID of the start systemd runs, once that has changed.
+                in_environment = label == 'without $INVOCATION_ID'
+                if not in_environment:
+                    change()
+                with mock.patch.dict(os.environ, {'INVOCATION_ID': self.kernel.invocation}):
+                    if in_environment:
+                        change()
+                    record = self.record.read_bytes() if self.record.is_file() and not self.record.is_symlink() else None
+                    self.kernel.calls.clear()
+                    with self.assertRaises(RuntimeError) as caught:
+                        self.original['attach']()
+                if said is None:
+                    # The lock directory is checked first, as the lock's: not the owner's, nothing in it is read.
+                    self.assertTrue(str(caught.exception).startswith(f'控制锁目录 {self.lock_dir} 不是 root 专用的目录'))
+                else:
+                    self.assertEqual(str(caught.exception), said)
+                self.assertEqual(self.mutations(), [])
+                self.assertNotIn(TUN_ROUTE, self.kernel.routes4)
+                if record is not None:
+                    self.assertEqual(self.record.read_bytes(), record)
+                self.assertEqual(self.syslog.records, [])
+
+    def test_on_completes_only_for_the_start_attach_confirmed(self):
+        def skipped():
+            # The unit's condition is not met (the unit names another ON marker): systemctl restart
+            # stops the core and exits 0 without a start, and the InvocationID stays the last start's.
+            self.kernel.condition = self.root/'another-marker'
+        def no_attach():
+            self.kernel.on_restart = None       # a start whose attach never ran
+        for label, change, fault in (('a start the unit\'s condition skipped', skipped, NO_RECORD),
+                                     ('a start attach did not confirm', no_attach, UNCONFIRMED)):
+            for how in ('first ON', 'repeated ON, core stopped'):
+                with self.subTest(label, how=how):
+                    self.reset()
+                    if how == 'first ON':
+                        self.make_off()
+                    else:
+                        # The record of the start that ran is confirmed: only one of the new start may pass.
+                        self.kernel.core = False
+                        self.kernel.tun_gone()
+                    change()
+                    with self.assertRaises(RuntimeError) as caught:
+                        self.capture('on')
+                    self.assertEqual(str(caught.exception),
+                                     f'systemctl restart xq-proxy.service 已返回，但{fault}；guard 保留')
+                    self.assertEqual(self.load_state()['phase'], 'starting')
+                    self.assertTrue(self.kernel.guard)
+                    self.assertTrue(self.enabled.exists())
+                    result, output = self.capture('status')
+                    self.assertEqual(result, 1, output)
+                    self.assertIn('检查异常：' + NOT_COMPLETE, output)
+        with self.subTest('the restart has a wait of its own, within the wait for the lock'):
+            unit = CONTROLLER.with_name('xq-proxy.service').read_text()
+            seconds = {key: int(value) for key, value in re.findall(r'^(Timeout(?:Start|Stop)Sec)=(\d+)$', unit, re.M)}
+            # A stop, then prepare and attach, each within TimeoutStartSec.
+            self.assertGreaterEqual(self.g['RESTART_TIMEOUT'], seconds['TimeoutStopSec'] + 2 * seconds['TimeoutStartSec'])
+            self.assertLess(self.g['RESTART_TIMEOUT'], self.g['LOCK_WAIT'])
+
+    def test_on_does_not_complete_over_an_unreadable_record(self):
+        # After the restart, a record that is not root's own JSON object, or an InvocationID systemd does
+        # not show, confirms no start either: the ON stays incomplete, with the guard kept.
+        def not_root_only():
+            self.original['attach']()
+            self.record.chmod(0o644)
+        def not_an_object():
+            self.original['attach']()
+            self.record.write_text('[]\n')
+            self.record.chmod(0o600)
+        def no_invocation():
+            self.original['attach']()
+            self.kernel.invocation_error = (1, 'Failed to connect to bus: No such file or directory')
+        for label, confirmed, fault in (
+                ('readable by others', not_root_only,
+                 f'核心启动记录 {self.record} 不是 root 专用的普通文件（应为 root 所有、权限 0600）'),
+                ('not a JSON object', not_an_object, f'核心启动记录 {self.record} 无法读取（不是 JSON 对象）'),
+                ('the InvocationID cannot be read', no_invocation,
+                 '无法读取 xq-proxy.service 的 InvocationID：Failed to connect to bus: No such file or directory')):
+            with self.subTest(label):
+                self.reset()
+                self.make_off()
+                self.kernel.on_restart = confirmed
+                with self.assertRaises(RuntimeError) as caught:
+                    self.capture('on')
+                self.assertEqual(str(caught.exception), f'systemctl restart xq-proxy.service 已返回，但{fault}；guard 保留')
+                self.assertEqual(self.load_state()['phase'], 'starting')
+                self.assertTrue(self.kernel.guard)
+                self.assertTrue(self.enabled.exists())
+                result, output = self.capture('status')
+                self.assertEqual(result, 1, output)
+                self.assertIn('检查异常：' + NOT_COMPLETE, output)
+
+    def test_the_core_unit_runs_prepare_and_attach_as_root(self):
+        unit = CONTROLLER.with_name('xq-proxy.service').read_text().splitlines()
+        installed = runpy.run_path(str(CONTROLLER), run_name='unit_check')
+        lines = [line for line in unit if line.startswith(('ExecStartPre=', 'ExecStart=', 'ExecStartPost=',
+                                                           'ConditionPathExists='))]
+        self.assertEqual(lines, ['ConditionPathExists=' + str(installed['ENABLED']),
+                                 f'ExecStartPre=+{installed["INSTALLED"]} prepare',
+                                 'ExecStart=/usr/bin/sing-box run -c ' + str(installed['CONF']),
+                                 f'ExecStartPost=+{installed["INSTALLED"]} attach'])
+        self.assertEqual(installed['INSTALLED'], '/usr/local/sbin/xq-proxyctl')
+
+    def test_the_state_keeps_nothing_of_the_running_core(self):
+        # A state file of the controllers before the record: their digests go with the next save, also
+        # where the core is kept.
+        self.patch_state(running_config_digest=sha256(self.config.read_bytes()),
+                         running_core_digest=sha256(self.core_binary.read_bytes()))
+        pid = self.kernel.main_pid
+        result, output = self.capture('on')
+        self.assertEqual(result, 0, output)
+        self.assertEqual(self.kernel.main_pid, pid)
+        self.assertFalse({'running_config_digest', 'running_core_digest'} & set(self.load_state()))
 
     # Guard lost while ON: the block-only guard goes back before anything that may refuse.
 
@@ -2391,7 +2898,7 @@ class ControllerTests(unittest.TestCase):
                 pid = self.kernel.main_pid
                 result, output = self.capture('on')
                 self.assertEqual(result, 0, output)
-                self.assertIn('代理状态：已开启（WSL 全流量）', output)
+                self.assertIn('代理状态：已开启（公网经代理；私网直连）', output)
                 self.assertNotIn('检查异常', output)
                 state = self.load_state()
                 self.assertEqual((state['phase'], state['dns_active']), ('active', True))
@@ -2480,11 +2987,11 @@ class ControllerTests(unittest.TestCase):
             with self.subTest(label):
                 self.reset()
                 change()
-                self.kernel.tun_created()       # systemd restarted the core: a new TUN without a route
+                self.started()                  # systemd restarted the core: a new TUN without a route
                 self.kernel.calls.clear()
                 before = self.statefile.read_bytes()
                 with self.assertRaises(RuntimeError) as caught:
-                    self.original['attach']()
+                    self.attach()
                 self.assertEqual(str(caught.exception), said)
                 self.assertEqual(self.mutations(), [])
                 self.assertNotIn(TUN_ROUTE, self.kernel.routes4)
@@ -2494,12 +3001,12 @@ class ControllerTests(unittest.TestCase):
             self.reset()
             self.state.pop('guard_source')
             self.save(self.state)
-            self.kernel.tun_created()
-            self.original['attach']()
+            self.started()
+            self.attach()
             self.assertIn(TUN_ROUTE, self.kernel.routes4)
 
     def test_attach_waits_for_the_exact_address_and_up(self):
-        self.kernel.tun_created()
+        self.started()
         # The core creates the TUN, gives it its address, and only then sets it up.
         self.kernel.tun_script = [None, ([], False), ([('172.30.255.1', 30)], False), TUN_READY]
         switch = self.sysctl/'ipv6'/'conf'/'xq-tun'/'disable_ipv6'
@@ -2507,7 +3014,7 @@ class ControllerTests(unittest.TestCase):
         self.kernel.on_tun_query = lambda: seen.append(switch.read_text().strip() if switch.exists() else None)
         self.kernel.calls.clear()
         self.sleeps.clear()
-        self.original['attach']()
+        self.attach()
         calls = self.kernel.calls
         queries = [index for index, call in enumerate(calls) if call == TUN_QUERY]
         self.assertEqual(len(queries), 4)
@@ -2533,13 +3040,13 @@ class ControllerTests(unittest.TestCase):
         for label, state, missing in cases:
             with self.subTest(label):
                 self.reset()
-                self.kernel.tun_created()
+                self.started()
                 self.kernel.tun_script = [state] * 50
                 self.kernel.calls.clear()
                 self.sleeps.clear()
                 before = self.statefile.read_bytes()
                 with self.assertRaises(RuntimeError) as caught:
-                    self.original['attach']()
+                    self.attach()
                 self.assertEqual(str(caught.exception), prefix + missing + suffix)
                 self.assertEqual(self.sleeps, [0.1] * 50)
                 self.assertEqual(self.mutations(), [])
@@ -2547,40 +3054,56 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(self.statefile.read_bytes(), before)
 
     def test_attach_checks_the_switch_again_before_touching_routes(self):
-        self.kernel.tun_created()
+        self.started()
         self.kernel.tun_script = [([('172.30.255.1', 30)], False), TUN_READY]
         # OFF begins while attach waits: it removes the marker before it stops the core.
         self.kernel.on_tun_query = lambda: self.enabled.unlink(missing_ok=True)
         self.kernel.calls.clear()
         with self.assertRaises(RuntimeError) as caught:
-            self.original['attach']()
+            self.attach()
         self.assertEqual(str(caught.exception), '关闭操作已开始，拒绝附加路由')
         self.assertEqual(self.mutations(), [])
         self.assertNotIn(TUN_ROUTE, self.kernel.routes4)
 
     def test_attach_turns_ipv6_off_on_its_own_tun_only(self):
-        self.kernel.tun_created()
+        self.started()
         switch = self.sysctl/'ipv6'/'conf'/'xq-tun'/'disable_ipv6'
         self.assertEqual(switch.read_text(), '0\n')
         others = {path: path.read_text() for path in self.sysctl.rglob('*') if path.is_file() and path != switch}
-        self.original['attach']()
+        self.attach()
         self.assertEqual(switch.read_text(), '1\n')
         # Nothing else: not all, not default, not eth0, no rp_filter anywhere.
         self.assertEqual({path: path.read_text() for path in self.sysctl.rglob('*')
                           if path.is_file() and path != switch}, others)
 
+    def windows_outside_lan(self):
+        """An ON whose Windows host, Karing's, is outside the private ranges: 198.18.0.1, as in
+        tests/netns-check.py. Moved there by an ON, as a changed Windows gateway is."""
+        self.kernel.main_routes = [{'dst': 'default', 'gateway': '198.18.0.1', 'dev': 'eth0'},
+                                   {'dst': '198.18.0.0/15', 'dev': 'eth0'}]
+        result, output = self.capture('on')
+        self.assertEqual(result, 0, output)
+        self.assertEqual(self.load_state()['host'], '198.18.0.1')
+        self.kernel.calls.clear()
+        self.syslog.records.clear()
+
     def test_status_reports_tun_ipv6_and_strict_reverse_path_filtering(self):
         def write(name, value):
             (self.sysctl/name).write_text(value + '\n')
         strict = '检查异常：eth0 的反向路径过滤为严格模式（rp_filter=1），会丢弃 Karing 的回包'
-        # The kernel applies the larger of all and the interface.
+        # The kernel applies the larger of all and the interface. Strict filtering drops Karing's
+        # replies only where Karing's host is outside the private ranges: rule 18402 sends the check
+        # of a reply's source into the TUN, while for a host inside them its private range's rule
+        # sends it to main, where the reply came in.
         cases = (('IPv6 back on the TUN', {'ipv6/conf/xq-tun/disable_ipv6': '0'},
-                  '检查异常：自有 TUN 的 IPv6 未关闭（内核会向它发送被 guard 拒绝的 IPv6 控制包）'),
+                  '检查异常：自有 TUN 的 IPv6 未关闭（内核会向它发送被 guard 丢弃的 IPv6 控制包）'),
                  ('all strict', {'ipv4/conf/all/rp_filter': '1'}, strict),
                  ('eth0 strict', {'ipv4/conf/all/rp_filter': '0', 'ipv4/conf/eth0/rp_filter': '1'}, strict))
         for label, writes, said in cases:
             with self.subTest(label):
                 self.reset()
+                if said == strict:
+                    self.windows_outside_lan()
                 for name, value in writes.items():
                     write(name, value)
                 result, output = self.capture('status')
@@ -2604,10 +3127,87 @@ class ControllerTests(unittest.TestCase):
                               ('host defaults', ('2', '0')), ('eth0 strict, all loose', ('2', '1'))):
             with self.subTest(label):
                 self.reset()
+                self.windows_outside_lan()
                 write('ipv4/conf/all/rp_filter', values[0])
                 write('ipv4/conf/eth0/rp_filter', values[1])
                 result, output = self.capture('status')
                 self.assertEqual(result, 0, output)
+        # With Karing's host in a private range (WSL's NAT gateway always is), strict is no issue.
+        for label, values in (('all strict', ('1', '0')), ('eth0 strict', ('0', '1')), ('both strict', ('1', '1'))):
+            with self.subTest(label + ', Karing in a private range'):
+                self.reset()
+                write('ipv4/conf/all/rp_filter', values[0])
+                write('ipv4/conf/eth0/rp_filter', values[1])
+                result, output = self.capture('status')
+                self.assertEqual(result, 0, output)
+                self.assertNotIn('rp_filter', output)
+        with self.subTest('read by host'):
+            self.reset()
+            write('ipv4/conf/all/rp_filter', '1')
+            issue = strict[len('检查异常：'):]
+            for host, said in (('172.21.32.1', None), ('10.1.2.3', None), ('192.168.1.1', None),
+                               ('198.18.0.1', issue), ('203.0.113.7', issue), (None, issue), ('not an address', issue)):
+                self.assertEqual(self.g['rp_filter_issue']('eth0', host), said, host)
+            self.assertEqual(self.g['rp_filter_issue']('eth0'), issue)
+
+    def test_status_notes_what_the_private_ranges_mean_for_this_host(self):
+        def notes(output):
+            return [line[len('提示：'):] for line in output.splitlines() if line.startswith('提示：')]
+        def bridge(name, local, prefix):
+            self.kernel.other_addresses.append({'ifindex': 9, 'ifname': name, 'flags': ['UP'], 'addr_info': [
+                {'family': 'inet', 'local': local, 'prefixlen': prefix, 'scope': 'global', 'label': name}]})
+        outside = 'Windows 宿主机 198.18.0.1 不在私网范围内：Windows 发起的连接的回包会进入 TUN、被拒绝'
+        forwarding = 'IPv4 转发已开启（例如 Docker）：容器和其他网络命名空间的流量与 DNS 不经代理（按设计）'
+        with self.subTest('a host in the private ranges, its subnets inside them, no forwarding'):
+            result, output = self.capture('status')
+            self.assertEqual((result, notes(output)), (0, []), output)
+        with self.subTest('Karing outside the private ranges'):
+            self.windows_outside_lan()
+            result, output = self.capture('status')
+            self.assertEqual((result, notes(output)), (0, [outside]), output)
+        with self.subTest('a subnet of this host outside them'):
+            self.reset()
+            bridge('docker0', '172.17.0.1', 16)         # Docker's default pool: inside 172.16.0.0/12
+            bridge('br-lab', '100.64.3.1', 24)
+            result, output = self.capture('status')
+            self.assertEqual((result, notes(output)),
+                             (0, ['100.64.3.0/24（br-lab）不在私网范围内：与它之间的回包和本机发起的连接会进入 TUN']), output)
+        with self.subTest('forwarding on'):
+            self.reset()
+            (self.sysctl/'ipv4'/'ip_forward').write_text('1\n')
+            result, output = self.capture('status')
+            self.assertEqual((result, notes(output)), (0, [forwarding]), output)
+        with self.subTest('none of them is an issue: an ON with all of them is healthy'):
+            self.reset()
+            self.windows_outside_lan()
+            bridge('br-lab', '100.64.3.1', 24)
+            (self.sysctl/'ipv4'/'ip_forward').write_text('1\n')
+            result, output = self.capture('on')
+            self.assertEqual(result, 0, output)
+            self.assertEqual(len(notes(output)), 3, output)
+        with self.subTest('OFF: nothing to note'):
+            self.capture('off')
+            result, output = self.capture('status')
+            self.assertEqual((result, notes(output)), (0, []), output)
+
+    def test_a_file_is_replaced_on_disk_with_its_directory(self):
+        synced = []
+        class Synced(Euid):
+            def fsync(self, descriptor):
+                info = os.fstat(descriptor)
+                synced.append(('directory' if stat.S_ISDIR(info.st_mode) else 'file', info.st_ino))
+                return os.fsync(descriptor)
+            def replace(self, source, target):
+                synced.append(('replace', Path(target).name))
+                return os.replace(source, target)
+        self.g['os'] = Synced(os.geteuid())
+        target = self.state_dir/'replaced'
+        self.g['atomic'](target, 'new\n')
+        # The data before the new name, the new name's directory after it.
+        self.assertEqual([entry[0] for entry in synced], ['file', 'replace', 'directory'])
+        self.assertEqual(synced[-1][1], os.stat(self.state_dir).st_ino)
+        self.assertEqual((target.read_text(), stat.S_IMODE(os.stat(target).st_mode)), ('new\n', 0o600))
+        self.assertEqual(sorted(os.listdir(self.state_dir)), sorted(['enabled', 'replaced', 'state.json']))
 
     # Routing table 20260: rules and the resident blackhole go in with the guard, before the core.
 
@@ -2618,7 +3218,10 @@ class ControllerTests(unittest.TestCase):
         calls = self.kernel.calls
         restart = calls.index(RESTART)
         rule_adds = [index for index, call in enumerate(calls) if call[2:4] == ('rule', 'add')]
-        self.assertEqual(len(rule_adds), 4)
+        # IPv4: DNS by transport, the six private ranges, the TUN return, the core's UID, the TUN;
+        # IPv6: DNS refused by transport, the three private ranges, the unreachable table.
+        self.assertEqual(len(rule_adds), 11 + 6)
+        self.assertEqual((self.kernel.rules4, self.kernel.rules6), (RULES4, RULES6))
         # Guard, then the blackhole and every rule, then the core; attach adds the TUN route only.
         self.assertLess(calls.index(('nft','-f','-')), calls.index(BLACKHOLE_REPLACE))
         self.assertLess(calls.index(BLACKHOLE_REPLACE), restart)
@@ -2633,17 +3236,18 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.kernel.routes4, [BLACKHOLE_ROUTE])
         self.assertEqual(self.g['route_issues'](self.load_state()), ['IPv4 默认路由未正确指向 TUN'])
         # systemd starts it again: attach puts back the TUN route and nothing else.
-        self.kernel.core = True
-        self.kernel.tun_created()
+        self.started()
         self.kernel.calls.clear()
-        self.original['attach']()
+        self.attach()
         self.assertEqual(self.mutations(), [TUN_ROUTE_REPLACE])
         self.assertEqual(self.kernel.routes4, [TUN_ROUTE, BLACKHOLE_ROUTE])
 
     def test_repair_on_restores_rules_and_routes_in_place(self):
-        def drop_rule(family, priority):
-            rules = self.kernel.rules4 if family == '-4' else self.kernel.rules6
-            rules[:] = [rule for rule in rules if rule.get('priority') != priority]
+        drop_rule = self.drop_rule
+        def legacy():
+            # What the controllers before 2026-11-28 added at 18402, in both families.
+            self.replace_rule('-4', 18402, dict(LEGACY_RULE))
+            self.replace_rule('-6', 18402, dict(LEGACY_RULE))
         cases = (
             ('blackhole deleted', lambda: self.kernel.routes4.remove(BLACKHOLE_ROUTE),
              'IPv4 黑洞回退路由缺失（TUN 消失后 IPv4 不再失败关闭）', [BLACKHOLE_REPLACE]),
@@ -2656,9 +3260,24 @@ class ControllerTests(unittest.TestCase):
             ('core rule deleted', lambda: drop_rule('-4', 18401), '代理用户路由规则缺失或不匹配',
              [('ip','-4','rule','add','pref','18401','uidrange','999-999','lookup','main')]),
             ('IPv4 TUN rule deleted', lambda: drop_rule('-4', 18402), 'IPv4 TUN 路由规则缺失或不匹配',
-             [('ip','-4','rule','add','pref','18402','lookup','20260')]),
+             [('ip','-4','rule','add','pref','18402','iif','lo','lookup','20260')]),
             ('IPv6 rule deleted', lambda: drop_rule('-6', 18402), 'IPv6 阻断路由规则缺失或不匹配',
-             [('ip','-6','rule','add','pref','18402','lookup','20260')]),
+             [('ip','-6','rule','add','pref','18402','iif','lo','lookup','20260')]),
+            ('IPv4 UDP DNS rule deleted', lambda: drop_rule('-4', 18388), 'IPv4 UDP DNS 路由规则缺失或不匹配',
+             [('ip','-4','rule','add','pref','18388','iif','lo','ipproto','udp','dport','53','lookup','20260')]),
+            ('IPv6 TCP DNS rule deleted', lambda: drop_rule('-6', 18389), 'IPv6 TCP DNS 阻断规则缺失或不匹配',
+             [('ip','-6','rule','add','pref','18389','iif','lo','ipproto','tcp','dport','53','unreachable')]),
+            ('IPv4 private range deleted', lambda: drop_rule('-4', 18395),
+             'IPv4 私网直连路由规则（255.255.255.255/32）缺失或不匹配',
+             [('ip','-4','rule','add','pref','18395','iif','lo','to','255.255.255.255/32','lookup','main')]),
+            ('IPv6 private range deleted', lambda: drop_rule('-6', 18391), 'IPv6 私网直连路由规则（fe80::/10）缺失或不匹配',
+             [('ip','-6','rule','add','pref','18391','iif','lo','to','fe80::/10','lookup','main')]),
+            # Upgraded while ON: the rule before 2026-11-28 is replaced in place, ours added first.
+            ('the 18402 rules before 2026-11-28', legacy, 'IPv4 TUN 路由规则缺失或不匹配',
+             [('ip','-4','rule','add','pref','18402','iif','lo','lookup','20260'),
+              ('ip','-4','rule','del','pref','18402','lookup','20260'),
+              ('ip','-6','rule','add','pref','18402','iif','lo','lookup','20260'),
+              ('ip','-6','rule','del','pref','18402','lookup','20260')]),
             ('table 20260 flushed', lambda: (self.kernel.routes4.clear(), self.kernel.routes6.clear()),
              'IPv4 黑洞回退路由缺失（TUN 消失后 IPv4 不再失败关闭）',
              [BLACKHOLE_REPLACE, ('ip','-6','route','replace','unreachable','default','metric','1024','table','20260'),
@@ -2679,6 +3298,7 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(self.mutations(), [('nft','-f','-')] * 2 + repairs)
                 self.assertEqual(self.kernel.main_pid, pid)
                 self.assertEqual(self.g['route_issues'](self.load_state()), [])
+                self.assertEqual((self.kernel.rules4, self.kernel.rules6), (RULES4, RULES6))
                 self.assertEqual(self.load_state()['phase'], 'active')
 
     def test_repair_on_restarts_the_core_only_for_what_a_restart_mends(self):
@@ -2690,8 +3310,9 @@ class ControllerTests(unittest.TestCase):
         restarts = (('core not running', crashed),
                     ('TUN with another address', readdressed),
                     ('DNS entry not listening', lambda: self.kernel.listening.update({'-u': False})),
-                    ('running core loaded another configuration', lambda: self.patch_state(running_config_digest='0'*64)),
+                    ('running core loaded another configuration', lambda: self.write_record(config_digest='0'*64)),
                     ('core binary replaced', lambda: self.core_binary.write_bytes(b'upgraded sing-box\n')),
+                    ('core started by systemd before its unit had prepare', lambda: self.record.unlink()),
                     ('Windows gateway moved', lambda: self.kernel.main_routes.__setitem__(
                         0, {'dst':'default','gateway':'172.22.48.1','dev':'eth0'})))
         for label, fault in restarts:
@@ -2739,6 +3360,196 @@ class ControllerTests(unittest.TestCase):
                 self.assertLess(calls.index(RESET_FAILED), calls.index(RESTART))
                 self.assertTrue(self.kernel.core)
 
+    # Policy routing rules as the kernel keeps them.
+
+    def test_the_fake_kernel_keeps_rules_as_the_kernel(self):
+        # What ip -N -j printed in a user and network namespace of its own (OBSERVED_ADDS), byte for byte.
+        def fresh():
+            kernel = FakeKernel(str(self.conntrack), str(self.core_binary))
+            kernel.rules4, kernel.rules6 = [dict(LOCAL_RULE), dict(MAIN_RULE), dict(DEFAULT_RULE)], \
+                [dict(LOCAL_RULE), dict(MAIN_RULE)]
+            kernel.devices, kernel.link_up = {'lo'}, False     # only lo there
+            return kernel
+        def ip(kernel, line, verb='add', check=True):
+            family, *words = line.split()
+            return kernel.run(['/usr/sbin/ip', family, 'rule', verb, *words], check=check)
+        kernel = fresh()
+        for line in OBSERVED_ADDS:
+            ip(kernel, line)
+        for family, observed in (('-4', OBSERVED4), ('-6', OBSERVED6)):
+            listed = kernel.run(['/usr/sbin/ip', '-N', '-j', family, 'rule', 'show'])
+            self.assertEqual(listed.stdout, observed + '\n', family)
+        # Each delete as the kernel took it: the first rule all it names matches, the rest a wildcard.
+        for adds, delete, code, left in OBSERVED_DELETES:
+            with self.subTest(adds=adds, delete=delete):
+                kernel = fresh()
+                for line in adds:
+                    ip(kernel, line)
+                result = ip(kernel, delete, 'del', check=False)
+                self.assertEqual(result.returncode, code)
+                self.assertEqual(result.stderr, '' if code == 0 else 'RTNETLINK answers: No such file or directory')
+                priority = int(delete.split()[2])
+                self.assertEqual([rule for rule in kernel.listed_rules(delete.split()[0]) if rule['priority'] == priority],
+                                 left)
+        with self.subTest('add refuses only a rule exactly like one there is'):
+            kernel = fresh()
+            for line in ('-4 pref 18402 lookup 20260', '-4 pref 18402 iif lo lookup 20260'):
+                ip(kernel, line)
+            result = ip(kernel, '-4 pref 18402 iif lo lookup 20260', check=False)
+            self.assertEqual((result.returncode, result.stderr), (2, 'RTNETLINK answers: File exists'))
+
+    def test_the_rules_are_recognised_as_ip_shows_them(self):
+        owned, legacy, wanted = self.g['owned_rule'], self.g['legacy_rule'], self.g['wanted_rule']
+        s = self.state
+        for family, rules in (('-4', RULES4), ('-6', RULES6)):
+            ours = [rule for rule in rules if rule['priority'] not in (0, 32766, 32767)]
+            self.assertEqual([rule['priority'] for rule in ours], list(self.g['RULE_ORDER'][family]))
+            for rule in ours:
+                with self.subTest(family=family, rule=rule):
+                    self.assertTrue(owned(rule, s, family))
+                    self.assertTrue(wanted(rule, s, family))
+                    self.assertFalse(legacy(rule))
+                    # Its selector names exactly what the rule is, and deletes nothing else (kernel_rule()).
+                    words = self.g['rule_selector'](rule, family)
+                    self.assertEqual(kernel_rule(family, ['pref', str(rule['priority']), *words]), rule)
+            for rule in (LOCAL_RULE, MAIN_RULE, DEFAULT_RULE):
+                self.assertFalse(owned(rule, s, family))
+        # What iproute2 shows by name without -N, a host destination with its length, a port as text.
+        for family, rule in (('-4', {'priority': 18388, 'src': 'all', 'iif': 'lo', 'ipproto': 'udp', 'dport': '53',
+                                     'table': '20260'}),
+                             ('-6', {'priority': 18389, 'src': 'all', 'iif': 'lo', 'ipproto': 'tcp', 'dport': 53,
+                                     'action': 'unreachable'}),
+                             ('-4', {'priority': 18395, 'src': 'all', 'dst': '255.255.255.255', 'dstlen': 32, 'iif': 'lo',
+                                     'table': 'main'}),
+                             ('-4', {'priority': 18400, 'src': 'all', 'iif': 'xq-tun', 'iif_detached': None,
+                                     'table': '254'})):
+            with self.subTest(family=family, rule=rule):
+                self.assertTrue(owned(rule, s, family))
+        # The rule at 18402 before 2026-11-28: ours (OFF deletes it), but not the one this version wants.
+        self.assertTrue(owned(LEGACY_RULE, s, '-4') and owned(LEGACY_RULE, s, '-6') and legacy(LEGACY_RULE))
+        self.assertFalse(wanted(LEGACY_RULE, s, '-4'))
+        self.assertEqual(self.g['rule_selector'](LEGACY_RULE, '-4'), ('lookup', '20260'))
+        # Someone else's: by shape, at our priorities.
+        for family, rule in (
+                ('-4', {'priority': 18402, 'src': 'all', 'iif': 'eth0', 'table': '20260'}),
+                ('-4', {'priority': 18402, 'src': 'all', 'iif': 'lo', 'table': '254'}),
+                ('-4', {'priority': 18388, 'src': 'all', 'iif': 'lo', 'ipproto': 'ipproto-6', 'dport': 53, 'table': '20260'}),
+                ('-4', {'priority': 18388, 'src': 'all', 'ipproto': 'ipproto-17', 'dport': 53, 'table': '20260'}),
+                ('-4', {'priority': 18389, 'src': 'all', 'iif': 'lo', 'ipproto': 'ipproto-6', 'dport': 53, 'action': '7'}),
+                ('-6', {'priority': 18388, 'src': 'all', 'iif': 'lo', 'ipproto': 'ipproto-17', 'dport': 53, 'table': '20260'}),
+                ('-6', {'priority': 18388, 'src': 'all', 'iif': 'lo', 'ipproto': 'ipproto-17', 'dport': 53, 'action': '6'}),
+                ('-4', {'priority': 18390, 'src': 'all', 'dst': '10.0.0.0', 'dstlen': 8, 'table': '254'}),
+                ('-4', {'priority': 18390, 'src': 'all', 'dst': '10.0.0.0', 'dstlen': 9, 'iif': 'lo', 'table': '254'}),
+                ('-4', {'priority': 18391, 'src': 'all', 'dst': '10.0.0.0', 'dstlen': 8, 'iif': 'lo', 'table': '254'}),
+                ('-4', {'priority': 18395, 'src': 'all', 'dst': '255.255.255.255', 'dstlen': 24, 'iif': 'lo', 'table': '254'}),
+                ('-4', {'priority': 18395, 'src': 'all', 'dst': 'not an address', 'iif': 'lo', 'table': '254'}),
+                ('-6', {'priority': 18393, 'src': 'all', 'dst': 'fc00::', 'dstlen': 7, 'iif': 'lo', 'table': '254'}),
+                ('-6', {'priority': 18400, 'src': 'all', 'iif': 'xq-tun', 'table': '254'})):
+            with self.subTest(family=family, foreign=rule):
+                self.assertFalse(owned(rule, s, family))
+
+    def test_on_replaces_the_rule_before_2026_11_28_and_attach_never_does(self):
+        def legacy(*order):
+            for family in ('-4', '-6'):
+                self.replace_rule(family, 18402, *[dict(LEGACY_RULE) if rule is LEGACY_RULE else dict(rule)
+                                                   for rule in order])
+        new4 = RULES4[11]
+        with self.subTest('attach, without the lock, refuses it and changes nothing'):
+            # Upgraded while ON; systemd restarts the core before xq_proxyon ran.
+            legacy(LEGACY_RULE)
+            self.started()
+            self.kernel.calls.clear()
+            with self.assertRaises(RuntimeError) as caught:
+                self.attach()
+            self.assertEqual(str(caught.exception), '策略路由优先级 18402（-4）上仍是上一版本的规则（不限入口设备）；'
+                                                    'guard 保留，拒绝附加路由。请执行 xq_proxyon 替换它')
+            self.assertEqual(self.mutations(), [])
+            self.assertNotIn(TUN_ROUTE, self.kernel.routes4)
+            self.assertIs(self.read_record()['loaded'], False)
+        with self.subTest('ON adds ours first, then deletes it by its own selector'):
+            self.reset()
+            legacy(LEGACY_RULE)
+            self.kernel.calls.clear()
+            result, output = self.capture('on')
+            self.assertEqual(result, 0, output)
+            changes = [call for call in self.mutations() if call[2:3] == ('rule',)]
+            self.assertEqual(changes, [('ip','-4','rule','add','pref','18402','iif','lo','lookup','20260'),
+                                       ('ip','-4','rule','del','pref','18402','lookup','20260'),
+                                       ('ip','-6','rule','add','pref','18402','iif','lo','lookup','20260'),
+                                       ('ip','-6','rule','del','pref','18402','lookup','20260')])
+            self.assertEqual((self.kernel.rules4, self.kernel.rules6), (RULES4, RULES6))
+        with self.subTest('an ON stopped between the two: the next one deletes what is left'):
+            self.reset()
+            legacy(LEGACY_RULE, new4)
+            self.kernel.calls.clear()
+            result, output = self.capture('on')
+            self.assertEqual(result, 0, output)
+            self.assertEqual([call for call in self.mutations() if call[2:3] == ('rule',)],
+                             [('ip','-4','rule','del','pref','18402','lookup','20260'),
+                              ('ip','-6','rule','del','pref','18402','lookup','20260')])
+            self.assertEqual((self.kernel.rules4, self.kernel.rules6), (RULES4, RULES6))
+        with self.subTest('behind ours its selector would take ours: refused, nothing changed'):
+            self.reset()
+            legacy(new4, LEGACY_RULE)
+            rules = copy.deepcopy((self.kernel.rules4, self.kernel.rules6))
+            self.kernel.calls.clear()
+            with self.assertRaises(RuntimeError) as caught:
+                self.capture('on')
+            self.assertEqual(str(caught.exception), '策略路由优先级 18402（-4）上，上一版本的规则排在本功能的规则之后，'
+                                                    '无法只删除它；guard 保留，拒绝覆盖。请执行 xq_proxyoff 删除两者，'
+                                                    '再执行 xq_proxyon')
+            self.assertEqual((self.kernel.rules4, self.kernel.rules6), rules)
+            self.assertTrue(self.kernel.guard)
+            # As it says: OFF deletes both, and ON starts again.
+            result, output = self.capture('off')
+            self.assertEqual(result, 0, output)
+            result, output = self.capture('on')
+            self.assertEqual(result, 0, output)
+            self.assertEqual((self.kernel.rules4, self.kernel.rules6), (RULES4, RULES6))
+
+    def test_a_rule_that_is_not_ours_after_the_change_refuses(self):
+        # What ON has changed is listed again and has to be exactly this feature's rules: here someone else
+        # adds a rule at the priority ON has just added ours at, or the kernel keeps another rule than the one
+        # asked for (a kernel that does not know the transport and port selectors leaves them out). A first
+        # ON is refused with the guard kept and its phase still starting, before any core starts.
+        def after_adding(family, priority, then):
+            """ip rule add as the kernel takes it, and then() once ours at priority is in."""
+            change = self.kernel.change_rule
+            def racing(rule_family, action, words):
+                result = change(rule_family, action, words)
+                if (rule_family, action, tuple(words[:2])) == (family, 'add', ('pref', str(priority))):
+                    then()
+                return result
+            self.kernel.change_rule = racing
+        for family, priority, then in (
+                ('-4', 18388, lambda: self.add_rules('-4', {'priority': 18388, 'src': 'all', 'iif': 'eth0',
+                                                            'table': '254'})),
+                ('-6', 18389, lambda: self.replace_rule('-6', 18389, {'priority': 18389, 'src': 'all', 'iif': 'lo',
+                                                                      'action': '7'}))):
+            with self.subTest(family=family, priority=priority):
+                self.reset()
+                self.make_off()
+                after_adding(family, priority, then)
+                with self.assertRaises(RuntimeError) as caught:
+                    self.capture('on')
+                self.assertEqual(str(caught.exception), f'策略路由优先级 {priority}（{family}）改动后不是本功能的规则；guard 保留')
+                self.assertTrue(self.kernel.guard)
+                self.assertEqual(self.load_state()['phase'], 'starting')
+                self.assertNotIn(RESTART, self.kernel.calls)
+
+    def test_every_rule_is_judged_before_the_first_is_changed(self):
+        # Someone else's rule at the last reserved priority: ON refuses before it adds any.
+        self.drop_rule('-4', 18388)
+        self.drop_rule('-6', 18402)
+        foreign = {'priority': 18402, 'src': 'all', 'iif': 'eth0', 'table': '20260'}
+        self.add_rules('-6', foreign)
+        self.kernel.calls.clear()
+        with self.assertRaises(RuntimeError) as caught:
+            self.capture('on')
+        self.assertEqual(str(caught.exception), '策略路由优先级 18402（-6）已有不属于本功能或被改动的规则；guard 保留，拒绝覆盖')
+        self.assertFalse([call for call in self.mutations() if call[2:3] == ('rule',)])
+        self.assertNotIn(RULES4[1], self.kernel.rules4)
+
     def test_on_replaces_only_its_own_rule_for_a_changed_core_uid(self):
         # The service account was recreated with another UID: the old rule is ours and goes.
         self.g['pwd'] = SimpleNamespace(getpwnam=lambda _: SimpleNamespace(pw_uid=998))
@@ -2750,16 +3561,16 @@ class ControllerTests(unittest.TestCase):
         result, output = self.capture('on')
         self.assertEqual(result, 0, output)
         self.assertEqual([rule for rule in self.kernel.rules4 if rule['priority'] == 18401],
-                         [{'priority': 18401, 'src': 'all', 'uid_start': 998, 'uid_end': 998, 'table': 'main'}])
+                         [{'priority': 18401, 'src': 'all', 'uid_start': 998, 'uid_end': 998, 'table': '254'}])
         self.assertIn(RESTART, self.kernel.calls)
         # A rule at 18401 that is not ours is never overwritten.
         self.reset()
-        self.kernel.rules4[2] = {'priority': 18401, 'src': 'all', 'uid_start': 1000, 'uid_end': 1000, 'table': 'main'}
+        foreign = {'priority': 18401, 'src': 'all', 'uid_start': 1000, 'uid_end': 1000, 'table': '254'}
+        self.replace_rule('-4', 18401, foreign)
         with self.assertRaisesRegex(RuntimeError, re.escape('策略路由优先级 18401（-4）已有不属于本功能或被改动的规则；'
                                                             'guard 保留，拒绝覆盖')):
             self.capture('on')
-        self.assertIn({'priority': 18401, 'src': 'all', 'uid_start': 1000, 'uid_end': 1000, 'table': 'main'},
-                      self.kernel.rules4)
+        self.assertIn(foreign, self.kernel.rules4)
         self.assertTrue(self.kernel.guard)
 
     def test_status_says_what_the_loaded_guard_does_with_dns(self):
@@ -2807,7 +3618,7 @@ class ControllerTests(unittest.TestCase):
             # This controller now generates other rules than the ones still loaded.
             older = self.original['guard_text']
             self.g['guard_text'] = lambda s, dns_active=True: older(s, dns_active).replace(
-                'chain forward {', 'chain forward {\n        # newer revision', 1)
+                'chain output {', 'chain output {\n        # newer revision', 1)
         cases = (('state written before guard_source existed', lambda: self.state.pop('guard_source')),
                  ('controller upgraded, older rules still loaded', newer_rules))
         for label, change in cases:
@@ -2862,7 +3673,7 @@ class ControllerTests(unittest.TestCase):
         self.make_off()
         edited = b'nameserver 9.9.9.9\nsearch changed.example\n'
         self.set_resolver(edited)
-        self.kernel.rules4.append({'priority':18402,'table':20260})
+        self.add_rules('-4', LEGACY_RULE)
         self.kernel.routes4 = [{'dst':'default','dev':'xq-tun'}]
         result, output = self.capture('off')
         self.assertEqual(result,0,output)
@@ -2890,7 +3701,8 @@ class ControllerTests(unittest.TestCase):
     def test_off_stops_new_dns_before_core_and_removes_owned_mappings(self):
         observed = []
         self.kernel.on_stop = lambda: observed.append(
-            (self.enabled.exists(), self.load_state()['phase'], 'dns_nat_output' in chains(self.kernel.table)))
+            (self.enabled.exists(), self.load_state()['phase'], 'dns_nat_output' in chains(self.kernel.table),
+             self.record.exists()))
         self.kernel.zone_entries = [ZONE_ENTRY.format(mark=DNS_MARK)]
         before = self.resolver_identity()
         result, output = self.capture('off')
@@ -2900,16 +3712,18 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.probes, [])
         calls = self.kernel.calls
         delete = (str(self.conntrack), *CONNTRACK_DELETE)
-        first_route_delete = ('ip','-4','rule','del','pref','18400','iif','xq-tun','lookup','main')
+        first_route_delete = ('ip','-4','rule','del','pref','18388','iif','lo','ipproto','udp','dport','53','lookup','20260')
         steps = [calls.index(step) for step in (('nft','-f','-'), ('systemctl','stop','xq-proxy.service'), delete,
                                                 first_route_delete, ('nft','delete','table','inet','xq_proxy'))]
         self.assertEqual(steps, sorted(steps))
         # Every rule and route of this feature is gone, the resident blackhole included.
-        self.assertEqual(self.kernel.rules4, [{'priority': 0, 'src': 'all', 'table': 'local'}])
-        self.assertEqual(self.kernel.rules6, [{'priority': 0, 'src': 'all', 'table': 'local'}])
+        self.assertEqual(self.kernel.rules4, [LOCAL_RULE, MAIN_RULE, DEFAULT_RULE])
+        self.assertEqual(self.kernel.rules6, [LOCAL_RULE, MAIN_RULE])
         self.assertEqual((self.kernel.routes4, self.kernel.routes6), ([], []))
-        # When the core stops, systemd cannot restart it and no new DNS is translated.
-        self.assertEqual(observed, [(False, 'disabling', False)])
+        # When the core stops, systemd cannot restart it and no new DNS is translated; the record of
+        # its start goes once it has stopped.
+        self.assertEqual(observed, [(False, 'disabling', False, True)])
+        self.assertFalse(self.record.exists())
         self.assertIn('meta skuid != 999 meta nfproto ipv4 meta l4proto { tcp, udp } th dport 53 '
                       'counter reject with icmpx type admin-prohibited', chains(self.kernel.loads[0])['dns_zone_output'])
         # Only this feature's mappings are deleted; the host conntrack table is never flushed.
@@ -3211,82 +4025,126 @@ class ControllerTests(unittest.TestCase):
     # OFF removes this feature's own rules and routes only, and shows each one gone.
 
     def test_off_removes_only_its_own_rules_and_routes(self):
-        local = {'priority': 0, 'src': 'all', 'table': 'local'}
-        # Someone else's: extra selectors at our priorities, another UID, IPv6 priorities we never use,
-        # and routes in our table that are not ours.
-        foreign4 = [{'priority': 18402, 'src': '192.0.2.0/24', 'table': '20260'},
-                    {'priority': 18401, 'src': 'all', 'uid_start': 1000, 'uid_end': 1000, 'table': 'main'}]
-        foreign6 = [{'priority': 18400, 'src': 'all', 'iif': 'xq-tun', 'table': 'main'},
-                    {'priority': 18401, 'src': 'all', 'uid_start': 999, 'uid_end': 999, 'table': 'main'}]
+        # Someone else's, behind ours: a source prefix more, another UID, another transport for the
+        # priority, another table for a private range, a DNS lookup where IPv6 refuses, IPv6 priorities
+        # we never use, and routes in our table that are not ours.
+        foreign4 = [{'priority': 18389, 'src': 'all', 'iif': 'lo', 'ipproto': 'ipproto-17', 'dport': 53, 'table': '20260'},
+                    {'priority': 18390, 'src': 'all', 'dst': '10.0.0.0', 'dstlen': 8, 'iif': 'lo', 'table': '20260'},
+                    {'priority': 18401, 'src': 'all', 'uid_start': 1000, 'uid_end': 1000, 'table': '254'},
+                    {'priority': 18402, 'src': '192.0.2.0', 'srclen': 24, 'table': '20260'}]
+        foreign6 = [{'priority': 18388, 'src': 'all', 'iif': 'lo', 'ipproto': 'ipproto-17', 'dport': 53, 'table': '20260'},
+                    {'priority': 18400, 'src': 'all', 'iif': 'xq-tun', 'table': '254'},
+                    {'priority': 18401, 'src': 'all', 'uid_start': 999, 'uid_end': 999, 'table': '254'}]
         foreign_routes = [{'dst': 'default', 'dev': 'eth9', 'metric': 5, 'flags': []},
                           {'type': 'blackhole', 'dst': 'default', 'metric': 7, 'flags': []}]
-        self.kernel.rules4 += copy.deepcopy(foreign4)
-        self.kernel.rules6 += copy.deepcopy(foreign6)
+        self.add_rules('-4', *foreign4)
+        self.add_rules('-6', *foreign6)
         self.kernel.routes4 += copy.deepcopy(foreign_routes)
         result, output = self.capture('off')
         self.assertEqual(result, 0, output)
         self.assertIn('代理状态：已关闭（恢复原网络）', output)
-        self.assertEqual(self.kernel.rules4, [local] + foreign4)
-        self.assertEqual(self.kernel.rules6, [local] + foreign6)
+        self.assertEqual(self.kernel.rules4, [LOCAL_RULE, *foreign4, MAIN_RULE, DEFAULT_RULE])
+        self.assertEqual(self.kernel.rules6, [LOCAL_RULE, *foreign6, MAIN_RULE])
         self.assertEqual(sorted(self.kernel.routes4, key=str), sorted(foreign_routes, key=str))
         self.assertEqual(self.kernel.routes6, [])
         # Each delete names exactly the object of ours it removes (the TUN route left with the core).
+        lan4 = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '224.0.0.0/4', '255.255.255.255/32')
         self.assertEqual([call for call in self.kernel.calls if call[:1] == ('ip',) and 'del' in call], [
+            ('ip','-4','rule','del','pref','18388','iif','lo','ipproto','udp','dport','53','lookup','20260'),
+            ('ip','-4','rule','del','pref','18389','iif','lo','ipproto','tcp','dport','53','lookup','20260'),
+            *(('ip','-4','rule','del','pref',str(18390 + index),'iif','lo','to',lan,'lookup','main')
+              for index, lan in enumerate(lan4)),
             ('ip','-4','rule','del','pref','18400','iif','xq-tun','lookup','main'),
             ('ip','-4','rule','del','pref','18401','uidrange','999-999','lookup','main'),
-            ('ip','-4','rule','del','pref','18402','lookup','20260'),
+            ('ip','-4','rule','del','pref','18402','iif','lo','lookup','20260'),
             ('ip','-4','route','del','blackhole','default','metric','32760','table','20260'),
-            ('ip','-6','rule','del','pref','18402','lookup','20260'),
+            ('ip','-6','rule','del','pref','18388','iif','lo','ipproto','udp','dport','53','unreachable'),
+            ('ip','-6','rule','del','pref','18389','iif','lo','ipproto','tcp','dport','53','unreachable'),
+            ('ip','-6','rule','del','pref','18390','iif','lo','to','fc00::/7','lookup','main'),
+            ('ip','-6','rule','del','pref','18391','iif','lo','to','fe80::/10','lookup','main'),
+            ('ip','-6','rule','del','pref','18392','iif','lo','to','ff00::/8','lookup','main'),
+            ('ip','-6','rule','del','pref','18402','iif','lo','lookup','20260'),
             ('ip','-6','route','del','unreachable','default','metric','1024','table','20260')])
         # A repeated OFF finds nothing of ours: no rule, route or ruleset change.
         self.kernel.calls.clear()
         result, output = self.capture('off')
         self.assertEqual(result, 0, output)
         self.assertEqual([call for call in self.mutations() if call[0] in ('ip', 'nft')], [])
-        # What is left is someone else's: no residue, but a first ON refuses over it as before.
+        # What is left is someone else's: no residue, but a first ON refuses over it as before, naming
+        # the priorities (of the first family that has any) and the reserved ones.
         self.kernel.calls.clear()
         self.syslog.records.clear()
-        self.assert_clean_on_refused('Reserved policy routing priority is already in use')
+        self.assert_clean_on_refused('Reserved policy routing priority is already in use '
+                                     '(-4: 18389, 18390, 18401, 18402; reserved: 18388–18395, 18400–18402)')
+        with self.subTest('IPv6 alone'):
+            self.kernel.rules4 = copy.deepcopy([LOCAL_RULE, MAIN_RULE, DEFAULT_RULE])
+            self.kernel.routes4 = []
+            self.kernel.calls.clear()
+            self.syslog.records.clear()
+            # 18400 and 18401 are reserved for IPv4 only.
+            self.assert_clean_on_refused('Reserved policy routing priority is already in use '
+                                         '(-6: 18388; reserved: 18388–18392, 18402)')
 
     def test_off_past_a_foreign_rule_of_the_same_priority(self):
         # Someone else's rule ahead of ours at 18402. The kernel deletes the first rule that a
         # selector matches and takes what it leaves out as a wildcard.
-        ours = {'priority': 18402, 'src': 'all', 'table': '20260'}
-        other_table = {'priority': 18402, 'src': '192.0.2.0', 'srclen': 24, 'table': 'main'}
-        # ip rule add refuses one with only a source prefix more as already there; one with an iif it adds.
-        same_table = {'priority': 18402, 'src': 'all', 'iif': 'eth0', 'table': '20260'}
+        ours = {'priority': 18402, 'src': 'all', 'iif': 'lo', 'table': '20260'}
+        other_table = {'priority': 18402, 'src': '192.0.2.0', 'srclen': 24, 'table': '254'}
+        # One our selector also matches: a mark more (which ip rule add compares, so it adds both).
+        same_table = {'priority': 18402, 'src': 'all', 'fwmark': '0x1', 'iif': 'lo', 'table': '20260'}
         with self.subTest('their selector differs: ours is deleted past it'):
-            self.kernel.rules4.remove(ours)
-            self.kernel.rules4[1:1] = [dict(other_table)]
-            self.kernel.rules4.append(dict(ours))
+            self.replace_rule('-4', 18402, dict(other_table), dict(ours))
             result, output = self.capture('off')
             self.assertEqual(result, 0, output)
             self.assertEqual([r for r in self.kernel.rules4 if r['priority'] == 18402], [other_table])
         with self.subTest('ours would match theirs first: ours stays, theirs too, and OFF says why'):
             self.reset()
-            self.kernel.rules4.remove(ours)
-            self.kernel.rules4[1:1] = [dict(same_table)]
-            self.kernel.rules4.append(dict(ours))
+            self.replace_rule('-4', 18402, dict(same_table), dict(ours))
             with self.assertRaises(RuntimeError) as caught:
                 self.capture('off')
             self.assertEqual(str(caught.exception),
                              '本功能的 -4 策略路由删除失败；guard 保留：优先级 18402 上排在本功能规则之前的另一条规则'
                              '也符合它的删除条件，删除会先删掉那一条；请先移走那条规则')
             self.assertEqual([r for r in self.kernel.rules4 if r['priority'] == 18402], [same_table, ours])
-            self.assertNotIn(('ip','-4','rule','del','pref','18402','lookup','20260'), self.kernel.calls)
+            self.assertNotIn(('ip','-4','rule','del','pref','18402','iif','lo','lookup','20260'), self.kernel.calls)
             self.assertTrue(self.kernel.guard)
             # Theirs moved away, the repeated OFF finishes.
             self.kernel.rules4.remove(same_table)
             result, output = self.capture('off')
             self.assertEqual(result, 0, output)
             self.assertFalse([r for r in self.kernel.rules4 if r['priority'] == 18402])
+        with self.subTest('a private range of theirs with a mark more, ahead of ours'):
+            # Observed: our delete takes theirs (OBSERVED_DELETES); OFF leaves both and says why.
+            self.reset()
+            theirs = {'priority': 18390, 'src': 'all', 'dst': '10.0.0.0', 'dstlen': 8, 'fwmark': '0x1', 'iif': 'lo',
+                      'table': '254'}
+            self.replace_rule('-4', 18390, dict(theirs), dict(RULES4[3]))
+            with self.assertRaises(RuntimeError) as caught:
+                self.capture('off')
+            self.assertIn('优先级 18390 上排在本功能规则之前的另一条规则也符合它的删除条件', str(caught.exception))
+            self.assertEqual([r for r in self.kernel.rules4 if r['priority'] == 18390], [theirs, RULES4[3]])
+        for label, order in (('the rule before 2026-11-28 ahead of ours', (LEGACY_RULE, ours)),
+                             ('the rule before 2026-11-28 behind ours', (ours, LEGACY_RULE))):
+            with self.subTest(label):
+                # An ON that replaced it stopped between its add and its delete: both are ours, and
+                # ours goes first, by the selector that names its device; that one last.
+                self.reset()
+                self.replace_rule('-4', 18402, *map(dict, order))
+                self.kernel.calls.clear()
+                result, output = self.capture('off')
+                self.assertEqual(result, 0, output)
+                self.assertFalse([r for r in self.kernel.rules4 if r['priority'] == 18402])
+                deletes = [call for call in self.kernel.calls if call[:5] == ('ip','-4','rule','del','pref')]
+                self.assertEqual(deletes[-2:], [('ip','-4','rule','del','pref','18402','iif','lo','lookup','20260'),
+                                                ('ip','-4','rule','del','pref','18402','lookup','20260')])
 
     def test_a_failed_delete_is_reported_and_a_repeated_off_finishes(self):
         error = 'RTNETLINK answers: Operation not permitted'
         for kind, attribute, said, residue in (
-                # Every delete fails: all three IPv4 rules stay.
+                # Every delete fails: all eleven IPv4 rules stay, and the IPv6 ones are not tried.
                 ('rule', 'rule_delete_error', '本功能的 -4 策略路由删除失败；guard 保留：',
-                 '检查异常：OFF 状态仍有 3 条 -4 策略路由残留'),
+                 '检查异常：OFF 状态仍有 11 条 -4 策略路由残留\n检查异常：OFF 状态仍有路由表 20260 的 1 条 -4 路由残留\n'
+                 '检查异常：OFF 状态仍有 6 条 -6 策略路由残留\n'),
                 ('route', 'route_delete_error', '路由表 20260 中本功能的 -4 路由删除失败；guard 保留：',
                  '检查异常：OFF 状态仍有路由表 20260 的 1 条 -4 路由残留')):
             with self.subTest(kind):
@@ -3324,8 +4182,8 @@ class ControllerTests(unittest.TestCase):
         self.statefile.unlink()
         result, output = self.capture('off')
         self.assertEqual(result, 0, output)
-        self.assertFalse([rule for rule in self.kernel.rules4 + self.kernel.rules6
-                          if rule.get('priority') in (18400, 18401, 18402)])
+        self.assertEqual((self.kernel.rules4, self.kernel.rules6),
+                         ([LOCAL_RULE, MAIN_RULE, DEFAULT_RULE], [LOCAL_RULE, MAIN_RULE]))
         self.assertEqual((self.kernel.routes4, self.kernel.routes6), ([], []))
 
     def test_off_status_reports_leftover_routes_and_dns_mappings(self):
@@ -3503,7 +4361,7 @@ class ControllerTests(unittest.TestCase):
         before = (self.resolver_identity(), self.statefile.read_bytes())
         result, output = self.capture('status')
         self.assertEqual(result,0,output)
-        self.assertIn('代理状态：已开启（WSL 全流量）',output)
+        self.assertIn('代理状态：已开启（公网经代理；私网直连）',output)
         self.assertIn(DNS_TAKEOVER,output)
         self.assertIn(CHECK_OK,output)
         self.assertIn('默认 DNS 连通性：'+PROBE_OK[1],output)
@@ -3734,9 +4592,17 @@ class ControllerTests(unittest.TestCase):
              '本地 DNS TCP/UDP 40 监听不完整'),
             ('conntrack removed', lambda: self.conntrack.unlink(), '缺少 conntrack，无法安全关闭 DNS 接管'),
             ('core config drifted', lambda: self.config.write_text('{}\n'), '代理核心配置偏离预期'),
-            ('core not reloaded', lambda: self.patch_state(running_config_digest='0'*64), '当前核心尚未加载最新配置'),
+            ('core not reloaded', lambda: self.write_record(config_digest='0'*64), '当前核心尚未加载最新配置'),
             ('core binary replaced', lambda: self.core_binary.write_bytes(b'other\n'), '代理核心二进制已变化，需要重启加载'),
             ('core config missing', lambda: self.config.unlink(), '代理核心配置或二进制不可检查'),
+            # The record of the core's start: of another start, never confirmed, gone, or not root's alone.
+            ('core started without prepare', lambda: self.record.unlink(), NO_RECORD),
+            ('record of an earlier start', lambda: self.write_record(invocation=invocation(0)), NO_RECORD),
+            ('start not confirmed', lambda: self.write_record(loaded=False), UNCONFIRMED),
+            ('record open to others', lambda: self.record.chmod(0o644),
+             f'核心启动记录 {self.record} 不是 root 专用的普通文件（应为 root 所有、权限 0600）'),
+            ('record unreadable', lambda: self.record.write_text('not json\n'),
+             f'核心启动记录 {self.record} 无法读取（不是 JSON 对象）'),
         )
         for label, change, issue in cases:
             with self.subTest(label):
@@ -3765,7 +4631,7 @@ class ControllerTests(unittest.TestCase):
                 result, output = self.capture('status')
                 self.assertEqual(result, 1)
                 # The configuration itself is complete; only the default DNS path failed.
-                self.assertIn('代理状态：已开启（WSL 全流量）', output)
+                self.assertIn('代理状态：已开启（公网经代理；私网直连）', output)
                 self.assertIn(CHECK_OK, output)
                 self.assertIn('默认 DNS 连通性：' + detail, output)
                 self.assertIn('配置完整，但默认 DNS 探测失败；请检查上游和服务日志。', output)
@@ -3773,18 +4639,40 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(self.syslog.records, [(syslog.LOG_WARNING, 'default DNS health probe failed: ' + detail)])
 
     def test_wrong_rule_uid_and_table_return_nonzero(self):
-        cases = ((1,'iif','eth0','TUN 返回路由规则'),
-                 (2,'uid_start',1000,'代理用户路由规则'),
-                 (2,'uid_end',1000,'代理用户路由规则'),
-                 (3,'table','main','IPv4 TUN 路由规则'))
-        original = copy.deepcopy(self.kernel.rules4)
-        for index,key,value,label in cases:
-            with self.subTest(index=index,key=key):
-                self.kernel.rules4 = copy.deepcopy(original)
-                self.kernel.rules4[index][key] = value
+        cases = (('-4', 18400, 'iif', 'eth0', 'TUN 返回路由规则'),
+                 ('-4', 18401, 'uid_start', 1000, '代理用户路由规则'),
+                 ('-4', 18401, 'uid_end', 1000, '代理用户路由规则'),
+                 ('-4', 18402, 'table', '254', 'IPv4 TUN 路由规则'),
+                 ('-4', 18402, 'iif', 'eth0', 'IPv4 TUN 路由规则'),
+                 ('-6', 18402, 'iif', 'xq-tun', 'IPv6 阻断路由规则'),
+                 ('-4', 18388, 'ipproto', 'ipproto-6', 'IPv4 UDP DNS 路由规则'),
+                 ('-4', 18389, 'dport', 853, 'IPv4 TCP DNS 路由规则'),
+                 ('-4', 18388, 'table', '254', 'IPv4 UDP DNS 路由规则'),
+                 ('-4', 18389, 'iif', 'eth0', 'IPv4 TCP DNS 路由规则'),
+                 ('-6', 18388, 'action', '6', 'IPv6 UDP DNS 阻断规则'),
+                 ('-6', 18389, 'ipproto', 'ipproto-17', 'IPv6 TCP DNS 阻断规则'),
+                 ('-4', 18390, 'dstlen', 16, 'IPv4 私网直连路由规则（10.0.0.0/8）'),
+                 ('-4', 18395, 'dst', '255.255.255.0', 'IPv4 私网直连路由规则（255.255.255.255/32）'),
+                 ('-4', 18393, 'table', '20260', 'IPv4 私网直连路由规则（169.254.0.0/16）'),
+                 ('-6', 18391, 'iif', 'eth0', 'IPv6 私网直连路由规则（fe80::/10）'),
+                 ('-6', 18392, 'dst', 'ff02::', 'IPv6 私网直连路由规则（ff00::/8）'))
+        for family, priority, key, value, label in cases:
+            with self.subTest(family=family, priority=priority, key=key):
+                self.reset()
+                rule = next(rule for rule in (self.kernel.rules4 if family == '-4' else self.kernel.rules6)
+                            if rule['priority'] == priority)
+                rule[key] = value
                 result, output = self.capture('status')
-                self.assertEqual(result,1)
-                self.assertIn(label,output)
+                self.assertEqual(result, 1)
+                self.assertIn('检查异常：' + label + '缺失或不匹配', output)
+                self.assertEqual(output.count('缺失或不匹配'), 1, output)
+        with self.subTest('the rule before 2026-11-28 at 18402'):
+            # Ours to replace (xq_proxyon), but not the one this version wants.
+            self.reset()
+            self.replace_rule('-4', 18402, dict(LEGACY_RULE))
+            result, output = self.capture('status')
+            self.assertEqual(result, 1)
+            self.assertIn('检查异常：IPv4 TUN 路由规则缺失或不匹配', output)
 
     def test_wrong_ipv4_default_route_status_returns_nonzero(self):
         self.kernel.routes4 = [{'dst':'default','dev':'eth0'}]
@@ -3793,22 +4681,36 @@ class ControllerTests(unittest.TestCase):
         self.assertIn('IPv4 默认路由',output)
 
     def test_extra_rule_selectors_are_not_reported_complete(self):
-        cases = ({'src':'192.0.2.0/24'}, {'dst':'198.51.100.0/24'},
-                 {'fwmark':'0x1'}, {'iif':'eth0'}, {'ipproto':'tcp'})
-        original = copy.deepcopy(self.kernel.rules4)
-        for extra in cases:
-            with self.subTest(extra=extra):
-                self.kernel.rules4 = copy.deepcopy(original)
-                self.kernel.rules4[3].update(extra)
+        # As ip -N -j shows a selector more: a source or destination prefix, a mark, a transport, a port.
+        cases = (('-4', 18402, {'src': '192.0.2.0', 'srclen': 24}, 'IPv4 TUN 路由规则'),
+                 ('-4', 18402, {'dst': '198.51.100.0', 'dstlen': 24}, 'IPv4 TUN 路由规则'),
+                 ('-4', 18402, {'fwmark': '0x1'}, 'IPv4 TUN 路由规则'),
+                 ('-4', 18402, {'ipproto': 'ipproto-6'}, 'IPv4 TUN 路由规则'),
+                 ('-6', 18402, {'dport': 53}, 'IPv6 阻断路由规则'),
+                 ('-4', 18400, {'fwmark': '0x1'}, 'TUN 返回路由规则'),
+                 ('-4', 18388, {'dst': '10.0.0.0', 'dstlen': 8}, 'IPv4 UDP DNS 路由规则'),
+                 ('-6', 18389, {'uid_start': 0, 'uid_end': 0}, 'IPv6 TCP DNS 阻断规则'),
+                 ('-4', 18390, {'fwmark': '0x1'}, 'IPv4 私网直连路由规则（10.0.0.0/8）'),
+                 ('-4', 18394, {'ipproto': 'ipproto-17'}, 'IPv4 私网直连路由规则（224.0.0.0/4）'),
+                 ('-6', 18390, {'src': 'fd00::', 'srclen': 8}, 'IPv6 私网直连路由规则（fc00::/7）'))
+        for family, priority, extra, label in cases:
+            with self.subTest(family=family, priority=priority, extra=extra):
+                self.reset()
+                next(rule for rule in (self.kernel.rules4 if family == '-4' else self.kernel.rules6)
+                     if rule['priority'] == priority).update(extra)
                 result, output = self.capture('status')
-                self.assertEqual(result,1)
-                self.assertIn('IPv4 TUN 路由规则',output)
+                self.assertEqual(result, 1)
+                self.assertIn('检查异常：' + label + '缺失或不匹配', output)
 
     def test_duplicate_policy_rule_is_not_reported_complete(self):
-        self.kernel.rules4.append(copy.deepcopy(self.kernel.rules4[3]))
-        result, output = self.capture('status')
-        self.assertEqual(result,1)
-        self.assertIn('IPv4 TUN 路由规则',output)
+        for family, rule, label in (('-4', RULES4[11], 'IPv4 TUN 路由规则'), ('-4', RULES4[1], 'IPv4 UDP DNS 路由规则'),
+                                    ('-6', RULES6[4], 'IPv6 私网直连路由规则（fe80::/10）')):
+            with self.subTest(label):
+                self.reset()
+                self.add_rules(family, rule)
+                result, output = self.capture('status')
+                self.assertEqual(result, 1)
+                self.assertIn('检查异常：' + label + '缺失或不匹配', output)
 
     def test_changed_gateway_status_returns_nonzero(self):
         self.g['gateway'] = lambda: ('172.22.32.1','eth0')
@@ -3954,15 +4856,61 @@ class ControllerTests(unittest.TestCase):
     def test_an_ordinary_account_gets_one_message_and_nothing_is_looked_at(self):
         def looked_at(*args, **kwargs):
             raise AssertionError('the controller looked at root\'s state')
+        # Nor PID 1 and the network namespace: unreadable here, which would be refused in other words.
         self.g.update(os=Euid(1000), ENABLED=SimpleNamespace(exists=looked_at), load=looked_at,
-                      STATEFILE=SimpleNamespace(exists=looked_at, read_text=looked_at))
+                      STATEFILE=SimpleNamespace(exists=looked_at, read_text=looked_at),
+                      NETNS=self.root/'no-such-namespace', PID1=self.root/'no-such-process')
+        shutil.rmtree(self.lock_dir)        # as /run has it before any controller ran
         self.kernel.calls.clear()
-        for action in ('on', 'off', 'status', 'boot-off', 'attach', 'nonsense'):
-            with self.subTest(action):
-                code, out, err = self.run_entry(None, argv=['xq-proxyctl', action])
-                self.assertEqual((code, out, err), (1, '', 'xq-proxy: ' + NEED_ROOT + '\n'))
+        with mock.patch.dict(os.environ, {'INVOCATION_ID': self.kernel.invocation}):
+            for action in ('on', 'off', 'status', 'boot-off', 'prepare', 'attach', 'nonsense'):
+                with self.subTest(action):
+                    code, out, err = self.run_entry(None, argv=['xq-proxyctl', action])
+                    self.assertEqual((code, out, err), (1, '', 'xq-proxy: ' + NEED_ROOT + '\n'))
         self.assertEqual((self.syslog.records, self.kernel.calls), ([], []))
         self.assertFalse(os.path.lexists(self.lock_dir))
+
+    def test_only_the_host_namespace_is_managed(self):
+        def namespace():
+            # unshare --net, ip netns exec: a network namespace of its own, the host's PID 1.
+            other = self.host/'other-net'
+            other.write_text('')
+            (self.host/'self-net').unlink()
+            (self.host/'self-net').symlink_to(other)
+        def init():
+            # unshare --pid --mount-proc: PID 1 is the namespace's own init.
+            (self.host/'1'/'comm').write_text('bash\n')
+        def unreadable():
+            (self.host/'1'/'ns'/'net').unlink()
+        cases = (('another network namespace', namespace,
+                  '当前不在宿主（PID 1）的网络命名空间中：这里的规则和路由不是开关和记录所描述的；拒绝执行'),
+                 ('PID 1 not systemd', init, 'PID 1 不是 systemd（看到的不是本发行版的系统）；拒绝执行'),
+                 ('PID 1 unreadable', unreadable, '无法核对 PID 1 和网络命名空间（'))
+        for label, change, said in cases:
+            for action in ('on', 'off', 'status', 'boot-off', 'prepare', 'attach'):
+                with self.subTest(label, action=action):
+                    self.reset()
+                    self.g['os'] = Euid(0)
+                    change()
+                    self.kernel.calls.clear()
+                    before = self.world()
+                    with mock.patch.dict(os.environ, {'INVOCATION_ID': self.kernel.invocation}):
+                        code, out, err = self.run_entry(None, argv=['xq-proxyctl', action])
+                    message = err[len('xq-proxy: '):-1]
+                    # Refused before anything is read or changed, and without a hint: nothing seen here
+                    # describes the host.
+                    self.assertEqual((code, out), (1, ''))
+                    self.assertTrue(err.startswith('xq-proxy: ' + said) and err.endswith('\n') and err.count('\n') == 1,
+                                    err)
+                    self.assertEqual(self.syslog.records, [(syslog.LOG_WARNING, 'controller refused: ' + message)])
+                    self.assertEqual(self.kernel.calls, [])
+                    self.assertEqual(self.world(), before)
+        with self.subTest('the host'):
+            self.reset()
+            self.g['os'] = Euid(0)
+            self.assertEqual(self.g['host_fault'](), None)
+            code, out, err = self.run_entry(None, argv=['xq-proxyctl', 'status'])
+            self.assertEqual((code, err), (0, ''), out)
 
     def test_the_installed_form_runs_isolated_and_refuses_an_ordinary_account(self):
         if os.geteuid() == 0:
@@ -4019,11 +4967,18 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(str(caught.exception), waited, action)
                 self.assertAlmostEqual(sum(clock.slept), 60, delta=0.2, msg=action)
                 self.assertEqual((self.kernel.calls, self.world()), ([], world), action)
-            with self.subTest('attach, which systemd runs while on() holds the lock'):
+            with self.subTest('prepare and attach, which systemd runs while on() holds the lock'):
                 clock.slept = []
-                with contextlib.redirect_stdout(io.StringIO()):
+                with mock.patch.dict(os.environ, {'INVOCATION_ID': self.kernel.new_start()}), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.as_root('prepare')
+                    self.assertIs(self.read_record()['loaded'], False)
+                    self.kernel.core = True
+                    self.kernel.tun_created()
                     self.as_root('attach')
                 self.assertEqual(clock.slept, [])
+                self.assertEqual(self.read_record()['invocation'], self.kernel.invocation)
+                self.assertIs(self.read_record()['loaded'], True)
             with self.subTest('released while it is waited for'):
                 clock.slept = []
                 clock.on_sleep = lambda count: count == 5 and fcntl.flock(other, fcntl.LOCK_UN)
@@ -4111,6 +5066,8 @@ class ControllerTests(unittest.TestCase):
         for label, change, refused in cases:
             with self.subTest(label):
                 self.reset()
+                # As /run has it before any controller ran (the record of the core's start is in it).
+                shutil.rmtree(self.lock_dir)
                 shutil.rmtree(elsewhere, ignore_errors=True)
                 if os.path.lexists(elsewhere):
                     elsewhere.unlink()
@@ -4120,6 +5077,18 @@ class ControllerTests(unittest.TestCase):
                     self.as_root('status')
                 self.assertEqual(str(caught.exception), refused)
                 self.assertEqual(self.kernel.calls, [])
+                if refused == not_alone:
+                    # Nor do prepare and attach, which keep the core start record beside the lock,
+                    # write or read anything there.
+                    for action in ('prepare', 'attach'):
+                        listed = sorted(os.listdir(self.lock_dir)) if os.path.isdir(self.lock_dir) else None
+                        with mock.patch.dict(os.environ, {'INVOCATION_ID': self.kernel.invocation}), \
+                                self.assertRaises(RuntimeError) as caught:
+                            self.as_root(action)
+                        self.assertEqual(str(caught.exception), refused, action)
+                        self.assertEqual(sorted(os.listdir(self.lock_dir)) if os.path.isdir(self.lock_dir) else None,
+                                         listed, action)
+                        self.assertEqual(self.mutations(), [], action)
                 if label == 'the lock a link':
                     self.assertEqual(elsewhere.read_text(), 'kept\n')
                 if os.path.islink(self.lock_dir):
@@ -4131,8 +5100,8 @@ class ControllerTests(unittest.TestCase):
 
     # The privileged DNS entry.
 
-    def unit(self, ambient=CORE_CAPS, bounding=CORE_CAPS):
-        self.kernel.unit_caps = {'AmbientCapabilities': ambient, 'CapabilityBoundingSet': bounding}
+    def unit(self, ambient=CORE_CAPS, bounding=CORE_CAPS, **values):
+        self.kernel.unit.update(AmbientCapabilities=ambient, CapabilityBoundingSet=bounding, **values)
 
     def threshold(self, value):
         path = self.sysctl/'ipv4'/'ip_unprivileged_port_start'
@@ -4156,9 +5125,28 @@ class ControllerTests(unittest.TestCase):
                  ('bounding set without it', lambda: self.unit(bounding=older), UNIT_FAULT.format('CapabilityBoundingSet')),
                  ('systemd cannot answer',
                   lambda: setattr(self.kernel, 'unit_show_error', (1, 'Failed to connect to bus: No such file or directory')),
-                  '无法读取 xq-proxy.service 的能力设置：Failed to connect to bus: No such file or directory'),
+                  '无法读取 xq-proxy.service 的单元设置：Failed to connect to bus: No such file or directory'),
                  ('both', lambda: (self.threshold('40\n'), self.unit(older, CORE_CAPS)),
-                  THRESHOLD_FAULT.format(40) + '；' + UNIT_FAULT.format('AmbientCapabilities')))
+                  THRESHOLD_FAULT.format(40) + '；' + UNIT_FAULT.format('AmbientCapabilities')),
+                 # The unit of the version before 2026-11-28: no prepare, so no record of the core's start.
+                 ('a unit without prepare', lambda: self.unit(ExecStartPreEx=[]),
+                  HOOK_MISSING.format('ExecStartPre', 'prepare') + UNIT_REMEDY),
+                 ('prepare without +', lambda: self.unit(ExecStartPreEx=[HOOK.format('prepare', '')]),
+                  HOOK_MISSING.format('ExecStartPre', 'prepare') + UNIT_REMEDY),
+                 ('prepare of another controller', lambda: self.unit(ExecStartPreEx=[
+                     HOOK.format('prepare', 'privileged').replace('/usr/local/sbin/', '/tmp/', 1)]),
+                  HOOK_MISSING.format('ExecStartPre', 'prepare') + UNIT_REMEDY),
+                 ('attach whose failure is ignored', lambda: self.unit(ExecStartPostEx=[
+                     HOOK.format('attach', 'ignore-failure privileged')]),
+                  HOOK_MISSING.format('ExecStartPost', 'attach') + UNIT_REMEDY),
+                 ('attach as the core\'s user', lambda: self.unit(ExecStartPostEx=[HOOK.format('attach', '')]),
+                  HOOK_MISSING.format('ExecStartPost', 'attach') + UNIT_REMEDY),
+                 ('the unit file changed and not reloaded', lambda: self.unit(NeedDaemonReload='yes'),
+                  NOT_RELOADED.format('yes') + UNIT_REMEDY),
+                 ('the oldest unit, not reloaded', lambda: self.unit(older, CORE_CAPS, NeedDaemonReload='yes',
+                                                                      ExecStartPreEx=[]),
+                  UNIT_FAULT.format('AmbientCapabilities')[:-len(UNIT_REMEDY)] + '；'
+                  + HOOK_MISSING.format('ExecStartPre', 'prepare') + '；' + NOT_RELOADED.format('yes') + UNIT_REMEDY))
         for label, change, cause in cases:
             with self.subTest(label):
                 self.reset()
@@ -4173,6 +5161,14 @@ class ControllerTests(unittest.TestCase):
                 self.threshold(value)
                 result, output = self.capture('on')
                 self.assertEqual(result, 0, output)
+        with self.subTest('a hook beside others of its kind'):
+            # systemd shows one line per command; ours may be any of them.
+            self.reset()
+            self.make_off()
+            self.unit(ExecStartPreEx=[HOOK.format('check', '').replace('xq-proxyctl', 'other'),
+                                      HOOK.format('prepare', 'privileged')])
+            result, output = self.capture('on')
+            self.assertEqual(result, 0, output)
 
     def test_first_on_over_residue_refuses_an_entry_other_uids_could_bind(self):
         # Without an ON marker there is no entry of the core's to take back: refused like a clean ON's.
@@ -4197,9 +5193,9 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual((code, out, err), (1, '', 'xq-proxy: ' + KARING_FAILED + REFUSED + UNCHANGED + '\n'))
         self.assertEqual(self.g['recovery_hint'](), None)
         # Beside a rule of this feature's it is: OFF is the way on.
-        self.kernel.rules4.append({'priority': 18402, 'src': 'all', 'table': '20260'})
+        self.add_rules('-4', LEGACY_RULE)
         self.assertEqual(self.g['recovery_hint'](), INCOMPLETE_OFF)
-        self.kernel.rules4.pop()
+        self.kernel.rules4.remove(LEGACY_RULE)
         self.kernel.karing_connect_error = None
         result, output = self.capture('on')
         self.assertEqual(result, 0, output)
@@ -4240,6 +5236,13 @@ class ControllerTests(unittest.TestCase):
         with self.subTest('the full guard on record: nothing is changed'):
             self.unit(older, older)
             self.assert_on_refused(UNIT_FAULT.format('AmbientCapabilities、CapabilityBoundingSet'))
+        with self.subTest('upgraded while ON, the unit not yet: refused before it would restart the core'):
+            # The core runs without a record of its start, so this ON would restart it, and a start
+            # without prepare could never be confirmed.
+            self.reset()
+            self.record.unlink()
+            self.unit(ExecStartPreEx=[])
+            self.assert_on_refused(HOOK_MISSING.format('ExecStartPre', 'prepare') + UNIT_REMEDY)
         with self.subTest('the guard lost: the block-only guard first'):
             self.reset()
             self.lose_guard('table deleted')
@@ -4259,7 +5262,8 @@ class ControllerTests(unittest.TestCase):
 
     def older_controllers_on(self, mappings=2):
         """A healthy ON as the controllers before the move left it: their guard loaded and on
-        record without a source digest, a core on 127.0.0.1:1053, mappings to it, no entry recorded."""
+        record without a source digest, a core on 127.0.0.1:1053, mappings to it, no entry recorded;
+        their three rules, their running digests and no record of the core's start."""
         old = self.kernel.table
         for word in ('sport 40 ', 'dport 40 ', '@th,240,16 40 '):
             old = old.replace(word, word.replace('40', '1053'))
@@ -4271,10 +5275,15 @@ class ControllerTests(unittest.TestCase):
             if inbound.get('listen_port') == 40:
                 inbound['listen_port'] = 1053
         self.config.write_text(json.dumps(config, indent=2) + '\n')
-        self.state.update(guard_digest=sha256(old), running_config_digest=sha256(self.config.read_bytes()))
+        self.state.update(guard_digest=sha256(old), running_config_digest=sha256(self.config.read_bytes()),
+                          running_core_digest=sha256(self.core_binary.read_bytes()))
         for key in ('guard_source', 'dns_port'):
             del self.state[key]
         self.save(self.state)
+        self.record.unlink()
+        self.kernel.rules4 = [dict(rule) for rule in RULES4 if rule['priority'] not in (*RESERVED4[:8], 18402)]
+        self.add_rules('-4', LEGACY_RULE)
+        self.kernel.rules6 = [dict(LOCAL_RULE), dict(LEGACY_RULE), dict(MAIN_RULE)]
         # ss is asked for port 40: the old core is not there.
         self.kernel.listening = {'-t': False, '-u': False}
         attach = self.kernel.on_restart
@@ -4321,6 +5330,11 @@ class ControllerTests(unittest.TestCase):
         self.assertNotEqual(self.kernel.main_pid, pid)
         self.assertIn((syslog.LOG_INFO, MOVE_EVENT), self.syslog.records)
         self.assertNotIn(MOVE_PENDING, output)
+        # Upgraded while ON in one xq_proxyon: this version's rules in place of the older ones, the
+        # start of the new core recorded and confirmed, nothing of the older digests left.
+        self.assertEqual((self.kernel.rules4, self.kernel.rules6), (RULES4, RULES6))
+        self.assertEqual((self.read_record()['invocation'], self.read_record()['loaded']), (self.kernel.invocation, True))
+        self.assertFalse({'running_config_digest', 'running_core_digest'} & set(state))
 
     def test_an_older_controllers_off_residue_is_moved_once_the_checks_have_passed(self):
         self.older_controllers_on()
@@ -4411,15 +5425,43 @@ class ControllerTests(unittest.TestCase):
             result, output = self.capture('on')
             self.assertEqual(result, 0, output)
             self.assertEqual(self.load_state()['phase'], 'active')
-        for label, phase in (('an ON stopped after its restart', 'starting'),
-                             ('recorded by an older controller that did not complete', 'off')):
+        with self.subTest('systemd starts the core of a failed ON again on its own'):
+            # Restart=on-failure: the core runs and attach confirmed it, but that completes no ON.
+            self.reset()
+            self.make_off()
+            self.kernel.on_restart = taken
+            with self.assertRaises(RuntimeError):
+                self.capture('on')
+            self.kernel.foreign_listeners.clear()
+            self.kernel.holders.clear()
+            self.started()
+            self.attach()
+            self.assertEqual(self.load_state()['phase'], 'starting')
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertEqual([line for line in output.splitlines() if line.startswith('检查异常：')],
+                             ['检查异常：' + RESTARTED])
+            # xq_proxyon completes it, keeping the core systemd started.
+            self.kernel.calls.clear()
+            pid = self.kernel.main_pid
+            result, output = self.capture('on')
+            self.assertEqual(result, 0, output)
+            self.assertNotIn(RESTART, self.kernel.calls)
+            self.assertEqual((self.kernel.main_pid, self.load_state()['phase']), (pid, 'active'))
+        for label, phase, change, said in (
+                ('an ON stopped once the start of its core was confirmed', 'starting', lambda: None, [RESTARTED]),
+                ('an ON stopped before attach confirmed the start of its core', 'starting',
+                 lambda: self.write_record(loaded=False), [NOT_COMPLETE, UNCONFIRMED]),
+                ('recorded by an older controller that did not complete', 'off', self.record.unlink,
+                 [NOT_COMPLETE, NO_RECORD])):
             with self.subTest(label):
                 self.reset()
                 self.patch_state(phase=phase)
+                change()
                 result, output = self.capture('status')
                 self.assertEqual(result, 1, output)
                 self.assertEqual([line for line in output.splitlines() if line.startswith('检查异常：')],
-                                 ['检查异常：' + NOT_COMPLETE])
+                                 ['检查异常：' + line for line in said])
         with self.subTest('no phase recorded at all'):
             self.reset()
             del self.state['phase']
@@ -4547,9 +5589,23 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(argv[5].splitlines(), [
             'set -e', '/usr/sbin/ip -4 route add blackhole default metric 32760 table 20260',
             '/usr/sbin/ip -6 route add unreachable default metric 1024 table 20260',
+            '/usr/sbin/ip -4 rule add pref 18388 iif lo ipproto udp dport 53 lookup 20260',
+            '/usr/sbin/ip -4 rule add pref 18389 iif lo ipproto tcp dport 53 lookup 20260',
+            '/usr/sbin/ip -4 rule add pref 18390 iif lo to 10.0.0.0/8 lookup main',
+            '/usr/sbin/ip -4 rule add pref 18391 iif lo to 172.16.0.0/12 lookup main',
+            '/usr/sbin/ip -4 rule add pref 18392 iif lo to 192.168.0.0/16 lookup main',
+            '/usr/sbin/ip -4 rule add pref 18393 iif lo to 169.254.0.0/16 lookup main',
+            '/usr/sbin/ip -4 rule add pref 18394 iif lo to 224.0.0.0/4 lookup main',
+            '/usr/sbin/ip -4 rule add pref 18395 iif lo to 255.255.255.255/32 lookup main',
             '/usr/sbin/ip -4 rule add pref 18400 iif xq-tun lookup main',
             '/usr/sbin/ip -4 rule add pref 18401 uidrange 0-0 lookup main',
-            '/usr/sbin/ip -4 rule add pref 18402 lookup 20260', '/usr/sbin/ip -6 rule add pref 18402 lookup 20260'])
+            '/usr/sbin/ip -4 rule add pref 18402 iif lo lookup 20260',
+            '/usr/sbin/ip -6 rule add pref 18388 iif lo ipproto udp dport 53 unreachable',
+            '/usr/sbin/ip -6 rule add pref 18389 iif lo ipproto tcp dport 53 unreachable',
+            '/usr/sbin/ip -6 rule add pref 18390 iif lo to fc00::/7 lookup main',
+            '/usr/sbin/ip -6 rule add pref 18391 iif lo to fe80::/10 lookup main',
+            '/usr/sbin/ip -6 rule add pref 18392 iif lo to ff00::/8 lookup main',
+            '/usr/sbin/ip -6 rule add pref 18402 iif lo lookup 20260'])
         self.assertEqual([line for line in installer['routing_probe'](scope, ipv6=False)[5].splitlines() if ' -6 ' in line], [])
         # This kernel takes it, in a user and network namespace of the test's own: nothing of the host's changes.
         try:

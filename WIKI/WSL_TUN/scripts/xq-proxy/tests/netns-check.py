@@ -3,28 +3,53 @@
 
 Run: sudo unshare --net python3 -I tests/netns-check.py              (every group)
  or: unshare --user --map-root-user --net python3 -I tests/netns-check.py
-     (rootless: the groups that need no second real UID)
+     (rootless: every group but the one that needs the core and applications as
+     different real UIDs at the same time)
 The test refuses the host network, never touches resolv.conf, and never starts,
 stops or resets a unit: systemctl is simulated (the core is inactive; its MainPID is 0
-unless a group names a test listener as the core's main process) and any other
-systemctl call fails the test. The only lifecycle methods called are on() and attach(),
-on their refusing paths. Every controller file path is redirected to a private
-temporary directory, and any controller write outside it fails the test. Sockets,
-devices, rules, routes and sysctls exist only in the caller-created namespace; the
-Karing stand-in has a network namespace of its own behind a veth pair, and so has the
-LAN host the forwarding group routes for (mode-independent: no UID is involved). It
-first prints the sha256 of the controller it loads and of itself.
+unless a group names a test listener as the core's main process; the loaded core unit
+is this revision's, with prepare and attach as root) and any other systemctl call
+fails the test. The only lifecycle methods called are on(), on its refusing paths, and
+prepare() and attach(), as the core unit runs them. Every controller file path is
+redirected to a private temporary directory (the core start record follows the
+control lock's directory there; the core binary is a file of the test), and any
+controller write outside it fails the test. main() of the controller, and with it its
+host-namespace check, is never called. Sockets, devices, rules, routes and sysctls
+exist only in the caller-created namespace and in network namespaces of its own
+children (the Windows host, containers, the far end of a physical interface), each
+reached by a veth pair. The only links are veth pairs, a bridge and the TUN, and none
+is created unless the driver of each is built in or already loaded: loading a module
+can create a device of its own in the initial namespace (the dummy module's dummy0).
+It first prints the sha256 of the controller it loads and of itself.
 
-Rootless, uid 0 is the only UID of the user namespace. The DNS groups that need the
-core and applications as different real UIDs are skipped; the routing groups take
-uid 0 as the core and ask the kernel's route lookup for uid 23456 as an application
-(unmapped there, so outside every uidrange, as any application UID is); the guard
-group records an unmapped core UID, so that every test process is an application.
-The core-connection group takes uid 0 as the core and then, with the guard reloaded
-for an unmapped core UID, as an application, in both modes. The DNS entry group
-records an unmapped core UID rootless, and for its closing tests alone takes out the
-one rule that drops answers from other UIDs' sockets (as root it runs the guard as
-generated, the entry as the core UID).
+Two topologies stand in for WSL's network. "Windows host outside LAN_V4"
+(198.18.0.1/24, Karing behind test-wan) is kept for what matters only there: the
+core-mark rules, which let out the socketless packets of the core's own flows to a
+host the private-range accepts do not cover, and strict reverse-path filtering, which
+drops Karing's replies there. The realistic one has the Windows host at
+172.21.32.1/20 (Karing, and a second address 172.21.32.9) and this side at
+172.21.40.2/20, as WSL's NAT network has them, with a LAN host 192.168.77.5 and a
+public address 203.0.113.10 behind the Windows host: LAN destinations direct, DNS to
+a private resolver taken over (by the guard; by routing with the guard gone),
+connections the Windows host opens to a service here, a Docker-like bridge whose
+containers this feature leaves alone, IPv6 on the physical interface, and an
+application's source-routed datagrams, which a private first hop does not take past
+the guard.
+
+Rootless, uid 0 is the only UID of the user namespace. The DNS group that needs the
+core and applications as different real UIDs at once is skipped; the routing groups
+take uid 0 as the core and ask the kernel's route lookup for uid 23456 as an
+application (unmapped there, so outside every uidrange, as any application UID is);
+the guard group records an unmapped core UID, so that every test process is an
+application. The core-connection group takes uid 0 as the core and then, with the
+guard reloaded for an unmapped core UID, as an application, in both modes. The groups
+of the realistic topology take uid 0 as an application (the guard of an unmapped core
+UID, rule 18401 taken out) and as the core (the guard and rules for uid 0) in turn;
+as root they run as the application and core UIDs under one guard and one set of
+rules. The DNS entry group records an unmapped core UID rootless, and for its closing
+tests alone takes out the one rule that drops answers from other UIDs' sockets (as
+root it runs the guard as generated, the entry as the core UID); so do the other
+groups whose entry stand-in answers an application rootless.
 
 The DNS entry is a privileged port. The core binds it with the CAP_NET_BIND_SERVICE
 its unit gives it; a test process that has dropped root has no capability, so as root
@@ -71,12 +96,42 @@ PUBLIC = '203.0.113.10'
 PUBLIC6 = '2001:db8::1'
 US = '198.18.0.2'               # this side of test-wan; Karing's stand-in is HOST at its other end
 ELSEWHERE = '198.18.0.77'       # another address of Karing's host, beside HOST: not Karing
-LAN_HOST = '192.0.2.2'          # a host of a LAN behind this WSL, at the other end of test-lan
+# The realistic topology: the Windows host (Karing) and this side of WSL's NAT network, another
+# address on it, a LAN host and a second public address behind the Windows host.
+WIN = '172.21.32.1'
+WSL_IP = '172.21.40.2'
+WIN_OTHER = '172.21.32.9'
+LAN_HOST = '192.168.77.5'
+PUBLIC_B = '203.0.113.11'
+# IPv6 on the physical interface: the Windows host's link-local and ULA, this side's ULA.
+WIN6 = 'fe80::1'
+ULA_WIN, ULA_WSL = 'fd00:21::1', 'fd00:21::2'
+# A Docker-like bridge, its address here, and two containers on it.
+BRIDGE_NET, BRIDGE_IP, CT_A, CT_B = '172.17.0.0/16', '172.17.0.1', '172.17.0.2', '172.17.0.3'
+# The priorities of this feature's rules, per family, as the design reserves them, and the private
+# ranges its rules 18390 onwards keep in main, in their order.
+RESERVED = {'-4': {18388, 18389, *range(18390, 18396), 18400, 18401, 18402},
+            '-6': {18388, 18389, 18390, 18391, 18392, 18402}}
+LAN_V4 = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '224.0.0.0/4', '255.255.255.255/32')
+LAN_V6 = ('fc00::/7', 'fe80::/10', 'ff00::/8')
+# The kinds of link this test creates, by the module that drives each: veth pairs, a bridge and the
+# TUN. One that is neither built in nor loaded would be loaded on first use.
+LINK_DRIVERS = {'veth': 'veth', 'bridge': 'bridge', 'tun': 'tun'}
+EXITS = 'xq_netns_check'        # the test's own table of where its packets leave this namespace
 CONNTRACK = '/usr/sbin/conntrack'
 SIOCOUTQNSD = 0x894B            # bytes a TCP socket has not sent yet
-SYSTEMD = {'main_pid': '0'}     # the MainPID the simulated core unit reports
+# The MainPID the simulated core unit reports, and the InvocationID of its last start.
+SYSTEMD = {'main_pid': '0', 'invocation': ''}
 # The capabilities the simulated core unit has, as systemctl show prints them.
 CORE_CAPS = 'cap_net_bind_service cap_net_admin cap_net_raw'
+# The core unit as systemd 255 shows it loaded (unit_fault()): this revision's capabilities, prepare
+# and attach as root (+), and nothing newer on disk.
+UNIT_PROPERTIES = ['--property=AmbientCapabilities', '--property=CapabilityBoundingSet',
+                   '--property=NeedDaemonReload', '--property=ExecStartPreEx', '--property=ExecStartPostEx']
+HOOK = ('{{ path=/usr/local/sbin/xq-proxyctl ; argv[]=/usr/local/sbin/xq-proxyctl {} ; flags=privileged ; '
+        'start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }}')
+UNIT_SHOW = (f'AmbientCapabilities={CORE_CAPS}\nCapabilityBoundingSet={CORE_CAPS}\nNeedDaemonReload=no\n'
+             f'ExecStartPreEx={HOOK.format("prepare")}\nExecStartPostEx={HOOK.format("attach")}\n')
 LEGACY_PORT = 1053              # the entry of every controller before the privileged one
 PORT_START = {}                 # the namespace's ip_unprivileged_port_start as main() found it
 SETPRIV = '/usr/bin/setpriv'
@@ -99,7 +154,7 @@ TUNSETIFF = 0x400454ca
 IFF_TUN_NO_PI = 0x0001 | 0x1000
 # rtnetlink, for the kernel's own route lookup by errno rather than by ip's words for it.
 RTM_GETROUTE, NLMSG_ERROR, NLM_F_REQUEST = 26, 2, 1
-RTA_DST, RTA_UID = 1, 25
+RTA_DST, RTA_UID, RTA_IP_PROTO, RTA_DPORT = 1, 25, 27, 29
 USAGE = ('use sudo unshare --net python3 -I tests/netns-check.py, or rootless '
          'unshare --user --map-root-user --net python3 -I tests/netns-check.py')
 
@@ -148,16 +203,20 @@ PROBE = r'''
 import errno,json,os,socket,sys,time
 uid,dest,port,tcp,source,sport,device,persistent=sys.argv[1:]
 if int(uid) != os.getuid(): os.setgroups([]); os.setgid(int(uid)); os.setuid(int(uid))
-s=socket.socket(socket.AF_INET,socket.SOCK_STREAM if int(tcp) else socket.SOCK_DGRAM)
+# An IPv6 destination may name its link (fe80::1%test-wan).
+dest,_,scope=dest.partition('%')
+family=socket.AF_INET6 if ':' in dest else socket.AF_INET
+peer=(dest,int(port),0,socket.if_nametoindex(scope)) if scope else (dest,int(port))
+s=socket.socket(family,socket.SOCK_STREAM if int(tcp) else socket.SOCK_DGRAM)
 s.settimeout(0.7)
 if device != '-': s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,device.encode()+b'\0')
-if source != '-' or int(sport): s.bind(('0.0.0.0' if source == '-' else source,int(sport)))
+if source != '-' or int(sport): s.bind((('::' if family==socket.AF_INET6 else '0.0.0.0') if source == '-' else source,int(sport)))
 connected=False
 def probe():
     global connected
     result={}
     try:
-        if not connected: s.connect((dest,int(port))); connected=True
+        if not connected: s.connect(peer); connected=True
         s.sendall(b'query')
         result['reply']=s.recv(4096).decode()
         result['peer']=s.getpeername()
@@ -197,11 +256,10 @@ s.close()
 '''
 
 
-# Karing's SOCKS port in a network namespace of its own, at the other end of test-wan: what
-# the guard lets out arrives here, and this reports what arrived. The same host has a second
-# address (ELSEWHERE) with nothing listening: what reaches it is refused by its kernel. Its way
-# back to anyone else (a LAN host this WSL forwards for) is this side, or its reverse-path check
-# would drop what arrives from there before the forwarding group could see it. A TCP connection is read
+# Karing's SOCKS port on a Windows host outside LAN_V4, in a network namespace of its own at the
+# other end of test-wan: what the guard lets out arrives here, and this reports what arrived. The
+# same host has a second address (ELSEWHERE) with nothing listening: what reaches it is refused by
+# its kernel. Its way back to anyone else is this side. A TCP connection is read
 # to its end, answered with a FIN, and watched until it is closed (TCP_INFO state 7; 9 is
 # LAST_ACK, still waiting for the other side's last ACK). UDP: one datagram, or one sent
 # from 4066 to a port of ours with no socket, for the ICMP error our kernel answers with.
@@ -248,32 +306,139 @@ for line in sys.stdin:
     print(json.dumps(result),flush=True)
 '''
 
-# A host of a LAN behind this WSL (a container or VM bridge, a shared connection) in a network
-# namespace of its own at the other end of test-lan, by this side as its gateway. It sends one
-# datagram from a new socket when told to, then reports what comes back to that socket ('reply')
-# or to its listener on 5300 ('listen').
-LAN = r'''
-import json,os,select,socket,subprocess,sys
+# A host in a network namespace of its own at the other end of a veth pair (the Windows host, a
+# container, the far end of a physical interface): first the ip commands of its setup there, then
+# TCP and UDP listeners that answer with their label, the peer's address and what they were sent,
+# and note each answer. A TCP client that sends 'client' closes first: the listener closes once it
+# has. As a client itself it opens a TCP connection, says who closes it first and watches its own
+# socket until it is closed (TCP_INFO state 7; 9 is LAST_ACK, still waiting for the other side's
+# last ACK); sends a datagram; an ICMP echo; or a datagram too big for the path with DF set, for
+# the path MTU its kernel learns from the ICMP error that answers it.
+NODE = r'''
+import json,os,socket,struct,subprocess,sys,threading,time
 os.unshare(os.CLONE_NEWNET)
 print(json.dumps({'unshared':True}),flush=True)
-sys.stdin.readline()
-for command in (['link','set','lo','up'],['address','add','192.0.2.2/24','dev','lan0'],['link','set','lan0','up'],
-                ['route','add','default','via','192.0.2.1']):
+setup=json.loads(sys.stdin.readline())
+for command in setup['ip']:
     subprocess.run(['/usr/sbin/ip',*command],check=True)
-listener=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); listener.bind(('192.0.2.2',5300))
+answered,lock=[],threading.Lock()
+def answer(label,peer,data):
+    with lock: answered.append(label)
+    return f'{label}@{peer[0].partition("%")[0]}:'.encode()+data
+def serve_udp(s,label):
+    while True:
+        data,peer=s.recvfrom(4096); s.sendto(answer(label,peer,data),peer)
+def serve_tcp(s,label):
+    while True:
+        conn,peer=s.accept()
+        with conn:
+            conn.settimeout(3)
+            try:
+                data=conn.recv(4096); conn.sendall(answer(label,peer,data))
+                if data==b'client':
+                    while conn.recv(4096): pass
+            except OSError: pass
+for label,address,port in setup['listen']:
+    family=socket.AF_INET6 if ':' in address else socket.AF_INET
+    udp=socket.socket(family,socket.SOCK_DGRAM); tcp=socket.socket(family,socket.SOCK_STREAM)
+    for s in (udp,tcp):
+        if family==socket.AF_INET6: s.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+        s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((address,port))
+    tcp.listen()
+    threading.Thread(target=serve_udp,args=(udp,label),daemon=True).start()
+    threading.Thread(target=serve_tcp,args=(tcp,label),daemon=True).start()
 print(json.dumps({'ready':True}),flush=True)
-sent=None
+def checksum(data):
+    total=sum(struct.unpack(f'!{len(data)//2}H',data))
+    while total>>16: total=(total&0xffff)+(total>>16)
+    return ~total&0xffff
+def tcp(command):
+    s=socket.socket(socket.AF_INET6 if ':' in command['to'] else socket.AF_INET)
+    s.settimeout(command.get('timeout',3))
+    try:
+        s.connect((command['to'],command['port'])); s.sendall(command['first'].encode()); reply=s.recv(4096).decode()
+        if command['first']=='server':
+            while s.recv(4096): pass
+            s.shutdown(socket.SHUT_WR)
+        else:
+            s.shutdown(socket.SHUT_WR)
+            while s.recv(4096): pass
+    except OSError as exc:
+        s.close()
+        return {'reply':None,'errno':exc.errno}
+    deadline=time.monotonic()+2
+    while (info:=s.getsockopt(socket.IPPROTO_TCP,socket.TCP_INFO,104))[0]!=7 and time.monotonic()<deadline:
+        time.sleep(0.02)
+    s.close()
+    return {'reply':reply,'state':info[0],'retransmits':struct.unpack_from('I',info,100)[0]}
+def udp(command):
+    s=socket.socket(socket.AF_INET6 if ':' in command['to'] else socket.AF_INET,socket.SOCK_DGRAM)
+    s.settimeout(command.get('timeout',1))
+    try:
+        s.connect((command['to'],command['port'])); s.send(b'query')
+        return {'reply':s.recv(4096).decode()}
+    except OSError as exc:
+        return {'reply':None,'errno':exc.errno}
+    finally:
+        s.close()
+def ping(command):
+    s=socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_ICMP); s.settimeout(1)
+    ident=os.getpid()&0xffff
+    body=struct.pack('!BBHHH',8,0,0,ident,1)+b'ping'
+    s.sendto(body[:2]+struct.pack('!H',checksum(body))+body[4:],(command['to'],0))
+    try:
+        while True:
+            data,peer=s.recvfrom(4096); header=(data[0]&15)*4
+            if peer[0]==command['to'] and data[header]==0 and struct.unpack_from('!H',data,header+4)[0]==ident:
+                return {'replied':True}
+    except TimeoutError:
+        return {'replied':False}
+    finally:
+        s.close()
+def pmtu(command):
+    # IP_MTU_DISCOVER, IP_PMTUDISC_DO, IP_MTU
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.IPPROTO_IP,10,2)
+    s.connect((command['to'],command['port'])); s.send(b'x'*command['size'])
+    time.sleep(0.5)
+    mtu=s.getsockopt(socket.IPPROTO_IP,14); s.close()
+    return {'mtu':mtu}
 for line in sys.stdin:
     command=json.loads(line)
-    if command['op']=='send':
-        sent=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); sent.bind(('192.0.2.2',0))
-        sent.sendto(b'lan',(command['to'],command['port']))
-        result={'sport':sent.getsockname()[1]}
+    if command['op']=='answered':
+        with lock: result={'answered':answered[:]}; answered.clear()
     else:
-        s=sent if command['op']=='reply' else listener
-        ready=select.select([s],[],[],command['timeout'])[0]
-        result={'got':s.recv(64).decode() if ready else None}
+        result={'tcp':tcp,'udp':udp,'ping':ping,'pmtu':pmtu}[command['op']](command)
     print(json.dumps(result),flush=True)
+'''
+
+# A service of this WSL as an application runs it, TCP and UDP on address:port: each answer is its
+# label, the peer's address and what it was sent. A TCP client says who closes first: 'server',
+# and the service closes once it has answered; 'client', and it closes once the client has. Each
+# TCP connection is reported once the service has closed it.
+SERVICE = r'''
+import json,os,socket,sys,threading
+uid,port,address,label=sys.argv[1:]
+if int(uid) != os.getuid(): os.setgroups([]); os.setgid(int(uid)); os.setuid(int(uid))
+udp=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); udp.bind((address,int(port)))
+tcp=socket.socket(); tcp.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+tcp.bind((address,int(port))); tcp.listen()
+def udp_loop():
+    while True:
+        data,peer=udp.recvfrom(4096)
+        udp.sendto(f'{label}@{peer[0]}:'.encode()+data,peer)
+threading.Thread(target=udp_loop,daemon=True).start()
+print(json.dumps({'ready':True}),flush=True)
+while True:
+    conn,peer=tcp.accept(); conn.settimeout(3)
+    try:
+        first=conn.recv(4096)
+        conn.sendall(f'{label}@{peer[0]}:'.encode()+first)
+        if first==b'client':
+            while conn.recv(4096): pass
+    except OSError as exc:
+        first=type(exc).__name__.encode()
+    conn.close()
+    print(json.dumps({'served':first.decode()}),flush=True)
 '''
 
 # The DNS entry as a server (sing-box's direct inbound): one TCP query per line on stdin,
@@ -336,6 +501,33 @@ for kind in (socket.SOCK_DGRAM,socket.SOCK_STREAM):
     held.append(s)
 print(json.dumps({'ready':True}),flush=True)
 sys.stdin.read()
+'''
+
+# A datagram of uid to dest:port, source-routed by hop: an IPv4 loose (lsrr) or strict (ssrr) source
+# route option, or an IPv6 segment routing header (srh, type 4). The kernel routes it to hop, the first
+# address of its route, and carries dest in the route; the result is its reply, or the error of its send.
+SOURCE_ROUTED = r'''
+import json,os,socket,struct,sys
+uid,dest,port,hop,kind=sys.argv[1:]
+if int(uid) != os.getuid(): os.setgroups([]); os.setgid(int(uid)); os.setuid(int(uid))
+if kind=='srh':
+    s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM)
+    # Next header, length (two segments), type 4, segments left 1, last entry 1, flags, tag; then the
+    # segments, the last of the path first: dest, then hop.
+    srh=struct.pack('!BBBBBBH',0,4,4,1,1,0,0)+socket.inet_pton(socket.AF_INET6,dest)+socket.inet_pton(socket.AF_INET6,hop)
+    s.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_RTHDR,srh)
+else:
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+    # Type, length 7, pointer 4 and the first hop, then the end of the options.
+    s.setsockopt(socket.IPPROTO_IP,socket.IP_OPTIONS,bytes([{'lsrr':0x83,'ssrr':0x89}[kind],7,4])+socket.inet_aton(hop)+b'\0')
+s.settimeout(0.7)
+result={}
+try:
+    s.sendto(b'query',(dest,int(port)))
+    result['reply']=s.recv(4096).decode()
+except OSError as exc:
+    result.update(reply=None,error=type(exc).__name__,errno=exc.errno)
+print(json.dumps(result))
 '''
 
 
@@ -433,8 +625,10 @@ def simulated_systemctl(args):
         return subprocess.CompletedProcess(args, 3, '', '')
     if args[1:] == ['show', '--property=MainPID', '--value', 'xq-proxy.service']:
         return subprocess.CompletedProcess(args, 0, SYSTEMD['main_pid'] + '\n', '')
-    if args[1:] == ['show', '--property=AmbientCapabilities', '--property=CapabilityBoundingSet', 'xq-proxy.service']:
-        return subprocess.CompletedProcess(args, 0, f'CapabilityBoundingSet={CORE_CAPS}\nAmbientCapabilities={CORE_CAPS}\n', '')
+    if args[1:] == ['show', '--property=InvocationID', '--value', 'xq-proxy.service']:
+        return subprocess.CompletedProcess(args, 0, SYSTEMD['invocation'] + '\n', '')
+    if args[1:] == ['show', *UNIT_PROPERTIES, 'xq-proxy.service']:
+        return subprocess.CompletedProcess(args, 0, UNIT_SHOW, '')
     raise AssertionError('Unexpected systemctl call in network-only test: ' + repr(args))
 
 
@@ -458,6 +652,8 @@ def main():
     interfaces = json.loads(run([IP, '-j', 'link', 'show']))
     if [item['ifname'] for item in interfaces] != ['lo']:
         raise SystemExit('Refusing a non-fresh namespace (expected only lo)')
+    # Before the first link: no kind of link this test creates may load a module.
+    link_preflight()
     PORT_START['value'] = sysctl('ipv4/ip_unprivileged_port_start')
     ctl = runpy.run_path(str(BASE / 'xq-proxyctl'))
     if int(PORT_START['value']) <= ctl['DNS_PORT']:
@@ -477,14 +673,19 @@ def main():
             'CONF': base / 'etc' / 'sing-box.json',
             'WSL_RESOLV': base / 'wsl' / 'resolv.conf',
             'RUNTIME': base / 'run' / 'xq-proxy-enabled',
+            # The control lock's directory, and with it the core start record (core_record_path()).
             'LOCK_DIR': base / 'run' / 'xq-proxyctl',
+            # Only read here, for its digest (disk_identity()): never run.
+            'CORE': base / 'bin' / 'sing-box',
         }
         for path in paths.values():
             path.parent.mkdir(parents=True, exist_ok=True)
         paths['STATE'].mkdir(exist_ok=True)
         paths['WSL_RESOLV'].write_text('nameserver ' + WSL_DNS + '\n')
         paths['RESOLV'].symlink_to(paths['WSL_RESOLV'])
+        paths['CORE'].write_bytes(b'the core binary of the netns check\n')
         scope.update(paths)
+        assert scope['core_record_path']() == paths['LOCK_DIR'] / 'core.json'
         original_atomic, original_run = scope['atomic'], scope['run']
         events = []
 
@@ -506,20 +707,29 @@ def main():
 
         scope.update(atomic=test_atomic, run=test_run, event=test_event)
         assert (scope['NFT'], scope['CONNTRACK'], scope['IP']) == (NFT, CONNTRACK, IP)
+        # The simulated unit is the one this controller needs, and it reserves the design's priorities.
+        assert scope['unit_fault']() is None, scope['unit_fault']()
+        assert {family: set(found) for family, found in scope['RESERVED'].items()} == RESERVED, scope['RESERVED']
+        assert (scope['LAN_V4'], scope['LAN_V6']) == (LAN_V4, LAN_V6), (scope['LAN_V4'], scope['LAN_V6'])
         lifecycle(ctl, scope, events, full)
         core_connections(ctl)
-        forwarding(ctl)
         dns_entry_packets(ctl, full)
         entry_ownership(ctl, scope, full)
         mapping_cleanup(ctl)
         block_only_leftover(ctl)
         privileged_entry(ctl, full)
         entry_migration(ctl, scope, events, full)
+        lan_direct(ctl, scope, full)
+        windows_initiated(ctl, scope, full)
+        docker_bridge(ctl, scope, full)
+        ipv6_lan(ctl, scope, full)
+        source_route(ctl, scope, full)
         if full:
             exercise(ctl)
         else:
-            print('SKIPPED (rootless, uid 0 is the only UID): the five DNS groups that need the core '
-                  'and applications as different real UIDs; run them with sudo unshare --net', flush=True)
+            print('SKIPPED (rootless, uid 0 is the only UID): the DNS group that needs the core and '
+                  'applications as different real UIDs at once (exercise); run it with sudo unshare --net',
+                  flush=True)
 
 
 class Tun:
@@ -543,15 +753,15 @@ class Tun:
         """A packet that arrives through this TUN, as the core writes what comes back from the proxy."""
         os.write(self.fd, packet)
 
-    def packets(self, timeout):
-        """The IPv4 packets the kernel sends out through this TUN within timeout."""
+    def packets(self, timeout, version=4):
+        """The IPv4 (or IPv6) packets the kernel sends out through this TUN within timeout."""
         found, deadline = [], time.monotonic() + timeout
         while (left := deadline - time.monotonic()) > 0:
             ready, _, _ = select.select([self.fd], [], [], left)
             if not ready:
                 break
             packet = os.read(self.fd, 65535)
-            if packet and packet[0] >> 4 == 4:
+            if packet and packet[0] >> 4 == version:
                 found.append(packet)
         return found
 
@@ -574,6 +784,32 @@ def udp_to(packet, address, port):
             and int.from_bytes(packet[header + 2:header + 4], 'big') == port)
 
 
+def tcp_to(packet, address, port, flags=0x02):
+    """An IPv4 TCP segment to address:port with flags (a SYN, by default)."""
+    fields = tcp_fields(packet)
+    return (fields is not None and packet[16:20] == socket.inet_aton(address) and fields[1] == port
+            and fields[4] & flags == flags)
+
+
+def link_preflight():
+    """Refuse, before the first link, unless the driver of every kind of link this test creates
+    is built in (modules.builtin) or loaded (/proc/modules): it would be loaded on first use, and
+    loading a module can create a device of its own in the initial network namespace (dummy0)."""
+    release = os.uname().release
+    try:
+        builtin = {Path(line.strip()).name.removesuffix('.ko').replace('-', '_') for line in
+                   Path('/lib/modules', release, 'modules.builtin').read_text().splitlines() if line.strip()}
+        loaded = {line.split()[0] for line in Path('/proc/modules').read_text().splitlines() if line.strip()}
+    except OSError as exc:
+        raise SystemExit(f'Refusing to create links: cannot tell which drivers are built in or loaded ({exc})')
+    missing = [f'{kind} ({module})' for kind, module in LINK_DRIVERS.items() if module not in builtin | loaded]
+    if missing:
+        raise SystemExit('Refusing to create links whose driver is neither built in nor loaded: '
+                         + ', '.join(missing) + '; loading it could create a device in the initial namespace')
+    print('links: ' + ', '.join(f'{kind} ({"built in" if module in builtin else "loaded"})'
+                                for kind, module in LINK_DRIVERS.items()), flush=True)
+
+
 def udp_packet(source, sport, destination, dport, payload):
     """An IPv4 UDP datagram as a peer sends it, without a UDP checksum (which IPv4 allows)."""
     udp = struct.pack('!HHHH', sport, dport, 8 + len(payload), 0) + payload
@@ -593,20 +829,25 @@ def set_sysctl(name, value):
     Path('/proc/sys/net', name).write_text(value + '\n')
 
 
-def route_get(destination, *, uid=None, family='-4', oif=None):
+def route_get(destination, *, uid=None, family='-4', oif=None, extra=()):
     """The kernel's own output route lookup: (0, route) or (exit code, ip's message). With oif,
-    as for a socket tied to that device (SO_BINDTODEVICE, IP_UNICAST_IF, IP_PKTINFO)."""
+    as for a socket tied to that device (SO_BINDTODEVICE, IP_UNICAST_IF, IP_PKTINFO); extra are
+    further words of ip route get (ipproto udp dport 53)."""
     args = ([IP, '-j', family, 'route', 'get', destination] + ([] if uid is None else ['uid', str(uid)])
-            + ([] if oif is None else ['oif', oif]))
+            + ([] if oif is None else ['oif', oif]) + list(extra))
     r = subprocess.run(args, capture_output=True, text=True, timeout=15)
     return (0, json.loads(r.stdout)[0]) if r.returncode == 0 else (r.returncode, r.stderr.strip())
 
 
-def route_errno(destination, *, uid):
+def route_errno(destination, *, uid, proto=None, dport=None):
     """The errno of the kernel's own IPv4 output route lookup for uid (0 for a route), asked over
-    rtnetlink as ip does: ip's words for it depend on its version and the locale."""
+    rtnetlink as ip does: ip's words for it depend on its version and the locale. With proto and
+    dport, for that transport and destination port (the DNS rules select by them)."""
     attributes = (struct.pack('=HH4s', 8, RTA_DST, socket.inet_aton(destination))
                   + struct.pack('=HHI', 8, RTA_UID, uid))
+    if proto is not None:
+        attributes += (struct.pack('=HHB3x', 5, RTA_IP_PROTO, proto)
+                       + struct.pack('=HH', 6, RTA_DPORT) + struct.pack('!H2x', dport))
     # struct rtmsg: family, dst_len, src_len, tos, table, protocol, scope, type, flags.
     body = struct.pack('=BBBBBBBBI', socket.AF_INET, 32, 0, 0, 0, 0, 0, 0, 0) + attributes
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE) as s:
@@ -628,7 +869,7 @@ def route_get_input(destination, *, source, iif):
 def ours(family):
     """The rules at the reserved priorities and the routes of table 20260, as ip lists them."""
     rules = [r for r in json.loads(run([IP, '-j', family, 'rule', 'show']))
-             if r.get('priority') in (18400, 18401, 18402)]
+             if r.get('priority') in RESERVED[family]]
     routes = [r for r in json.loads(run([IP, '-N', '-j', family, 'route', 'show', 'table', 'all']))
               if str(r.get('table')) == '20260']
     return rules, routes
@@ -636,6 +877,27 @@ def ours(family):
 
 def routing():
     return ours('-4'), ours('-6')
+
+
+def kernel_rules(uid, *, detached):
+    """This feature's rules as ip -N -j lists them (iproute2 6.1), for the core UID uid: main as 254,
+    the transport by its number, the IPv6 DNS rules' unreachable action as 7, a host-length
+    destination without its length, and rule 18400's device detached while there is no TUN."""
+    def lan(priority, network):
+        address, length = network.split('/')
+        return {'priority': priority, 'src': 'all', 'dst': address,
+                **({} if length in ('32', '128') else {'dstlen': int(length)}), 'iif': 'lo', 'table': '254'}
+
+    def dns(priority, number, end):
+        return {'priority': priority, 'src': 'all', 'iif': 'lo', 'ipproto': f'ipproto-{number}', 'dport': 53, **end}
+    tun = {'priority': 18402, 'src': 'all', 'iif': 'lo', 'table': '20260'}
+    return {'-4': [dns(18388, 17, {'table': '20260'}), dns(18389, 6, {'table': '20260'}),
+                   *(lan(18390 + index, network) for index, network in enumerate(LAN_V4)),
+                   {'priority': 18400, 'src': 'all', 'iif': 'xq-tun', **({'iif_detached': None} if detached else {}),
+                    'table': '254'},
+                   {'priority': 18401, 'src': 'all', 'uid_start': uid, 'uid_end': uid, 'table': '254'}, tun],
+            '-6': [dns(18388, 17, {'action': '7'}), dns(18389, 6, {'action': '7'}),
+                   *(lan(18390 + index, network) for index, network in enumerate(LAN_V6)), tun]}
 
 
 def attached(rules):
@@ -700,6 +962,50 @@ def hits(chain, fragment):
     return int(re.search(r'counter packets (\d+)', lines[0]).group(1))
 
 
+def rule_hits(chain, rule):
+    """The packet counter of the one rule of chain that nft lists as exactly rule, its counter's
+    values left out: some rules of the guard are another one's end (ip daddr @lan_v4 counter accept)."""
+    lines = [line for line in run([NFT, 'list', 'chain', 'inet', TABLE, chain]).splitlines()
+             if re.sub(r'counter packets \d+ bytes \d+', 'counter', line.strip()) == rule]
+    assert len(lines) == 1, (chain, rule, lines)
+    return int(re.search(r'counter packets (\d+)', lines[0]).group(1))
+
+
+def without_rule(text, rule):
+    """text without its one line that is exactly rule, as guard_text writes it."""
+    lines = text.splitlines(True)
+    kept = [line for line in lines if line.strip() != rule]
+    assert len(lines) - len(kept) == 1, (rule, len(lines) - len(kept))
+    return ''.join(kept)
+
+
+# The guard's output rules of the private ranges, and the core's socket reject, as nft lists them.
+LAN_ACCEPT = 'meta skuid != {} ip daddr @lan_v4 counter accept'
+LAN6_ACCEPT = 'meta skuid != {} ip6 daddr @lan_v6 counter accept'
+CORE_REJECT = 'meta skuid {} counter reject with icmpx admin-prohibited'
+SOCKETLESS_LAN = 'ip daddr @lan_v4 counter accept'
+SOCKETLESS_LAN6 = 'ip6 daddr @lan_v6 counter accept'
+TUN6_DROP = 'meta nfproto ipv6 oifname "xq-tun" counter drop'
+DNS_REJECT = 'meta l4proto { tcp, udp } th dport 53 oifname != "xq-tun" counter reject with icmpx admin-prohibited'
+
+
+def load_exits(postrouting, forward=()):
+    """The test's own table of where packets leave this namespace: one named counter per (name,
+    match), in postrouting, and in forward for what this namespace forwards, after every other
+    chain. Only counts: both chains accept everything."""
+    chains = ''.join(f'  chain {hook} {{\n    type filter hook {hook} priority 300; policy accept;\n'
+                     + ''.join(f'    {match} counter name {name}\n' for name, match in counters) + '  }\n'
+                     for hook, counters in (('postrouting', postrouting), ('forward', forward)) if counters)
+    run([NFT, '-f', '-'], data=f'table inet {EXITS} {{\n' + ''.join(
+        f'  counter {name} {{ }}\n' for name, _ in (*postrouting, *forward)) + chains + '}\n')
+
+
+def counted(*names):
+    """The packets each named counter of the test's own table has counted so far."""
+    return tuple(json.loads(run([NFT, '-j', 'list', 'counter', 'inet', EXITS, name]))
+                 ['nftables'][-1]['counter']['packets'] for name in names)
+
+
 def ct_marks(*selector):
     """The marks of the IPv4 flows conntrack lists for selector (it prints them in decimal)."""
     listed = run([CONNTRACK, '-L', '-f', 'ipv4', *selector])
@@ -736,15 +1042,19 @@ def fresh():
 
 
 def lifecycle(ctl, scope, events, full):
-    """Routing and guard lifecycle against the real kernel: rules, the resident blackhole,
-    the attach wait on a real TUN, TUN loss, attach refusals, OFF route removal, the
-    reverse-path check, and a refused repair ON. Leaves the namespace fresh again."""
+    """Routing and guard lifecycle against the real kernel, the Windows host outside LAN_V4: this
+    feature's rules as the kernel lists them, each the controller's own; ON, ON again, OFF and a
+    clean ON; the rule at 18402 of the controllers before 2026-11-28, refused by attach's own step
+    and replaced by ON's, ours first (its commands recorded); the resident blackhole; DNS and the
+    private ranges by routing; the attach wait on a real TUN, TUN loss, attach refusals; attach as
+    the core unit runs it, with the core start record; OFF route removal; the reverse-path check;
+    and a refused repair ON. Leaves the namespace fresh again."""
     route_core = CORE_UID if full else 0
     app = APP_UID          # rootless it is unmapped: outside every uidrange, like any application UID
     state = {'uid': route_core, 'host': HOST, 'interface': 'test-wan', 'port': 4066}
     run([IP, 'link', 'set', 'lo', 'up'])
     run([IP, 'address', 'add', WSL_DNS + '/32', 'dev', 'lo'])
-    run([IP, 'link', 'add', 'test-wan', 'type', 'dummy'])
+    far = far_end('test-wan')
     run([IP, 'link', 'set', 'test-wan', 'up'])
     run([IP, 'address', 'add', '198.18.0.2/24', 'dev', 'test-wan'])
     run([IP, 'route', 'add', 'default', 'via', HOST, 'dev', 'test-wan'])
@@ -761,11 +1071,84 @@ def lifecycle(ctl, scope, events, full):
         ctl['save'](state)
         ctl['install_routes'](state)
         (rules4, routes4), (rules6, routes6) = routing()
-        assert [(r['priority'], r.get('iif'), r.get('uid_start'), r['table']) for r in rules4] == [
-            (18400, 'xq-tun', None, 'main'), (18401, None, route_core, 'main'), (18402, None, None, '20260')], rules4
-        assert [(r['priority'], r['table']) for r in rules6] == [(18402, '20260')], rules6
+        # As the controller lists them (ip -N -j): each one its own and wanted, in the kernel's order.
+        listed = {family: [r for r in ctl['rules'](family) if r.get('priority') in RESERVED[family]]
+                  for family in ('-4', '-6')}
+        assert listed == kernel_rules(route_core, detached=True), listed
+        assert all(ctl['wanted_rule'](r, state, family) for family in listed for r in listed[family]), listed
         assert [(r.get('type'), r['dst'], r.get('metric')) for r in routes4] == [('6', 'default', 32760)], routes4
         assert [(r.get('type'), r['dst'], r.get('metric')) for r in routes6] == [('7', 'default', 1024)], routes6
+        # ON again changes nothing; OFF leaves nothing of this feature; the next ON, a first one, puts
+        # back the same.
+        held = routing()
+        ctl['install_routes'](state)
+        assert routing() == held, 'a repeated ON changed routing'
+        ctl['remove_routes'](state)
+        assert routing() == (([], []), ([], [])) and ctl['off_residue'](core=False, guard=False, s=state) == []
+        ctl['install_routes'](state)
+        assert routing() == held, 'a clean ON after OFF did not put back the same rules and routes'
+        # The rule at 18402 of the controllers before 2026-11-28, for every input device. attach's own
+        # step (install_routes without replacing, as attach_routes runs it for attach) refuses it and
+        # changes nothing. ON's (install_routes as on() runs it), recorded command by command through
+        # the test's run, adds this one's first, which the kernel lists behind the old one, and then
+        # deletes the old one by its own selector, which takes the first rule it matches.
+        old = ('pref', '18402', 'lookup', '20260')
+        for family in ('-4', '-6'):
+            run([IP, family, 'rule', 'del', 'pref', '18402', 'iif', 'lo', 'lookup', '20260'])
+            run([IP, family, 'rule', 'add', *old])
+        before = routing()
+        assert [ctl['legacy_rule'](r) and ctl['owned_rule'](r, state, family) for family in ('-4', '-6')
+                for r in ctl['rules'](family) if r.get('priority') == 18402] == [True, True]
+        refused(lambda: ctl['install_routes'](state, replace_legacy=False),
+                '策略路由优先级 18402（-4）上仍是上一版本的规则（不限入口设备）；guard 保留，拒绝附加路由。'
+                '请执行 xq_proxyon 替换它', 'attach over the old rule at 18402')
+        assert routing() == before, 'a refused attach changed routing'
+        commands, between, inner = [], {}, scope['run']
+
+        def recorded(args, **kwargs):
+            commands.append(list(args))
+            result = inner(args, **kwargs)
+            if list(args[2:6]) == ['rule', 'add', 'pref', '18402']:
+                between[args[1]] = [r for r in json.loads(run([IP, '-N', '-j', args[1], 'rule', 'show']))
+                                    if r['priority'] == 18402]
+            return result
+
+        scope['run'] = recorded
+        try:
+            ctl['install_routes'](state)
+        finally:
+            scope['run'] = inner
+        assert routing() == held, routing()
+        for family in ('-4', '-6'):
+            changes = [command[3:] for command in commands if command[1:3] == [family, 'rule']]
+            assert changes == [['add', 'pref', '18402', 'iif', 'lo', 'lookup', '20260'],
+                               ['del', 'pref', '18402', 'lookup', '20260']], (family, changes)
+            assert between[family] == [{'priority': 18402, 'src': 'all', 'table': '20260'},
+                                       {'priority': 18402, 'src': 'all', 'iif': 'lo', 'table': '20260'}], between
+        # The old one behind this one's: its selector would take this one's first, so ON refuses; OFF
+        # removes both. Ahead of it (an ON stopped between its add and its delete): ON deletes it alone.
+        run([IP, '-4', 'rule', 'add', *old])
+        before = routing()
+        refused(lambda: ctl['install_routes'](state),
+                '策略路由优先级 18402（-4）上，上一版本的规则排在本功能的规则之后，无法只删除它；guard 保留，'
+                '拒绝覆盖。请执行 xq_proxyoff 删除两者，再执行 xq_proxyon', 'ON with the old rule behind this one\'s')
+        assert routing() == before, 'a refused ON changed routing'
+        ctl['remove_routes'](state)
+        assert routing() == (([], []), ([], [])), routing()
+        ctl['install_routes'](state)
+        run([IP, '-4', 'rule', 'del', 'pref', '18402', 'iif', 'lo', 'lookup', '20260'])
+        run([IP, '-4', 'rule', 'add', *old])
+        run([IP, '-4', 'rule', 'add', 'pref', '18402', 'iif', 'lo', 'lookup', '20260'])
+        ctl['install_routes'](state)
+        assert routing() == held, routing()
+        print('PASS: ON puts in exactly this feature\'s rules (DNS, private ranges, TUN return, core UID, iif lo to '
+              'table 20260; IPv6: DNS refused, private ranges, iif lo), each listed as the controller owns it (main '
+              'as 254, no length for 255.255.255.255, the IPv6 DNS action as 7); ON again changes nothing, OFF '
+              'leaves nothing, a clean ON puts back the same; the old rule at 18402 is refused by attach\'s own '
+              'step (install_routes without replacing), which changes nothing, and replaced by ON\'s: per family '
+              'ours added first (listed behind the old one), then the old one deleted by its own selector, leaving '
+              'exactly the wanted rules; behind ours ON refuses it, changing nothing, and OFF removes both; ahead '
+              'of ours ON deletes it alone', flush=True)
         # Before any TUN: an application's IPv4 ends in the blackhole (EINVAL), not in the main table.
         assert route_errno(PUBLIC, uid=app) == errno.EINVAL, route_errno(PUBLIC, uid=app)
         assert route_get(PUBLIC, uid=route_core)[1]['dev'] == 'test-wan'
@@ -787,12 +1170,26 @@ def lifecycle(ctl, scope, events, full):
         for uid in (app, route_core):
             code, message = route_get(PUBLIC6, uid=uid, family='-6')
             assert code and 'test-wan' not in message, (uid, message)
+        # The private ranges keep main, by the physical interface, for every UID; DNS goes to table
+        # 20260 whatever its destination (before any TUN: the blackhole), another port does not; a ULA
+        # keeps main too.
+        for destination in ('10.1.2.3', '172.21.32.1', '192.168.1.1', '169.254.1.1', '224.0.0.251', '255.255.255.255'):
+            for uid in (app, route_core):
+                code, got = route_get(destination, uid=uid)
+                assert code == 0 and got['dev'] == 'test-wan', (destination, uid, code, got)
+        for proto in (socket.IPPROTO_UDP, socket.IPPROTO_TCP):
+            for destination in ('192.168.1.1', '172.21.32.1', '10.1.2.3', PUBLIC_DNS):
+                assert route_errno(destination, uid=app, proto=proto, dport=53) == errno.EINVAL, (destination, proto)
+            assert route_errno('192.168.1.1', uid=app, proto=proto, dport=853) == 0
+        assert route_get('fd00::1', uid=app, family='-6')[1]['dev'] == 'test-wan'
         assert ctl['route_issues'](state) == ['IPv4 默认路由未正确指向 TUN'], ctl['route_issues'](state)
         print('PASS: rules and the resident blackhole go in without a TUN: an application UID\'s IPv4 that no '
               'socket ties to a device ends in the blackhole (EINVAL), never the main table; tied to the physical '
               'interface, the kernel takes it as on-link there (without the blackhole: by the main table\'s '
               'gateway), so only the guard\'s socket-owner reject stops it; the core keeps main; loopback, own '
-              'addresses and 10.255.255.254 stay local; IPv6 is unreachable for every UID', flush=True)
+              'addresses and 10.255.255.254 stay local; the private ranges keep main for every UID, DNS to them '
+              'ends in the blackhole, another port of theirs does not; IPv6 is unreachable for every UID but to a '
+              'ULA', flush=True)
 
         # The core creates its TUN, gives it its address and only then sets it up; attach waits.
         before = routing()
@@ -836,9 +1233,13 @@ def lifecycle(ctl, scope, events, full):
         assert {name: sysctl(f'ipv6/conf/{name}/disable_ipv6') for name in disable_before} == disable_before
         assert route_get(PUBLIC, uid=app)[1]['dev'] == 'xq-tun'
         assert route_get(PUBLIC, uid=route_core)[1]['dev'] == 'test-wan'
+        for proto in ('udp', 'tcp'):
+            assert route_get('192.168.1.1', uid=app, extra=('ipproto', proto, 'dport', '53'))[1]['dev'] == 'xq-tun'
+        assert route_get('192.168.1.1', uid=app)[1]['dev'] == 'test-wan'
         assert ctl['route_issues'](state) == [] and ctl['tun_ipv6_issue']() is None
         print('PASS: attach waits for a real TUN with exactly 172.30.255.1/30 that is up, turns IPv6 off on that '
-              'TUN alone before it is up, and adds only the TUN route', flush=True)
+              'TUN alone before it is up, and adds only the TUN route; DNS to a private address goes into it, the '
+              'rest of the private ranges does not', flush=True)
 
         # The core goes: the kernel takes the TUN route with the TUN, the blackhole stays.
         tuns.pop().close()
@@ -879,7 +1280,53 @@ def lifecycle(ctl, scope, events, full):
         print('PASS: attach refuses a flushed chain, a deleted table and the block-only guard, and gives no '
               'route to the new TUN; the recorded full guard gets it', flush=True)
 
-        # Reverse-path filtering, against the kernel's own input lookup of Karing's reply.
+        # attach as the core unit runs it: prepare, before the core starts, records what it loads for
+        # this start ($INVOCATION_ID); attach, once the core holds its entry and its TUN, gives the TUN
+        # its route and confirms the record, and leaves the state as it was. A start whose
+        # configuration changed after prepare gets no route.
+        invocation = os.urandom(16).hex()
+        core_entry = echo(route_core, '127.0.0.1', ctl['DNS_PORT'], 'core')
+        children.append(core_entry)
+        SYSTEMD.update(main_pid=str(core_entry.pid), invocation=invocation)
+        scope['CONF'].write_text(ctl['config_text'](state))
+        ctl['save'](state)
+        os.environ['INVOCATION_ID'] = invocation
+        try:
+            for changed in (False, True):
+                run([IP, 'route', 'del', 'default', 'dev', 'xq-tun', 'table', '20260'])
+                ctl['prepare']()
+                record = ctl['core_record']()
+                assert record == {'invocation': invocation, **ctl['disk_identity'](), 'loaded': False}, record
+                info = os.stat(ctl['core_record_path']())
+                assert (info.st_uid, info.st_mode & 0o777) == (0, 0o600), info
+                saved, held = scope['STATEFILE'].read_bytes(), routing()
+                if changed:
+                    scope['CONF'].write_text(ctl['config_text'](state) + '\n')
+                    refused(ctl['attach'], ctl['NOT_RECORDED'], 'attach of a start whose configuration changed')
+                    assert routing() == held and ctl['core_record']() == record, 'a refused attach changed something'
+                else:
+                    ctl['attach']()
+                    assert ctl['core_record']() == dict(record, loaded=True), ctl['core_record']()
+                    assert route_get(PUBLIC, uid=app)[1]['dev'] == 'xq-tun'
+                    assert ctl['record_issues'](ctl['disk_identity']()) == []
+                    SYSTEMD['invocation'] = os.urandom(16).hex()      # a start of the unit since
+                    assert ctl['record_issues'](ctl['disk_identity']()) == [ctl['NO_RECORD']]
+                    SYSTEMD['invocation'] = invocation
+                assert scope['STATEFILE'].read_bytes() == saved, 'attach saved the state'
+        finally:
+            os.environ.pop('INVOCATION_ID', None)
+            SYSTEMD.update(main_pid='0', invocation='')
+            stopped([core_entry])
+            scope['CONF'].unlink(missing_ok=True)
+            ctl['core_record_path']().unlink(missing_ok=True)
+        ctl['attach_routes'](state)
+        print('PASS: as the core unit runs them, prepare records this start (its $INVOCATION_ID, the digests '
+              'of the configuration and binary, not loaded; root\'s file, 0600) and attach routes the TUN, '
+              'confirms the record and saves no state; status takes it as this start\'s only for the unit\'s '
+              'InvocationID; a configuration changed after prepare gets no route', flush=True)
+
+        # Reverse-path filtering, against the kernel's own input lookup of Karing's reply, from a Windows
+        # host outside LAN_V4 (the realistic one, inside it, is windows_initiated()'s).
         if route_core == 0:
             # uid 0, the only UID here, is the routing core, so rule 18401 covers the reverse-path
             # lookup the kernel makes as uid 0. On the host uid 0 is an application UID; so it is here
@@ -894,7 +1341,10 @@ def lifecycle(ctl, scope, events, full):
                 set_sysctl('ipv4/conf/test-wan/rp_filter', wan)
                 code, got = route_get_input('198.18.0.2', source=HOST, iif='test-wan')
                 assert (code == 0) == accepted, (every, wan, got)
+                assert ctl['rp_filter_issue']('test-wan', HOST) == (None if accepted else strict), (every, wan)
+                # Without a host on record, fail-closed: as for one outside LAN_V4. One inside it: never.
                 assert ctl['rp_filter_issue']('test-wan') == (None if accepted else strict), (every, wan)
+                assert ctl['rp_filter_issue']('test-wan', WIN) is None, (every, wan)
                 assert (sysctl('ipv4/conf/all/rp_filter'), sysctl('ipv4/conf/test-wan/rp_filter')) == (every, wan)
             # Strict on the TUN passes: the reverse path of what comes in through it is the TUN.
             set_sysctl('ipv4/conf/all/rp_filter', '0')
@@ -908,14 +1358,18 @@ def lifecycle(ctl, scope, events, full):
             if route_core == 0:
                 ctl['install_routes'](state)
         assert ctl['route_issues'](state) == []
-        print('PASS: strict reverse-path filtering on the physical interface (all or its own, the larger counts) '
-              'makes the kernel reject Karing\'s reply, loose and off pass it, strict on the TUN passes; status '
-              'reports exactly the strict physical case and writes no rp_filter', flush=True)
+        print('PASS: with the Windows host outside LAN_V4, strict reverse-path filtering on the physical interface '
+              '(all or its own, the larger counts) makes the kernel reject Karing\'s reply, loose and off pass it, '
+              'strict on the TUN passes; status reports exactly the strict physical case (and nothing for a host '
+              'in LAN_V4) and writes no rp_filter', flush=True)
 
         # OFF: exactly this feature's rules and routes go; someone else's at the same places stay.
         mine = routing()
         foreign = ([IP, 'rule', 'add', 'pref', '18402', 'from', '192.0.2.0/24', 'lookup', '20260'],
-                   [IP, '-6', 'rule', 'add', 'pref', '18401', 'lookup', 'main'],
+                   [IP, 'rule', 'add', 'pref', '18390', 'iif', 'test-wan', 'to', '10.0.0.0/8', 'lookup', 'main'],
+                   [IP, 'rule', 'add', 'pref', '18388', 'iif', 'test-wan', 'ipproto', 'udp', 'dport', '53',
+                    'lookup', '20260'],
+                   [IP, '-6', 'rule', 'add', 'pref', '18391', 'iif', 'test-wan', 'to', 'fe80::/10', 'lookup', 'main'],
                    [IP, 'route', 'add', '192.0.2.0/24', 'dev', 'test-wan', 'table', '20260'],
                    [IP, 'route', 'add', 'blackhole', 'default', 'metric', '7', 'table', '20260'],
                    [IP, '-6', 'route', 'add', '2001:db8:5::/64', 'dev', 'test-wan', 'table', '20260'])
@@ -924,7 +1378,7 @@ def lifecycle(ctl, scope, events, full):
         everything = routing()
         theirs = tuple(tuple([item for item in listed if item not in kept] for listed, kept in zip(both, mine_both))
                        for both, mine_both in zip(everything, mine))
-        assert [len(part) for family in theirs for part in family] == [1, 2, 1, 1], theirs
+        assert [len(part) for family in theirs for part in family] == [3, 2, 1, 1], theirs
         ctl['remove_routes'](state)
         assert routing() == theirs, routing()
         ctl['remove_routes'](state)
@@ -935,28 +1389,35 @@ def lifecycle(ctl, scope, events, full):
         ctl['remove_routes'](state)
         assert routing() == (([], []), ([], []))
         # Someone else's rule ahead of ours at the same priority (only by hand: ON never adds ours
-        # behind one). The kernel deletes the first rule a selector matches, and an iif the
-        # selector does not name matches any.
-        for theirs_rule, completes in (
-                ([IP, 'rule', 'add', 'pref', '18402', 'from', '192.0.2.0/24', 'lookup', 'main'], True),
-                ([IP, 'rule', 'add', 'pref', '18402', 'iif', 'test-wan', 'lookup', '20260'], False)):
-            run(theirs_rule)
-            run([IP, 'rule', 'add', 'pref', '18402', 'lookup', '20260'])
+        # behind one). The kernel deletes the first rule a selector matches, and whatever the selector
+        # does not name (an input device for the old rule at 18402, a mark) matches any.
+        lan_rule = ['18390', 'iif', 'lo', 'to', '10.0.0.0/8', 'lookup', 'main']
+        for theirs_rule, ours_rule, completes in (
+                (['18402', 'from', '192.0.2.0/24', 'lookup', 'main'], ['18402', 'iif', 'lo', 'lookup', '20260'], True),
+                (['18402', 'iif', 'test-wan', 'lookup', '20260'], ['18402', 'iif', 'lo', 'lookup', '20260'], True),
+                (['18402', 'iif', 'test-wan', 'lookup', '20260'], ['18402', 'lookup', '20260'], False),
+                (['18402', 'fwmark', '0x1', 'iif', 'lo', 'lookup', '20260'], ['18402', 'iif', 'lo', 'lookup', '20260'],
+                 False),
+                (['18390', 'iif', 'test-wan', 'to', '10.0.0.0/8', 'lookup', 'main'], lan_rule, True),
+                (['18390', 'fwmark', '0x1', 'iif', 'lo', 'to', '10.0.0.0/8', 'lookup', 'main'], lan_rule, False)):
+            run([IP, 'rule', 'add', 'pref', *theirs_rule])
+            run([IP, 'rule', 'add', 'pref', *ours_rule])
             listed = ours('-4')[0]
             assert [ctl['owned_rule'](r, state, '-4') for r in listed] == [False, True], listed
             if completes:
                 ctl['remove_routes'](state)
             else:
                 refused(lambda: ctl['remove_routes'](state),
-                        '本功能的 -4 策略路由删除失败；guard 保留：优先级 18402 上排在本功能规则之前的另一条规则'
-                        '也符合它的删除条件，删除会先删掉那一条；请先移走那条规则', 'removal behind a matching rule')
-            assert ours('-4')[0] == (listed[:1] if completes else listed), ours('-4')[0]
-            run([word if word != 'add' else 'del' for word in theirs_rule])
+                        f'本功能的 -4 策略路由删除失败；guard 保留：优先级 {theirs_rule[0]} 上排在本功能规则之前的另一条'
+                        '规则也符合它的删除条件，删除会先删掉那一条；请先移走那条规则', 'removal behind a matching rule')
+            assert ours('-4')[0] == (listed[:1] if completes else listed), (theirs_rule, ours_rule, ours('-4')[0])
+            run([IP, 'rule', 'del', 'pref', *theirs_rule])
             ctl['remove_routes'](state)
             assert routing() == (([], []), ([], []))
         print('PASS: OFF route removal deletes exactly this feature\'s rules, TUN route, blackhole and IPv6 '
-              'unreachable, keeps someone else\'s rules and routes at the same priorities and table (ahead of '
-              'ours too: deleted past one its selector skips, kept with ours behind one it matches), and '
+              'unreachable, keeps someone else\'s rules and routes at the same priorities and table (DNS and '
+              'private-range priorities included; ahead of ours too: deleted past one its selector skips, another '
+              'input device, kept with ours behind one it matches, a mark, or for the old rule any device), and '
               'repeats without error', flush=True)
         tuns.pop().close()
 
@@ -1028,7 +1489,7 @@ def lifecycle(ctl, scope, events, full):
     run([NFT, 'delete', 'table', 'inet', TABLE])
     for path in (scope['ENABLED'], scope['STATEFILE']):
         path.unlink(missing_ok=True)
-    run([IP, 'link', 'delete', 'test-wan'])
+    far.close()
     run([IP, 'address', 'del', WSL_DNS + '/32', 'dev', 'lo'])
     assert [item['ifname'] for item in json.loads(run([IP, '-j', 'link', 'show']))] == ['lo']
     assert routing() == (([], []), ([], [])) and run([NFT, 'list', 'ruleset']) == ''
@@ -1036,7 +1497,8 @@ def lifecycle(ctl, scope, events, full):
 
 
 class Karing:
-    """The Karing stand-in at HOST:4066 behind the veth pair test-wan, in a network namespace of its own."""
+    """The Karing stand-in at HOST:4066 behind the veth pair test-wan, in a network namespace of its own:
+    the Windows host outside LAN_V4."""
 
     def __init__(self):
         self.process = subprocess.Popen([sys.executable, '-I', '-u', '-c', KARING], stdin=subprocess.PIPE,
@@ -1073,114 +1535,180 @@ def wan_socket(kind, port=0):
     return s
 
 
-class Lan:
-    """A host of a LAN behind this WSL at LAN_HOST, in a network namespace of its own behind test-lan."""
+class Node:
+    """A host in a network namespace of its own (NODE) at the other end of a veth pair: link is its
+    end here (a port of master, when given), peer its end there, which inside sets up."""
 
-    def __init__(self):
-        self.process = subprocess.Popen([sys.executable, '-I', '-u', '-c', LAN], stdin=subprocess.PIPE,
+    def __init__(self, link, peer, inside, listen=(), *, master=None):
+        self.link = link
+        self.process = subprocess.Popen([sys.executable, '-I', '-u', '-c', NODE], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        assert read_line(self.process) == {'unshared': True}
-        run([IP, 'link', 'add', 'test-lan', 'type', 'veth', 'peer', 'name', 'lan0'])
-        run([IP, 'link', 'set', 'lan0', 'netns', str(self.process.pid)])
-        set_sysctl('ipv6/conf/test-lan/disable_ipv6', '1')
-        run([IP, 'address', 'add', '192.0.2.1/24', 'dev', 'test-lan'])
-        run([IP, 'link', 'set', 'test-lan', 'up'])
-        self.process.stdin.write('go\n')
-        self.process.stdin.flush()
-        assert read_line(self.process) == {'ready': True}
+        try:
+            assert read_line(self.process) == {'unshared': True}
+            run([IP, 'link', 'add', link, 'type', 'veth', 'peer', 'name', peer])
+            run([IP, 'link', 'set', peer, 'netns', str(self.process.pid)])
+            if master:
+                run([IP, 'link', 'set', link, 'master', master])
+            self.process.stdin.write(json.dumps({'ip': inside, 'listen': list(listen)}) + '\n')
+            self.process.stdin.flush()
+            assert read_line(self.process) == {'ready': True}
+        except BaseException:
+            self.close()
+            raise
 
     def ask(self, **command):
         self.process.stdin.write(json.dumps(command) + '\n')
         self.process.stdin.flush()
-        return read_line(self.process, timeout=8)
+        return read_line(self.process, timeout=10)
+
+    def answered(self):
+        """The labels of its listeners that have answered since it was last asked."""
+        return self.ask(op='answered')['answered']
 
     def close(self):
-        run([IP, 'link', 'delete', 'test-lan'], check=False)
+        run([IP, 'link', 'delete', self.link], check=False)
         stopped([self.process])
 
 
-def forwarding(ctl):
-    """The guard's forward chain against the real kernel, for a LAN host behind this WSL that it
-    routes: into the TUN only; out of it only what belongs to a flow that went in; nothing else,
-    Karing on the physical interface included, and nothing new from the TUN to the LAN. Controls:
-    without the final reject and with policy accept, the LAN reaches Karing; without the state
-    test, a new flow from the TUN reaches the LAN. Mode-independent: no socket of a UID is involved.
-    Routes are the main table's alone (the TUN for 203.0.113.0/24, Karing's subnet on test-wan),
-    so that only the forward chain decides."""
-    state = {'uid': 0, 'host': HOST, 'interface': 'test-wan', 'port': 4066}
-    run([IP, 'link', 'set', 'lo', 'up'])
-    before = sysctl('ipv4/ip_forward')
-    karing = lan = tun = None
+def far_end(link):
+    """The other end of a physical interface stand-in, up in a network namespace that nothing else uses."""
+    return Node(link, 'far0', [['link', 'set', 'lo', 'up'], ['link', 'set', 'far0', 'up']])
+
+
+def windows(*, ipv6=False, up=True):
+    """The Windows host of WSL's NAT network behind test-wan, this side at WSL_IP/20: Karing at WIN:4066;
+    a listener at WIN, at WIN_OTHER beside it, at the LAN host and at the public addresses behind it
+    (on its lo); a DNS server at each of WIN, LAN_HOST and PUBLIC. With ipv6, WIN6 and ULA_WIN as the
+    only addresses of its end, a listener and a DNS server there, and this side's own IPv6 on (ULA_WSL
+    besides its link-local); without, none on this side. up=False leaves this side down, for what
+    the kernel sends as it comes up (bring_up())."""
+    inside = [['link', 'set', 'lo', 'up'],
+              *(['address', 'add', f'{address}/32', 'dev', 'lo'] for address in (LAN_HOST, PUBLIC, PUBLIC_B)),
+              ['address', 'add', f'{WIN}/20', 'dev', 'win0'], ['address', 'add', f'{WIN_OTHER}/20', 'dev', 'win0']]
+    listen = [['karing', WIN, 4066], ['win', WIN, 9999], ['win-other', WIN_OTHER, 9999], ['lan', LAN_HOST, 9999],
+              ['public', PUBLIC, 9999], ['public-b', PUBLIC_B, 9999],
+              ['win-dns', WIN, 53], ['lan-dns', LAN_HOST, 53], ['public-dns', PUBLIC, 53]]
+    if ipv6:
+        inside += [['link', 'set', 'win0', 'addrgenmode', 'none'],
+                   ['-6', 'address', 'add', f'{WIN6}/64', 'dev', 'win0', 'nodad'],
+                   ['-6', 'address', 'add', f'{ULA_WIN}/64', 'dev', 'win0', 'nodad']]
+        listen += [['win6', '::', 9996], ['dns6', '::', 53]]
+    inside += [['link', 'set', 'win0', 'up'], ['route', 'add', 'default', 'via', WSL_IP]]
+    node = Node('test-wan', 'win0', inside, listen)
     try:
-        set_sysctl('ipv4/ip_forward', '1')
-        karing, lan = Karing(), Lan()
-        tun = Tun(address='172.30.255.1/30', up=True, ipv6=False)
-        run([IP, 'route', 'add', '203.0.113.0/24', 'dev', 'xq-tun'])
+        if not ipv6:
+            # The kernel's own neighbour and router messages stay out of every count.
+            set_sysctl('ipv6/conf/test-wan/disable_ipv6', '1')
+        run([IP, 'address', 'add', f'{WSL_IP}/20', 'dev', 'test-wan'])
+        if ipv6:
+            run([IP, '-6', 'address', 'add', f'{ULA_WSL}/64', 'dev', 'test-wan', 'nodad'])
+        if up:
+            bring_up(ipv6=ipv6)
+    except BaseException:
+        node.close()
+        raise
+    return node
 
-        def lan_to_karing():
-            """What Karing gets of a datagram the LAN host sends it through this WSL."""
-            karing.send(op='udp', timeout=1)
-            assert karing.result() == {'ready': True}
-            lan.ask(op='send', to=HOST, port=4066)
-            return karing.result()['got']
 
-        def tun_to_lan():
-            """What the LAN host's listener gets of a new datagram that comes in through the TUN."""
-            tun.inject(udp_packet(PUBLIC, 7777, LAN_HOST, 5300, b'new'))
-            return lan.ask(op='listen', timeout=1)['got']
+def bring_up(*, ipv6=False):
+    """test-wan up, by the Windows host as the default gateway (with ipv6, for IPv6 as well)."""
+    run([IP, 'link', 'set', 'test-wan', 'up'])
+    run([IP, 'route', 'add', 'default', 'via', WIN, 'dev', 'test-wan'])
+    if ipv6:
+        run([IP, '-6', 'route', 'add', 'default', 'via', WIN6, 'dev', 'test-wan'])
 
-        # Without the guard this namespace forwards as any router does: the probes see it.
-        assert lan_to_karing() == 'lan', 'control: the LAN host did not reach Karing without the guard'
-        assert tun_to_lan() == 'new', 'control: a new datagram from the TUN did not reach the LAN without the guard'
-        guard = ctl['guard_text'](state)
-        load_guard(guard)
-        # The chain's one reject is its last rule.
-        rejects = reject_hits('forward')
-        assert lan_to_karing() is None, 'the LAN host reached Karing'
-        assert reject_hits('forward') > rejects, 'the LAN host\'s datagram to Karing did not reach the final reject'
-        # Into the TUN, and back for that flow.
-        tun.drain()
-        sport = lan.ask(op='send', to=PUBLIC, port=9)['sport']
-        assert [p for p in tun.packets(1) if udp_to(p, PUBLIC, 9)], 'the LAN host\'s datagram did not reach the TUN'
-        tun.inject(udp_packet(PUBLIC, 9, LAN_HOST, sport, b'reply'))
-        assert lan.ask(op='reply', timeout=1)['got'] == 'reply', 'the answer through the TUN did not reach the LAN'
-        rejects = reject_hits('forward')
-        assert tun_to_lan() is None, 'a new flow from the TUN reached the LAN'
-        assert reject_hits('forward') > rejects, 'the new flow from the TUN did not reach the final reject'
-        print('PASS: forwarded IPv4 of a LAN host goes into the TUN, and back to it only as part of that flow; to '
-              'Karing on the physical interface, and from the TUN as a new flow, it is rejected', flush=True)
-        # Controls: each protection out.
-        load_guard(variant(variant(guard, 'type filter hook forward priority -10; policy drop;',
-                                   'type filter hook forward priority -10; policy accept;'),
-                           'ct state established,related counter accept\n        counter reject with icmpx type '
-                           'admin-prohibited\n', 'ct state established,related counter accept\n'))
-        assert lan_to_karing() == 'lan', 'control: policy accept without the final reject did not let the LAN through'
-        load_guard(variant(guard, 'iifname "xq-tun" ct state established,related counter accept',
-                           'iifname "xq-tun" counter accept'))
-        assert tun_to_lan() == 'new', 'control: without the state test a new flow from the TUN did not get through'
-        print('PASS: controls: with policy accept and no final reject the LAN host reaches Karing; without the state '
-              'test a new flow from the TUN reaches the LAN', flush=True)
-    finally:
-        for part in (lan, karing):
-            if part is not None:
-                part.close()
-        if tun is not None:
-            tun.close()
-        set_sysctl('ipv4/ip_forward', before)
+
+def container(name, address):
+    """A container on the bridge test-br, by BRIDGE_IP as its gateway, with a listener on port 80:
+    name is its veth end here, a port of the bridge, and name0 its end inside."""
+    node = Node(name, name + '0', [['link', 'set', 'lo', 'up'], ['address', 'add', f'{address}/16', 'dev', name + '0'],
+                                   ['link', 'set', name + '0', 'up'], ['route', 'add', 'default', 'via', BRIDGE_IP]],
+                [[name, '0.0.0.0', 80]], master='test-br')
+    try:
+        set_sysctl(f'ipv6/conf/{name}/disable_ipv6', '1')
+        run([IP, 'link', 'set', name, 'up'])
+    except BaseException:
+        node.close()
+        raise
+    return node
+
+
+class On:
+    """This namespace as an ON leaves it in the realistic topology, by the controller's own steps:
+    the ON marker, the guard, the rules and resident routes for the core UID on record, and the TUN
+    with its route while present (attach()). Each role has its test UIDs: as root an application is
+    APP_UID and the core CORE_UID, under one guard and one set of rules. Rootless uid 0 is both, in
+    turn: an application under the guard of a core UID that no process has, without the rule that
+    drops answers from the entry by other UIDs' sockets (the entry stand-in has uid 0 too), and
+    without rule 18401; the core under the guard and the rules for uid 0."""
+
+    def __init__(self, ctl, scope, full):
+        self.ctl, self.scope, self.full = ctl, scope, full
+        self.state = {'uid': CORE_UID if full else 0, 'host': WIN, 'interface': 'test-wan', 'port': 4066}
+        self.app, self.core = (APP_UID, CORE_UID) if full else (0, 0)
+        self.tun, self.role = None, 'app'
+        scope['ENABLED'].write_text('on\n')
+        ctl['install_guard'](self.state)
+        self.become('app')
+
+    @property
+    def guard_uid(self):
+        """The core UID of the guard loaded for the current role."""
+        return self.state['uid'] if self.full or self.role == 'core' else NOBODY
+
+    def guard(self):
+        """The guard of the current role, as it is loaded for it."""
+        text = self.ctl['guard_text'](dict(self.state, uid=self.guard_uid))
+        if self.guard_uid == NOBODY:
+            text = without(text, f'th sport {self.ctl["DNS_PORT"]} meta skuid != {NOBODY} counter drop')
+        return text
+
+    def routes(self):
+        """The controller's rules and resident routes; rootless, for an application without rule 18401."""
+        self.ctl['install_routes'](self.state)
+        if self.guard_uid == NOBODY:
+            run([IP, 'rule', 'del', 'pref', '18401', 'uidrange', '0-0', 'lookup', 'main'])
+
+    def become(self, role):
+        """The guard and the rules of role, loaded anew: every counter of the guard at 0."""
+        self.role = role
+        load_guard(self.guard())
+        self.routes()
+
+    def attach(self, present):
+        """The TUN as a running core holds it, given its route by attach's own step (under the
+        controller's guard for the state on record); or gone with the core, its route with it. Then
+        the guard and rules of the current role again."""
+        if present and self.tun is None:
+            self.tun = Tun(address=self.ctl['TUN_ADDRESS'], up=True, ipv6=False)
+            self.ctl['install_guard'](self.state)
+            self.ctl['attach_routes'](self.state)
+        elif not present and self.tun is not None:
+            self.tun.close()
+            self.tun = None
+        self.become(self.role)
+
+    def close(self):
+        if self.tun is not None:
+            self.tun.close()
+            self.tun = None
+        self.ctl['remove_routes'](self.state)
         run([NFT, 'delete', 'table', 'inet', TABLE], check=False)
-        forget(('-s', LAN_HOST), ('-d', LAN_HOST), ('-s', PUBLIC), ('-d', PUBLIC))
-    fresh()
+        for path in (self.scope['ENABLED'], self.scope['STATEFILE']):
+            path.unlink(missing_ok=True)
 
 
 def core_connections(ctl):
-    """What the kernel sends for a connection the core began once the core's socket is closed: the
-    ACK of a closed socket (TIME_WAIT, orphan), an orphan's last data and FIN, an ICMP error for a
-    late datagram. Karing gets all of it. No application socket gets through on the core mark, a
-    flow Karing began never counts as the core's even with the mark, and the core answering on such
-    a flow does not mark it. Controls: the guard without the mark rules reproduces the rejected
-    last ACK (Karing stuck in LAST_ACK, retransmitting its FIN); each protection taken out lets
-    its packet through. Mode-independent: uid 0 is the core, then (guard reloaded for an unmapped
-    core UID) an application."""
+    """With the Windows host outside LAN_V4, where the private-range accepts do not cover Karing and
+    only the core-mark rules do: what the kernel sends for a connection the core began once the
+    core's socket is closed: the ACK of a closed socket (TIME_WAIT, orphan), an orphan's last data
+    and FIN, an ICMP error for a late datagram. Karing gets all of it. No application socket gets
+    through on the core mark, a flow Karing began never counts as the core's even with the mark,
+    and the core answering on such a flow does not mark it; the core's sockets reach nothing but
+    Karing (the core's socket reject). Controls: the guard without the mark rules reproduces the
+    rejected last ACK (Karing stuck in LAST_ACK, retransmitting its FIN); each protection taken out
+    lets its packet through. Mode-independent: uid 0 is the core, then (guard reloaded for an
+    unmapped core UID) an application."""
     core = {'uid': 0, 'host': HOST, 'interface': 'test-wan', 'port': 4066}
     app = dict(core, uid=NOBODY)
     bit = ctl['CORE_MARK']
@@ -1280,28 +1808,39 @@ def core_connections(ctl):
                     s.close()
             return tuple(got)
 
-        # The core's sockets reach Karing alone: another address of its host is refused by the
-        # final reject, by UDP (the send fails, EPERM) and by TCP (its ICMP error, EHOSTUNREACH).
+        # The core's sockets reach Karing alone: another address of its host is refused by the core's
+        # socket reject before the final one, by UDP (the send fails, EPERM) and by TCP (its ICMP error,
+        # EHOSTUNREACH).
         load_guard(ctl['guard_text'](core))
-        final = last_rule_hits()
+        final, rejected = last_rule_hits(), rule_hits('output', CORE_REJECT.format(0))
         assert past_karing() == (errno.EPERM, errno.EHOSTUNREACH), past_karing()
-        assert last_rule_hits() >= final + 2, 'the core\'s packets past Karing did not reach the final reject'
+        assert rule_hits('output', CORE_REJECT.format(0)) >= rejected + 2, \
+            'the core\'s packets past Karing did not reach the core\'s socket reject'
+        assert last_rule_hits() == final, 'a packet of a core socket reached the final reject'
         # Controls: each rule that lets the core's packets out, without its destination test, lets
-        # the same probe through to that address (refused there by its kernel, or sent).
+        # the same probe through to that address (refused there by its kernel, or sent). The core-mark
+        # rules take only what no socket sends, behind the core's socket reject: their controls go
+        # without it as well, so that the core's sockets reach them.
         by_mark = f'ct direction original {written}'
-        for rule, through in (
-                (f'meta skuid 0 ip daddr {HOST} tcp dport 4066 counter accept', (errno.EPERM, errno.ECONNREFUSED)),
-                (f'meta skuid 0 ip daddr {HOST} meta l4proto udp counter accept', (0, errno.EHOSTUNREACH)),
+        socket_reject = 'meta skuid 0 counter reject with icmpx type admin-prohibited'
+        for rule, through, before in (
+                (f'meta skuid 0 ip daddr {HOST} tcp dport 4066 counter accept', (errno.EPERM, errno.ECONNREFUSED), None),
+                (f'meta skuid 0 ip daddr {HOST} meta l4proto udp counter accept', (0, errno.EHOSTUNREACH), None),
                 (f'oifname "test-wan" ip daddr {HOST} {by_mark} tcp dport 4066 counter accept',
-                 (errno.EPERM, errno.ECONNREFUSED)),
+                 (errno.EPERM, errno.ECONNREFUSED), socket_reject),
                 (f'oifname "test-wan" ip daddr {HOST} {by_mark} meta l4proto udp counter accept',
-                 (0, errno.EHOSTUNREACH))):
-            load_guard(variant(ctl['guard_text'](core), rule, rule.replace(f'ip daddr {HOST} ', '')))
+                 (0, errno.EHOSTUNREACH), socket_reject)):
+            guard = ctl['guard_text'](core) if before is None else without_rule(ctl['guard_text'](core), before)
+            if before is not None:
+                # Control of the control: the mark rule as generated still stops the probe at the final reject.
+                load_guard(guard)
+                assert past_karing() == (errno.EPERM, errno.EHOSTUNREACH), (rule, past_karing())
+            load_guard(variant(guard, rule, rule.replace(f'ip daddr {HOST} ', '')))
             assert past_karing() == through, (rule, past_karing())
         print('PASS: the core\'s sockets bound to the physical interface reach Karing alone: UDP to another address '
-              'of its host fails with EPERM and TCP to its port 4066 there with EHOSTUNREACH, both at the final '
-              'reject; controls: without the destination test of either core accept rule or either core-mark rule '
-              'the same probe gets through', flush=True)
+              'of its host fails with EPERM and TCP to its port 4066 there with EHOSTUNREACH, both at the core\'s '
+              'socket reject, before the final one; controls: without the destination test of either core accept '
+              'rule, or (with the socket reject out) of either core-mark rule, the same probe gets through', flush=True)
 
         # Controls: each protection out, the same packets.
         load_guard(without(ctl['guard_text'](core), written, 3))
@@ -1791,26 +2330,653 @@ def entry_migration(ctl, scope, events, full):
         scope['STATEFILE'].unlink(missing_ok=True)
     fresh()
 
+def lan_direct(ctl, scope, full):
+    """Decision 2 against the real kernel, in the realistic topology, with the TUN and with it gone:
+    an application reaches the Windows host (WIN, and WIN_OTHER beside it) and the LAN host behind
+    it by the physical interface, from this side's own address, and none of it goes into the TUN;
+    a public destination goes into the TUN, or with it gone ends in the blackhole (EINVAL), never
+    out by the physical interface. The core's sockets reach Karing (TCP 4066, UDP to its host) and
+    nothing else there: the core's socket reject, not the final one. DNS to a private resolver (the
+    LAN host, the Windows host) is translated to the entry and answered there, never seen on the
+    physical interface; with the TUN gone it ends in the blackhole, by the DNS rules. With the guard
+    table deleted those rules keep it in the TUN (or the blackhole), never out by the physical
+    interface; control: without them it reaches the LAN host directly."""
+    port, bit, dns = ctl['DNS_PORT'], ctl['CORE_MARK'], ctl['DNS_MARK']
+    lan = {WIN: 'win', WIN_OTHER: 'win-other', LAN_HOST: 'lan'}
+    run([IP, 'link', 'set', 'lo', 'up'])
+    run([IP, 'address', 'add', WSL_DNS + '/32', 'dev', 'lo'])
+    win = on = None
+    children = []
+
+    def tun_packets():
+        """What went into the TUN since it was last read; nothing without one."""
+        return on.tun.packets(0.3) if on.tun is not None else []
+
+    def to_dns(packet):
+        return any(check(packet, address, 53) for check in (udp_to, tcp_to) for address in (WIN, LAN_HOST))
+
+    try:
+        win = windows()
+        load_exits([('lan_wan', f'ip daddr {{ {", ".join(lan)} }} oifname "test-wan"'),
+                    ('lan_tun', f'ip daddr {{ {", ".join(lan)} }} oifname "xq-tun"'),
+                    ('public_wan', f'ip daddr {PUBLIC} oifname "test-wan"'),
+                    ('dns_wan', 'meta l4proto { tcp, udp } th dport 53 oifname "test-wan"')])
+        on = On(ctl, scope, full)
+        children.append(echo(on.core, '127.0.0.1', port, 'entry'))
+        for present in (True, False):
+            on.attach(present)
+            on.become('app')
+            where = 'with the TUN' if present else 'with the TUN gone'
+            tun_packets()
+            before = counted('lan_wan')[0]
+            for tcp in (False, True):
+                for address, label in lan.items():
+                    result = probe(on.app, address, 9999, tcp=tcp)
+                    assert result['reply'] == f'{label}@{WSL_IP}:query', (where, address, tcp, result)
+            assert counted('lan_wan')[0] > before and counted('lan_tun') == (0,), (where, counted('lan_wan', 'lan_tun'))
+            assert not [p for p in tun_packets() if socket.inet_ntoa(p[16:20]) in lan], where
+            assert rule_hits('output', LAN_ACCEPT.format(on.guard_uid)) > 0, where
+            assert sorted(win.answered()) == sorted([*lan.values()] * 2), where
+            for tcp in (False, True):
+                result = probe(on.app, PUBLIC, 9999, tcp=tcp)
+                assert (result['reply'], result.get('errno')) == (None, None if present else errno.EINVAL), \
+                    (where, tcp, result)
+            sent = tun_packets()
+            assert not present or ([p for p in sent if udp_to(p, PUBLIC, 9999)]
+                                   and [p for p in sent if tcp_to(p, PUBLIC, 9999)]), where
+            assert counted('public_wan') == (0,) and win.answered() == [], where
+            for tcp in (False, True):
+                for address in (LAN_HOST, WIN):
+                    result = probe(on.app, address, tcp=tcp)
+                    if present:
+                        expect(result, 'entry', f'DNS to {address} {where} tcp={tcp}')
+                        assert result['peer'] == [address, 53], result
+                    else:
+                        assert (result['reply'], result.get('errno')) == (None, errno.EINVAL), \
+                            (where, address, tcp, result)
+                expect(probe(on.app, WSL_DNS, tcp=tcp, source=WSL_DNS), 'entry', f'DNS to {WSL_DNS} {where} tcp={tcp}')
+            assert counted('dns_wan') == (0,) and win.answered() == [], where
+            assert not [p for p in tun_packets() if to_dns(p)], where
+            on.become('core')
+            final, rejected = last_rule_hits(), rule_hits('output', CORE_REJECT.format(on.guard_uid))
+            for address, target, tcp, label in ((WIN, 4066, True, 'karing'), (WIN, 9999, False, 'win')):
+                result = probe(on.core, address, target, tcp=tcp)
+                assert result['reply'] == f'{label}@{WSL_IP}:query', (where, address, target, tcp, result)
+            refusals = ((WIN, 9999, True), (WIN_OTHER, 9999, False), (WIN_OTHER, 9999, True), (LAN_HOST, 9999, False),
+                        (LAN_HOST, 9999, True), (PUBLIC, 9999, False), (PUBLIC, 9999, True))
+            for address, target, tcp in refusals:
+                result = probe(on.core, address, target, tcp=tcp)
+                assert (result['reply'], result.get('errno')) == (None, errno.EHOSTUNREACH if tcp else errno.EPERM), \
+                    (where, address, target, tcp, result)
+            assert rule_hits('output', CORE_REJECT.format(on.guard_uid)) >= rejected + len(refusals), where
+            assert last_rule_hits() == final and sorted(win.answered()) == ['karing', 'win'], where
+        print('PASS: while ON, with the TUN and with it gone, an application reaches the Windows host, another '
+              'address beside it and a LAN host behind it by the physical interface from its own address, nothing of '
+              'it into the TUN; public destinations go into the TUN (gone: the blackhole), never out by the physical '
+              'interface; DNS to a private resolver is answered by the entry (gone: the blackhole), never seen there; '
+              'the core reaches Karing (TCP 4066, UDP) and nothing else, at the core\'s socket reject', flush=True)
+
+        # The guard gone (nft flush ruleset): DNS to a private resolver stays in the TUN by routing, or
+        # with the TUN gone in the blackhole, never out by the physical interface. Control: without the
+        # DNS rules it goes to the LAN host directly.
+        on.attach(True)
+        on.become('app')
+        run([NFT, 'delete', 'table', 'inet', TABLE])
+        for present in (True, False):
+            where = 'guard gone, ' + ('with the TUN' if present else 'with the TUN gone')
+            if not present:
+                on.tun.close()
+                on.tun = None
+            tun_packets()
+            for tcp in (False, True):
+                result = probe(on.app, LAN_HOST, tcp=tcp)
+                assert (result['reply'], result.get('errno')) == (None, None if present else errno.EINVAL), \
+                    (where, tcp, result)
+            sent = tun_packets()
+            assert not present or ([p for p in sent if udp_to(p, LAN_HOST, 53)]
+                                   and [p for p in sent if tcp_to(p, LAN_HOST, 53)]), where
+            assert counted('dns_wan') == (0,) and win.answered() == [], where
+        for priority in (18388, 18389):
+            run([IP, 'rule', 'del', 'pref', str(priority), *ctl['rule_words']('-4', priority)])
+        for tcp in (False, True):
+            result = probe(on.app, LAN_HOST, tcp=tcp)
+            assert result['reply'] == f'lan-dns@{WSL_IP}:query', ('control: without the DNS rules', tcp, result)
+        assert counted('dns_wan')[0] > 0 and win.answered() == ['lan-dns', 'lan-dns']
+        print('PASS: with the guard table deleted, DNS to a private resolver goes into the TUN by routing (TUN gone: '
+              'the blackhole), never out by the physical interface; control: without the DNS rules it reaches the '
+              'LAN host directly', flush=True)
+    finally:
+        stopped(children)
+        if on is not None:
+            on.close()
+        if win is not None:
+            win.close()
+        run([NFT, 'delete', 'table', 'inet', EXITS], check=False)
+        run([IP, 'address', 'del', WSL_DNS + '/32', 'dev', 'lo'], check=False)
+        forget(('--zone', '20262'), ('--mark', f'{dns:#x}/{dns:#x}'), ('--mark', f'{bit:#x}/{bit:#x}'))
+    fresh()
+
+
+def windows_initiated(ctl, scope, full):
+    """Decision 3 against the real kernel, in the realistic topology: the Windows host opens a
+    connection to a service of this WSL (an application's, on WSL_IP) while ON, with the TUN and
+    with it gone, reverse-path filtering loose (as WSL has it) and strict: data both ways, closed
+    by either side first with nobody left in LAST_ACK and no retransmission, a UDP exchange and an
+    ICMP echo, and no reject. The service's packets take the private-range accept of its socket,
+    what the kernel sends for it without one (the last ACK of a TIME_WAIT, the echo reply) the
+    socketless one. The kernel's reverse-path check of what comes from the Windows host resolves
+    by main through the private-range rules, so strict passes, and status reports strict only for
+    a Windows host outside LAN_V4. Controls: without the socketless private-range accept the
+    Windows host stays in LAST_ACK, retransmitting its FIN, once the service has closed first;
+    without the private-range rules the service's SYN-ACK goes into the TUN, and with the TUN gone
+    the Windows host's SYN fails the reverse-path check."""
+    bit, dns = ctl['CORE_MARK'], ctl['DNS_MARK']
+    strict = 'test-wan 的反向路径过滤为严格模式（rp_filter=1），会丢弃 Karing 的回包'
+    run([IP, 'link', 'set', 'lo', 'up'])
+    win = on = rp_before = None
+    children = []
+
+    def filtering(every, wan):
+        set_sysctl('ipv4/conf/all/rp_filter', every)
+        set_sysctl('ipv4/conf/test-wan/rp_filter', wan)
+
+    def syn_ack(packet):
+        fields = tcp_fields(packet)
+        return (fields is not None and packet[16:20] == socket.inet_aton(WIN) and fields[0] == 8000
+                and fields[4] & 0x12 == 0x12)
+
+    try:
+        win = windows()
+        rp_before = {name: sysctl(f'ipv4/conf/{name}/rp_filter') for name in ('all', 'test-wan')}
+        on = On(ctl, scope, full)
+        service = started(SERVICE, on.app, 8000, WSL_IP, 'service')
+        children.append(service)
+        for present, (every, wan) in ((True, ('2', '0')), (False, ('2', '0')), (True, ('1', '1')), (False, ('1', '1'))):
+            on.attach(present)
+            filtering(every, wan)
+            where = ('with the TUN' if present else 'with the TUN gone') + (', strict' if every == '1' else ', loose')
+            assert route_get_input(WSL_IP, source=WIN, iif='test-wan')[0] == 0, where
+            assert ctl['rp_filter_issue']('test-wan', WIN) is None, where
+            assert ctl['rp_filter_issue']('test-wan', HOST) == (strict if every == '1' else None), where
+            rejects = reject_hits()
+            for first in ('client', 'server'):
+                got = win.ask(op='tcp', to=WSL_IP, port=8000, first=first)
+                assert got == {'reply': f'service@{WIN}:{first}', 'state': 7, 'retransmits': 0}, (where, first, got)
+                assert read_line(service) == {'served': first}, where
+            assert win.ask(op='udp', to=WSL_IP, port=8000) == {'reply': f'service@{WIN}:query'}, where
+            assert win.ask(op='ping', to=WSL_IP) == {'replied': True}, where
+            time.sleep(0.2)
+            assert last_ack() == [] and reject_hits() == rejects, (where, last_ack(), reject_hits() - rejects)
+            assert rule_hits('output', LAN_ACCEPT.format(on.guard_uid)) > 0, where
+            assert rule_hits('output', SOCKETLESS_LAN) > 0, where
+        print('PASS: the Windows host reaches a service of this WSL while ON, with the TUN and with it gone, '
+              'reverse-path filtering loose and strict: TCP both ways closed by either side first (nobody in '
+              'LAST_ACK, no retransmission), UDP and an ICMP echo, no reject; the service\'s socket takes the '
+              'private-range accept, what the kernel sends without one the socketless one; strict is reported only '
+              'for a Windows host outside LAN_V4', flush=True)
+
+        filtering('2', '0')
+        on.attach(True)
+        load_guard(without_rule(on.guard(), SOCKETLESS_LAN))
+        rejects = reject_hits()
+        got = win.ask(op='tcp', to=WSL_IP, port=8000, first='server')
+        assert (got['reply'], got['state']) == (f'service@{WIN}:server', 9) and got['retransmits'] > 0, got
+        assert read_line(service) == {'served': 'server'} and reject_hits() > rejects
+        load_guard(on.guard())
+        for priority in range(18390, 18390 + len(LAN_V4)):
+            run([IP, 'rule', 'del', 'pref', str(priority), *ctl['rule_words']('-4', priority)])
+        on.tun.drain()
+        got = win.ask(op='tcp', to=WSL_IP, port=8000, first='server', timeout=1)
+        assert got['reply'] is None and [p for p in on.tun.packets(0.5) if syn_ack(p)], got
+        on.tun.close()
+        on.tun = None
+        assert route_get_input(WSL_IP, source=WIN, iif='test-wan')[0] != 0
+        assert win.ask(op='tcp', to=WSL_IP, port=8000, first='server', timeout=1)['reply'] is None
+        print('PASS: controls: without the socketless private-range accept the Windows host stays in LAST_ACK '
+              'retransmitting its FIN once the service has closed first; without the private-range rules the '
+              'service\'s SYN-ACK goes into the TUN, and with the TUN gone the Windows host\'s SYN fails the '
+              'reverse-path check', flush=True)
+    finally:
+        stopped(children)
+        if rp_before is not None:
+            filtering(rp_before['all'], rp_before['test-wan'])
+        if on is not None:
+            on.close()
+        if win is not None:
+            win.close()
+        forget(('--zone', '20262'), ('--mark', f'{dns:#x}/{dns:#x}'), ('--mark', f'{bit:#x}/{bit:#x}'))
+    fresh()
+
+
+def docker_bridge(ctl, scope, full):
+    """Decision 1 against the real kernel: a Docker-like bridge test-br (BRIDGE_NET) with two
+    containers on it, each in a network namespace of its own behind a veth pair; IPv4 forwarding on
+    (in this namespace alone); masquerade and a published port (WSL_IP:8080 to ct-a:80, from the
+    Windows host and from this host, and 127.0.0.1:8081 as with userland-proxy=false, route_localnet
+    on the bridge) in a table of the test's own, by nft, never iptables. While ON, with the TUN, with
+    it gone, and with strict reverse-path filtering: the containers' traffic (DNS to a public resolver
+    included) leaves masqueraded by the physical interface and never into the TUN; the published port
+    works; the containers reach each other over the bridge (through the forward hook, with
+    bridge-nf-call-iptables); their DNS to WSL's resolver on lo is answered there, not translated,
+    while this host's own still is; this host reaches them directly; the guard has no forward chain.
+    A container learns the path MTU of a 1280 uplink from this host's ICMP error, which only the
+    socketless private-range accept lets out. A listener of the core UID is refused to them, an
+    application's is not. lan_notes() names forwarding, and a bridge subnet outside LAN_V4, which
+    this host's own traffic then reaches through the TUN. Controls: a forward chain with policy drop
+    stops the containers on the bridge; without the socketless private-range accept the container
+    never learns the path MTU; without the private-range rule of the bridge's subnet that ICMP error,
+    and the WSL resolver's answer to a container, go into the TUN."""
+    port, bit, dns = ctl['DNS_PORT'], ctl['CORE_MARK'], ctl['DNS_MARK']
+    names = ('ipv4/ip_forward', 'ipv4/icmp_ratelimit', 'ipv4/conf/all/rp_filter')
+    restore = {name: sysctl(name) for name in names}
+    bridged = Path('/proc/sys/net/bridge/bridge-nf-call-iptables')
+    forward = 'IPv4 转发已开启（例如 Docker）：容器和其他网络命名空间的流量与 DNS 不经代理（按设计）'
+    # As Docker's rules do it: masquerade out of the bridge's subnet, a published port by DNAT from
+    # outside and from this host, and 127.0.0.1 let out to the bridge (userland-proxy=false).
+    nat = f'''table ip xq_netns_nat {{
+  chain prerouting {{
+    type nat hook prerouting priority dstnat; policy accept;
+    iifname "test-wan" ip daddr {WSL_IP} tcp dport 8080 dnat to {CT_A}:80
+  }}
+  chain output {{
+    type nat hook output priority -100; policy accept;
+    ip daddr {WSL_IP} tcp dport 8080 dnat to {CT_A}:80
+    ip daddr 127.0.0.1 tcp dport 8081 dnat to {CT_A}:80
+  }}
+  chain postrouting {{
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr {BRIDGE_NET} oifname != "test-br" masquerade
+    oifname "test-br" ip saddr 127.0.0.0/8 masquerade
+  }}
+}}
+'''
+    run([IP, 'link', 'set', 'lo', 'up'])
+    run([IP, 'address', 'add', WSL_DNS + '/32', 'dev', 'lo'])
+    win = on = None
+    bridge, nodes, children = False, [], []
+
+    def filtering(strict):
+        set_sysctl('ipv4/conf/all/rp_filter', '1' if strict else '2')
+        set_sysctl('ipv4/conf/test-wan/rp_filter', '1' if strict else '0')
+
+    def frag_needed(packet):
+        """This host's ICMP error 'fragmentation needed' to ct-a."""
+        header = (packet[0] & 0x0f) * 4
+        return (packet[9] == socket.IPPROTO_ICMP and packet[16:20] == socket.inet_aton(CT_A)
+                and packet[header:header + 2] == b'\x03\x04')
+
+    def resolver_answer(packet):
+        """The WSL resolver's answer to ct-a."""
+        return (packet[9] == socket.IPPROTO_UDP and packet[12:16] == socket.inet_aton(WSL_DNS)
+                and packet[16:20] == socket.inet_aton(CT_A))
+
+    try:
+        win = windows()
+        set_sysctl('ipv4/ip_forward', '1')
+        set_sysctl('ipv4/icmp_ratelimit', '0')    # no ICMP error of ours is held back by its rate limit
+        run([IP, 'link', 'add', 'test-br', 'type', 'bridge'])
+        bridge = True
+        set_sysctl('ipv6/conf/test-br/disable_ipv6', '1')
+        run([IP, 'address', 'add', f'{BRIDGE_IP}/16', 'dev', 'test-br'])
+        run([IP, 'link', 'set', 'test-br', 'up'])
+        set_sysctl('ipv4/conf/test-br/route_localnet', '1')
+        # br_netfilter hands bridged IPv4 to the inet hooks (forward: in and out the bridge) while this is
+        # 1, its default; only read here, for a kernel where it would not be this namespace's own.
+        hooked = bridged.exists() and bridged.read_text().strip() == '1'
+        for name, address in (('ct-a', CT_A), ('ct-b', CT_B)):
+            nodes.append(container(name, address))
+        ct_a, ct_b = nodes
+        run([NFT, '-f', '-'], data=nat)
+        load_exits([], [('fwd_wan', f'ip saddr {BRIDGE_NET} oifname "test-wan"'),
+                        ('fwd_tun', 'meta nfproto ipv4 oifname "xq-tun"'),
+                        ('fwd_bridge', 'meta nfproto ipv4 iifname "test-br" oifname "test-br"')])
+        on = On(ctl, scope, full)
+        children.append(echo(on.core, '127.0.0.1', port, 'entry'))
+        children.append(echo(0, WSL_DNS, 53, 'wsl-dns'))     # WSL's resolver on lo
+        for present, strict in ((True, False), (False, False), (True, True)):
+            on.attach(present)
+            filtering(strict)
+            where = ('with the TUN' if present else 'with the TUN gone') + (', strict' if strict else ', loose')
+            final, counts = last_rule_hits(), counted('fwd_wan', 'fwd_tun', 'fwd_bridge')
+            for to, target, label in ((PUBLIC, 9999, 'public'), (WIN, 4066, 'karing'), (PUBLIC, 53, 'public-dns')):
+                assert ct_a.ask(op='udp', to=to, port=target) == {'reply': f'{label}@{WSL_IP}:query'}, (where, to, target)
+                got = ct_a.ask(op='tcp', to=to, port=target, first='client')
+                assert got == {'reply': f'{label}@{WSL_IP}:client', 'state': 7, 'retransmits': 0}, (where, to, got)
+            assert ct_a.ask(op='udp', to=WSL_DNS, port=53) == {'reply': 'wsl-dns:query'}, where
+            got = ct_a.ask(op='tcp', to=WSL_DNS, port=53, first='server')
+            assert got == {'reply': 'wsl-dns:server', 'state': 7, 'retransmits': 0}, (where, got)
+            got = win.ask(op='tcp', to=WSL_IP, port=8080, first='server')
+            assert got == {'reply': f'ct-a@{WIN}:server', 'state': 7, 'retransmits': 0}, (where, got)
+            assert ct_a.ask(op='udp', to=CT_B, port=80) == {'reply': f'ct-b@{CT_A}:query'}, where
+            got = ct_a.ask(op='tcp', to=CT_B, port=80, first='client')
+            assert got == {'reply': f'ct-b@{CT_A}:client', 'state': 7, 'retransmits': 0}, (where, got)
+            for tcp in (False, True):
+                assert probe(on.app, CT_A, 80, tcp=tcp)['reply'] == f'ct-a@{BRIDGE_IP}:query', (where, tcp)
+            assert probe(on.app, WSL_IP, 8080, tcp=True)['reply'] == f'ct-a@{WSL_IP}:query', where
+            assert probe(on.app, '127.0.0.1', 8081, tcp=True)['reply'] == f'ct-a@{BRIDGE_IP}:query', where
+            expect(probe(on.app, WSL_DNS, source=WSL_DNS), 'entry', f'this host\'s own DNS {where}')
+            wan, tun, bridging = counted('fwd_wan', 'fwd_tun', 'fwd_bridge')
+            assert wan > counts[0] and tun == 0, (where, wan, tun)
+            assert not hooked or bridging > counts[2], (where, bridging)
+            assert last_rule_hits() == final, where
+            assert run([CONNTRACK, '-L', '-f', 'ipv4', '--zone', '20262', '-s', CT_A]) == '', where
+            assert chains() == {'dns_zone_output', 'core_mark', 'dns_nat_output', 'output'}, chains()
+        print('PASS: while ON, with the TUN, with it gone and with strict reverse-path filtering, containers on a '
+              'bridge reach the Windows host, Karing and public hosts (DNS included) masqueraded by the physical '
+              'interface, never through the TUN; the published port works from the Windows host and from this '
+              'host (127.0.0.1 with route_localnet included); the containers reach each other; their DNS to WSL\'s '
+              'resolver is answered there, untranslated, while this host\'s own DNS goes to the entry; this host '
+              'reaches them directly; the guard has no forward chain; nothing reaches the final reject', flush=True)
+
+        filtering(False)
+        on.attach(True)
+        if hooked:
+            ct_b.answered()
+            run([NFT, '-f', '-'], data='table inet xq_netns_forward {\n  chain forward {\n'
+                                       '    type filter hook forward priority -10; policy drop;\n  }\n}\n')
+            try:
+                assert ct_a.ask(op='udp', to=CT_B, port=80, timeout=1) == {'reply': None, 'errno': None}
+                assert ct_b.answered() == []
+            finally:
+                run([NFT, 'delete', 'table', 'inet', 'xq_netns_forward'])
+            assert ct_a.ask(op='udp', to=CT_B, port=80) == {'reply': f'ct-b@{CT_A}:query'}
+            print('PASS: control: bridged IPv4 between the containers passes the inet forward hook '
+                  '(bridge-nf-call-iptables=1): a forward chain with policy drop, as the guard had before, stops it',
+                  flush=True)
+        else:
+            print('SKIPPED: bridged IPv4 does not pass the inet forward hook here (br_netfilter is not loaded, or '
+                  'net.bridge.bridge-nf-call-iptables is not 1)', flush=True)
+
+        # A 1280 uplink, as eth0 has under WSL: the container learns it from this host's ICMP error,
+        # which has no socket and goes out by main only through the rule of the bridge's subnet.
+        run([IP, 'link', 'set', 'test-wan', 'mtu', '1280'])
+        load_guard(without_rule(on.guard(), SOCKETLESS_LAN))
+        final = last_rule_hits()
+        assert ct_a.ask(op='pmtu', to=PUBLIC, port=9999, size=1400) == {'mtu': 1500}
+        assert last_rule_hits() > final, 'control: the ICMP error did not reach the final reject'
+        load_guard(on.guard())
+        run([IP, 'rule', 'del', 'pref', '18391', *ctl['rule_words']('-4', 18391)])
+        on.tun.drain()
+        assert ct_a.ask(op='pmtu', to=PUBLIC, port=9999, size=1400) == {'mtu': 1500}
+        assert ct_a.ask(op='udp', to=WSL_DNS, port=53, timeout=1) == {'reply': None, 'errno': None}
+        sent = on.tun.packets(0.5)
+        assert [p for p in sent if frag_needed(p)] and [p for p in sent if resolver_answer(p)], sent
+        on.routes()
+        assert ct_a.ask(op='pmtu', to=PUBLIC, port=9999, size=1400) == {'mtu': 1280}
+        run([IP, 'link', 'set', 'test-wan', 'mtu', '1500'])
+        print('PASS: a container behind a 1280 uplink learns the path MTU from this host\'s ICMP error (socketless, '
+              'to a private address); controls: without the socketless private-range accept it is rejected, '
+              'without the rule of 172.16.0.0/12 it goes into the TUN, as does the WSL resolver\'s answer', flush=True)
+
+        on.become('app')
+        service = started(SERVICE, on.app, 8002, BRIDGE_IP, 'app-service')
+        children.append(service)
+        got = ct_a.ask(op='tcp', to=BRIDGE_IP, port=8002, first='client')
+        assert got == {'reply': f'app-service@{CT_A}:client', 'state': 7, 'retransmits': 0}, got
+        assert read_line(service) == {'served': 'client'}
+        on.become('core')
+        children.append(started(SERVICE, on.core, 8001, BRIDGE_IP, 'core-service'))
+        rejected = rule_hits('output', CORE_REJECT.format(on.guard_uid))
+        assert ct_a.ask(op='tcp', to=BRIDGE_IP, port=8001, first='client', timeout=1)['reply'] is None
+        assert rule_hits('output', CORE_REJECT.format(on.guard_uid)) > rejected
+        on.become('app')
+        print('PASS: an application\'s service on the bridge address serves a container; one of the core UID is '
+              'refused (its SYN-ACK at the core\'s socket reject)', flush=True)
+
+        assert ctl['lan_notes'](on.state) == [forward], ctl['lan_notes'](on.state)
+        run([IP, 'address', 'add', '100.64.0.1/24', 'dev', 'test-br'])
+        subnet = '100.64.0.0/24（test-br）不在私网范围内：与它之间的回包和本机发起的连接会进入 TUN'
+        assert ctl['lan_notes'](on.state) == [subnet, forward], ctl['lan_notes'](on.state)
+        assert route_get('100.64.0.2', uid=on.app)[1]['dev'] == 'xq-tun'
+        outside = f'Windows 宿主机 {HOST} 不在私网范围内：Windows 发起的连接的回包会进入 TUN、被拒绝'
+        assert ctl['lan_notes'](dict(on.state, host=HOST)) == [outside, subnet, forward]
+        run([IP, 'address', 'del', '100.64.0.1/24', 'dev', 'test-br'])
+        print('PASS: status notes say that forwarding is on, and name a bridge subnet outside LAN_V4 (this host\'s '
+              'own traffic to it does go into the TUN) and a Windows host outside it', flush=True)
+    finally:
+        stopped(children)
+        if on is not None:
+            on.close()
+        for node in nodes:
+            node.close()
+        if bridge:
+            run([IP, 'link', 'delete', 'test-br'], check=False)
+        if win is not None:
+            win.close()
+        for family, table in (('inet', EXITS), ('ip', 'xq_netns_nat'), ('inet', 'xq_netns_forward')):
+            run([NFT, 'delete', 'table', family, table], check=False)
+        run([IP, 'address', 'del', WSL_DNS + '/32', 'dev', 'lo'], check=False)
+        for name, value in restore.items():
+            set_sysctl(name, value)
+        forget(('--zone', '20262'), ('--mark', f'{dns:#x}/{dns:#x}'), ('--mark', f'{bit:#x}/{bit:#x}'))
+    fresh()
+
+
+def ipv6_lan(ctl, scope, full):
+    """IPv6 on the physical interface (the realistic topology, IPv6 on this side as well): what the
+    kernel sends itself as the interface comes up (router and neighbour solicitations, multicast
+    listener reports) leaves by the socketless IPv6 private-range accept, nothing is rejected; an
+    application reaches the Windows host by its link-local address and by a ULA (which only the
+    IPv6 rule of fc00::/7 keeps in main), a public IPv6 address stays unreachable even with a
+    default route; IPv6 DNS is refused, by routing (by the guard's DNS reject behind it, and by
+    routing with the guard gone); the core's sockets are refused; nothing IPv6 goes into the TUN,
+    whose own IPv6 status reports. Controls: without the IPv6 DNS rules the guard rejects that DNS;
+    without the rule of fc00::/7 the ULA is unreachable; without the socketless accept the kernel's
+    neighbour solicitation reaches the final reject; without the TUN's IPv6 drop the kernel's own
+    IPv6 goes into the TUN."""
+    run([IP, 'link', 'set', 'lo', 'up'])
+    win = on = None
+    tuns = []
+    peers = (f'{WIN6}%test-wan', ULA_WIN)
+
+    def settled():
+        """This side's link-local address on test-wan once duplicate address detection has passed."""
+        deadline = time.monotonic() + 5
+        while True:
+            listed = json.loads(run([IP, '-j', '-6', 'address', 'show', 'dev', 'test-wan']))
+            local = [a['local'] for link in listed for a in link.get('addr_info', [])
+                     if a.get('scope') == 'link' and not a.get('tentative') and not a.get('dadfailed')]
+            if local or time.monotonic() > deadline:
+                assert len(local) == 1, listed
+                return local[0]
+            time.sleep(0.1)
+
+    def rejected(address, tcp):
+        """What a reject of the guard leaves a probe: a datagram's send fails at once (EPERM); a TCP connect has
+        no error within the probe's time, as its ICMPv6 error ends it only with the SYN's retransmission a
+        second on (EACCES), or, to a link-local address (the socket bound to its link), never: the error comes
+        in by lo and finds no socket. The reject's own counter tells."""
+        return errno.EPERM if not tcp else None
+
+    def unreachable(address, tcp):
+        """The unreachable action of a rule."""
+        return errno.ENETUNREACH
+
+    def refused_dns(code, context):
+        for tcp in (False, True):
+            for address in peers:
+                result = probe(on.app, address, tcp=tcp)
+                assert (result['reply'], result.get('errno')) == (None, code(address, tcp)), \
+                    (context, address, tcp, result)
+        assert counted('dns6_wan') == (0,) and win.answered() == [], context
+
+    try:
+        on = On(ctl, scope, full)
+        win = windows(ipv6=True, up=False)
+        load_exits([('public6_wan', f'ip6 daddr {PUBLIC6} oifname "test-wan"'),
+                    ('dns6_wan', 'meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 oifname "test-wan"')])
+        on.become('app')
+        bring_up(ipv6=True)
+        deadline = time.monotonic() + 5
+        while not rule_hits('output', SOCKETLESS_LAN6) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert rule_hits('output', SOCKETLESS_LAN6) > 0, 'the kernel\'s own IPv6 did not take the socketless accept'
+        local = settled()
+        assert reject_hits() == 0, reject_hits()
+        print('PASS: as the physical interface comes up with IPv6, the kernel\'s own solicitations and reports leave '
+              'by the socketless IPv6 private-range accept; nothing is rejected', flush=True)
+
+        for tcp in (False, True):
+            assert probe(on.app, peers[0], 9996, tcp=tcp)['reply'] == f'win6@{local}:query', tcp
+            assert probe(on.app, ULA_WIN, 9996, tcp=tcp)['reply'] == f'win6@{ULA_WSL}:query', tcp
+            result = probe(on.app, PUBLIC6, 9996, tcp=tcp)
+            # Table 20260's unreachable route (EHOSTUNREACH), not a rule's unreachable action (ENETUNREACH).
+            assert (result['reply'], result.get('errno')) == (None, errno.EHOSTUNREACH), (tcp, result)
+        assert rule_hits('output', LAN6_ACCEPT.format(on.guard_uid)) > 0 and counted('public6_wan') == (0,)
+        assert sorted(win.answered()) == ['win6'] * 4
+        refused_dns(unreachable, 'IPv6 DNS')
+        before = rule_hits('output', DNS_REJECT)
+        for priority in (18388, 18389):
+            run([IP, '-6', 'rule', 'del', 'pref', str(priority), *ctl['rule_words']('-6', priority)])
+        refused_dns(rejected, 'control: IPv6 DNS without its rules')
+        assert rule_hits('output', DNS_REJECT) >= before + 4
+        on.routes()
+        run([NFT, 'delete', 'table', 'inet', TABLE])
+        refused_dns(unreachable, 'IPv6 DNS with the guard gone')
+        on.become('app')
+        run([IP, '-6', 'rule', 'del', 'pref', '18390', *ctl['rule_words']('-6', 18390)])
+        for tcp in (False, True):
+            result = probe(on.app, ULA_WIN, 9996, tcp=tcp)
+            assert (result['reply'], result.get('errno')) == (None, errno.EHOSTUNREACH), ('control: no fc00::/7 rule', result)
+        on.routes()
+        load_guard(without_rule(on.guard(), SOCKETLESS_LAN6))
+        final = last_rule_hits()
+        probe(on.app, 'fd00:21::99', 9996)      # no such neighbour: the kernel solicits it
+        assert last_rule_hits() > final, 'control: the neighbour solicitation did not reach the final reject'
+        on.become('core')
+        before = rule_hits('output', CORE_REJECT.format(on.guard_uid))
+        for tcp in (False, True):
+            for address in peers:
+                result = probe(on.core, address, 9996, tcp=tcp)
+                assert (result['reply'], result.get('errno')) == (None, rejected(address, tcp)), (address, tcp, result)
+        assert rule_hits('output', CORE_REJECT.format(on.guard_uid)) >= before + 4 and win.answered() == []
+        on.become('app')
+        print('PASS: an application reaches the Windows host over IPv6 by its link-local address and by a ULA, a '
+              'public IPv6 address stays unreachable with a default route in main; IPv6 DNS is refused by routing, '
+              'with the guard gone as well; the core\'s sockets are refused; controls: without the IPv6 DNS rules '
+              'the guard rejects that DNS, without the rule of fc00::/7 the ULA is unreachable, without the '
+              'socketless accept a neighbour solicitation reaches the final reject', flush=True)
+
+        assert ctl['tun_ipv6_issue']() is None
+        tuns.append(Tun(address=ctl['TUN_ADDRESS'], up=True, ipv6=True))
+        assert ctl['tun_ipv6_issue']() == '自有 TUN 的 IPv6 未关闭（内核会向它发送被 guard 丢弃的 IPv6 控制包）'
+        deadline = time.monotonic() + 5
+        while not rule_hits('output', TUN6_DROP) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert rule_hits('output', TUN6_DROP) > 0 and tuns[-1].packets(1, version=6) == []
+        tuns.pop().close()
+        load_guard(without_rule(on.guard(), TUN6_DROP))
+        tuns.append(Tun(address=ctl['TUN_ADDRESS'], up=True, ipv6=True))
+        sent = tuns[-1].packets(3, version=6)
+        assert [p for p in sent if p[24] == 0xff], 'control: no IPv6 multicast of the kernel went into the TUN'
+        tuns.pop().close()
+        print('PASS: a TUN that comes up with IPv6 on gets nothing IPv6 (the guard drops what the kernel sends it), '
+              'and status reports its IPv6; control: without that drop the kernel\'s own IPv6 goes into it', flush=True)
+    finally:
+        for tun in tuns:
+            tun.close()
+        if on is not None:
+            on.close()
+        if win is not None:
+            win.close()
+        run([NFT, 'delete', 'table', 'inet', EXITS], check=False)
+        forget(('--mark', f'{ctl["CORE_MARK"]:#x}/{ctl["CORE_MARK"]:#x}'))
+    fresh()
+
+
+def source_route(ctl, scope, full):
+    """The guard's source-route rejects against the real kernel, in the realistic topology with IPv6
+    on, while ON with the TUN: a non-core datagram to a public address, source-routed by a private
+    first hop (an IPv4 loose source route by the Windows host and by the LAN host and a strict one by
+    the Windows host, sent by uid 0, since only CAP_NET_RAW may set them; an IPv6 segment routing
+    header by the Windows host's ULA, sent by the application UID, since any process may), is routed
+    to that hop by the private-range rules and refused at the reject of its kind, ahead of the
+    private-range accepts: its send fails (EPERM), and none of it leaves by the physical interface.
+    Control: without the source-route rejects the same datagrams leave by the physical interface,
+    by the private-range accepts."""
+    run([IP, 'link', 'set', 'lo', 'up'])
+    win = on = None
+    rejects = {'lsrr': 'ip option lsrr exists counter reject with icmpx admin-prohibited',
+               'ssrr': 'ip option ssrr exists counter reject with icmpx admin-prohibited',
+               'srh': 'exthdr rt exists counter reject with icmpx admin-prohibited'}
+    cases = (('lsrr', PUBLIC, 9999, WIN), ('lsrr', PUBLIC, 9999, LAN_HOST), ('ssrr', PUBLIC, 9999, WIN),
+             ('srh', PUBLIC6, 9996, ULA_WIN))
+    exits = ('lsrr_wan', 'ssrr_wan', 'rt_wan')
+
+    # The kernel lets only CAP_NET_RAW set an IPv4 source route (IP_OPTIONS with LSRR or SSRR is EPERM
+    # without it), so uid 0 sends those: an application to the guard in both modes (as root the core is
+    # CORE_UID; rootless the guard is NOBODY's). An IPv6 routing header needs no capability: the
+    # application UID sends it, as any process could.
+    def sender(kind):
+        return on.app if kind == 'srh' else 0
+
+    def sent(kind, destination, port, hop):
+        return json.loads(run([sys.executable, '-I', '-c', SOURCE_ROUTED, str(sender(kind)), destination,
+                               str(port), hop, kind]))
+
+    def accepted():
+        """What the private-range accepts of sockets have let out since the guard was loaded: IPv4, IPv6."""
+        return tuple(rule_hits('output', rule.format(on.guard_uid)) for rule in (LAN_ACCEPT, LAN6_ACCEPT))
+
+    try:
+        win = windows(ipv6=True)
+        on = On(ctl, scope, full)
+        load_exits([('lsrr_wan', 'ip option lsrr exists oifname "test-wan"'),
+                    ('ssrr_wan', 'ip option ssrr exists oifname "test-wan"'),
+                    ('rt_wan', 'exthdr rt exists oifname "test-wan"')])
+        on.attach(True)
+        lan = accepted()
+        for kind, destination, port, hop in cases:
+            assert route_get(hop, uid=sender(kind), family='-6' if ':' in hop else '-4')[1]['dev'] == 'test-wan', hop
+            before = rule_hits('output', rejects[kind])
+            result = sent(kind, destination, port, hop)
+            assert (result['reply'], result.get('errno')) == (None, errno.EPERM), (kind, hop, result)
+            assert rule_hits('output', rejects[kind]) == before + 1, (kind, hop)
+        assert accepted() == lan and counted(*exits) == (0, 0, 0), (accepted(), lan, counted(*exits))
+        assert win.answered() == []
+        print('PASS: while ON, a non-core datagram to a public address source-routed by a private first hop '
+              '(IPv4 loose source routes by the Windows host and by the LAN host and a strict one by the Windows '
+              'host, from uid 0, which alone may set them; an IPv6 segment routing header by the Windows host\'s '
+              'ULA, from the application UID) is refused at the guard\'s '
+              'source-route reject of its kind (EPERM), ahead of the private-range accepts; none of it leaves by '
+              'the physical interface', flush=True)
+
+        guard = on.guard()
+        for rule in rejects.values():
+            guard = without_rule(guard, rule.replace('icmpx admin-prohibited', 'icmpx type admin-prohibited'))
+        load_guard(guard)
+        for kind, destination, port, hop in cases:
+            result = sent(kind, destination, port, hop)
+            assert result.get('errno') != errno.EPERM, ('control', kind, hop, result)
+        assert all(counted(*exits)) and all(accepted()), (counted(*exits), accepted())
+        print('PASS: control: without the source-route rejects the same datagrams leave by the physical interface, '
+              'by the private-range accepts', flush=True)
+    finally:
+        if on is not None:
+            on.close()
+        if win is not None:
+            win.close()
+        run([NFT, 'delete', 'table', 'inet', EXITS], check=False)
+    fresh()
+
+
 def exercise(ctl):
     state = {'uid': CORE_UID, 'host': HOST, 'interface': 'test-wan', 'port': 4066}
     run([IP, 'link', 'set', 'lo', 'up'])
     run([IP, 'address', 'add', WSL_DNS + '/32', 'dev', 'lo'])
-    for device in ('xq-tun', 'test-wan'):
-        run([IP, 'link', 'add', device, 'type', 'dummy'])
-        run([IP, 'link', 'set', device, 'up'])
-    run([IP, 'address', 'add', '198.18.0.2/24', 'dev', 'test-wan'])
-    run([IP, 'address', 'add', '172.30.255.1/30', 'dev', 'xq-tun'])
-    run([IP, 'route', 'add', 'default', 'dev', 'test-wan'])
-    run([IP, 'route', 'add', 'default', 'dev', 'xq-tun', 'table', '20260'])
-    run([IP, 'rule', 'add', 'pref', '18400', 'iif', 'xq-tun', 'lookup', 'main'])
-    run([IP, 'rule', 'add', 'pref', '18401', 'uidrange', f'{CORE_UID}-{CORE_UID}', 'lookup', 'main'])
-    run([IP, 'rule', 'add', 'pref', '18402', 'lookup', '20260'])
-    run([IP, '-6', 'route', 'add', 'unreachable', 'default', 'table', '20260'])
-    run([IP, '-6', 'rule', 'add', 'pref', '18402', 'lookup', '20260'])
-    assert json.loads(run([IP, '-j', 'route', 'get', WSL_DNS]))[0]['dev'] == 'lo'
     children = []
-    persistent = None
+    persistent = far = tun = None
     try:
+        far = far_end('test-wan')
+        set_sysctl('ipv6/conf/test-wan/disable_ipv6', '1')
+        run([IP, 'link', 'set', 'test-wan', 'up'])
+        tun = Tun(address='172.30.255.1/30', up=True, ipv6=False)
+        run([IP, 'address', 'add', '198.18.0.2/24', 'dev', 'test-wan'])
+        run([IP, 'route', 'add', 'default', 'dev', 'test-wan'])
+        # This feature's rules and resident routes as ON adds them, and the TUN route attach adds.
+        ctl['install_routes'](state)
+        run([IP, 'route', 'replace', 'default', 'dev', 'xq-tun', 'table', '20260'])
+        assert json.loads(run([IP, '-j', 'route', 'get', WSL_DNS]))[0]['dev'] == 'lo'
         children.append(echo(0, WSL_DNS, 53, 'original-wsl'))
         children.append(echo(0, '127.0.0.53', 53, 'original-stub'))
         children.append(echo(0, '127.0.0.1', 18080, 'ordinary'))
@@ -1843,13 +3009,16 @@ def exercise(ctl):
                'core UID arbitrary direct internet is blocked')
         assert reject_hits() > blocked_before, 'Core Internet probe did not hit the guard'
         # As the core's real UID: Karing's port elsewhere, and another port and address beside Karing,
-        # each to the final reject (TCP by its ICMP error, UDP by the failed send).
-        final = last_rule_hits()
+        # each to the core's socket reject (TCP by its ICMP error, UDP by the failed send), before the
+        # final one.
+        final, rejected = last_rule_hits(), rule_hits('output', CORE_REJECT.format(CORE_UID))
         for address, port, tcp, code in ((PUBLIC, 4066, True, errno.EHOSTUNREACH), (PUBLIC, 9999, False, errno.EPERM),
                                          (ELSEWHERE, 9999, False, errno.EPERM)):
             result = probe(CORE_UID, address, port, tcp=tcp)
             assert (result['reply'], result.get('errno')) == (None, code), (address, port, tcp, result)
-        assert last_rule_hits() >= final + 3, 'the core UID\'s probes past Karing did not reach the final reject'
+        assert rule_hits('output', CORE_REJECT.format(CORE_UID)) >= rejected + 3, \
+            'the core UID\'s probes past Karing did not reach the core\'s socket reject'
+        assert last_rule_hits() == final, 'a probe of the core UID reached the final reject'
         print('PASS: client source port 53 replies work; core UID has no unrestricted DNS/Internet bypass: '
               'Karing\'s port at another address and any other port or address beside Karing are rejected', flush=True)
 
@@ -1889,7 +3058,7 @@ def exercise(ctl):
         for tcp in (False, True):
             expect(probe(APP_UID, WSL_DNS, tcp=tcp, source=WSL_DNS), None,
                    'private DNS service loss must fail closed')
-        run([IP, 'link', 'delete', 'xq-tun'])
+        tun.close()
         blocked_before = reject_hits()
         expect(probe(0, '203.0.113.10', 443, tcp=True, device='test-wan'), None,
                'TUN loss must not allow forced physical egress')
@@ -1903,6 +3072,13 @@ def exercise(ctl):
             if child.poll() is None:
                 child.terminate()
                 child.wait(timeout=3)
+        if tun is not None:
+            tun.close()
+        run([NFT, 'delete', 'table', 'inet', TABLE], check=False)
+        ctl['remove_routes'](state)
+        if far is not None:
+            far.close()
+        run([IP, 'address', 'del', WSL_DNS + '/32', 'dev', 'lo'], check=False)
 
 
 if __name__ == '__main__':

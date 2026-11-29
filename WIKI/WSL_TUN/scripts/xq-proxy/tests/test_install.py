@@ -12,6 +12,13 @@ appears, ~/.config/xq replaced by a link right after root creates it, ~/.bashrc
 swapped for a link while it is checked. Each test then shows that nothing outside
 the home changed (content, mode, inode, owner) and that no path was chmod-ed or
 chown-ed by its name.
+
+The checks before and after the writes are played out the same way: the core unit runs
+the controller's prepare and attach as root, in the archived file and as systemd has
+loaded it; preflight() runs only in PID 1's network namespace (a /proc of the test's
+own); every routing priority the controller reserves, per family, must be free.
+install.py's own copies of the controller's hook contract are pinned to the controller's,
+and the loaded core unit it accepts is one the controller's ON accepts.
 """
 import sys
 sys.dont_write_bytecode = True
@@ -23,6 +30,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -33,6 +41,8 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 INSTALL = HERE.parent / 'install.py'
+CONTROLLER = HERE.parent / 'xq-proxyctl'
+SHIPPED_UNIT = (HERE.parent / 'xq-proxy.service').read_text()
 
 
 def load_installer():
@@ -53,6 +63,14 @@ BASHRC = b'# the account\'s own .bashrc\nalias ll="ls -l"\n'
 UPDATED = BASHRC + I.SOURCE_BLOCK.encode()
 SECRET = b'root:$6$not-for-the-account:19000:0:99999:7:::\n'
 CAPABILITIES = 'cap_net_admin cap_net_raw cap_net_bind_service'
+# One command of an Exec*Ex property as systemd 255 prints it: its path, argv and flags (+ is privileged).
+HOOK = ('{{ path=/usr/local/sbin/xq-proxyctl ; argv[]=/usr/local/sbin/xq-proxyctl {} ; flags={} ; '
+        'start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }}')
+HOOKS_SHOW = ('systemctl', 'show', '--property=NeedDaemonReload', '--property=ExecStartPreEx',
+              '--property=ExecStartPostEx', 'xq-proxy.service')
+# What systemctl show prints of the shipped unit once it is loaded, in systemd's own order.
+LOADED_HOOKS = (f'ExecStartPreEx={HOOK.format("prepare", "privileged")}\n'
+                f'ExecStartPostEx={HOOK.format("attach", "privileged")}\nNeedDaemonReload=no\n')
 # What install() creates outside the home; everything else there must stay as it was.
 CREATED = ('/usr/local/sbin/xq-proxyctl', '/etc/systemd/system/xq-proxy.service',
            '/etc/systemd/system/xq-proxy-boot.service', '/etc/xq-proxy', '/var/lib/xq-proxy',
@@ -95,6 +113,7 @@ class Tree:
         self.owners = {}            # logical path -> (uid, gid), as chown() left it
         self.chowns = []            # (logical path, uid, gid, (device, inode)) of each chown()
         self.commands = []
+        self.hooks = done(0, LOADED_HOOKS)      # systemctl show of the loaded unit's hooks
         self.by_name = []           # chmod/chown of a path by its name: install.py must make none
         test.enterContext(mock.patch.object(I, 'ROOT', self.root))
         test.enterContext(mock.patch.object(I, 'owner', self.owner))
@@ -137,6 +156,8 @@ class Tree:
         if call == ('systemctl', 'show', '--property=AmbientCapabilities', '--property=CapabilityBoundingSet',
                     I.SERVICE):
             return done(0, f'AmbientCapabilities={CAPABILITIES}\nCapabilityBoundingSet={CAPABILITIES}\n')
+        if call == HOOKS_SHOW:
+            return self.hooks
         if call == ('systemctl', 'is-enabled', I.SERVICE):
             return done(0, 'disabled\n')
         if call == ('bash', '-n'):
@@ -223,6 +244,8 @@ class InstallTests(unittest.TestCase):
         before = tree.snapshot()
         out = tree.install()
         self.assertIn('Installed for chris', out)
+        self.assertIn('run xq_proxyon only when ready to enable WSL-wide routing (public destinations through the TUN, '
+                      'private ranges direct).', out)
         expected = {'/usr/local/sbin/xq-proxyctl': (SOURCES['xq-proxyctl'], 0o755, (0, 0)),
                     '/etc/systemd/system/xq-proxy.service': (SOURCES['xq-proxy.service'], 0o644, (0, 0)),
                     '/etc/systemd/system/xq-proxy-boot.service': (SOURCES['xq-proxy-boot.service'], 0o644, (0, 0)),
@@ -417,6 +440,264 @@ class InstallTests(unittest.TestCase):
             tree.install()
         self.assertNotIn(('bash', '-n'), tree.commands)
         self.assertEqual(tree.by_name, [])
+
+    def test_the_loaded_core_unit_must_run_prepare_and_attach_as_root(self):
+        """What ON checks before its first change, once systemd has read the units: prepare and attach as
+        root (+), neither allowed to fail, and nothing newer on disk than what systemd holds. Until then
+        the boot reset is not enabled."""
+        tree = Tree(self)
+        tree.install()
+        calls = tree.commands
+        self.assertLess(calls.index(('systemctl', 'daemon-reload')), calls.index(HOOKS_SHOW))
+        self.assertLess(calls.index(HOOKS_SHOW), calls.index(('systemctl', 'enable', 'xq-proxy-boot.service')))
+        prepare = 'prepare ; flags=privileged'
+        attach = 'attach ; flags=privileged'
+        cases = {
+            'the unit of 2026-11-27, without prepare': (done(0, LOADED_HOOKS.split('\n', 1)[1]),
+                                                        'the loaded xq-proxy.service does not run ExecStartPre=+'
+                                                        '/usr/local/sbin/xq-proxyctl prepare as root'),
+            'prepare as the core\'s user': (done(0, LOADED_HOOKS.replace(prepare, 'prepare ; flags=')),
+                                            'the loaded xq-proxy.service does not run ExecStartPre=+'
+                                            '/usr/local/sbin/xq-proxyctl prepare as root'),
+            'attach whose failure is ignored': (done(0, LOADED_HOOKS.replace(attach, 'attach ; flags=ignore-failure '
+                                                                                     'privileged')),
+                                                'the loaded xq-proxy.service does not run ExecStartPost=+'
+                                                '/usr/local/sbin/xq-proxyctl attach as root'),
+            'attach of another controller': (done(0, LOADED_HOOKS.replace('xq-proxyctl attach', 'xq-proxyctl attach2')),
+                                             'the loaded xq-proxy.service does not run ExecStartPost=+'
+                                             '/usr/local/sbin/xq-proxyctl attach as root'),
+            'the file changed after the reload': (done(0, LOADED_HOOKS.replace('NeedDaemonReload=no',
+                                                                               'NeedDaemonReload=yes')),
+                                                  'the loaded xq-proxy.service is older than its file '
+                                                  '(NeedDaemonReload=yes)'),
+            'systemd does not answer': (done(1, '', 'Failed to connect to bus: No such file or directory'),
+                                        'systemctl show xq-proxy.service failed: Failed to connect to bus: '
+                                        'No such file or directory'),
+        }
+        for label, (shown, said) in cases.items():
+            with self.subTest(label):
+                tree = Tree(self)
+                tree.hooks = shown
+                with self.assertRaisesRegex(RuntimeError, '^' + re.escape(f'Unexpected core unit after daemon-reload '
+                                                                          f'({said}); inspect systemd before using '
+                                                                          'the switch.') + '$'):
+                    tree.install()
+                self.assertIn(HOOKS_SHOW, tree.commands)
+                self.assertNotIn(('systemctl', 'enable', 'xq-proxy-boot.service'), tree.commands)
+                (backup,) = tree.path('/var/backups').iterdir()
+                self.assertFalse(json.loads((backup / 'installation.json').read_text())['boot_unit_enabled'])
+
+
+class CoreUnitTests(unittest.TestCase):
+    """The core unit the installation writes runs the controller's prepare and attach as root, each once."""
+
+    PREPARE = 'ExecStartPre=+/usr/local/sbin/xq-proxyctl prepare\n'
+    ATTACH = 'ExecStartPost=+/usr/local/sbin/xq-proxyctl attach\n'
+    NO_PREPARE = 'xq-proxy.service must set ExecStartPre= exactly once, to +/usr/local/sbin/xq-proxyctl prepare'
+    NO_ATTACH = 'xq-proxy.service must set ExecStartPost= exactly once, to +/usr/local/sbin/xq-proxyctl attach'
+
+    def units(self):
+        """Core units that do not run prepare and attach as ON needs, and what is said of each."""
+        def replaced(line, by):
+            self.assertEqual(SHIPPED_UNIT.count(line), 1)
+            return SHIPPED_UNIT.replace(line, by)
+        prepare, attach = self.PREPARE, self.ATTACH
+        return {
+            'the unit of 2026-11-27, without prepare': (replaced(prepare, ''), self.NO_PREPARE),
+            'prepare as the core\'s user': (replaced(prepare, prepare.replace('=+', '=')), self.NO_PREPARE),
+            'prepare whose failure is ignored': (replaced(prepare, prepare.replace('=+', '=-+')), self.NO_PREPARE),
+            'prepare twice': (replaced(prepare, prepare * 2), self.NO_PREPARE),
+            'prepare reset by an empty assignment': (replaced(prepare, prepare + 'ExecStartPre=\n'), self.NO_PREPARE),
+            'another command before the core': (replaced(prepare, prepare + 'ExecStartPre=/bin/true\n'), self.NO_PREPARE),
+            'attach missing': (replaced(attach, ''), self.NO_ATTACH),
+            'attach of another controller': (replaced(attach, attach.replace('/usr/local/sbin', '/usr/sbin')),
+                                             self.NO_ATTACH),
+            'prepare where attach belongs': (replaced(attach, attach.replace('attach', 'prepare')), self.NO_ATTACH),
+        }
+
+    def test_the_shipped_unit_runs_prepare_and_attach_as_root(self):
+        self.assertIsNone(I.unit_hook_issue(SHIPPED_UNIT))
+        self.assertIsNone(I.unit_capability_issue(SHIPPED_UNIT))
+        for label, (text, said) in self.units().items():
+            with self.subTest(label):
+                self.assertEqual(I.unit_hook_issue(text), said)
+
+    def test_read_sources_refuses_such_a_unit_before_anything_is_installed(self):
+        tree = Tree(self)
+        source = tree.tmp / 'source'
+        source.mkdir()
+        for name in ('xq-proxyctl', 'xq-proxy.service', 'xq-proxy-boot.service', 'proxy.bash'):
+            shutil.copyfile(HERE.parent / name, source / name)
+        self.enterContext(mock.patch.object(I, 'SOURCE', source))
+        self.assertEqual(sorted(I.read_sources()), sorted(['xq-proxyctl', 'xq-proxy.service', 'xq-proxy-boot.service',
+                                                           'proxy.bash']))
+        for label, (text, said) in self.units().items():
+            with self.subTest(label):
+                (source / 'xq-proxy.service').write_text(text)
+                with self.assertRaisesRegex(RuntimeError, '^' + re.escape('The archived core unit does not record and '
+                                                                          f'attach the core\'s start: {said}.') + '$'):
+                    I.read_sources()
+
+
+class HookContractTests(unittest.TestCase):
+    """install.py keeps its own copies of the controller's hook contract: CORE_HOOKS, CONTROLLER and privileged_hook
+    are the controller's UNIT_HOOKS, INSTALLED and privileged_hook. What install() accepts of the loaded core unit
+    after its daemon-reload, the controller's ON (unit_fault()) accepts, and what that ON refuses, install() refuses."""
+
+    COMMAND = ('{{ path={} ; argv[]={} ; flags={} ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; '
+               'status=0/0 }}')
+
+    def setUp(self):
+        self.scope = I.controller_scope(CONTROLLER.read_bytes())
+
+    def ex(self, key, action, flags='privileged', path=str(I.CONTROLLER)):
+        """One command of the property key + 'Ex' as systemd 255 prints it."""
+        return f'{key}Ex=' + self.COMMAND.format(path, f'{path} {action}', flags)
+
+    def shown(self, lines, argv):
+        """systemctl show of the core unit as systemd answers it: of `lines`, the properties asked for."""
+        self.assertEqual((Path(argv[0]).name, argv[1], argv[-1]), ('systemctl', 'show', I.SERVICE))
+        asked = {arg.split('=', 1)[1] for arg in argv if arg.startswith('--property=')}
+        return done(0, ''.join(line + '\n' for line in lines if line.partition('=')[0] in asked))
+
+    def judged(self, lines):
+        """What install() finds wrong with this loaded core unit (as it checks it after daemon-reload), and what
+        the controller's ON does (unit_fault(), through the controller's own run())."""
+        self.scope['run'] = lambda argv, **options: self.shown(lines, argv)
+        with mock.patch.object(I, 'command', lambda name, *args, **options: self.shown(lines, [name, *args])):
+            found = I.loaded_unit_issue() or I.loaded_hook_issue()
+        return found, self.scope['unit_fault']()
+
+    def test_the_copies_are_the_controllers(self):
+        scope = self.scope
+        self.assertEqual(list(I.CORE_HOOKS), [(written, action) for _, written, action in scope['UNIT_HOOKS']])
+        self.assertEqual([shown for shown, _, _ in scope['UNIT_HOOKS']], [key + 'Ex' for key, _ in I.CORE_HOOKS])
+        self.assertEqual(str(I.CONTROLLER), scope['INSTALLED'])
+        results = set()
+        for action, other in (('prepare', 'attach'), ('attach', 'prepare')):
+            for path in (str(I.CONTROLLER), '/usr/sbin/xq-proxyctl'):
+                for argv in (f'{path} {action}', f'{path} {action} now', f'{path} {other}'):
+                    for flags in ('privileged', '', 'ignore-failure privileged', 'privileged no-env-expand',
+                                  'no-setuid', 'ignore-failure'):
+                        value = self.COMMAND.format(path, argv, flags)
+                        with self.subTest(value=value):
+                            results.add(I.privileged_hook(value, action))
+                            self.assertEqual(I.privileged_hook(value, action), scope['privileged_hook'](value, action))
+        self.assertEqual(results, {True, False})
+        # The property without Ex shows no +: it is no command of either.
+        plain = ('{ path=/usr/local/sbin/xq-proxyctl ; argv[]=/usr/local/sbin/xq-proxyctl prepare ; '
+                 'ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }')
+        self.assertEqual((I.privileged_hook(plain, 'prepare'), scope['privileged_hook'](plain, 'prepare')),
+                         (False, False))
+
+    def test_the_loaded_unit_install_accepts_is_one_the_controllers_on_accepts(self):
+        prepare, attach = self.ex('ExecStartPre', 'prepare'), self.ex('ExecStartPost', 'attach')
+        self.assertEqual(f'{prepare}\n{attach}\nNeedDaemonReload=no\n', LOADED_HOOKS, 'what the installations get')
+        capabilities = [f'AmbientCapabilities={CAPABILITIES}', f'CapabilityBoundingSet={CAPABILITIES}']
+        self.assertEqual(self.judged([*capabilities, prepare, attach, 'NeedDaemonReload=no']), (None, None))
+        no_prepare = ('the loaded xq-proxy.service does not run ExecStartPre=+/usr/local/sbin/xq-proxyctl prepare '
+                      'as root')
+        no_attach = 'the loaded xq-proxy.service does not run ExecStartPost=+/usr/local/sbin/xq-proxyctl attach as root'
+        cases = {
+            'the unit of 2026-11-27, without prepare': ([*capabilities, attach, 'NeedDaemonReload=no'], no_prepare),
+            'prepare as the core\'s user': ([*capabilities, self.ex('ExecStartPre', 'prepare', ''), attach,
+                                             'NeedDaemonReload=no'], no_prepare),
+            'attach whose failure is ignored': ([*capabilities, prepare,
+                                                 self.ex('ExecStartPost', 'attach', 'ignore-failure privileged'),
+                                                 'NeedDaemonReload=no'], no_attach),
+            'attach of another controller': ([*capabilities, prepare,
+                                              self.ex('ExecStartPost', 'attach', path='/usr/sbin/xq-proxyctl'),
+                                              'NeedDaemonReload=no'], no_attach),
+            'the file changed after the reload': ([*capabilities, prepare, attach, 'NeedDaemonReload=yes'],
+                                                  'the loaded xq-proxy.service is older than its file '
+                                                  '(NeedDaemonReload=yes)'),
+            'no capability for the entry': ([line.replace(' cap_net_bind_service', '') for line in capabilities]
+                                            + [prepare, attach, 'NeedDaemonReload=no'],
+                                            'the loaded xq-proxy.service AmbientCapabilities lacks '
+                                            'CAP_NET_BIND_SERVICE'),
+        }
+        for label, (lines, said) in cases.items():
+            with self.subTest(label):
+                found, refused = self.judged(lines)
+                self.assertIsNotNone(refused, 'the controller\'s ON accepts this unit')
+                self.assertEqual(found, said)
+
+
+class HostTests(unittest.TestCase):
+    """host_issue(), with a /proc of the test's own: PID 1 must be systemd, and this process in its network namespace."""
+
+    NOT_HOST = ('Not in the network namespace of PID 1: the firewall and routing checks would not see the network '
+                'systemd starts the proxy in. Run the installer in the distribution itself.')
+
+    def proc(self, *, comm='systemd\n', same=True, readable=True):
+        root = Path(tempfile.mkdtemp(prefix='xq-install-proc-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        for pid in ('1', 'self'):
+            (root / pid / 'ns').mkdir(parents=True)
+        (root / '1' / 'comm').write_text(comm)
+        (root / '1' / 'ns' / 'net').write_text('net:[4026531840]\n')
+        if same:
+            os.link(root / '1' / 'ns' / 'net', root / 'self' / 'ns' / 'net')      # one namespace: one inode
+        else:
+            (root / 'self' / 'ns' / 'net').write_text('net:[4026532412]\n')
+        if not readable:
+            (root / '1' / 'ns' / 'net').unlink()
+        self.enterContext(mock.patch.object(I, 'PID1', root / '1'))
+        self.enterContext(mock.patch.object(I, 'NETNS', root / 'self' / 'ns' / 'net'))
+
+    def test_the_host_namespace_is_told_by_device_and_inode(self):
+        self.proc()
+        self.assertIsNone(I.host_issue())
+        self.proc(same=False)
+        self.assertEqual(I.host_issue(), self.NOT_HOST)
+        self.proc(readable=False)
+        self.assertRegex(I.host_issue(), r'^Cannot compare this process with PID 1 \(\[Errno 2\] .*\)\.$')
+
+    def test_pid_1_is_systemd_before_anything_else(self):
+        self.proc(comm='init\n', same=False)
+        self.assertEqual(I.host_issue(), 'PID 1 must be systemd. Configure WSL systemd and fully restart the '
+                                         'distribution first.')
+
+    def test_preflight_refuses_another_namespace_before_it_looks_at_anything_else(self):
+        self.enterContext(mock.patch.object(I.os, 'geteuid', return_value=0))
+        self.enterContext(mock.patch.object(I, 'target_account', return_value=(ACCOUNT, HOME)))
+        self.enterContext(mock.patch.object(I.platform, 'release', return_value='6.18.58.1-microsoft-standard-WSL2'))
+        past = AssertionError('preflight went past the host check')
+        self.enterContext(mock.patch.object(I.shutil, 'which', side_effect=past))
+        self.enterContext(mock.patch.object(I, 'command', side_effect=past))
+        self.enterContext(mock.patch.object(I, 'read_sources', side_effect=past))
+        self.proc(same=False)
+        with self.assertRaisesRegex(RuntimeError, '^' + re.escape(self.NOT_HOST) + '$'):
+            I.preflight()
+        self.proc()
+        with self.assertRaisesRegex(AssertionError, 'past the host check'):
+            I.preflight()
+
+
+class ReservedPriorityTests(unittest.TestCase):
+    """A fresh installation needs every priority the controller reserves free, per family, as its ON judges it."""
+
+    def test_each_family_is_checked_for_the_priorities_the_controller_reserves_there(self):
+        scope = I.controller_scope(CONTROLLER.read_bytes())
+        for family in ('-4', '-6'):
+            # What the routing probe adds is what is reserved: no more, no less.
+            self.assertEqual({priority for listed, priority, _ in scope['wanted_rules']({'uid': 0}) if listed == family},
+                             set(scope['RESERVED'][family]), family)
+        listed = [{'priority': 0, 'src': 'all', 'table': '255'}, {'priority': 32766, 'src': 'all', 'table': '254'}]
+        v4 = 'Reserved policy routing priority is already in use (-4: {}; reserved: 18388–18395, 18400–18402).'
+        v6 = 'Reserved policy routing priority is already in use (-6: {}; reserved: 18388–18392, 18402).'
+        for family, priorities, said in (('-4', [], None), ('-6', [], None),
+                                         ('-4', [18388], v4.format('18388')),
+                                         ('-4', [18395, 18390, 18390], v4.format('18390, 18395')),
+                                         ('-4', [18400, 18402], v4.format('18400, 18402')),
+                                         ('-4', [18387, 18396, 18399, 18403], None),
+                                         ('-6', [18392], v6.format('18392')),
+                                         ('-6', [18388, 18402], v6.format('18388, 18402')),
+                                         ('-6', [18393, 18400, 18401], None)):     # none of the controller's for IPv6
+            with self.subTest(family=family, priorities=priorities):
+                rules = listed + [{'priority': priority, 'src': 'all', 'fwmark': '0x1', 'table': '100'}
+                                  for priority in priorities]
+                self.assertEqual(I.reserved_issue(scope, family, rules), said)
 
 
 class DirectoryTrustTests(unittest.TestCase):

@@ -17,24 +17,29 @@ Every installed file must be byte-identical to this directory's file or to a
 released revision listed in RELEASES; anything else is a local modification and
 is refused, and so is a source (install.py among them) that does not match
 ../../SHA256SUMS. Files are replaced only from a clean OFF, read without either
-controller: no ON marker, no guard table, no policy rule 18400-18402, an empty
-table 20260, the core unit not running, no xq-tun, no connection in conntrack
-zone 20262. A new revision may change the guard, the DNS entry port and the
-units; replaced while ON, the kernel would keep the old rules and old DNS
-mappings would lead to the old entry. What the new revision needs of this
-machine is checked before anything is replaced, by install.py's own checks: a
-DNS entry port that is free and that only the core can bind, the tools its
-controller runs by absolute path, and a kernel that loads its guard (nft
---check) and holds its routing (in a throwaway network namespace).
+controller: no ON marker, no guard table, no rule at 18400-18402 (IPv6: 18402) and
+none of this feature's at 18388-18395, an empty table 20260, the core unit not
+running, no xq-tun, no connection in conntrack zone 20262. A new revision may
+change the guard, the DNS entry port and the units; replaced while ON, the
+kernel would keep the old rules and old DNS mappings would lead to the old
+entry. What the new revision needs of this machine is checked before anything
+is replaced, by install.py's own checks: a core unit that gives the core its
+capabilities and runs the controller's prepare and attach as root, a DNS entry
+port that is free and that only the core can bind, the tools its controller
+runs by absolute path, a kernel that loads its guard (nft --check) and holds
+its routing (in a throwaway network namespace), and no rule of anyone else at
+a priority it reserves (18388-18395 are new; its ON would refuse over them).
 
 --install backs up every file it replaces, and state.json, to a new 0700
 directory below /var/backups with a manifest; replaces each file atomically;
-reloads systemd only when a unit changed; then checks the installed files, runs
-the new controller's status and checks the clean OFF again. It never starts or
-stops a service and never runs on or off: the proxy stays OFF and the network is
-not touched. Any failure puts the backup back, and so do Ctrl-C, SIGHUP (the
-terminal closed) and SIGTERM; output that can no longer be shown (| head, a
-closed terminal) stops nothing, and all of it is kept in the backup's
+reloads systemd only when it wrote a unit (systemd goes by the file's mtime, not
+its bytes) or holds an older copy of one; then checks the installed files and
+the core unit as systemd has loaded it (its capabilities, prepare and attach as
+root), runs the new controller's status and checks the clean OFF again. It never
+starts or stops a service and never runs on or off: the proxy stays OFF and the
+network is not touched. Any failure puts the backup back, and so do Ctrl-C,
+SIGHUP (the terminal closed) and SIGTERM; output that can no longer be shown
+(| head, a closed terminal) stops nothing, and all of it is kept in the backup's
 upgrade.log. An --install that ended without recording its result (killed, or
 the machine stopped) leaves a manifest that still says backed-up: the next
 --install finishes its verification and names that backup for --rollback.
@@ -54,6 +59,7 @@ from collections import namedtuple
 import contextlib
 import errno
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -91,6 +97,16 @@ FORMAT = 'xq-proxy-upgrade-backup/1'
 TUN = 'xq-tun'
 TABLE = '20260'
 PRIORITIES = (18400, 18401, 18402)
+# Those of them where every revision has its rules, per family: any rule there counts as this
+# feature's. No revision has added an IPv6 rule at 18400 or 18401; one there is someone else's.
+FAMILY_PRIORITIES = {'-4': PRIORITIES, '-6': PRIORITIES[2:]}
+# The rules the 2026-11-28 revision added ahead of those, at priorities no earlier revision
+# uses, all for what is sent from lo: TCP and UDP to port 53 (IPv4 into TABLE, IPv6 refused),
+# then one private range each into main. Only in exactly that shape is a rule there this feature's.
+DNS_RULES = {18388: ('udp', 'ipproto-17'), 18389: ('tcp', 'ipproto-6')}
+LAN_RULES = {'-4': dict(zip(range(18390, 18396), ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16',
+                                                   '224.0.0.0/4', '255.255.255.255/32'))),
+             '-6': dict(zip(range(18390, 18393), ('fc00::/7', 'fe80::/10', 'ff00::/8')))}
 DNS_ZONE = 20262
 DNS_MARK = 0x02000000           # a DNS mapping of the zone
 CORE_MARK = 0x04000000          # a connection the core began
@@ -110,6 +126,15 @@ MODES = {'xq-proxyctl': 0o755, SERVICE: 0o644, BOOT: 0o644, 'proxy.bash': 0o644}
 INSTALLER = 'install.py'        # not installed: its checks of a revision are run on the new one
 UNIT_PROPERTIES = ('LoadState', 'ActiveState', 'SubState', 'UnitFileState',
                    'FragmentPath', 'DropInPaths', 'NeedDaemonReload', 'MainPID')
+# What the core unit as systemd has loaded it must give, as install.py requires it after its
+# daemon-reload and the new controller's ON (unit_fault(), which names only the DNS entry's
+# capability) before its first change: the core's capabilities, as systemctl show names them,
+# and the controller's prepare before the core and attach once it runs, as root (+), neither
+# allowed to fail. Only the Ex property of a command shows its +.
+CORE_CAPABILITIES = ('cap_net_admin', 'cap_net_raw', 'cap_net_bind_service')
+CORE_HOOKS = (('ExecStartPre', 'prepare'), ('ExecStartPost', 'attach'))
+LOADED_PROPERTIES = ('AmbientCapabilities', 'CapabilityBoundingSet', 'NeedDaemonReload',
+                     *(key + 'Ex' for key, _ in CORE_HOOKS))
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FAILURES = (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError)
 
@@ -121,16 +146,20 @@ RELEASES = {
         '6bf4c30a0fd4e5bb42d519aa7ddf586a09ebd1fe2ed65eec55d8b6a136880708': '2026-11-14',
         '73c988924fb669fa28512e2b0153d7e996c5a3708105dbc4311ae8ace282e1f3': '2026-11-15',
         '13d565953691edf55f28845e2d86b415f7b9db5cfc37bc9631aa9bfadeb6be5e': '2026-11-27',
+        'a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78': '2026-11-28',
     },
     SERVICE: {
         'c1d5352ada541ee0eccfbe8381181e83c451b5f3cf44c3788ceb0573ce412a37': '2026-11-14、2026-11-15',
         'bb58a34dfd8f4df94b5624baf4b4ef5ace20f92ff71964f5de992a404a3b97e0': '2026-11-27',
+        '0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6': '2026-11-28',
     },
     BOOT: {
-        '5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4': '2026-11-14、2026-11-15、2026-11-27',
+        '5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4':
+            '2026-11-14、2026-11-15、2026-11-27、2026-11-28',
     },
     'proxy.bash': {
         '7497fe2cdac850694e68e4b23867b87223638bf9c46433db33c58f6ba5928799': '2026-11-14、2026-11-15、2026-11-27',
+        'b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c': '2026-11-28',
     },
 }
 
@@ -492,6 +521,12 @@ class Plan:
         return [entry.name for entry in self.changes if entry.name in UNITS and entry.found.data != entry.new]
 
     @property
+    def units_written(self):
+        """The units to be written, for their content or for their mode or owner alone. systemd 255
+        sets NeedDaemonReload by the file's mtime, not its bytes: each of them is to be reloaded."""
+        return [entry.name for entry in self.changes if entry.name in UNITS]
+
+    @property
     def needed(self):
         return bool(self.changes) or self.reload or bool(self.pending)
 
@@ -516,6 +551,7 @@ def read_sources(system, source):
         ast.parse(result['xq-proxyctl'].decode(), filename='xq-proxyctl')
         text = result['proxy.bash'].decode()
         boot = result[BOOT].decode()
+        core = result[SERVICE].decode()
     except (SyntaxError, ValueError) as exc:
         raise RuntimeError(f'源文件无法解析：{exc}') from None
     checked = system.run(['bash', '-n'], data=text)
@@ -524,6 +560,11 @@ def read_sources(system, source):
     if (not re.search(r'^ExecStart=.*/usr/local/sbin/xq-proxyctl boot-off\s*$', boot, re.M)
             or 'ConditionPathExists=' in boot or re.search(r'^Restart=', boot, re.M)):
         raise RuntimeError('源 xq-proxy-boot.service 不是每次启动都无条件恢复 OFF 的版本')
+    # The new controller attaches routes only to a core start that its prepare recorded.
+    for key, action in CORE_HOOKS:
+        if [value.strip() for value in re.findall(rf'^{key}=(.*)$', core, re.M)] != [f'+{CONTROLLER} {action}']:
+            raise RuntimeError(f'源 {SERVICE} 不是以 root 执行 prepare 和 attach 的版本'
+                               f'（{key}= 应只设一次，为 +{CONTROLLER} {action}）')
     return result
 
 
@@ -680,6 +721,44 @@ def unit_issues(system):
     return issues, shown
 
 
+def privileged_hook(value, action):
+    """Whether one command of an Exec*Ex property, as systemctl show prints it ('{ path=… ;
+    argv[]=… ; flags=… ; …}'), is the controller's action, run as root (+), its failure the start's."""
+    match = re.match(r'\{ path=(\S*) ; argv\[\]=(.*?) ; flags=(.*?) ; ', value)
+    if not match:
+        return False
+    flags = match.group(3).split()
+    return (match.group(1) == str(CONTROLLER) and match.group(2) == f'{CONTROLLER} {action}'
+            and 'privileged' in flags and 'ignore-failure' not in flags)
+
+
+def loaded_core_issues(system):
+    """What keeps the new controller's ON from starting the core under the core unit as systemd
+    holds it now, read through system.run as that ON reads it (LOADED_PROPERTIES), with every
+    capability of the core, as install.py requires them."""
+    shown = system.run(['systemctl', 'show', SERVICE, '--property=' + ','.join(LOADED_PROPERTIES)])
+    if shown.returncode:
+        return [f'无法读取 systemd 加载的 {SERVICE} 的单元设置：' + failed(shown)]
+    # systemctl show prints a property once per command it holds, and one without any not at all.
+    values = {}
+    for line in shown.stdout.splitlines():
+        name, separator, value = line.partition('=')
+        if separator:
+            values.setdefault(name, []).append(value)
+    issues = []
+    for name in ('AmbientCapabilities', 'CapabilityBoundingSet'):
+        missing = [cap.upper() for cap in CORE_CAPABILITIES if cap not in ' '.join(values.get(name, [])).split()]
+        if missing:
+            issues.append(f'{name} 缺少 ' + ' '.join(missing))
+    for key, action in CORE_HOOKS:
+        if not any(privileged_hook(value, action) for value in values.get(key + 'Ex', [])):
+            issues.append(f'没有以特权（+）执行的 {key}=+{CONTROLLER} {action}')
+    reload = values.get('NeedDaemonReload', ['未知'])[-1]
+    if reload != 'no':
+        issues.append(f'单元文件已改动、尚未重新载入（NeedDaemonReload={reload}）')
+    return issues
+
+
 def read_state(system):
     """state.json as (dict, Found), or (None, None) when there is none."""
     found = inspect(system, STATEFILE)
@@ -752,6 +831,43 @@ def zone_kind(line):
     return 'foreign'
 
 
+def own_rule(rule, family):
+    """Whether a rule at a priority of DNS_RULES or LAN_RULES is this feature's, as ip -j lists it,
+    with -N or without (main as 254, the transport as ipproto-17, unreachable as 7): the shape the
+    2026-11-28 controller adds there, and nothing more. A destination of host length
+    (255.255.255.255) is listed without its length."""
+    priority, table = rule.get('priority'), str(rule.get('table'))
+    extra = set(rule) - {'priority', 'src', 'table'}
+    if rule.get('src', 'all') != 'all' or rule.get('iif') != 'lo':
+        return False
+    if priority in DNS_RULES:
+        if rule.get('ipproto') not in DNS_RULES[priority] or str(rule.get('dport')) != '53':
+            return False
+        if family == '-4':
+            return extra == {'iif', 'ipproto', 'dport'} and table == TABLE
+        return (extra == {'iif', 'ipproto', 'dport', 'action'} and 'table' not in rule
+                and str(rule.get('action')) in ('7', 'unreachable'))
+    network = LAN_RULES[family].get(priority)
+    if network is None or not {'iif', 'dst'} <= extra <= {'iif', 'dst', 'dstlen'} or table not in ('main', '254'):
+        return False
+    try:
+        listed = ipaddress.ip_network(f"{rule['dst']}/{rule.get('dstlen', 32 if family == '-4' else 128)}")
+    except ValueError:
+        return False
+    return listed == ipaddress.ip_network(network)
+
+
+def spans(priorities):
+    """Priorities as the messages spell them: in order, each run of consecutive ones as first–last."""
+    runs = []
+    for priority in sorted(priorities):
+        if runs and priority == runs[-1][1] + 1:
+            runs[-1][1] = priority
+        else:
+            runs.append([priority, priority])
+    return [f'{first}–{last}' if first != last else str(first) for first, last in runs]
+
+
 def kernel_residue(system):
     """This feature's kernel objects, listed without either controller. Unreadable is not clean."""
     issues = []
@@ -770,7 +886,10 @@ def kernel_residue(system):
 
     def routing(family, label):
         rules = json_list(system, ['ip', '-j', family, 'rule', 'show'], f' {label} 策略路由规则')
-        used = sorted({rule.get('priority') for rule in rules if rule.get('priority') in PRIORITIES})
+        # Any rule at 18400-18402 (IPv6: 18402); at a priority only the 2026-11-28 revision uses, its
+        # own rules alone: anyone else's there is what that revision needs free (revision_issues()).
+        used = sorted({rule.get('priority') for rule in rules
+                       if rule.get('priority') in FAMILY_PRIORITIES[family] or own_rule(rule, family)})
         if used:
             issues.append(f'仍有 {label} 策略路由规则 ' + '、'.join(map(str, used)))
         # Every table, numerically, filtered by number: asking for TABLE alone fails until
@@ -904,21 +1023,29 @@ def held_by(line, pid):
 
 def revision_issues(system, plan):
     """What this directory's revision needs of this machine and does not find, by the checks
-    install.py makes before a fresh installation, on the new controller's own constants: a DNS
-    entry port that is free (one the running core alone holds is checked again after OFF) and
-    that only the core can bind, the tools the controller runs by their absolute paths, and a
-    kernel that loads its guard (nft --check, both forms) and holds its rules and resident
-    routes (in a throwaway network namespace). Read-only."""
+    install.py makes before a fresh installation, on the new controller's own constants: a core
+    unit that gives the core its capabilities and runs the controller's prepare and attach as
+    root, a DNS entry port that is free (one the running core alone holds is checked again after
+    OFF) and that only the core can bind, the tools the controller runs by their absolute paths,
+    a kernel that loads its guard (nft --check, both forms) and holds its rules and resident
+    routes (in a throwaway network namespace), and the priorities it reserves free of anyone
+    else's rules. Read-only."""
     installer = installer_scope(plan.source, plan.installer)
     controller = plan.sources['xq-proxyctl']
     try:
         scope = installer['controller_scope'](controller)
         port = scope['DNS_PORT']
         routing = installer['routing_probe'](scope, '-6' in system.families())
+        reserved = {family: frozenset(scope['RESERVED'][family]) for family in system.families()}
     except (RuntimeError, KeyError, TypeError, ValueError) as exc:
         return [f'无法从新版控制器读出它对本机的要求（{type(exc).__name__}: {exc}）；不能确认它能在这里开启，拒绝']
     entry = f'127.0.0.1:{port}'
     issues = []
+    unit = plan.sources[SERVICE].decode()
+    if issue := installer['unit_capability_issue'](unit):
+        issues.append(f'新版本的 {SERVICE} 不让代理核心绑定 DNS 入口 {entry}（{issue}），新版控制器会拒绝开启')
+    if issue := installer['unit_hook_issue'](unit):
+        issues.append(f'新版本的 {SERVICE} 没有以 root 执行新版控制器的 prepare 和 attach（{issue}），新版控制器会拒绝开启')
     sysctl = system.path(Path('/proc/sys/net'))
     if installer['threshold_issue'](port, sysctl):
         try:
@@ -968,6 +1095,23 @@ def revision_issues(system, plan):
     if done.returncode:
         issues.append(f'内核不能容纳新版控制器的策略路由和路由表 {scope.get("TABLE", TABLE)} 的常驻路由'
                       f'（在临时网络命名空间中试加：{failed(done)}）')
+    # A priority the new revision reserves and no earlier one used, taken by a rule that is not this
+    # feature's: the new ON refuses over it, and no OFF removes it. This feature's own rules there,
+    # and any rule at 18400-18402 (IPv6: 18402), are residue (kernel_residue()).
+    for family in system.families():
+        label = 'IPv4' if family == '-4' else 'IPv6'
+        try:
+            rules = json_list(system, ['ip', '-j', family, 'rule', 'show'], f' {label} 策略路由规则')
+        except RuntimeError as exc:
+            issues.append(f'{exc}；不能确认新版本要用的 {label} 策略路由优先级空闲')
+            continue
+        taken = sorted({rule['priority'] for rule in rules if rule.get('priority') in reserved[family]
+                        and rule['priority'] not in FAMILY_PRIORITIES[family] and not own_rule(rule, family)})
+        if taken:
+            issues.append(f'{label} 策略路由优先级 ' + '、'.join(map(str, taken)) + ' 已被其他规则占用；新版本开启会拒绝'
+                          f'（新版本的 {label} 规则使用 ' + '、'.join(spans(reserved[family]))
+                          + '，xq-proxyctl off 不删除不属于本功能的规则）。请先把这些规则移到其他优先级'
+                          f'（ip {family} rule show 列出它们）')
     return issues
 
 
@@ -1061,6 +1205,9 @@ def describe(plan, out):
     if plan.units:
         if plan.units_changed:
             out.say('systemd：' + '、'.join(plan.units_changed) + ' 有变化，替换后核对并执行 systemctl daemon-reload')
+        elif plan.units_written:
+            out.say('systemd：' + '、'.join(plan.units_written) + ' 内容不变、只改权限或属主，写入后仍执行 '
+                    'systemctl daemon-reload（systemd 按单元文件的修改时间判断它是否改动）')
         elif plan.reload:
             out.say('systemd：内存中的单元比磁盘上的旧（NeedDaemonReload=yes），将执行 systemctl daemon-reload')
         else:
@@ -1075,8 +1222,10 @@ def describe(plan, out):
         for issue in plan.residue:
             out.say('  - ' + issue)
     else:
-        out.say(f'开关与残留：干净的 OFF（没有 ON 标记、防直连规则表、策略路由 {PRIORITIES[0]}-{PRIORITIES[-1]}、'
-                f'路由表 {TABLE} 的路由、{TUN} 和 conntrack zone {DNS_ZONE} 中的连接）')
+        added = spans({*DNS_RULES, *LAN_RULES['-4'], *LAN_RULES['-6']})
+        out.say(f'开关与残留：干净的 OFF（没有 ON 标记、防直连规则表、策略路由 {"、".join(spans(FAMILY_PRIORITIES["-4"]))}'
+                f'（IPv6 为 {"、".join(spans(FAMILY_PRIORITIES["-6"]))}）的规则和'
+                f'本功能在 {"、".join(added)} 的规则、路由表 {TABLE} 的路由、{TUN} 和 conntrack zone {DNS_ZONE} 中的连接）')
 
 
 def clears_leftovers(system, newer):
@@ -1143,20 +1292,25 @@ def rollback_commands(out, backups, lead):
             out.say(f'  sudo python3 -I {SCRIPT} --rollback {backup}')
 
 
-def next_steps(out, backups, controller):
+def next_steps(out, backups, controller, renewed=False):
     """What to try after an upgrade. `backups`: what --rollback takes, newest first;
-    `controller`: the installed controller, whose boot-off the journal must show."""
+    `controller`: the installed controller, whose boot-off the journal must show; `renewed`:
+    proxy.bash got new content, whose functions a shell started before it does not have."""
     prefix = digest(controller)[:12]
-    out.say('下一步请在自己的终端执行（开启后 WSL 的全部流量经过 TUN，依赖本机网络的会话会受影响）：')
-    out.say('  1. xq_proxyon')
+    first = 2 if renewed else 1
+    out.say('下一步请在自己的终端执行（开启后 WSL 发往公网的流量经过 TUN，私网地址直连；依赖本机网络的会话会受影响）：')
+    if renewed:
+        out.say('  1. 新开一个 Bash 终端，或在本终端执行 source ~/.bashrc')
+        out.say('     proxy.bash 已更新，之前打开的终端里仍是旧版 xq_proxy* 函数；下面几步要用新版')
+    out.say(f'  {first}. xq_proxyon')
     out.say('     即 sudo /usr/local/sbin/xq-proxyctl on；应返回 0 并显示公网出口 IP')
-    out.say('  2. xq_proxystatus')
+    out.say(f'  {first + 1}. xq_proxystatus')
     out.say('     应返回 0：已开启，没有“检查异常”行，默认 DNS 探测成功')
-    out.say('  3. systemctl show -p MainPID --value xq-proxy.service')
+    out.say(f'  {first + 2}. systemctl show -p MainPID --value xq-proxy.service')
     out.say('     记下核心 PID；再执行一次 xq_proxyon，PID 应不变（重复 ON 不重启健康的核心）')
-    out.say('  4. xq_proxyoff，然后 xq_proxystatus')
+    out.say(f'  {first + 3}. xq_proxyoff，然后 xq_proxystatus')
     out.say('     应为已关闭，且没有残留')
-    out.say('  5. 在 Windows PowerShell 执行 wsl --terminate <发行版名>，完整重启发行版；重新进入后先不要 ON：')
+    out.say(f'  {first + 4}. 在 Windows PowerShell 执行 wsl --terminate <发行版名>，完整重启发行版；重新进入后先不要 ON：')
     out.say('     xq_proxystatus 应为 OFF；sudo journalctl -b -t xq-proxyctl --no-pager 中应有一条'
             f'“boot-off completed: … controller {prefix}”')
     out.say(f'     （{prefix} 是新版控制器 sha256 的前 12 位。WSL 不重启虚拟机时，-b 也列出升级前旧版控制器写的 '
@@ -1264,7 +1418,8 @@ def reload_units(system):
 
 def verify(system, plan, out, units):
     """After the files are in place: their bytes and owners, systemd (when `units` changed
-    or were reloaded), the new controller's status, a clean OFF."""
+    or were reloaded), the core unit as systemd holds it now, the new controller's status,
+    a clean OFF."""
     for entry in plan.entries:
         if not entry.wanted(inspect(system, entry.path, entry.account)):
             raise RuntimeError(f'{entry.path} 替换后的内容、权限或属主与预期不符')
@@ -1276,6 +1431,13 @@ def verify(system, plan, out, units):
             raise RuntimeError('daemon-reload 之后单元状态异常：'
                                + '；'.join(issues + [f'{unit} 仍需 daemon-reload' for unit in stale]))
         out.say('已核对：systemd 已加载新单元，启动复位仍启用，核心单元不自启')
+    # What install.py checks after its daemon-reload and the new controller's ON before its first
+    # change, of the unit systemd holds now (after any daemon-reload), never of the one read
+    # before the files were replaced.
+    issues = loaded_core_issues(system)
+    if issues:
+        raise RuntimeError(f'systemd 加载的 {SERVICE} 不能按新版控制器的要求启动代理核心：' + '；'.join(issues))
+    out.say(f'已核对：systemd 加载的 {SERVICE} 给代理核心所需的能力，并以 root 执行 prepare 和 attach')
     out.say(f'新版控制器 {CONTROLLER} status：')
     code = controller_status(system, out)
     if code:
@@ -1368,7 +1530,7 @@ def install(system, plan, out):
                     out.say(f'已替换 {entry.path}')
                 if plan.units_changed:
                     verify_units(system)
-                if plan.units_changed or plan.reload:
+                if plan.units_written or plan.reload:
                     reload_units(system)
                     reloaded = True
                     out.say('已执行 systemctl daemon-reload')
@@ -1428,7 +1590,11 @@ def install(system, plan, out):
                          + ('; daemon-reload' if reloaded else '') + (f'; backup {backup}' if backup else '')
                          + ('; verified the interrupted upgrade of ' + ', '.join(map(str, pending)) if pending else ''))
             out.say('升级完成：代理保持 OFF，网络和服务没有改动。')
-            next_steps(out, ([backup] if backup else []) + pending, controller)
+            # New content of proxy.bash, from this run or from the interrupted one it completed.
+            renewed = (any(entry.name == 'proxy.bash' and entry.found.data != entry.new for entry in written)
+                       or any(entry.name == 'proxy.bash' and digest(entry.new) != entry.installed
+                              for _, _, entries in plan.pending for entry in entries))
+            next_steps(out, ([backup] if backup else []) + pending, controller, renewed)
             return 0
         finally:
             if backup is not None:

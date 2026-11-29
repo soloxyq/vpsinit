@@ -61,6 +61,12 @@ SYSCTL = Path('/proc/sys/net')
 CONTROLLER_TOOLS = ('IP', 'NFT', 'SS', 'SYSTEMCTL', 'RUNUSER', 'PYTHON', 'CONNTRACK')
 # The core unit's capabilities: the DNS entry is a privileged port, which the core must bind.
 CORE_CAPABILITIES = ('CAP_NET_ADMIN', 'CAP_NET_RAW', 'CAP_NET_BIND_SERVICE')
+# The controller as the core unit runs it, as root (+): prepare before the core starts, attach
+# once it runs. systemd shows each command of these, with its flags, in the property + 'Ex'.
+CORE_HOOKS = (('ExecStartPre', 'prepare'), ('ExecStartPost', 'attach'))
+# Read only: the network namespace of this process, and the init it has to share it with.
+NETNS = Path('/proc/self/ns/net')
+PID1 = Path('/proc/1')
 # The control lock of every controller before the one with a root-only lock directory.
 LEGACY_LOCK = Path('/run/lock/xq-proxy.lock')
 # Every file written, and every file of the home read, is reached from here one directory
@@ -356,6 +362,19 @@ def unit_capability_issue(text):
     return None
 
 
+def unit_hook_issue(text):
+    """Why a core unit's text does not run the controller as ON needs it, or None.
+
+    Each of ExecStartPre and ExecStartPost is set once, to the controller's prepare and attach,
+    as root (+) and without '-', which would let the core run when either fails: attach gives
+    the core its routes only for the start prepare recorded.
+    """
+    for key, action in CORE_HOOKS:
+        if [value.strip() for value in re.findall(rf'^{key}=(.*)$', text, re.M)] != [f'+{CONTROLLER} {action}']:
+            return f'{SERVICE} must set {key}= exactly once, to +{CONTROLLER} {action}'
+    return None
+
+
 def read_sources():
     result = {}
     for name in ('xq-proxyctl', *UNITS, 'proxy.bash'):
@@ -372,6 +391,9 @@ def read_sources():
     issue = unit_capability_issue(result[SERVICE].decode())
     if issue:
         raise RuntimeError(f'The archived core unit cannot bind the DNS entry: {issue}.')
+    issue = unit_hook_issue(result[SERVICE].decode())
+    if issue:
+        raise RuntimeError(f'The archived core unit does not record and attach the core\'s start: {issue}.')
     return result
 
 
@@ -436,9 +458,10 @@ def missing_tools(scope, where=None):
 
 def routing_probe(scope, ipv6=True):
     """The command that adds the controller's rules and resident routes in a throwaway
-    network namespace: what the kernel must accept for ON (uidrange rules, a blackhole
-    and an unreachable route in the controller's table). The namespace and everything
-    in it vanish with the command; the host's routing is never touched."""
+    network namespace: what the kernel must accept for ON (rules by input device,
+    destination, UID range, and transport and port, unreachable ones among them; a
+    blackhole and an unreachable route in the controller's table). The namespace and
+    everything in it vanish with the command; the host's routing is never touched."""
     ip = scope['IP']
     lines = [[ip, '-4', 'route', 'add', *scope['BLACKHOLE'], 'table', scope['TABLE']]]
     if ipv6:
@@ -534,6 +557,68 @@ def loaded_unit_issue():
     return None
 
 
+def privileged_hook(value, action):
+    """Whether one command of an Exec*Ex property, as systemctl show prints it ('{ path=… ;
+    argv[]=… ; flags=… ; …}'), is the controller's action, run as root (+), its failure the start's."""
+    match = re.match(r'\{ path=(\S*) ; argv\[\]=(.*?) ; flags=(.*?) ; ', value)
+    if not match:
+        return False
+    flags = match.group(3).split()
+    return (match.group(1) == str(CONTROLLER) and match.group(2) == f'{CONTROLLER} {action}'
+            and 'privileged' in flags and 'ignore-failure' not in flags)
+
+
+def loaded_hook_issue():
+    """Why the core unit, as systemd has loaded it, does not run the controller as ON needs it,
+    or None: prepare and attach as root (+), neither of them allowed to fail, and nothing newer
+    on disk than what is loaded. Only the Ex properties show the + of a command; systemctl show
+    prints one once per command it holds, and not at all without one."""
+    shown = command('systemctl', 'show', '--property=NeedDaemonReload',
+                    *(f'--property={key}Ex' for key, _ in CORE_HOOKS), SERVICE, check=False)
+    if shown.returncode:
+        return f'systemctl show {SERVICE} failed: {shown.stderr.strip()}'
+    values = {}
+    for line in shown.stdout.splitlines():
+        name, separator, value = line.partition('=')
+        if separator:
+            values.setdefault(name, []).append(value)
+    for key, action in CORE_HOOKS:
+        if not any(privileged_hook(value, action) for value in values.get(key + 'Ex', [])):
+            return f'the loaded {SERVICE} does not run {key}=+{CONTROLLER} {action} as root'
+    reload = values.get('NeedDaemonReload', ['unknown'])[-1]
+    if reload != 'no':
+        return f'the loaded {SERVICE} is older than its file (NeedDaemonReload={reload})'
+    return None
+
+
+def host_issue():
+    """Why this is not the system the installation is for, or None: PID 1 must be systemd, and
+    this process in its network namespace, which the firewall and routing checks look at and
+    systemd starts the proxy in. Two processes share one when their ns/net has the same device
+    and inode; under unshare --pid --mount-proc, PID 1 is that namespace's own init."""
+    try:
+        if (PID1 / 'comm').read_text().strip() != 'systemd':
+            return 'PID 1 must be systemd. Configure WSL systemd and fully restart the distribution first.'
+        here, host = os.stat(NETNS), os.stat(PID1 / 'ns' / 'net')
+    except OSError as exc:
+        return f'Cannot compare this process with PID 1 ({exc}).'
+    if (here.st_dev, here.st_ino) != (host.st_dev, host.st_ino):
+        return ('Not in the network namespace of PID 1: the firewall and routing checks would not see the '
+                'network systemd starts the proxy in. Run the installer in the distribution itself.')
+    return None
+
+
+def reserved_issue(scope, family, rules):
+    """Why the rules of a family, as ip -N -j lists them, keep the controller's ON from adding its
+    own there, or None: any rule at a priority it reserves for that family, as its ON judges it."""
+    reserved = scope['RESERVED'][family]
+    busy = sorted({rule['priority'] for rule in rules if rule.get('priority') in reserved})
+    if not busy:
+        return None
+    return (f'Reserved policy routing priority is already in use ({family}: ' + ', '.join(map(str, busy))
+            + '; reserved: ' + ', '.join(scope['priority_ranges'](reserved)) + ').')
+
+
 def preflight():
     if os.geteuid() != 0:
         raise RuntimeError('Use sudo for --check as well, so firewall and routing checks are reliable.')
@@ -541,8 +626,9 @@ def preflight():
     release = platform.release().lower()
     if 'microsoft' not in release or 'wsl2' not in release:
         raise RuntimeError('This installer requires standard WSL2; it is not a general VPS installer.')
-    if Path('/proc/1/comm').read_text().strip() != 'systemd':
-        raise RuntimeError('PID 1 must be systemd. Configure WSL systemd and fully restart the distribution first.')
+    issue = host_issue()
+    if issue:
+        raise RuntimeError(issue)
     required = ('bash', 'python3', 'curl', 'ip', 'ss', 'nft', 'runuser', 'useradd', 'unshare',
                 'systemctl', 'systemd-analyze', 'wslinfo', 'sing-box')
     missing = [name for name in required if not shutil.which(name, path=SAFE_PATH)]
@@ -621,9 +707,9 @@ def preflight():
         raise RuntimeError('Existing xq-tun interface; no network changes were made.')
     ipv6 = (SYSCTL / 'ipv6').is_dir()     # a kernel booted with ipv6.disable=1 has no IPv6 rules at all
     for family in ('-4', '-6') if ipv6 else ('-4',):
-        rules = json.loads(command('ip', '-N', '-j', family, 'rule', 'show').stdout)
-        if any(rule.get('priority') in scope['PRIORITIES'] for rule in rules):
-            raise RuntimeError('Routing priorities 18400–18402 are already in use.')
+        issue = reserved_issue(scope, family, json.loads(command('ip', '-N', '-j', family, 'rule', 'show').stdout))
+        if issue:
+            raise RuntimeError(issue)
         routes = json.loads(command('ip', '-N', '-j', family, 'route', 'show', 'table', 'all').stdout)
         if any(str(route.get('table')) == scope['TABLE'] for route in routes):
             raise RuntimeError(f'Routing table {scope["TABLE"]} is already in use.')
@@ -663,13 +749,15 @@ def preflight():
             command('nft', '--check', '-f', '-', data=guard_probe)
         except RuntimeError as exc:
             raise RuntimeError('Kernel/nftables cannot load the controller guard (conntrack zone/mark, '
-                               f'raw-priority chain, inet output NAT): {exc}') from None
+                               'raw-priority chain, inet output NAT, address interval sets, routing header and '
+                               f'IP option matches): {exc}') from None
     # The rules and resident routes ON adds, in a network namespace of their own.
     try:
         command(*routing_probe(scope, ipv6))
     except RuntimeError as exc:
-        raise RuntimeError('The kernel cannot hold the controller\'s routing (uidrange rules, blackhole and '
-                           f'unreachable routes in table {scope["TABLE"]}): {exc}') from None
+        raise RuntimeError('The kernel cannot hold the controller\'s routing (iif, to, uidrange, ipproto/dport and '
+                           'unreachable rules; blackhole and unreachable routes in table '
+                           f'{scope["TABLE"]}): {exc}') from None
 
     original, _ = read_bashrc(account, target_home)
     if re.search(rb'xq_proxy(?:on|off|status)|_xq_proxy|xq-proxyctl|\.config/xq/proxy\.bash', original):
@@ -733,8 +821,9 @@ def install(account, target_home, sources, original, updated):
             raise RuntimeError('.bashrc changed right after its replacement; inspect it before using the switch.')
         command('bash', '-n', data=installed.decode())
         command('systemctl', 'daemon-reload')
-        # What ON checks before its first change: systemd gives the core the capability for its entry.
-        issue = loaded_unit_issue()
+        # What ON checks before its first change: systemd gives the core the capability for its
+        # entry, and runs the controller's prepare and attach as root around it.
+        issue = loaded_unit_issue() or loaded_hook_issue()
         if issue:
             raise RuntimeError(f'Unexpected core unit after daemon-reload ({issue}); inspect systemd before using the switch.')
         # Enable only the one-time OFF reset. No --now: installation never changes networking.
@@ -746,7 +835,8 @@ def install(account, target_home, sources, original, updated):
         print(f'Installed for {account.pw_name}. Backup and manifest: {backup}')
         print('Current mode: OFF. No TUN was started; DNS, routes and firewall were not changed.')
         print('Open a new Bash terminal, or run: source ~/.bashrc')
-        print('Then use xq_proxystatus; run xq_proxyon only when ready to enable all-WSL routing.')
+        print('Then use xq_proxystatus; run xq_proxyon only when ready to enable WSL-wide routing '
+              '(public destinations through the TUN, private ranges direct).')
         print('Recovery entry: sudo /usr/local/sbin/xq-proxyctl off')
         print('Controller log: sudo journalctl -t xq-proxyctl -n 80 --no-pager')
     except Exception:

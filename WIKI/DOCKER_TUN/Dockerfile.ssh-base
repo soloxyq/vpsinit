@@ -1,0 +1,9 @@
+FROM ubuntu:22.04
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      bash ca-certificates curl iproute2 openssh-client openssh-server python3 \
+ && rm -rf /var/lib/apt/lists/* \
+ && rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub \
+ && useradd --create-home --shell /bin/bash dev \
+ && printf '%s\n' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' \
+      'PermitRootLogin no' > /etc/ssh/sshd_config.d/10-docker-tun.conf

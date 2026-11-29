@@ -10,6 +10,24 @@
 
 以下命令适用于已安装 Docker Engine 的 Linux x86_64 宿主机。新机可以从官方 Ubuntu 22.04 镜像开始，首次启动时创建容器和家目录数据卷。原开发机已有同名容器时，请看下方「迁移已有开发容器」。
 
+### 一键配置
+
+将本目录放到新机后，在 Docker 宿主机执行：
+
+```bash
+bash ~/vpsinit/WIKI/DOCKER_TUN/install.sh
+```
+
+按提示输入**无认证 SOCKS5 节点的 IPv4 地址和端口**。这两项均为必填。交互终端随后会提示输入 SSH 客户端公钥文件路径；回车跳过时可通过 `docker exec -it --user dev my-vscode-sandbox bash` 登录。也可在运行前指定公钥和 SSH 的宿主端口：
+
+```bash
+bash ~/vpsinit/WIKI/DOCKER_TUN/install.sh --pubkey ~/client-ed25519.pub --ssh-port 2222
+```
+
+宿主机需要 Bash、Python 3、curl、tar、sha256sum、可访问的本地 Docker Engine 和 `/dev/net/tun`。使用公钥时还需 `ssh-keygen`。脚本先验证 SOCKS5 上游能转发 HTTPS，再在临时目录生成专属配置、经代理下载并校验 sing-box，随后构建镜像、创建容器、等待 SSH 并运行 `docker-tun-status`。已有官方归档可传入 `--archive /path/to/sing-box-1.14.4-linux-amd64.tar.gz`。镜像构建仍需能获取 Ubuntu 基础镜像和软件包。
+
+默认容器名为 `my-vscode-sandbox`，SSH 用户为 `dev`，宿主端口为 `16798`，家目录使用卷 `docker-tun-home`。成功后镜像标记为 `ubuntu22-dev-env-tun:installed`，容器重启策略设为 `always`。发现同名容器时脚本在构建前退出。启动或验收失败时会打印日志并清理本次创建的容器，保留家目录卷。仓库中的 `sing-box.json` 可继续作为下一台机器的模板。
+
 ### 准备文件和代理
 
 在新机检出包含本目录的仓库。如果改动还在原机的工作区，可以从**原机**传输部署目录。把 `new-host` 换成新机的 SSH 地址；两端需有 rsync。
@@ -36,20 +54,10 @@ curl --disable --noproxy '' --proxy socks5h://192.168.5.34:4066 \
 
 ### 构建并启动新容器
 
-以下基础镜像提供 SSH 用户 `dev`、网络工具和 CA 证书。SSH 主机密钥在容器首次启动时生成。
+手工部署使用与一键安装相同的 [SSH 基础镜像定义](Dockerfile.ssh-base)。它提供用户 `dev`、网络工具和 CA 证书；SSH 主机密钥在容器首次启动时生成。
 
 ```bash
-docker build -t docker-tun-ssh-base:22.04 - <<'DOCKERFILE'
-FROM ubuntu:22.04
-RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      bash ca-certificates curl iproute2 openssh-server python3 \
- && rm -rf /var/lib/apt/lists/* \
- && rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub \
- && useradd --create-home --shell /bin/bash dev \
- && printf '%s\n' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' \
-      'PermitRootLogin no' > /etc/ssh/sshd_config.d/10-docker-tun.conf
-DOCKERFILE
+docker build -t docker-tun-ssh-base:22.04 - < Dockerfile.ssh-base
 ```
 
 在 `WIKI/DOCKER_TUN` 目录构建 TUN 镜像并启动。构建工具会下载并校验固定版本的 sing-box；已有官方归档时可以把文件路径传给 `prepare-core.sh`。宿主端口默认使用 `16798`，已被占用时修改 `-p` 左侧端口。

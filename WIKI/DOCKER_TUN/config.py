@@ -8,13 +8,17 @@ import sys
 from pathlib import Path
 
 
-def read_config(path):
-    settings = json.loads(Path(path).read_text(encoding="utf-8"))
+def proxy_outbound(settings):
+    tag = settings["route"]["final"]
+    proxy, = (item for item in settings["outbounds"] if item.get("tag") == tag)
+    return proxy
+
+
+def runtime_settings(settings):
     if not isinstance(settings, dict):
         raise ValueError("configuration must be a JSON object")
     tun, = (item for item in settings["inbounds"] if item.get("type") == "tun")
-    outbound_tag = settings["route"]["final"]
-    proxy, = (item for item in settings["outbounds"] if item.get("tag") == outbound_tag)
+    proxy = proxy_outbound(settings)
     name = tun["interface_name"]
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", name):
         raise ValueError("invalid Linux TUN interface name")
@@ -38,8 +42,20 @@ def read_config(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
+    parser.add_argument("--set-proxy", nargs=2, metavar=("IPV4", "PORT"),
+                        help="write the validated config with this SOCKS5 endpoint to stdout")
     args = parser.parse_args()
     try:
-        print(*read_config(args.config))
+        settings = json.loads(args.config.read_text(encoding="utf-8"))
+        if args.set_proxy:
+            host, port = args.set_proxy
+            if not re.fullmatch(r"[0-9]{1,5}", port):
+                raise ValueError("SOCKS5 port must be a decimal integer from 1 to 65535")
+            proxy_outbound(settings).update(server=host, server_port=int(port))
+        values = runtime_settings(settings)
+        if args.set_proxy:
+            print(json.dumps(settings, ensure_ascii=False, indent=2))
+        else:
+            print(*values)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         sys.exit(f"docker-tun: invalid {args.config}: {exc}")

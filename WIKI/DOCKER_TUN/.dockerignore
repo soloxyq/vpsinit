@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!entrypoint.sh
+!sing-box.json
+!bin/
+!bin/sing-box

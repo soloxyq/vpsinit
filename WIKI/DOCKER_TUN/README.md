@@ -2,7 +2,9 @@
 
 这套方案用于 `~/docwork.sh` 启动的 `ubuntu22-dev-env` 开发容器。容器内所有用户的公网 IPv4 TCP 和 UDP 连接都经 `sing-tun0` 转发给 `192.168.5.34:4066` 的无认证 SOCKS5 服务。普通公网 DNS 由 sing-box 接管，经同一代理发送 DoH 查询。`10.0.0.0/8`、`172.16.0.0/12` 和 `192.168.0.0/16` 三段私网，以及 `169.254.0.0/16` 链路本地和 `224.0.0.0/24` 链路本地多播，均使用容器原有路由。本机回环照常工作。
 
-`entrypoint.sh` 先安装一条拒绝公网直出的 IPv4 策略路由，再启动 sing-box。TUN 就绪后才启动 SSH。TUN 接口消失时拒绝路由继续生效，sing-box 退出后容器随之退出，由 Docker 重启。公网 IPv6 在容器中禁用，公网 ICMP 被拒绝。
+`entrypoint.sh` 在启动 sing-box 前检查接口、TUN 子网、策略规则及表 `2022` 是否冲突。确认可用后先安装或复用拒绝公网直出的路由。TUN 具备配置的地址且接口标志含 `UP`，才安装转发路由；公网和上游选路检查通过后启动 SSH。TUN 消失时拒绝路由继续生效。sing-box 退出会触发容器退出并由 Docker 重启。公网 IPv6 在容器中禁用，公网 ICMP 被拒绝。
+
+`docker-tun-status` 从容器的 sing-box 配置读取接口与上游地址，分别报告 TUN 启用标志、IPv4 地址、公网及直连选路、默认 DNS 的实际路由与应答，以及禁用显式代理的 HTTPS 探测。上游故障时可继续从局域网 SSH 登录执行诊断。
 
 ## 在其他机器上首次部署
 
@@ -30,7 +32,7 @@ curl --disable --noproxy '' --proxy socks5h://192.168.5.34:4066 \
   -4fsS --max-time 20 https://api.ipify.org
 ```
 
-`192.168.5.34:4066` 是原部署的局域网代理。异地部署时先确定实际可达的无认证 SOCKS5 地址。如需替换，更新上方测试命令、`sing-box.json` 中的 `server` 和 `server_port`，以及 `entrypoint.sh` 里对上游执行的 `ip -4 route get`。上游地址应走原路由，位于默认直连范围外时，把它的 IPv4 `/32` 加入 `direct_cidrs`。以下验收命令中的上游地址也随之替换。
+`192.168.5.34:4066` 是原部署的局域网代理。换上游时只需修改 `sing-box.json` 中 SOCKS5 出站的 `server` 和 `server_port`，并在手工探测命令中使用新地址。启动器和诊断命令都读取该配置。上游在直连范围外时，会为其单个 IPv4 地址添加直连路由；这项例外对容器内访问该地址的所有端口生效。若与现有网络重叠，在同一 JSON 中调整 TUN 的 `address` 后再启动。
 
 ### 构建并启动新容器
 
@@ -41,7 +43,7 @@ docker build -t docker-tun-ssh-base:22.04 - <<'DOCKERFILE'
 FROM ubuntu:22.04
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      bash ca-certificates curl iproute2 openssh-server \
+      bash ca-certificates curl iproute2 openssh-server python3 \
  && rm -rf /var/lib/apt/lists/* \
  && rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub \
  && useradd --create-home --shell /bin/bash dev \
@@ -80,7 +82,7 @@ docker exec -i --user dev my-vscode-sandbox sh -c \
 
 ## 迁移已有开发容器
 
-在 Docker 宿主机上执行。宿主须有 `/dev/net/tun`，镜像及已校验的 sing-box 构建目标为 Linux x86_64。基础镜像应含 `bash`、`ip`、`openssh-server` 和 CA 证书。
+在 Docker 宿主机上执行。宿主须有 `/dev/net/tun`，镜像及已校验的 sing-box 构建目标为 Linux x86_64。基础镜像应含 `bash`、`iproute2`、`python3`、`curl`、`openssh-server` 和 CA 证书。
 
 ```bash
 cd ~/vpsinit/WIKI/DOCKER_TUN
@@ -120,7 +122,7 @@ docker run -d \
   ubuntu22-dev-env-tun
 ```
 
-`--network bridge` 配合显式公网 DNS，使系统 DNS 请求能经过 TUN。SSH `16798` 从局域网或宿主访问。换到其他私网时，Docker 宿主仍需能访问 SOCKS5 出口。如果局域网或自定义 Docker 网段使用其他地址范围，将实际 CIDR 加入 `entrypoint.sh` 的 `direct_cidrs`。如果更换 SOCKS5 出口，同步修改 `sing-box.json` 和入口脚本的就绪检查。公网来源的 SSH 回复也会按 TUN 规则处理。
+`--network bridge` 配合显式公网 DNS，使系统 DNS 请求能经过 TUN。SSH `16798` 从局域网或宿主访问。换到其他私网时，Docker 宿主仍需能访问 SOCKS5 出口。如果局域网或自定义 Docker 网段使用其他地址范围，将实际 CIDR 加入 `entrypoint.sh` 的 `direct_cidrs`。公网来源的 SSH 回复也会按 TUN 规则处理。
 
 ## 验收与回滚
 
@@ -132,19 +134,22 @@ docker run -d \
 docker restart my-vscode-sandbox
 ```
 
-这会重新运行入口脚本。入口脚本会先清理自己上一次留下的固定策略路由，再启动 sing-box、等待 `sing-tun0`，然后启动 SSH。无需再次执行 `docker run`。
+这会重新运行容器内已安装的入口。启动器复用已有的拒绝路由和匹配的策略规则，只移除已知旧版本的特定规则。遇到冲突时请用 `docker logs` 查看具体条目。
 
-如果当前镜像是在仓库改为通用私网规则之前构建的，在 Docker 宿主机停止容器、更新入口后再启动。`docker restart` 会复用容器里现有的入口脚本。
+### 从旧版本升级
+
+以现有开发镜像为基础构建一个新标签，保留原镜像。先在宿主机运行以下命令；构建和临时容器测试期间，现有 SSH 服务可以继续使用。测试容器使用独立网络命名空间，不挂载家目录，也不发布 SSH 端口。
 
 ```bash
 cd ~/vpsinit/WIKI/DOCKER_TUN &&
-bash -n entrypoint.sh && chmod 0755 entrypoint.sh &&
-docker stop my-vscode-sandbox &&
-docker cp entrypoint.sh my-vscode-sandbox:/usr/local/sbin/docker-tun-entrypoint &&
-docker start my-vscode-sandbox
+docker build --build-arg BASE_IMAGE=ubuntu22-dev-env-tun:latest \
+  -t ubuntu22-dev-env-tun:checked . &&
+bash tests/docker-cycle.sh ubuntu22-dev-env-tun:checked
 ```
 
-这一步只更新当前容器的写层。以后重新构建 `ubuntu22-dev-env-tun` 时，Dockerfile 会把同一版本固化到镜像。
+全新检出的目录先运行 `bash prepare-core.sh`。测试通过后，可按「替换原容器」小节保留旧容器，使用新镜像标签 `ubuntu22-dev-env-tun:checked` 和当前实际的端口、数据卷启动。首次部署使用的 `docker-tun-home:/home/dev` 与原开发机的家目录挂载不同。旧容器写层里新增的软件或配置若也要带到新容器，先按前文方法保存快照并以快照为构建基底。
+
+如果已经把新版入口、`config.py`、`policy.py` 和 `docker-tun-status` 安装到现有容器中，直接重启当前容器即可启用。容器写层里的更新随该容器保留，重建时使用包含新版文件的镜像。
 
 ### 验证路由与连通性
 
@@ -156,9 +161,32 @@ docker exec my-vscode-sandbox ip -4 route get 10.0.0.1
 docker exec my-vscode-sandbox ip -4 route get 172.18.0.1
 docker exec my-vscode-sandbox getent ahostsv4 example.com
 docker exec my-vscode-sandbox curl --disable --proxy '' --noproxy '*' -4fsS --max-time 20 https://api.ipify.org
+docker exec my-vscode-sandbox docker-tun-status
 ```
 
 公网路由应显示 `dev sing-tun0`。SOCKS5 出口和私网测试地址应使用原路由，在默认 bridge 上显示 `dev eth0`。路由查询只检查选路。连通性请用实际可达的局域网服务或原 SSH 账号连接宿主机的 `16798`，并测试需要的 UDP 应用。已有的应用代理环境变量可以从使用 TUN 的 shell 中移除，应用便会直接建立由 TUN 接管的连接。
+
+如果私网地址不是文档中的示例，可以传入实际地址：
+
+```bash
+docker exec my-vscode-sandbox docker-tun-status --private 10.20.0.1
+```
+
+状态检查返回 0 表示所选探测均通过，返回 1 表示检查发现异常，返回 2 表示参数、依赖或配置错误。指定 `--timeout 5` 可设置每项联网检查的时限。`127.0.0.11` 表示 Docker 内置 DNS 代查；私网 DNS 可以按局域网策略直连。诊断会区分这些路径和通过 TUN 的 DNS 应答。
+
+需要验收普通 UDP 时，在含 WSL_TUN 脚本的宿主机仓库里运行以下命令。测试在容器内通过普通 UDP 发送 STUN 请求，验证事务 ID 并报告服务端观察到的出口地址。
+
+```bash
+docker exec -i my-vscode-sandbox python3 -I - --timeout 8 \
+  < ~/vpsinit/WIKI/WSL_TUN/scripts/xq-proxy/check-udp.py
+```
+
+### 2026-11-29 宿主机验收记录
+
+- **隔离容器**。宿主机从开发镜像构建了 `ubuntu22-dev-env-tun:checked`（镜像 ID `e585bb83bd8f`）。`tests/docker-cycle.sh` 确认 SSH 可启动、私网和公网分别按预期选路。测试主动终止 sing-box 后，公网 TCP 连接被拒绝，私网和上游保留原路由；在同一网络命名空间再次启动入口，SSH 和 TUN 恢复。
+- **现有开发容器**。`my-vscode-sandbox` 在原容器写层安装了新版入口和诊断工具。宿主机重启该容器后，`docker-tun-status` 的 7 项检查全部通过。`sing-tun0` 已启用，地址为 `172.31.255.1/30`；公网和默认 DNS `8.8.8.8` 走表 `2022`，上游 `192.168.5.34:4066` 和测试私网地址 `192.168.1.1` 走 `eth0`。DNS 收到 A 记录，HTTPS 返回 `200`。
+
+本机以后重建开发容器时，在宿主机执行 `~/docwork.sh`。它的[仓库副本](docwork.sh)使用已验收的 `:checked` 标签、`16798:22` 端口映射和原家目录挂载。脚本用于创建容器；同名容器已存在时按上文的重启或替换步骤操作。
 
 ### 回滚
 

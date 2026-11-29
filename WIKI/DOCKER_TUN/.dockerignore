@@ -2,5 +2,8 @@
 !Dockerfile
 !entrypoint.sh
 !sing-box.json
+!status.py
+!config.py
+!policy.py
 !bin/
 !bin/sing-box

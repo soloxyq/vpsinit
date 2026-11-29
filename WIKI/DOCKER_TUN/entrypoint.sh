@@ -3,8 +3,7 @@ set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 config=/etc/sing-box/docker-tun.json
-tun=sing-tun0
-table=2022
+libdir=/usr/local/lib/docker-tun
 direct_cidrs=(
     10.0.0.0/8
     172.16.0.0/12
@@ -39,37 +38,14 @@ for scope in all default; do
         || die 'Disable IPv6 for all and default interfaces.'
 done
 
+config_values=$(python3 -I "$libdir/config.py" "$config")
+read -r tun tun_address upstream_ip upstream_port <<< "$config_values"
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Remove matching policy rules if the network namespace was reused.
-for legacy_rule in '100 192.168.5.0/24' '101 172.17.0.0/16' '104 224.0.0.0/4'; do
-    read -r priority cidr <<< "$legacy_rule"
-    while ip -4 rule del priority "$priority" to "$cidr" lookup main 2>/dev/null; do
-        :
-    done
-done
-priority=100
-for cidr in "${direct_cidrs[@]}"; do
-    while ip -4 rule del priority "$priority" to "$cidr" lookup main 2>/dev/null; do
-        :
-    done
-    ((priority += 1))
-done
-while ip -4 rule del priority 110 lookup "$table" 2>/dev/null; do
-    :
-done
-ip -4 route flush table "$table" 2>/dev/null || true
-
-# Keep the terminal route in place even when the TUN device disappears.
-ip -4 route add unreachable default table "$table" metric 32767
-priority=100
-for cidr in "${direct_cidrs[@]}"; do
-    ip -4 rule add priority "$priority" to "$cidr" lookup main
-    ((priority += 1))
-done
-ip -4 rule add priority 110 lookup "$table"
+/usr/local/bin/sing-box check -c "$config"
+uplink=$(python3 -I "$libdir/policy.py" prepare "$tun" "$tun_address" "$upstream_ip" "${direct_cidrs[@]}")
 
 install -d -m 0755 /run/sshd
 ssh-keygen -A
@@ -77,19 +53,8 @@ ssh-keygen -A
 
 /usr/local/bin/sing-box run -c "$config" &
 proxy_pid=$!
-
-for ((attempt = 0; attempt < 50; attempt++)); do
-    kill -0 "$proxy_pid" 2>/dev/null || die 'sing-box exited during startup.'
-    if [[ $(ip -4 -o addr show dev "$tun" 2>/dev/null) == *' inet 172.31.255.1/30 '* ]]; then
-        break
-    fi
-    sleep 0.2
-done
-(( attempt < 50 )) || die 'Timed out waiting for the TUN interface.'
-
-ip -4 route add default dev "$tun" table "$table" metric 10
-[[ $(ip -4 route get 8.8.8.8) == *" dev $tun "* ]] || die 'Public IPv4 route does not use TUN.'
-[[ $(ip -4 route get 192.168.5.34) == *' dev eth0 '* ]] || die 'SOCKS5 route does not use eth0.'
+python3 -I "$libdir/policy.py" wait "$tun" "$tun_address" "$proxy_pid"
+python3 -I "$libdir/policy.py" attach "$tun" "$upstream_ip" "$uplink"
 
 /usr/sbin/sshd -D -e &
 sshd_pid=$!

@@ -136,7 +136,7 @@ docker start my-vscode-sandbox
 
 端口和数据卷按当前容器的实际参数填写，首次部署使用的 `docker-tun-home:/home/dev` 与原开发机的家目录挂载不同。任何一步失败都可以按[回滚](#回滚)恢复。
 
-`--network bridge` 配合显式公网 DNS，使系统 DNS 请求能经过 TUN。SSH `16798` 从局域网或宿主访问。换到其他私网时，Docker 宿主仍需能访问 SOCKS5 出口。如果局域网或自定义 Docker 网段使用其他地址范围，将实际 CIDR 加入 `policy.py` 的 `DIRECT_CIDRS`（最多 10 段），入口和诊断都读取这一份。从公网直接 SSH 连不进来：回复会进入 TUN，到不了客户端，要先登录宿主，或走地址在直连网段内的 VPN。
+`--network bridge` 配合显式公网 DNS，使系统 DNS 请求能经过 TUN。SSH `16798` 从局域网或宿主访问。换到其他私网时，Docker 宿主仍需能访问 SOCKS5 出口。如果局域网或自定义 Docker 网段使用其他地址范围，将实际 CIDR 加入 `policy.py` 的 `DIRECT_CIDRS`（最多 10 段），入口和诊断都读取这一份。从公网直接 SSH 连不进来（原因见[已知限制](#已知限制)），要先登录宿主，或走地址在直连网段内的 VPN。
 
 ## 验收与回滚
 
@@ -271,7 +271,8 @@ bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate
 ### 已知限制
 
 - 只接管 IPv4。`169.254.0.0/16` 等直连段和局域网 DNS 不经代理。
-- 公网客户端连不进容器发布的端口：回复进入 TUN，到不了客户端。这是按选路查询推断的，没有实测。
+- 公网客户端连不进容器发布的端口。`eth0` 的 `rp_filter` 为 1（严格）：公网源地址的反向选路是 `sing-tun0`，核心停止时是 `unreachable`，都不是 `eth0`，入站包被内核丢弃。`ip route get 容器地址 from 8.8.8.8 iif eth0` 返回 `Invalid cross-device link`，换成局域网源地址则正常（2026-11-30，核心运行时）。放宽 `rp_filter` 后回复仍会进 TUN，到不了客户端。没有用真实公网客户端测过。
+- 上一条不能当防火墙用：方案不设置、也不检查 `rp_filter`；宿主上的 `docker-proxy`、SNAT 或端口转发工具会把来源换成网桥或局域网地址，这样的连接进得来。
 - 绑定到 `eth0` 的 socket 不按策略规则选路。内核这时会把公网地址当作同一链路上的主机，默认 bridge 不应答，连接因此不通；这是按内核代码推断的，没有实测。
 - 防直连只有路由一层。容器里有 root 权限的程序可以删掉它，`docker-tun-status` 和 `HEALTHCHECK` 能发现，但只在 sing-box 下次启动前自动补回。
 - 容器启动到入口装好拒绝路由之间，`docker exec` 进来的进程可能直连。SSH 在那之后才开放。

@@ -79,7 +79,7 @@
 
 ### Docker：需要在宿主机执行
 
-现有容器已在 2026-11-30 用 `upgrade.sh` 升级并通过验收，见 [README 的验收记录](DOCKER_TUN/README.md#验收记录)。还要按 README 重建一次镜像：新文件现在只在容器写层，`HEALTHCHECK` 也要重建后才有。`--rollback`、自动放回和新版 `install.sh` 没有在真实 Docker 上跑过。
+现有容器已在 2026-11-30 用 `upgrade.sh` 升级并通过验收，见 [README 的验收记录](DOCKER_TUN/README.md#验收记录)。同一天又重建镜像并换上了新容器。`--rollback`、自动放回和新版 `install.sh` 没有在真实 Docker 上跑过。
 
 之后可做：核心改用专用 UID（来自 WSL）。现在核心仍是 uid 0，能改写属于 root 的 `policy.py`，收窄能力挡不住这一点。做法是 `setpriv --reuid/--regid/--clear-groups`，`net_admin`、`net_raw` 同时放进 inheritable 和 ambient，配置对它可读，`docker-cycle.sh` 断言核心的 UID 不是 0。要在真实容器里验证，所以没有和这一批一起做。
 

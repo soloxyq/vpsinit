@@ -260,7 +260,9 @@ bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate
 | `upgrade.sh` 升级现有开发容器 | 宿主机运行通过，备份 `my-vscode-sandbox-20261130T133228Z`；升级后容器里四个文件与仓库逐字节相同、属主为 root | 2026-11-30 |
 | 升级后的 `docker-tun-status` 12 项及 `--udp` 全部 `[PASS]`，没有 `[WARN]`；核心只有 `NET_ADMIN`、`NET_RAW`，`NoNewPrivs` 为 1 | 在容器里以普通用户只读运行通过 | 2026-11-30 |
 | 上述代码和 `install.sh`、`config.py` 的离线测试 | 全部通过，另把入口、`policy.py`、`status.py`、`upgrade.sh`、`install.sh` 逐处改坏（35、43、40、88、31 种），每一种都有测试失败 | 2026-11-30 |
-| `upgrade.sh` 的自动放回和 `--rollback`、新版 `install.sh`、`HEALTHCHECK`、重建与替换命令 | **没有在宿主机上运行过** | — |
+| 「重建镜像」命令：以现有容器快照为基底构建，`docker-cycle.sh` 通过后打 `:checked` | 宿主机运行通过，镜像 `6bb4549a5952` | 2026-11-30，`65bc880` |
+| 换用压平后的新镜像 `1cc90785dca2`（5.49 GB）重建容器（创建于 14:01:52 UTC）：`docker ps` 显示 `healthy`，`docker-tun-status` 12 项及 `--udp` 全部 `[PASS]`，四个文件与仓库相同，`/tmp` 从 5.2 GB 降到不足 1 MB，SSH 主机密钥保留 | 宿主机 `docker ps`，其余在新容器里以普通用户只读核对 | 2026-11-30 |
+| `upgrade.sh` 的自动放回和 `--rollback`、新版 `install.sh`、`HEALTHCHECK` 报 `unhealthy`、回滚命令 | **没有在宿主机上运行过** | — |
 
 以后再改入口时，在宿主机通过 `bash upgrade.sh --check` 之前，不要替换正在使用的容器。
 

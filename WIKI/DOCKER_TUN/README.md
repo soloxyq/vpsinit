@@ -261,7 +261,7 @@ bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate
 | 升级后的 `docker-tun-status` 12 项及 `--udp` 全部 `[PASS]`，没有 `[WARN]`；核心只有 `NET_ADMIN`、`NET_RAW`，`NoNewPrivs` 为 1 | 在容器里以普通用户只读运行通过 | 2026-11-30 |
 | 上述代码和 `install.sh`、`config.py` 的离线测试 | 全部通过，另把入口、`policy.py`、`status.py`、`upgrade.sh`、`install.sh` 逐处改坏（35、43、40、88、31 种），每一种都有测试失败 | 2026-11-30 |
 | 「重建镜像」命令：以现有容器快照为基底构建，`docker-cycle.sh` 通过后打 `:checked` | 宿主机运行通过，镜像 `6bb4549a5952` | 2026-11-30，`65bc880` |
-| 换用压平后的新镜像 `1cc90785dca2`（5.49 GB）重建容器（创建于 14:01:52 UTC）：`docker ps` 显示 `healthy`，`docker-tun-status` 12 项及 `--udp` 全部 `[PASS]`，四个文件与仓库相同，`/tmp` 从 5.2 GB 降到不足 1 MB，SSH 主机密钥保留 | 宿主机 `docker ps`，其余在新容器里以普通用户只读核对 | 2026-11-30 |
+| 换用压平后的新镜像 `1cc90785dca2`（5.49 GB）重建容器 `2bb3cd8060b9`：`docker ps` 持续显示 `healthy`，`docker-tun-status` 12 项及 `--udp` 全部 `[PASS]`，5 项 `--fingerprint` 与 `bin/sing-box` 同仓库一致，`sing-box` 仅保留 `NET_ADMIN`、`NET_RAW`（`0x3000`）且 `NoNewPrivs=1`，HTTPS 与 STUN UDP 出口一致，发往 `8.8.8.8` 与保留地址 `198.51.100.53` 的 TCP/UDP 53 均由核心本地接管应答，公网 `ping` 被拒，5 个接口 `disable_ipv6=1` 且 IPv6 外连报 `EADDRNOTAVAIL`，5 套离线测试在容器内全过，`/tmp` 从 5.2 GB 降到不足 1 MB，SSH 主机密钥保留 | 宿主机 `docker ps`、`docker images`，其余在新容器里以普通用户只读核对 | 2026-11-30 |
 | `upgrade.sh` 的自动放回和 `--rollback`、新版 `install.sh`、`HEALTHCHECK` 报 `unhealthy`、回滚命令 | **没有在宿主机上运行过** | — |
 
 以后再改入口时，在宿主机通过 `bash upgrade.sh --check` 之前，不要替换正在使用的容器。
@@ -273,7 +273,7 @@ bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate
 - 只接管 IPv4。`169.254.0.0/16` 等直连段和局域网 DNS 不经代理。
 - 公网客户端连不进容器发布的端口。`eth0` 的 `rp_filter` 为 1（严格）：公网源地址的反向选路是 `sing-tun0`，核心停止时是 `unreachable`，都不是 `eth0`，入站包被内核丢弃。`ip route get 容器地址 from 8.8.8.8 iif eth0` 返回 `Invalid cross-device link`，换成局域网源地址则正常（2026-11-30，核心运行时）。放宽 `rp_filter` 后回复仍会进 TUN，到不了客户端。没有用真实公网客户端测过。
 - 上一条不能当防火墙用：方案不设置、也不检查 `rp_filter`；宿主上的 `docker-proxy`、SNAT 或端口转发工具会把来源换成网桥或局域网地址，这样的连接进得来。
-- 绑定到 `eth0` 的 socket 不按策略规则选路。内核这时会把公网地址当作同一链路上的主机，默认 bridge 不应答，连接因此不通；这是按内核代码推断的，没有实测。
+- 强绑 `eth0` 的选路不走默认网关。2026-11-30 在容器内（宿主机内核 `5.4.0-150-generic`，普通用户 `uid 1007`）核对：`SO_BINDTODEVICE("eth0")` 因缺少 `CAP_NET_RAW` 返回 `EPERM`；无特权的 `IP_UNICAST_IF(eth0)` 发起 TCP/UDP `connect` 时本地源地址仍为 `172.31.255.1`（仍进 `sing-tun0`）；`ip -4 route get 8.8.8.8 oif eth0` 返回 `dev eth0 src 172.17.0.2`、不带 `gateway`（`192.168.5.34 oif eth0` 则带 `via 172.17.0.1`），即内核把公网目标当作同一链路上的主机处理。以 root 实际调用 `SO_BINDTODEVICE("eth0")` 向外发包观察默认 bridge 不应答尚未实测。
 - 防直连只有路由一层。容器里有 root 权限的程序可以删掉它，`docker-tun-status` 和 `HEALTHCHECK` 能发现，但只在 sing-box 下次启动前自动补回。
 - 容器启动到入口装好拒绝路由之间，`docker exec` 进来的进程可能直连。SSH 在那之后才开放。
 

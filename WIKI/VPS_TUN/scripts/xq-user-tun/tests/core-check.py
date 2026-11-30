@@ -24,7 +24,9 @@ systemd is not available in a network namespace. The controller's systemctl
 calls are answered by a stand-in that does what the unit says: ExecStartPre
 (sing-box check, then prepare), ExecStart, ExecStartPost (attach), and
 ConditionPathExists. Every other command the controller may run is ip, nft or
-conntrack, which act on this namespace. The controller's files live in a
+conntrack, which act on this namespace, and the core's own check of its
+configuration. The controller's greeting of the upstream is left out, as nothing
+answers there (tests/test_lifecycle.py covers it). The controller's files live in a
 root-only directory below /run that is removed at the end; no host route, rule,
 sysctl, service or DNS setting is touched. The one sysctl written besides those
 of the test's own TUN, ip_unprivileged_port_start, is this namespace's own.
@@ -411,6 +413,8 @@ def sandbox(ctl, base, core):
             if check and code:
                 raise RuntimeError(' '.join(args) + ': ' + err.strip())
             return SimpleNamespace(returncode=code, stdout=out, stderr=err)
+        if args[0] == scope['CORE']:
+            return command([core, *args[1:]], check=check, **kwargs)
         if args[0] not in (IP, NFT, CONNTRACK):
             raise AssertionError('Unexpected controller command in the namespace test: ' + repr(args))
         return command(args, check=check, **kwargs)
@@ -420,8 +424,9 @@ def sandbox(ctl, base, core):
             raise KeyError(name)
         return SimpleNamespace(pw_uid=OWNER, pw_gid=OWNER)
 
-    # The host's NSS configuration is not what this test is about.
-    scope.update(atomic=checked_atomic, run=checked_run, pwd=SimpleNamespace(getpwnam=account), check_nss=lambda: None)
+    # The host's NSS configuration is not what this test is about, and no upstream answers in the namespace.
+    scope.update(atomic=checked_atomic, run=checked_run, pwd=SimpleNamespace(getpwnam=account),
+                 check_nss=lambda: None, check_upstream=lambda: None)
     scope['load_settings']()
     return scope, unit
 

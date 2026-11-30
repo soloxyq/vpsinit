@@ -19,6 +19,15 @@ def runtime_settings(settings):
         raise ValueError("configuration must be a JSON object")
     tun, = (item for item in settings["inbounds"] if item.get("type") == "tun")
     proxy = proxy_outbound(settings)
+    # What sing-box check accepts but this deployment cannot work without.
+    if tun.get("auto_route"):
+        raise ValueError("auto_route must stay off: policy.py owns the rules and table 2022")
+    for server in settings["dns"]["servers"]:
+        if server.get("detour") != proxy["tag"]:
+            raise ValueError(f"DNS server {server.get('tag')} must use the SOCKS5 outbound as its detour")
+    ports = [rule.get("port") for rule in settings["route"]["rules"] if rule.get("action") == "hijack-dns"]
+    if not any(53 in (port if isinstance(port, list) else [port]) for port in ports):
+        raise ValueError("no route rule hijacks DNS on port 53")
     name = tun["interface_name"]
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", name):
         raise ValueError("invalid Linux TUN interface name")

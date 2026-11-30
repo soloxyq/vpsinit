@@ -1,10 +1,12 @@
 # Docker Ubuntu TUN
 
-这套方案用于 `~/docwork.sh` 启动的 `ubuntu22-dev-env` 开发容器。容器内所有用户的公网 IPv4 TCP 和 UDP 连接都经 `sing-tun0` 转发给 `192.168.5.34:4066` 的无认证 SOCKS5 服务。普通公网 DNS 由 sing-box 接管，经同一代理发送 DoH 查询。`10.0.0.0/8`、`172.16.0.0/12` 和 `192.168.0.0/16` 三段私网，以及 `169.254.0.0/16` 链路本地和 `224.0.0.0/24` 链路本地多播，均使用容器原有路由。本机回环照常工作。
+这套方案用于 `~/docwork.sh` 启动的开发容器。容器内所有用户的公网 IPv4 TCP 和 UDP 连接都经 `sing-tun0` 转发给 `192.168.5.34:4066` 的无认证 SOCKS5 服务。普通公网 DNS 由 sing-box 接管，经同一代理发送 DoH 查询。`10.0.0.0/8`、`172.16.0.0/12` 和 `192.168.0.0/16` 三段私网，以及 `169.254.0.0/16` 链路本地和 `224.0.0.0/24` 链路本地多播，均使用容器原有路由。本机回环照常工作。
 
-`entrypoint.sh` 在启动 sing-box 前检查接口、TUN 子网、策略规则及表 `2022` 是否冲突。确认可用后先安装或复用拒绝公网直出的路由。TUN 具备配置的地址且接口标志含 `UP`，才安装转发路由；公网和上游选路检查通过后启动 SSH。TUN 消失时拒绝路由继续生效。sing-box 退出会触发容器退出并由 Docker 重启。公网 IPv6 在容器中禁用，公网 ICMP 被拒绝。
+`entrypoint.sh` 先装好或补齐拒绝公网直出的路由和策略规则，并核对结果。表 `2022` 或规则里有无法识别的条目、装不上时容器退出，SSH 不会启动。随后核对 TUN 名称和子网没有被占用、上游有路由，再启动 sing-box：TUN 具备配置的地址且接口标志含 `UP`，才安装转发路由，并重新核对整套规则和选路。第一次启动 sing-box 之后开放 SSH，不论它是否成功。公网 IPv6 在容器中禁用，公网 ICMP 被拒绝。
 
-`docker-tun-status` 从容器的 sing-box 配置读取接口与上游地址，分别报告 TUN 启用标志、IPv4 地址、公网及直连选路、默认 DNS 的实际路由与应答，以及禁用显式代理的 HTTPS 探测。上游故障时可继续从局域网 SSH 登录执行诊断。
+sing-box 退出、被杀、起不来，或者配置写坏（JSON 读不出来、TUN 子网被占用等）时，容器和其中的会话继续运行。没有 TUN 时拒绝路由挡住公网，局域网和 SSH 照常，可以登录进去修；入口按 2、4、8 秒直到 30 秒的间隔在原地重启 sing-box，每次启动前先核对并补回规则和拒绝路由。只有这一步做不到（例如出现无法识别的策略规则）时容器才退出，由 Docker 重启。sing-box 以 root 运行，只保留 `NET_ADMIN`、`NET_RAW` 两项能力，并设置 `no_new_privs`。
+
+`docker-tun-status` 从容器的 sing-box 配置读取接口与上游地址，逐项报告 TUN 标志与地址、整套策略规则和拒绝路由、IPv6、核心加载的配置是否就是磁盘上的配置、部署文件是否只有 root 能改写、公网与直连选路、SOCKS5 握手、默认 DNS 的实际路由与应答，以及禁用显式代理的 HTTPS 探测。上游故障时可继续从局域网 SSH 登录执行诊断。
 
 ## 在其他机器上首次部署
 
@@ -24,9 +26,11 @@ bash ~/vpsinit/WIKI/DOCKER_TUN/install.sh
 bash ~/vpsinit/WIKI/DOCKER_TUN/install.sh --pubkey ~/client-ed25519.pub --ssh-port 2222
 ```
 
-宿主机需要 Bash、Python 3、curl、tar、sha256sum、可访问的本地 Docker Engine 和 `/dev/net/tun`。使用公钥时还需 `ssh-keygen`。脚本先验证 SOCKS5 上游能转发 HTTPS，再在临时目录生成专属配置、经代理下载并校验 sing-box，随后构建镜像、创建容器、等待 SSH 并运行 `docker-tun-status`。已有官方归档可传入 `--archive /path/to/sing-box-1.14.4-linux-amd64.tar.gz`。镜像构建仍需能获取 Ubuntu 基础镜像和软件包。
+加 `--check` 只做构建之前的检查（配置、Docker、TUN 设备、同名容器、上游 HTTPS），不改动宿主机。
 
-默认容器名为 `my-vscode-sandbox`，SSH 用户为 `dev`，宿主端口为 `16798`，家目录使用卷 `docker-tun-home`。成功后镜像标记为 `ubuntu22-dev-env-tun:installed`，容器重启策略设为 `always`。发现同名容器时脚本在构建前退出。启动或验收失败时会打印日志并清理本次创建的容器，保留家目录卷。仓库中的 `sing-box.json` 可继续作为下一台机器的模板。
+宿主机需要 Bash、Python 3、curl、tar、sha256sum、可访问的本地 Docker Engine 和 `/dev/net/tun`。使用公钥时还需 `ssh-keygen`。脚本先在临时目录生成并校验专属配置，再验证 SOCKS5 上游能转发 HTTPS，经代理下载并校验 sing-box，随后构建镜像、创建容器、等待 TUN 和 SSH 就绪并运行 `docker-tun-status`。已有官方归档可传入 `--archive /path/to/sing-box-1.14.4-linux-amd64.tar.gz`。镜像构建仍需能获取 Ubuntu 基础镜像和软件包。
+
+默认容器名为 `my-vscode-sandbox`，SSH 用户为 `dev`，宿主端口为 `16798`，家目录使用卷 `docker-tun-home`。成功后镜像标记为 `ubuntu22-dev-env-tun:installed`，容器重启策略设为 `always`。发现同名容器时脚本在构建前退出。启动或验收失败时会打印日志并清理本次创建的容器，保留家目录卷。仓库中的 `sing-box.json` 可继续作为下一台机器的模板；本机输入的上游只写进镜像，以后升级请用下文的方法，它们会保留容器自己的配置。
 
 ### 准备文件和代理
 
@@ -50,7 +54,7 @@ curl --disable --noproxy '' --proxy socks5h://192.168.5.34:4066 \
   -4fsS --max-time 20 https://api.ipify.org
 ```
 
-`192.168.5.34:4066` 是原部署的局域网代理。换上游时只需修改 `sing-box.json` 中 SOCKS5 出站的 `server` 和 `server_port`，并在手工探测命令中使用新地址。启动器和诊断命令都读取该配置。上游在直连范围外时，会为其单个 IPv4 地址添加直连路由；这项例外对容器内访问该地址的所有端口生效。若与现有网络重叠，在同一 JSON 中调整 TUN 的 `address` 后再启动。
+`192.168.5.34:4066` 是原部署的局域网代理。换上游时只需修改 `sing-box.json` 中 SOCKS5 出站的 `server` 和 `server_port`，并在手工探测命令中使用新地址。启动器和诊断命令都读取该配置。上游在直连范围外时，会为其单个 IPv4 地址添加查主路由表的策略规则；这项例外对容器内访问该地址的所有端口生效。若与现有网络重叠，在同一 JSON 中调整 TUN 的 `address` 后再启动。`config.py` 在构建、启动和诊断时都会拒绝开启 `auto_route`、DNS 不经 SOCKS5 出站或缺少 53 端口接管的配置。
 
 ### 构建并启动新容器
 
@@ -90,34 +94,31 @@ docker exec -i --user dev my-vscode-sandbox sh -c \
 
 ## 迁移已有开发容器
 
-在 Docker 宿主机上执行。宿主须有 `/dev/net/tun`，镜像及已校验的 sing-box 构建目标为 Linux x86_64。基础镜像应含 `bash`、`iproute2`、`python3`、`curl`、`openssh-server` 和 CA 证书。
+在 Docker 宿主机上执行。宿主须有 `/dev/net/tun`，镜像及已校验的 sing-box 构建目标为 Linux x86_64。基础镜像应含 `bash`、`iproute2`、`python3`、`curl`、`setpriv`（`util-linux`）、`openssh-server` 和 CA 证书。
 
 ```bash
-cd ~/vpsinit/WIKI/DOCKER_TUN
-bash prepare-core.sh
-docker build -t ubuntu22-dev-env-tun .
+cd ~/vpsinit/WIKI/DOCKER_TUN &&
+bash prepare-core.sh &&
+docker build -t ubuntu22-dev-env-tun:candidate . &&
+bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate &&
+docker tag ubuntu22-dev-env-tun:candidate ubuntu22-dev-env-tun:checked
 ```
 
-`prepare-core.sh` 固定下载并校验 sing-box `1.14.4`。也可传入已下载的官方 `sing-box-1.14.4-linux-amd64.tar.gz`，校验规则相同。生成的核心保存在本地 `bin/`，由构建步骤复制进镜像。
+`prepare-core.sh` 固定下载并校验 sing-box `1.14.4`。也可传入已下载的官方 `sing-box-1.14.4-linux-amd64.tar.gz`，校验规则相同。生成的核心保存在本地 `bin/`，由构建步骤复制进镜像。隔离测试通过之后才打 `:checked` 标签，`docwork.sh` 用的就是这个标签。
 
-如果要保留旧容器写入 `/etc`、`/usr` 或 `/var` 的内容，先通过 `docker diff my-vscode-sandbox` 核对。可以备份所需文件，也可用以下命令以旧容器写层为基底构建，该命令应在停旧容器前执行。
-
-```bash
-docker commit my-vscode-sandbox ubuntu22-dev-env:pre-tun
-docker build --build-arg BASE_IMAGE=ubuntu22-dev-env:pre-tun -t ubuntu22-dev-env-tun .
-```
+如果要保留旧容器写入 `/etc`、`/usr` 或 `/var` 的内容，先通过 `docker diff my-vscode-sandbox` 核对。可以备份所需文件，也可以先执行 `docker commit my-vscode-sandbox ubuntu22-dev-env:pre-tun`，再给上面的 `docker build` 加上 `--build-arg BASE_IMAGE=ubuntu22-dev-env:pre-tun`，以旧容器写层为基底。
 
 家目录由原有的 `/home/xuqian:/home/xuqian` 挂载保留。旧容器未保存到该挂载的 SSH host key 或系统配置，在使用原基础镜像重建时需单独迁移。
 
 ### 替换原容器
 
-新镜像构建成功后，停用并保留旧容器，再用原容器名和端口启动。
+旧容器先改名、新容器先创建，都成功之后才停旧启新。`create` 失败时旧容器还在运行，先按[回滚](#回滚)把它改回原名，再重新执行。
 
 ```bash
-docker update --restart=no my-vscode-sandbox &&
-docker stop my-vscode-sandbox &&
-docker rename my-vscode-sandbox my-vscode-sandbox-before-tun &&
-docker run -d \
+old=my-vscode-sandbox-$(date +%Y%m%d-%H%M%S) &&
+docker rename my-vscode-sandbox "$old" &&
+echo "旧容器改名为 $old" &&
+docker create \
   --name my-vscode-sandbox \
   --network bridge --dns 8.8.8.8 \
   --device=/dev/net/tun --cap-add=NET_ADMIN \
@@ -127,87 +128,173 @@ docker run -d \
   -p 16798:22 \
   -v /home/xuqian:/home/xuqian \
   --restart always \
-  ubuntu22-dev-env-tun
+  ubuntu22-dev-env-tun:checked &&
+docker update --restart=no "$old" &&
+docker stop "$old" &&
+docker start my-vscode-sandbox
 ```
 
-`--network bridge` 配合显式公网 DNS，使系统 DNS 请求能经过 TUN。SSH `16798` 从局域网或宿主访问。换到其他私网时，Docker 宿主仍需能访问 SOCKS5 出口。如果局域网或自定义 Docker 网段使用其他地址范围，将实际 CIDR 加入 `entrypoint.sh` 的 `direct_cidrs`。公网来源的 SSH 回复也会按 TUN 规则处理。
+端口和数据卷按当前容器的实际参数填写，首次部署使用的 `docker-tun-home:/home/dev` 与原开发机的家目录挂载不同。任何一步失败都可以按[回滚](#回滚)恢复。
+
+`--network bridge` 配合显式公网 DNS，使系统 DNS 请求能经过 TUN。SSH `16798` 从局域网或宿主访问。换到其他私网时，Docker 宿主仍需能访问 SOCKS5 出口。如果局域网或自定义 Docker 网段使用其他地址范围，将实际 CIDR 加入 `policy.py` 的 `DIRECT_CIDRS`（最多 10 段），入口和诊断都读取这一份。从公网直接 SSH 连不进来：回复会进入 TUN，到不了客户端，要先登录宿主，或走地址在直连网段内的 VPN。
 
 ## 验收与回滚
 
 ### 已创建容器的重启
 
-当前容器已经使用与仓库版本相同的 `ubuntu22-dev-env-tun` 创建，并且保留了 `/dev/net/tun`、`NET_ADMIN`、IPv6 设置和 `always` 重启策略时，只需要在 Docker 宿主机执行：
+容器保留了 `/dev/net/tun`、`NET_ADMIN`、IPv6 设置和 `always` 重启策略时，只需要在 Docker 宿主机执行：
 
 ```bash
 docker restart my-vscode-sandbox
 ```
 
-这会重新运行容器内已安装的入口。启动器复用已有的拒绝路由和匹配的策略规则，只移除已知旧版本的特定规则。遇到冲突时请用 `docker logs` 查看具体条目。
+启动器复用已有的拒绝路由和匹配的策略规则，只移除已知旧版本的特定规则，以及换上游之后留下的优先级 99 例外。遇到冲突时请用 `docker logs` 查看具体条目。要确认容器里的文件就是仓库里的版本，比较两边的哈希：
 
-### 从旧版本升级
+```bash
+diff <(docker exec my-vscode-sandbox docker-tun-status --fingerprint) \
+     <(python3 ~/vpsinit/WIKI/DOCKER_TUN/status.py --fingerprint)
+```
 
-以现有开发镜像为基础构建一个新标签，保留原镜像。先在宿主机运行以下命令；构建和临时容器测试期间，现有 SSH 服务可以继续使用。测试容器使用独立网络命名空间，不挂载家目录，也不发布 SSH 端口。
+没有输出表示一致。`sing-box.json` 一行不同是正常的：容器里是这台机器自己的上游。2026-11-30 以前的版本没有 `--fingerprint`。
+
+### 换上游或改其他配置
+
+不必重启容器。在容器里以 root 改好 `/etc/sing-box/docker-tun.json`，先检查，再让入口用它重新启动核心：
+
+```bash
+docker exec my-vscode-sandbox sh -ec '
+  python3 -I /usr/local/lib/docker-tun/config.py /etc/sing-box/docker-tun.json
+  sing-box check -c /etc/sing-box/docker-tun.json
+  kill "$(pidof sing-box)"'
+```
+
+SSH 会话不断，公网连接要重新建立。通常几秒后恢复（入口等 2 秒再启动核心），核心刚失败过时下一次启动最多再等 30 秒；之后运行 `docker-tun-status` 确认。只适用于 2026-11-30 以后的入口，更早的入口在核心退出时结束容器。
+
+### 原地升级
+
+`upgrade.sh` 在 Docker 宿主机上把现有容器里的入口、策略、配置读取和诊断换成本目录的版本。镜像、端口、数据卷、写层里的软件、SSH 主机密钥、sing-box 核心及其配置都不变。
+
+```bash
+cd ~/vpsinit/WIKI/DOCKER_TUN && bash upgrade.sh --check
+```
+
+通过之后：
+
+```bash
+cd ~/vpsinit/WIKI/DOCKER_TUN && bash upgrade.sh
+```
+
+`--check` 比较文件、确认现有容器通过 `docker-tun-status`、用新的 `config.py` 读一遍容器里的配置、核对两边的直连网段相同，再以容器的镜像启动一个临时隔离容器、换上新文件运行 `tests/docker-cycle.sh`；它不停止、不改动现有容器。正式运行重复这些检查，把原来的文件备份到 `~/docker-tun-backup/`，然后停止容器、替换、启动并运行 `docker-tun-status`。容器里的会话会在这时断开。替换中途失败、被中断（包括终端断开）或验收不通过时自动放回原来的文件并重新启动，放回期间不理会 Ctrl-C。返回 0 才表示容器里已经是要装的文件并通过了验收。之后想退回，用它最后打印的 `--rollback` 命令。
+
+- 宿主机要有 GNU tar、util-linux 的 `flock` 和 `setsid`、Python 3.6 以上；缺少时在停止容器之前就会退出。
+- 改过直连网段的容器（旧版写在 `entrypoint.sh` 的 `direct_cidrs`），先把同样的网段写进本目录 `policy.py` 的 `DIRECT_CIDRS`，否则升级会拒绝。重建镜像之前也要先写好，那里没有这项检查。
+- 升级被强行终止时（`kill -9`、断电），文件可能只换了一半，容器可能停着；断电或 Docker 服务重启之后，`--restart always` 会让它带着这些文件启动，可能反复重启。再运行一次 `bash upgrade.sh`，它会指出该放回哪个备份。
+- 从停着的或者本来就没通过验收的容器放回时，没有可以退回的状态：装好备份里的文件，验收没通过也留着，并返回非零。这时换下的文件另存为带 `-unverified` 后缀的目录，只作留底。
+- 文件以 root 属主写入。直接用 `docker cp` 放单个文件会保留它在宿主上的属主，容器里的普通用户就可能改写以 root 运行的程序，`docker-tun-status` 会报告 `[FAIL] 部署文件`。
+
+原地升级只改容器写层。以后用 `docwork.sh` 或 `docker run` 从旧镜像重建时会回到旧文件，所以之后还应重建一次镜像。`HEALTHCHECK` 也要等重建后的容器才有。
+
+### 重建镜像
+
+以现有容器的快照为基底，保留写层里的软件、SSH 主机密钥，以及容器自己的 sing-box 核心和配置。不要直接在本目录执行 `docker build`，那会把镜像里的上游改回仓库模板的地址。
 
 ```bash
 cd ~/vpsinit/WIKI/DOCKER_TUN &&
-docker build --build-arg BASE_IMAGE=ubuntu22-dev-env-tun:latest \
-  -t ubuntu22-dev-env-tun:checked . &&
-bash tests/docker-cycle.sh ubuntu22-dev-env-tun:checked
+stage=$(mktemp -d) &&
+mkdir "$stage/bin" &&
+cp Dockerfile .dockerignore entrypoint.sh status.py config.py policy.py "$stage/" &&
+docker cp my-vscode-sandbox:/usr/local/bin/sing-box "$stage/bin/sing-box" &&
+docker cp my-vscode-sandbox:/etc/sing-box/docker-tun.json "$stage/sing-box.json" &&
+docker commit my-vscode-sandbox ubuntu22-dev-env-tun:base &&
+docker build --build-arg BASE_IMAGE=ubuntu22-dev-env-tun:base \
+  -t ubuntu22-dev-env-tun:candidate "$stage" &&
+bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate &&
+docker tag ubuntu22-dev-env-tun:candidate ubuntu22-dev-env-tun:checked
 ```
 
-全新检出的目录先运行 `bash prepare-core.sh`。测试通过后，可按「替换原容器」小节保留旧容器，使用新镜像标签 `ubuntu22-dev-env-tun:checked` 和当前实际的端口、数据卷启动。首次部署使用的 `docker-tun-home:/home/dev` 与原开发机的家目录挂载不同。旧容器写层里新增的软件或配置若也要带到新容器，先按前文方法保存快照并以快照为构建基底。
-
-如果已经把新版入口、`config.py`、`policy.py` 和 `docker-tun-status` 安装到现有容器中，直接重启当前容器即可启用。容器写层里的更新随该容器保留，重建时使用包含新版文件的镜像。
+`docker commit` 期间容器会暂停几秒。测试通过后可按「替换原容器」换用新镜像，也可以留到下次需要重建时再用。
 
 ### 验证路由与连通性
 
 ```bash
 docker logs --tail 50 my-vscode-sandbox
+docker exec my-vscode-sandbox docker-tun-status
+docker exec my-vscode-sandbox docker-tun-status --udp
 docker exec my-vscode-sandbox ip -4 route get 8.8.8.8
 docker exec my-vscode-sandbox ip -4 route get 192.168.5.34
 docker exec my-vscode-sandbox ip -4 route get 10.0.0.1
 docker exec my-vscode-sandbox ip -4 route get 172.18.0.1
 docker exec my-vscode-sandbox getent ahostsv4 example.com
 docker exec my-vscode-sandbox curl --disable --proxy '' --noproxy '*' -4fsS --max-time 20 https://api.ipify.org
-docker exec my-vscode-sandbox docker-tun-status
 ```
 
 公网路由应显示 `dev sing-tun0`。SOCKS5 出口和私网测试地址应使用原路由，在默认 bridge 上显示 `dev eth0`。路由查询只检查选路。连通性请用实际可达的局域网服务或原 SSH 账号连接宿主机的 `16798`，并测试需要的 UDP 应用。已有的应用代理环境变量可以从使用 TUN 的 shell 中移除，应用便会直接建立由 TUN 接管的连接。
 
-如果私网地址不是文档中的示例，可以传入实际地址：
+`docker-tun-status` 每项输出一行：
+
+- `[PASS]` 通过，`[FAIL]` 异常。
+- `[WARN]` 值得知道但不算失败：默认 DNS 是局域网地址（域名不经代理）、由 Docker 内置 DNS `127.0.0.11` 或本地解析器代查（上游路径未知），或者入口版本较旧、没有记录核心加载的配置。
+- 返回 0 表示没有异常，1 表示检查发现异常，2 表示参数、依赖或配置错误。
+
+`--private 10.20.0.1` 换一个私网测试地址，`--timeout 8` 设置每项联网检查的时限。`--udp` 另发一个普通 UDP 的 STUN 请求，核对事务 ID 并报告服务端看到的出口地址；上游不支持 UDP ASSOCIATE 时只有这一项会失败，因为 DNS 走 TCP 上的 DoH。`--local` 只检查本机状态，不发任何网络请求。
+
+用新版 `Dockerfile` 构建的镜像带 `HEALTHCHECK`，每 60 秒以 `--local` 检查一次。规则或拒绝路由被改动、TUN 消失、出现 IPv6 地址、配置改过而没有重启、部署文件能被普通用户改写，`docker ps` 都会显示 `unhealthy`。Docker 本身不会因此重启容器；装了 autoheal 之类的工具时它们会重启，请把这个容器排除在外。
+
+### 测试
 
 ```bash
-docker exec my-vscode-sandbox docker-tun-status --private 10.20.0.1
+cd ~/vpsinit/WIKI/DOCKER_TUN
+for t in policy status entrypoint install upgrade; do python3 -B tests/test_$t.py; done
+bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate
 ```
 
-状态检查返回 0 表示所选探测均通过，返回 1 表示检查发现异常，返回 2 表示参数、依赖或配置错误。指定 `--timeout 5` 可设置每项联网检查的时限。`127.0.0.11` 表示 Docker 内置 DNS 代查；私网 DNS 可以按局域网策略直连。诊断会区分这些路径和通过 TUN 的 DNS 应答。
+前五个文件离线运行，不需要 root、Docker 或网络，但要 Python 3.9 或更新（宿主机较旧时在容器里运行）。`test_policy.py` 断言规则的顺序和内容，包括在任意一步中断、换了上游之后重跑必然补全；`test_entrypoint.py` 用替身程序运行真实的入口脚本；`test_install.py`、`test_upgrade.py` 用替身 `docker` 演练两个宿主脚本，后者还让每一次 `docker` 调用依次失败或被中断，核对容器最后的文件与脚本自己的报告一致。`docker-cycle.sh` 必须在 Docker 宿主机上运行：它在一次性容器的独立命名空间里杀掉 sing-box，核对公网对 root 和普通用户、TCP 和 UDP 都被拒绝，并用删掉规则或拒绝路由的对照确认这些断言会失败，再检查原地恢复，核心起不来、配置写坏时 SSH 仍在且修好就恢复，以及同一命名空间内的再次启动。第二个参数可以是一个目录，其中的文件会替换镜像里对应的文件。
 
-需要验收普通 UDP 时，在含 WSL_TUN 脚本的宿主机仓库里运行以下命令。测试在容器内通过普通 UDP 发送 STUN 请求，验证事务 ID 并报告服务端观察到的出口地址。
+### 验收记录
 
-```bash
-docker exec -i my-vscode-sandbox python3 -I - --timeout 8 \
-  < ~/vpsinit/WIKI/WSL_TUN/scripts/xq-proxy/check-udp.py
-```
+| 项目 | 证据 | 日期与版本 |
+| --- | --- | --- |
+| 隔离容器循环测试（旧版：SSH 启动、选路、核心被杀后公网被拒、再次启动） | 宿主机运行通过，镜像 `e585bb83bd8f` | 2026-11-29，`76ae998` |
+| 现有开发容器重启后 `docker-tun-status` 7 项通过：`sing-tun0` 地址 `172.31.255.1/30`，公网和默认 DNS `8.8.8.8` 走表 `2022`，上游 `192.168.5.34:4066` 和 `192.168.1.1` 走 `eth0`，DNS 有 A 记录，HTTPS 返回 `200` | 宿主机运行通过。入口和诊断装在容器写层 | 2026-11-29，`76ae998` |
+| 新版 `docker-cycle.sh`：核心被杀、起不来、配置写坏、子网冲突时 SSH 仍在、公网被拒，修好后原地恢复，含反例对照 | 宿主机运行通过两次（`upgrade.sh --check` 和正式升级各一次），用现有容器的首版镜像换上新文件 | 2026-11-30 |
+| `upgrade.sh` 升级现有开发容器 | 宿主机运行通过，备份 `my-vscode-sandbox-20261130T133228Z`；升级后容器里四个文件与仓库逐字节相同、属主为 root | 2026-11-30 |
+| 升级后的 `docker-tun-status` 12 项及 `--udp` 全部 `[PASS]`，没有 `[WARN]`；核心只有 `NET_ADMIN`、`NET_RAW`，`NoNewPrivs` 为 1 | 在容器里以普通用户只读运行通过 | 2026-11-30 |
+| 上述代码和 `install.sh`、`config.py` 的离线测试 | 全部通过，另把入口、`policy.py`、`status.py`、`upgrade.sh`、`install.sh` 逐处改坏（35、43、40、88、31 种），每一种都有测试失败 | 2026-11-30 |
+| `upgrade.sh` 的自动放回和 `--rollback`、新版 `install.sh`、`HEALTHCHECK`、重建与替换命令 | **没有在宿主机上运行过** | — |
 
-### 2026-11-29 宿主机验收记录
+以后再改入口时，在宿主机通过 `bash upgrade.sh --check` 之前，不要替换正在使用的容器。
 
-- **隔离容器**。宿主机从开发镜像构建了 `ubuntu22-dev-env-tun:checked`（镜像 ID `e585bb83bd8f`）。`tests/docker-cycle.sh` 确认 SSH 可启动、私网和公网分别按预期选路。测试主动终止 sing-box 后，公网 TCP 连接被拒绝，私网和上游保留原路由；在同一网络命名空间再次启动入口，SSH 和 TUN 恢复。
-- **现有开发容器**。`my-vscode-sandbox` 在原容器写层安装了新版入口和诊断工具。宿主机重启该容器后，`docker-tun-status` 的 7 项检查全部通过。`sing-tun0` 已启用，地址为 `172.31.255.1/30`；公网和默认 DNS `8.8.8.8` 走表 `2022`，上游 `192.168.5.34:4066` 和测试私网地址 `192.168.1.1` 走 `eth0`。DNS 收到 A 记录，HTTPS 返回 `200`。
+本机以后重建开发容器时，在宿主机执行 `~/docwork.sh`。它的[仓库副本](docwork.sh)使用已验收的 `:checked` 标签、`16798:22` 端口映射和原家目录挂载。脚本用于创建容器；同名容器已存在时按上文的重启、升级或替换步骤操作。
 
-本机以后重建开发容器时，在宿主机执行 `~/docwork.sh`。它的[仓库副本](docwork.sh)使用已验收的 `:checked` 标签、`16798:22` 端口映射和原家目录挂载。脚本用于创建容器；同名容器已存在时按上文的重启或替换步骤操作。
+### 已知限制
+
+- 只接管 IPv4。`169.254.0.0/16` 等直连段和局域网 DNS 不经代理。
+- 公网客户端连不进容器发布的端口：回复进入 TUN，到不了客户端。这是按选路查询推断的，没有实测。
+- 绑定到 `eth0` 的 socket 不按策略规则选路。内核这时会把公网地址当作同一链路上的主机，默认 bridge 不应答，连接因此不通；这是按内核代码推断的，没有实测。
+- 防直连只有路由一层。容器里有 root 权限的程序可以删掉它，`docker-tun-status` 和 `HEALTHCHECK` 能发现，但只在 sing-box 下次启动前自动补回。
+- 容器启动到入口装好拒绝路由之间，`docker exec` 进来的进程可能直连。SSH 在那之后才开放。
 
 ### 回滚
 
-回滚时在 Docker 宿主机运行：
+在 Docker 宿主机运行。把 `old` 设为替换时打印的旧容器名，忘记时用 `docker ps -a --filter name=my-vscode-sandbox-` 查看。新容器不存在时前两步会跳过。
 
 ```bash
-docker stop my-vscode-sandbox &&
-docker rename my-vscode-sandbox my-vscode-sandbox-tun &&
-docker rename my-vscode-sandbox-before-tun my-vscode-sandbox &&
-docker update --restart=always my-vscode-sandbox &&
-docker start my-vscode-sandbox
+old=my-vscode-sandbox-YYYYMMDD-HHMMSS
+failed=my-vscode-sandbox-failed-$(date +%Y%m%d-%H%M%S)
+docker inspect "$old" >/dev/null && {
+  if docker inspect my-vscode-sandbox >/dev/null 2>&1; then
+    docker update --restart=no my-vscode-sandbox
+    docker stop my-vscode-sandbox
+    docker rename my-vscode-sandbox "$failed"
+  fi
+  docker rename "$old" my-vscode-sandbox &&
+  docker update --restart=always my-vscode-sandbox &&
+  docker start my-vscode-sandbox
+}
 ```
+
+被换下的容器设为 `--restart=no`，否则 Docker 服务重启后它会再次启动并争用 `16798` 端口。2026-11-29 按旧步骤留下的容器名是 `my-vscode-sandbox-before-tun`。
 
 ### 清理旧容器和构建产物
 
-验收通过且无需回滚到旧容器时，在 Docker 宿主机执行 `docker rm my-vscode-sandbox-before-tun`。若仍计划以旧容器的写层为基底重建，保留 `ubuntu22-dev-env:pre-tun`。清理旧构建镜像时，先用 `docker image ls --filter dangling=true` 查看清单，再用 `docker image rm` 加确认要删的镜像 ID。
+验收通过且无需回滚到旧容器时，在 Docker 宿主机执行 `docker rm` 加旧容器名。若仍计划以旧容器的写层为基底重建，保留 `ubuntu22-dev-env:pre-tun` 或 `ubuntu22-dev-env-tun:base`。清理旧构建镜像时，先用 `docker image ls --filter dangling=true` 查看清单，再用 `docker image rm` 加确认要删的镜像 ID。`~/docker-tun-backup/` 里的备份由你决定何时删除。

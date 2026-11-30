@@ -2,6 +2,7 @@
 """Offline regression checks for identity selection and configuration scope."""
 import ast
 import contextlib
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -11,6 +12,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -169,6 +171,8 @@ class PortableTests(unittest.TestCase):
         self.assertLess(controller.DNS_PORT, 1024)
         # The rules let exactly the unit's user answer from that port.
         self.assertEqual((options['User'], controller.CORE_UID), ('root', 0))
+        # What `on` has checked before its first change is the core that the unit then starts.
+        self.assertEqual(options['ExecStart'], f'{controller.CORE} run -c {controller.CONFIG}')
 
     def test_installer_and_controller_agree_on_dns_port_and_classifier(self):
         shipped = installer.package_controller()
@@ -262,6 +266,22 @@ class PortableTests(unittest.TestCase):
                 shown = subprocess.run(['/bin/sh', '-c', script], cwd=self.directory, check=True, text=True,
                                        capture_output=True, env={'PATH': f'{self.directory}:/usr/bin:/bin'}).stdout
                 self.assertIn('XQ_HOST_NETNS=' + os.readlink('/proc/self/ns/net'), shown.splitlines())
+
+    @unittest.skipUnless(BUILD.is_file(), 'the build script exists only in the WIKI checkout')
+    def test_the_bundle_in_dist_is_built_from_these_files(self):
+        build = module('portable_build', BUILD)
+        shipped = build.DIST / 'xq-user-tun.tar.gz'
+        self.assertEqual(build.DIST.joinpath(shipped.name + '.sha256').read_text(),
+                         f'{hashlib.sha256(shipped.read_bytes()).hexdigest()}  {shipped.name}\n')
+        with patch.object(build, 'DIST', self.directory / 'dist'), contextlib.redirect_stdout(io.StringIO()):
+            build.main()
+
+        def members(path):                             # the compressed bytes depend on the zlib at hand
+            with tarfile.open(path) as archive:
+                return {member.name: (member.mode, archive.extractfile(member).read()) for member in archive}
+        old, new = members(shipped), members(self.directory / 'dist' / shipped.name)
+        self.assertEqual([name for name in sorted({*old, *new}) if old.get(name) != new.get(name)], [],
+                         'run build-xq-user-tun.py again')
 
     @unittest.skipUnless(BUILD.is_file(), 'the build script exists only in the WIKI checkout')
     def test_bundle_list_names_every_file_of_the_package(self):

@@ -2,10 +2,12 @@
 """Read-only diagnostics for a Docker TUN deployment."""
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import math
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -14,10 +16,26 @@ import subprocess
 import sys
 
 
-LOCAL_NETWORKS = tuple(map(ipaddress.IPv4Network, (
-    '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16',
-)))
+HERE = Path(__file__).resolve()
+LIBDIR = Path('/usr/local/lib/docker-tun')
+IF_INET6 = Path('/proc/net/if_inet6')
+LOADED = Path('/run/docker-tun.loaded')
+CORE = Path('/usr/local/bin/sing-box')
 DNS_QUESTION = b'\x07example\x03com\x00\x00\x01\x00\x01'
+STUN_COOKIE = 0x2112A442
+STUN_SERVER = 'stun.l.google.com:19302'
+# Source name in the repository and the path it is installed to.
+INSTALLED = {
+    'entrypoint.sh': Path('/usr/local/sbin/docker-tun-entrypoint'),
+    'status.py': Path('/usr/local/bin/docker-tun-status'),
+    'config.py': LIBDIR / 'config.py',
+    'policy.py': LIBDIR / 'policy.py',
+    'sing-box.json': Path('/etc/sing-box/docker-tun.json'),
+}
+
+
+class Notice(str):
+    """A result that is worth knowing but does not fail the check."""
 
 
 def output(argv, timeout):
@@ -34,11 +52,20 @@ def ip_objects(*args):
     return json.loads(output(['ip', '-j', '-4', *map(str, args)], 3))
 
 
+def helper(name, *args):
+    """Run config.py or policy.py: the copy beside this file, or the installed one."""
+    sibling = HERE.with_name(name)
+    return output([sys.executable, '-I', str(sibling if sibling.is_file() else LIBDIR / name),
+                   *map(str, args)], 5)
+
+
 def read_settings(config):
-    sibling = Path(__file__).resolve().with_name('config.py')
-    helper = sibling if sibling.is_file() else Path('/usr/local/lib/docker-tun/config.py')
-    tun, address, upstream, port = output([sys.executable, '-I', str(helper), str(config)], 3).split()
+    tun, address, upstream, port = helper('config.py', config).split()
     return tun, address, upstream, port
+
+
+def direct_networks():
+    return tuple(map(ipaddress.IPv4Network, helper('policy.py', 'direct-cidrs').split()))
 
 
 def tun_status(tun, address):
@@ -47,6 +74,42 @@ def tun_status(tun, address):
     if 'UP' not in interface.get('flags', []) or addresses != [address]:
         raise RuntimeError(f"{tun} flags={interface.get('flags', [])}, IPv4={addresses}，预期 UP 和 {address}")
     return f'{tun} UP {address}'
+
+
+def exposed(info):
+    """Whether somebody else than root may write the file."""
+    return bool(info.st_uid or info.st_mode & 0o002 or info.st_mode & 0o020 and info.st_gid)
+
+
+def files_status():
+    """Root runs these. "docker cp" into a container keeps the owner that a file has on the host."""
+    paths = [*INSTALLED.values(), CORE, LIBDIR]
+    loose = [str(path) for path in paths if exposed(path.stat())]
+    if loose:
+        raise RuntimeError('非 root 用户可以改写 ' + '、'.join(loose))
+    return f'{len(paths)} 项只有 root 能改写'
+
+
+def policy_status(tun, upstream):
+    return helper('policy.py', 'audit', tun, upstream)
+
+
+def loaded_status(config):
+    try:
+        loaded = LOADED.read_text().strip()
+    except FileNotFoundError:
+        return Notice(f'没有 {LOADED}（入口版本较旧），无法核对核心加载的配置')
+    if loaded != hashlib.sha256(config.read_bytes()).hexdigest():
+        raise RuntimeError(f'{config} 在核心启动之后改过，核心下次启动才生效')
+    return f'核心加载的就是 {config}'
+
+
+def ipv6_status():
+    lines = IF_INET6.read_text().splitlines() if IF_INET6.exists() else []
+    active = sorted({line.split()[-1] for line in lines} - {'lo'})
+    if active:
+        raise RuntimeError(f'{"、".join(active)} 有 IPv6 地址，此部署只接管 IPv4')
+    return '没有接口持有 IPv6 地址'
 
 
 def route(target):
@@ -74,7 +137,7 @@ def nameservers():
     return servers[:3] or ['127.0.0.1']
 
 
-def dns_path(server, tun):
+def dns_path(server, tun, direct):
     addr = ipaddress.ip_address(server)
     if addr.version != 4:
         raise ValueError(f'{server} 是 IPv6 地址，此部署禁用 IPv6')
@@ -84,10 +147,19 @@ def dns_path(server, tun):
         return detail + '，进入 TUN DNS'
     if device == 'lo':
         resolver = 'Docker 内置 DNS' if server == '127.0.0.11' else '本地解析器'
-        return f'{detail}，{resolver}代查，其上游路径未知'
-    if table in ('main', '254') and any(addr in network for network in LOCAL_NETWORKS):
-        return detail + '，局域网 DNS 直连'
+        return Notice(f'{detail}，{resolver}代查，其上游路径未知')
+    if table in ('main', '254') and any(addr in network for network in direct):
+        return Notice(f'{detail}，局域网 DNS 直连，查询的域名不经代理')
     raise RuntimeError(f'{detail}，DNS 在预期路径之外')
+
+
+def socks_status(upstream, port, timeout):
+    with socket.create_connection((upstream, int(port)), timeout=timeout) as client:
+        client.sendall(b'\x05\x01\x00')
+        reply = client.recv(2)
+    if reply != b'\x05\x00':
+        raise RuntimeError(f'{upstream}:{port} 没有接受无认证 SOCKS5（应答 {reply.hex() or "为空"}）')
+    return f'{upstream}:{port} 接受无认证 SOCKS5'
 
 
 def dns_answer(server, timeout):
@@ -116,21 +188,72 @@ def https_status(url, timeout):
     return f'{url} HTTP {code}'
 
 
+def stun_mapped(reply, transaction):
+    """The IPv4 a STUN server saw, from a Binding success response (RFC 5389) to this request."""
+    if len(reply) < 20:
+        raise ValueError('STUN 响应过短')
+    kind, length, cookie = struct.unpack_from('!HHI', reply)
+    if kind != 0x0101 or cookie != STUN_COOKIE or reply[8:20] != transaction or len(reply) != 20 + length:
+        raise ValueError('STUN 响应与请求不匹配')
+    offset = 20
+    while offset + 4 <= len(reply):
+        attribute, size = struct.unpack_from('!HH', reply, offset)
+        value = reply[offset + 4:offset + 4 + size]
+        if attribute == 0x0020 and size == 8 and len(value) == 8 and value[1] == 1:
+            return str(ipaddress.IPv4Address(int.from_bytes(value[4:], 'big') ^ STUN_COOKIE))
+        offset += 4 + (size + 3 & ~3)
+    raise ValueError('STUN 响应没有 IPv4 映射地址')
+
+
+def udp_status(server, timeout):
+    host, _, port = server.rpartition(':')
+    transaction = secrets.token_bytes(12)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(timeout)
+        client.connect((host, int(port)))
+        client.send(struct.pack('!HHI', 0x0001, 0, STUN_COOKIE) + transaction)
+        return f'{server} 看到的出口 {stun_mapped(client.recv(2048), transaction)}'
+
+
+def fingerprint():
+    """Short hashes of this deployment's files, to compare a container with a checkout."""
+    checkout = HERE.with_name('config.py').is_file()
+    for name, installed in INSTALLED.items():
+        path = HERE.with_name(name) if checkout else installed
+        print(hashlib.sha256(path.read_bytes()).hexdigest()[:12], name)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config', type=Path, default=Path('/etc/sing-box/docker-tun.json'))
+    parser.add_argument('--config', type=Path, default=INSTALLED['sing-box.json'])
     parser.add_argument('--private', type=ipaddress.IPv4Address, default='192.168.1.1')
     parser.add_argument('--https-url', default='https://api.ipify.org')
     parser.add_argument('--timeout', type=float, default=5, help='每个联网探测的超时秒数（1–30）')
+    parser.add_argument('--local', action='store_true', help='只检查本机的接口、路由和策略，不发任何网络请求')
+    parser.add_argument('--udp', nargs='?', const=STUN_SERVER, metavar='HOST:PORT',
+                        help=f'另用 STUN 检查普通 UDP，默认 {STUN_SERVER}')
+    parser.add_argument('--fingerprint', action='store_true', help='只打印部署文件的哈希前缀')
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or not 1 <= args.timeout <= 30:
         parser.error('--timeout 必须在 1 到 30 秒之间')
-    for tool in ('ip', 'curl'):
+    if args.udp is not None:
+        endpoint = re.fullmatch(r'[^:\s]+:([0-9]{1,5})', args.udp)
+        if not endpoint or not 1 <= int(endpoint[1]) <= 65535:
+            parser.error('--udp 需要 主机:端口，端口在 1 到 65535 之间')
+    if args.fingerprint:
+        try:
+            fingerprint()
+        except OSError as error:
+            print(f'[ERROR] 无法读取部署文件：{error}', file=sys.stderr)
+            return 2
+        return 0
+    for tool in ('ip',) if args.local else ('ip', 'curl'):
         if not shutil.which(tool):
             print(f'[ERROR] 找不到 {tool}', file=sys.stderr)
             return 2
     try:
         tun, address, upstream, port = read_settings(args.config)
+        direct = direct_networks()
     except (OSError, RuntimeError, ValueError) as error:
         print(f'[ERROR] 无法读取配置 {args.config}：{error}', file=sys.stderr)
         return 2
@@ -140,16 +263,23 @@ def main():
     def check(label, function, *values):
         nonlocal ok
         try:
-            print(f'[PASS] {label}：{function(*values)}')
+            result = function(*values)
+            print(f'[{"WARN" if isinstance(result, Notice) else "PASS"}] {label}：{result}')
         except (OSError, RuntimeError, ValueError, KeyError) as error:
             print(f'[FAIL] {label}：{error}')
             ok = False
 
     check('TUN 接口', tun_status, tun, address)
+    check('策略规则与防直连路由', policy_status, tun, upstream)
+    check('IPv6', ipv6_status)
+    check('核心配置', loaded_status, args.config)
+    check('部署文件', files_status)
     public = '1.1.1.1' if upstream == '8.8.8.8' else '8.8.8.8'
     check('公网路由', route_status, public, tun, True)
     check(f'SOCKS5 上游路由（端口 {port}）', route_status, upstream, tun, False)
     check('私网路由', route_status, args.private, tun, False)
+    if not args.local:
+        check('SOCKS5 上游握手', socks_status, upstream, port, args.timeout)
     try:
         servers = nameservers()
     except OSError as error:
@@ -157,9 +287,13 @@ def main():
         servers = []
         ok = False
     for server in servers:
-        check('默认 DNS 路径', dns_path, server, tun)
-        check(f'DNS 应答 {server}', dns_answer, server, args.timeout)
-    check('HTTPS', https_status, args.https_url, args.timeout)
+        check('默认 DNS 路径', dns_path, server, tun, direct)
+        if not args.local:
+            check(f'DNS 应答 {server}', dns_answer, server, args.timeout)
+    if not args.local:
+        check('HTTPS', https_status, args.https_url, args.timeout)
+        if args.udp:
+            check('UDP', udp_status, args.udp, args.timeout)
     return 0 if ok else 1
 
 

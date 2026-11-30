@@ -8,7 +8,8 @@
 | [email.md](email.md) | 个人域名邮箱：用 MoeMail 和 Cloudflare 搭的网页邮箱。工作原理、日常使用、更新部署、换机器恢复和从零重建；源码在 `moemail/` |
 | [WIKI/VPS_TUN/](WIKI/VPS_TUN/README.md) | Linux 主机上的用户级 TUN 代理：一键部署、便携安装包、验收和排错记录；也收着一份和 WSL_TUN 相同的 WSL 全流量代理部署记录，新装 WSL 看 WSL_TUN |
 | [WIKI/WSL_TUN/](WIKI/WSL_TUN/README.md) | WSL 全流量代理：从零复现指南、开发工具配置、配套脚本和部署记录；已经装过的机器用其中的 `upgrade.py` 原地升级，不要再次运行首次安装器 |
-| [WIKI/DOCKER_TUN/](WIKI/DOCKER_TUN/README.md) | Docker Ubuntu 开发容器的 TUN 代理：公网 TCP/UDP 和 DNS 走 SOCKS5，局域网直连，保留原 SSH 入口和家目录挂载 |
+| [WIKI/DOCKER_TUN/](WIKI/DOCKER_TUN/README.md) | Docker Ubuntu 开发容器的 TUN 代理：公网 TCP/UDP 和 DNS 走 SOCKS5，局域网直连，保留原 SSH 入口和家目录挂载；已装过的容器用其中的 `upgrade.sh` 原地升级 |
+| [WIKI/TUN方案对比.md](WIKI/TUN方案对比.md) | 上面三套 TUN 方案的对比：各适合什么场景、怎样防直连、互相学到了什么、还有哪些待办 |
 
 ## VPS 初始化脚本：快速开始
 

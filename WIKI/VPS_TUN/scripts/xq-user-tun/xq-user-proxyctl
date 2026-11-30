@@ -1,8 +1,9 @@
 #!/usr/bin/python3 -I
 """Host-network TUN restricted to the identity in root-owned settings.json.
 
-Only controller-owned nftables/routing objects are changed. New owner outbounds
-are marked after conntrack/DNAT; replies keep the original host route.
+Only controller-owned nftables/routing objects are changed. Owner packets for a
+public address are marked after conntrack/DNAT, whichever direction conntrack
+gives them; LAN and loopback destinations keep the original host route.
 
 Owner DNS takes one of two paths. A query to an address of this host itself
 (the loopback stub, 127.0.0.1) cannot be routed into the TUN, so it is
@@ -74,6 +75,10 @@ IP = '/usr/sbin/ip'
 NFT = '/usr/sbin/nft'
 CONNTRACK = '/usr/sbin/conntrack'
 SYSTEMCTL = '/usr/bin/systemctl'
+CORE = '/usr/local/lib/xq-user-proxy/bin/sing-box'
+# Which way the owner's public traffic goes is asked for this address, the resolver of the
+# core's own queries. Nothing is sent to it.
+PROBE = '1.1.1.1'
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C'}
 
 
@@ -535,7 +540,10 @@ def snapshot():
         result['rules'][family] = rules(family)
     resolver = RESOLV
     result['resolver_link'] = os.readlink(resolver) if resolver.is_symlink() else None
-    result['resolver_sha256'] = hashlib.sha256(resolver.read_bytes()).hexdigest()
+    try:
+        result['resolver_sha256'] = hashlib.sha256(resolver.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        result['resolver_sha256'] = None    # as for nameservers(): glibc then asks 127.0.0.1
     result['nftables'] = json.loads(run([NFT, '--stateless', '--json', 'list', 'ruleset']).stdout)
     return result
 
@@ -726,6 +734,35 @@ def preflight():
                                    '请先确认没有其他服务占用它') from None
 
 
+def check_core():
+    """The core accepts its configuration; otherwise it would be found out with the owner already blocked."""
+    result = run([CORE, 'check', '--disable-color', '-c', str(CONFIG)], check=False)
+    if result.returncode:
+        raise RuntimeError(f'sing-box check 不接受 {CONFIG}（{result.stderr.strip()}）；拒绝开启，尚未改动网络（仍是直连）')
+
+
+def check_upstream():
+    """The upstream answers as a SOCKS5 proxy without authentication; whether it can forward is not asked.
+
+    Root's own connections are never taken over, so this is the way the core
+    would reach it.
+    """
+    refusal = '；拒绝开启，尚未改动网络（仍是直连）'
+    answer = b''
+    try:
+        with socket.create_connection((HOST, PORT), timeout=4) as link:
+            link.sendall(b'\x05\x01\x00')
+            while len(answer) < 2:
+                part = link.recv(2 - len(answer))
+                if not part:
+                    break
+                answer += part
+    except OSError as error:
+        raise RuntimeError(f'上游 SOCKS5 {HOST}:{PORT} 握手失败（{error.strerror or error}）' + refusal) from None
+    if answer != b'\x05\x00':
+        raise RuntimeError(f'上游 {HOST}:{PORT} 没有按无认证的 SOCKS5 应答（收到 {answer.hex() or "空"}）' + refusal)
+
+
 def install_routes():
     run(route_command(BLACKHOLE, 'replace'))
     run(route_command(UNREACHABLE, 'replace'))
@@ -887,6 +924,32 @@ def attach_routes():
     run(route_command(TUN_ROUTE, 'replace'))
 
 
+def path_fault():
+    """Why the kernel would not send the owner's public traffic into the TUN, or None.
+
+    The rule and the routes may all be there and another rule still come first:
+    the kernel takes the smallest priority number that yields a route. Asked as
+    it happens: a first lookup for the owner's socket gives the packet its source
+    address, and the reroute after the rules' mark goes by that address and the
+    mark, no longer by the UID.
+    """
+    def lookup(*selectors):
+        return run([IP, '-j', '-4', 'route', 'get', PROBE, *selectors], check=False)
+
+    hint = f'请管理员用 ip rule 和 ip route show table {RTABLE} 核对'
+    found = lookup('uid', str(UID))
+    if not found.returncode:
+        source = json.loads(found.stdout)[0].get('prefsrc')
+        found = lookup(*(('from', source) if source else ()), 'mark', f'{ROUTE_BIT:#x}')
+    if found.returncode:
+        return f'内核不为 {USER} 发往 {PROBE} 的流量选路（ip 的报错：{found.stderr.strip()}）；{hint}'
+    device = json.loads(found.stdout)[0].get('dev')
+    if device == TUN:
+        return None
+    return (f'内核把 {USER} 发往 {PROBE} 的带标记流量选到 {device}，不是 {TUN}：有优先级数字小于 {PRIORITY} 的策略规则'
+            f'（例如其他 VPN 的规则），或表 {RTABLE} 里 metric 更小的路由先命中。防直连规则会丢弃这些包，不是直连；{hint}')
+
+
 def check():
     if not ENABLED.exists():
         raise RuntimeError('用户代理未开启')
@@ -942,6 +1005,9 @@ def check():
     for owned in (BLACKHOLE, TUN_ROUTE, UNREACHABLE):
         if not has_route(owned):
             raise RuntimeError(owned[0] + '缺失')
+    fault = path_fault()
+    if fault:
+        raise RuntimeError(fault)
     fault = resolver_fault()
     if fault:
         raise RuntimeError(fault)
@@ -954,8 +1020,7 @@ def on():
             # Healthy repeated ON preserves the current core PID.
             try:
                 check()
-                status()
-                return
+                return status()
             except (RuntimeError, OSError, ValueError):
                 # The rules on record are what keeps the owner from going out
                 # direct. Where they are not the ones loaded (the table deleted
@@ -1019,6 +1084,9 @@ def on():
             if STATEFILE.exists() and load().get('phase') not in ('off',):
                 raise RuntimeError('上次操作未完成；请先执行 off 完成清理')
             preflight()
+            # Not where an on() repairs: there the rules come first, whatever the upstream does.
+            check_core()
+            check_upstream()
             atomic(STATE / 'before.json', json.dumps(snapshot(), ensure_ascii=False, indent=2) + '\n')
             state = {'owner': 'xq-user-proxy-v1', 'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                      'phase': 'enabling', 'uid': UID, 'started_at': time.time()}
@@ -1033,7 +1101,7 @@ def on():
         check()
         state['phase'] = 'on'
         save(state)
-    status()
+    return status()
 
 
 def dns_connections():

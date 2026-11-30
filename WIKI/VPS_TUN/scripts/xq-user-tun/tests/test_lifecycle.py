@@ -44,7 +44,10 @@ DNS_MARK = 0x20000000
 OWNER_MARK = 0x10000000
 FAMILIES = ('-4', '-6')
 TOOLS = {'/usr/sbin/ip': 'ip', '/usr/sbin/nft': 'nft',
-         '/usr/sbin/conntrack': 'conntrack', '/usr/bin/systemctl': 'systemctl'}
+         '/usr/sbin/conntrack': 'conntrack', '/usr/bin/systemctl': 'systemctl',
+         '/usr/local/lib/xq-user-proxy/bin/sing-box': 'core'}
+# The address for which the controller asks the kernel where the owner's public traffic goes.
+PROBE = '1.1.1.1'
 # The only routes and the only rule the controller may ever write.
 TUN_ROUTE = ('default', 'dev', TUN, 'metric', '10')
 BLACKHOLE = ('blackhole', 'default', 'metric', '32760')
@@ -266,7 +269,7 @@ class BoxOS:
 
 
 class FakeSockets:
-    """socket as the controller gets it: parsing is real, binding is only recorded."""
+    """socket as the controller gets it: parsing is real, binding is only recorded, the upstream is made up."""
     AF_INET, AF_INET6 = socket.AF_INET, socket.AF_INET6
     SOCK_STREAM, SOCK_DGRAM = socket.SOCK_STREAM, socket.SOCK_DGRAM
     SOL_SOCKET, SO_REUSEADDR = socket.SOL_SOCKET, socket.SO_REUSEADDR
@@ -276,12 +279,46 @@ class FakeSockets:
     def __init__(self):
         self.binds, self.bind_error = [], None
         self.options = []                      # (kind, level, option, value) set before a bind
+        self.connections = []                  # (address, timeout) of every connection asked for
+        self.sent = b''                        # what the upstream has been sent on them
+        self.answer = [b'\x05\x00']            # what it sends back, read by read; an exception is raised
+        self.connect_error = None
 
     def socket(self, family, kind):
         return FakeSocket(self, family, kind)
 
+    def create_connection(self, address, timeout):
+        self.connections.append((address, timeout))
+        if self.connect_error:
+            raise self.connect_error
+        return FakeLink(self)
+
     def __getattr__(self, attribute):
         raise AssertionError(f'offline test attempted socket.{attribute}')
+
+
+class FakeLink:
+    """A connection to the upstream."""
+
+    def __init__(self, owner):
+        self.owner, self.parts = owner, list(owner.answer)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def sendall(self, data):
+        self.owner.sent += data
+
+    def recv(self, size):
+        part = self.parts.pop(0) if self.parts else b''
+        if isinstance(part, Exception):
+            raise part
+        if len(part) > size:
+            self.parts.insert(0, part[size:])
+        return part[:size]
 
 
 class FakeSocket:
@@ -340,6 +377,10 @@ class FakeKernel:
         # the last reset-failed is within the interval. A start skipped by its condition does not count.
         self.start_burst, self.starts = 5, 0
         self.main_extra = []                   # further routes in the host's main table
+        self.diverted = None                   # device where a rule ahead of the controller's sends marked packets
+        self.diverted_from = {}                # the same for packets with a given source address
+        self.unrouted = False                  # the host has no default route
+        self.core_complaint = None             # why `sing-box check` does not accept the configuration
 
     def run(self, args, *, check=True, data=None, timeout=30):
         if args[0] not in TOOLS:
@@ -456,6 +497,37 @@ class FakeKernel:
             self.rules[family].remove(OWN_RULE_JSON)
         return 0, '', ''
 
+    def path(self, selectors):
+        """`ip route get` for the probe: the owner's first lookup, or that of its marked packet."""
+        source = None
+        if selectors == ('uid', str(OWNER.uid)):
+            if self.unrouted:
+                return 2, '', self.say('RTNETLINK answers: Network is unreachable\n')
+            return 0, json.dumps([dict(dst=PROBE, gateway='203.0.113.1', dev='eth0', prefsrc='203.0.113.77',
+                                       flags=[], uid=OWNER.uid, cache=[])]) + '\n', ''
+        if selectors[:1] == ('from',):
+            source, selectors = selectors[1], selectors[2:]
+        return self.marked_path(source) if selectors == ('mark', '0x40000000') else None
+
+    def marked_path(self, source):
+        """Where the kernel sends a packet with the route mark: the first rule whose table has a route for it."""
+        def by(device, table=None):
+            return 0, json.dumps([dict({'dst': PROBE, 'dev': device}, **({'table': table} if table else {}),
+                                       **({'from': source} if source else {}),
+                                       flags=[], mark=0x40000000, uid=0, cache=[])]) + '\n', ''
+        if self.diverted or source in self.diverted_from:
+            return by(self.diverted or self.diverted_from[source], '52')
+        if OWN_RULE_JSON in self.rules['-4']:
+            for route in sorted(self.routes['-4'], key=lambda route: route['metric']):
+                return by(route['dev'], RTABLE) if route['kind'] == 'unicast' else \
+                    (2, '', self.say('RTNETLINK answers: Invalid argument\n'))     # a blackhole
+        return by('eth0')
+
+    def answer_core(self, a, data):
+        if a == ('check', '--disable-color', '-c', self.box.inside('/etc/xq-user-proxy/sing-box.json')):
+            return (1, '', f'FATAL[0000] {self.core_complaint}\n') if self.core_complaint else (0, '', '')
+        return None
+
     def answer_ip(self, a, data):
         missing = (1, '', self.say(f'Device "{TUN}" does not exist.\n'))
         if a[:2] == ('-N', '-j') and len(a) > 2 and a[2] in FAMILIES:
@@ -467,6 +539,8 @@ class FakeKernel:
             return 0, json.dumps(self.route_dump(a[1], False)) + '\n', ''
         if a == ('-j', '-4', 'route', 'show', 'table', 'main'):
             return 0, json.dumps(HOST_ROUTES['-4'][:2] + self.main_extra) + '\n', ''
+        if a[:5] == ('-j', '-4', 'route', 'get', PROBE):
+            return self.path(a[5:])
         if a == ('-j', '-4', 'route', 'get', UPSTREAM[0]):
             return 0, json.dumps([{'dst': UPSTREAM[0], 'gateway': '203.0.113.1', 'dev': 'eth0',
                                    'prefsrc': '203.0.113.77', 'flags': [], 'uid': 0, 'cache': []}]) + '\n', ''
@@ -1401,6 +1475,192 @@ class PrerequisiteTests(Offline):
                 self.assertEqual(self.state_files(), {})
 
 
+class BeforeTheFirstChangeTests(Offline):
+    """What an on() that starts from OFF asks of the upstream and of the core while the owner is still direct."""
+
+    UNUSABLE = {
+        'nobody listens': (dict(connect_error=ConnectionRefusedError(errno.ECONNREFUSED, 'Connection refused')),
+                           'Connection refused'),
+        'no answer to the connection': (dict(connect_error=TimeoutError('timed out')), 'timed out'),
+        'no answer to the greeting': (dict(answer=[TimeoutError('timed out')]), 'timed out'),
+        'closes at once': (dict(answer=[]), '收到 空'),
+        'closes after one byte': (dict(answer=[b'\x05']), '收到 05'),
+        'wants a password': (dict(answer=[b'\x05\x02']), '收到 0502'),
+        'accepts no method': (dict(answer=[b'\x05\xff']), '收到 05ff'),
+        'speaks HTTP': (dict(answer=[b'HTTP/1.1 400 Bad Request\r\n']), '收到 4854'),
+    }
+
+    def test_an_upstream_that_does_not_answer_as_needed_stops_a_fresh_on_before_any_change(self):
+        for cause, (behaviour, said) in self.UNUSABLE.items():
+            with self.subTest(upstream=cause):
+                self.build()
+                vars(self.sockets).update(behaviour)
+                self.assert_refused_unchanged('on', f'{UPSTREAM[0]}:{UPSTREAM[1]}', said, '尚未改动网络（仍是直连）')
+                self.assertEqual(self.state_files(), {})
+                # With the upstream put right the same on() goes through.
+                self.sockets.connect_error, self.sockets.answer = None, [b'\x05\x00']
+                self.call('on')
+                self.call('check')
+
+    def test_the_greeting_offers_no_authentication_and_may_be_answered_in_pieces(self):
+        self.sockets.answer = [b'\x05', b'\x00']
+        self.healthy_on()
+        self.assertEqual(self.sockets.connections, [(UPSTREAM, 4)])
+        self.assertEqual(self.sockets.sent, b'\x05\x01\x00')
+
+    def test_a_configuration_the_core_rejects_stops_a_fresh_on_before_any_change(self):
+        self.kernel.core_complaint = 'decode config: outbounds[0].server_prt: json: unknown field "server_prt"'
+        self.assert_refused_unchanged('on', '/etc/xq-user-proxy/sing-box.json', 'unknown field', '尚未改动网络（仍是直连）')
+        self.assertEqual(self.state_files(), {})
+        self.assertEqual(self.sockets.connections, [], 'the core is asked first; nothing was sent to the upstream')
+
+    def test_neither_is_asked_by_an_on_that_finds_the_switch_on(self):
+        """The owner may be direct because the rules are gone: they come back whatever the upstream does."""
+        def edited():
+            self.config['outbounds'][0]['server_port'] = UPSTREAM[1] + 1
+            self.write('/etc/xq-user-proxy/sing-box.json', json.dumps(self.config, indent=2) + '\n', 0o600)
+            self.write('/etc/xq-user-proxy/settings.json', json.dumps(dict(
+                schema=1, user=OWNER.name, uid=OWNER.uid, gid=OWNER.gid,
+                proxy_ip=UPSTREAM[0], proxy_port=UPSTREAM[1] + 1)) + '\n', 0o600)
+            self.g['load_settings']()
+        for cause, change in {'nothing': lambda: None, 'the rules are gone': LOSSES['table deleted'],
+                              'the core is stopped': lambda: self.kernel.take_down(), 'another upstream': edited}.items():
+            with self.subTest(changed=cause):
+                self.build()
+                self.healthy_on()
+                change(*([self.kernel] if cause == 'the rules are gone' else []))
+                asked = list(self.sockets.connections)
+                self.sockets.connect_error = ConnectionRefusedError(errno.ECONNREFUSED, 'Connection refused')
+                self.kernel.core_complaint = 'not asked'
+                self.call('on')
+                self.call('check')
+                self.assertEqual(self.sockets.connections, asked)
+
+    def test_a_host_without_resolv_conf_can_be_switched_on(self):
+        """preflight reads a missing file as glibc does, so the note of the host's state must do without it too."""
+        for how in ('missing', 'a link to nowhere'):
+            with self.subTest(resolv_conf=how):
+                self.build()
+                resolver = pathlib.Path(self.box.inside('/etc/resolv.conf'))
+                resolver.unlink()
+                if how != 'missing':
+                    resolver.symlink_to('../run/systemd/resolve/stub-resolv.conf')
+                self.healthy_on()
+                before = json.loads(self.state_files()['before.json'])
+                self.assertIsNone(before['resolver_sha256'])
+                self.assertEqual(before['resolver_link'],
+                                 None if how == 'missing' else '../run/systemd/resolve/stub-resolv.conf')
+                self.call('off')
+                self.assert_clean()
+
+    def test_on_returns_what_its_closing_status_returns(self):
+        """A core that dies between the check and the status it ends with is reported, and not as a success."""
+        for switch in ('OFF', 'ON'):
+            with self.subTest(switch=switch):
+                self.build()
+                if switch == 'ON':
+                    self.healthy_on()
+                status = self.g['status']
+
+                def closing():
+                    self.kernel.take_down()
+                    return status()
+                self.g['status'] = closing
+                result, text = self.call('on')
+                self.assertEqual(result, 1, text)
+                self.assertIn('核心未运行', text)
+                self.g['status'] = status
+                self.assertEqual(self.call('on')[0], 0)
+
+
+class PathTests(Offline):
+    """Rules and routes that are all in place may still not be what the kernel acts on."""
+
+    def test_a_rule_that_comes_first_is_reported_and_nothing_is_restarted(self):
+        self.healthy_on()
+        self.kernel.diverted = 'tailscale0'
+        writes = len(self.kernel.writes)
+        said = str(self.attempt('check'))
+        for word in ('tailscale0', TUN, '不是直连', 'ip rule', f'ip route show table {RTABLE}'):
+            self.assertIn(word, said)
+        code, text = self.status()
+        self.assertEqual(code, 1, text)
+        self.assertIn('异常：' + said, text)
+        self.assertNotIn('完整', text)
+        self.assertEqual(self.kernel.writes[writes:], [], 'reporting it changes nothing')
+        error = self.attempt('on')                      # nothing it can mend
+        self.assertEqual(str(error), said)
+        for verb in ('stop', 'start'):
+            self.assertNotIn(('systemctl', verb, SERVICE), self.kernel.writes[writes:])
+        self.assertEqual(self.kernel.table, self.g['firewall']())
+        self.kernel.diverted = None
+        self.call('check')
+        self.assertEqual(self.status()[0], 0)
+
+    def test_a_rule_for_the_address_the_packet_leaves_with_is_found_too(self):
+        """As multi-homed hosts have them. The mark alone, without an address, does not match such a rule."""
+        self.healthy_on()
+        self.kernel.diverted_from = {'203.0.113.77': 'eth1'}
+        self.assertIn('eth1', str(self.attempt('check')))
+        self.kernel.diverted_from = {'203.0.113.78': 'eth1'}       # an address that the owner's packets do not have
+        self.call('check')
+
+    def test_a_host_without_a_default_route_is_reported(self):
+        # The owner's connect() fails in its first lookup; its packets never get as far as the mark.
+        self.healthy_on()
+        self.kernel.unrouted = True
+        said = str(self.attempt('check'))
+        for word in ('Network is unreachable', PROBE, 'ip rule'):
+            self.assertIn(word, said)
+        self.assertEqual(self.status()[0], 1)
+        self.kernel.unrouted = False
+        self.call('check')
+
+    def test_an_answer_without_a_source_address_is_asked_for_by_the_mark(self):
+        self.healthy_on()
+        path, seen = self.kernel.path, []
+
+        def without(selectors):
+            seen.append(selectors)
+            code, out, err = path(selectors)
+            item, = json.loads(out)
+            item.pop('prefsrc', None)
+            return code, json.dumps([item]) + '\n', err
+        self.kernel.path = without
+        self.call('check')
+        self.assertEqual(seen, [('uid', str(OWNER.uid)), ('mark', '0x40000000')])
+
+    def test_a_fresh_on_that_a_rule_ahead_defeats_is_not_called_complete(self):
+        self.kernel.diverted = 'wg0'
+        error = self.attempt('on')
+        self.assertIn('wg0', str(error))
+        self.assertEqual(self.status()[0], 1)
+        self.assertEqual(self.kernel.table, self.g['firewall'](), 'the owner is blocked, not direct')
+        self.call('off')
+        self.assert_clean()
+
+    def test_a_route_of_others_that_comes_before_the_tun_route_is_reported_in_the_words_of_ip(self):
+        # In the table itself, with a smaller metric: every object of the feature is there, and the owner is blocked.
+        self.healthy_on()
+        foreign = {'kind': 'blackhole', 'dst': 'default', 'dev': None, 'metric': 5}
+        self.kernel.routes['-4'].append(foreign)
+        said = str(self.attempt('check'))
+        self.assertIn('RTNETLINK answers: Invalid argument', said)
+        self.assertEqual(self.status()[0], 1)
+        self.assertEqual(str(self.attempt('on')), said)
+        self.assertIn(foreign, self.kernel.routes['-4'], 'it is not the controller\'s to remove')
+        self.kernel.routes['-4'].remove(foreign)
+        self.call('check')
+
+    def test_what_is_missing_is_named_before_the_path_it_changes(self):
+        for family, route, name in (('-4', TUN_ROUTE, 'TUN 专用默认路由缺失'), ('-4', BLACKHOLE, 'IPv4 黑洞回退缺失')):
+            with self.subTest(missing=name):
+                self.build()
+                self.healthy_on()
+                self.kernel.routes[family].remove(route_of(route))
+                self.assertEqual(str(self.attempt('check')), name)
+
+
 class StatusTests(Offline):
     """A3 and A5: status tells a clean OFF from residue, and names a flushed guard."""
 
@@ -1595,7 +1855,8 @@ class StatusTests(Offline):
                             self.assertNotIn(said, message)
 
     def test_each_route_of_the_feature_is_required_and_restored_by_on(self):
-        foreign_metric = {'kind': 'blackhole', 'dst': 'default', 'dev': None, 'metric': 5}
+        # Of another metric, and behind the TUN route's: PathTests has one that comes before it.
+        foreign_metric = {'kind': 'blackhole', 'dst': 'default', 'dev': None, 'metric': 40000}
         for label, family, shape, extra in (('IPv4 黑洞回退', '-4', BLACKHOLE, None),
                                              ('IPv4 黑洞回退', '-4', BLACKHOLE, foreign_metric),
                                              ('IPv6 阻断路由', '-6', UNREACHABLE, None),

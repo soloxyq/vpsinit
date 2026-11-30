@@ -83,6 +83,16 @@
 
 之后可做：核心改用专用 UID（来自 WSL）。现在核心仍是 uid 0，能改写属于 root 的 `policy.py`，收窄能力挡不住这一点。做法是 `setpriv --reuid/--regid/--clear-groups`，`net_admin`、`net_raw` 同时放进 inheritable 和 ambient，配置对它可读，`docker-cycle.sh` 断言核心的 UID 不是 0。要在真实容器里验证，所以没有和这一批一起做。
 
+以下几项优先级低，等下次发新版时一起做，不值得单独升级和重建镜像：
+
+- `config.py` 再拒绝两种 `sing-box check` 也放过的手改：`dns.servers` 为空数组，删掉 icmp 的 reject 规则（2026-11-30 实测两道检查都通过）。漏过之后的表现没有测；按路由规则推断不会直连，属于防呆。
+- `prepare-core.sh` 的 curl 加 `--disable --proto '=https' --proto-redir '=https'`。只影响新机器首次下载；归档的 SHA-256 已固定，收益小。
+
+评估过、不用做的：
+
+- `config.py` 拒绝 `auto_redirect: true`：`sing-box check` 要求它与 `auto_route` 同开，而 `config.py` 已拒绝 `auto_route`，启动前两道检查都会跑。
+- `policy.py wait` 识别僵尸进程：核心是入口 bash 的子进程，bash 等待前台命令时就会回收它，`os.kill(pid, 0)` 随即报错。用同样的 bash 结构和真实的 `policy.py wait` 测过，核心 0.3 秒后退出，等待共 459 毫秒结束，退出码没有丢（bash 5.1）。
+
 ### WSL：下一修订清单
 
 按价值排列，行号为 2026-11-27 修订。都是静态阅读所得，没有复现。对照 2026-11-28 修订（只看代码，行号已变）：

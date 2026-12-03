@@ -54,7 +54,7 @@ config=/etc/sing-box/docker-tun.json
 # NAME-DATE.partial: an unfinished copy, likewise never offered.
 backups=$HOME/docker-tun-backup
 
-# As an archive, because "docker cp" of a file keeps the owner that it has on this host, and root runs these.
+# As an archive with owner 0: root runs these, whatever docker cp would make of the owner of a host file.
 # It is made before the container is stopped, so that nothing but docker is needed from then on.
 pack() {
     local file rename=()

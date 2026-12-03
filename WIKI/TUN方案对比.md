@@ -87,6 +87,7 @@
 
 - `config.py` 再拒绝两种 `sing-box check` 也放过的手改：`dns.servers` 为空数组，删掉 icmp 的 reject 规则（2026-11-30 实测两道检查都通过）。漏过之后的表现没有测；按路由规则推断不会直连，属于防呆。
 - `prepare-core.sh` 的 curl 加 `--disable --proto '=https' --proto-redir '=https'`。只影响新机器首次下载；归档的 SHA-256 已固定，收益小。
+- `status.py` 里 `files_status` 的说明写着“`docker cp` 会保留宿主机上的属主”，不对：本机 2026-11-29 在宿主机直接 `docker cp` 放入的入口脚本，在容器里属于 root。只是注释，单独改会让部署文件的指纹与仓库不一致，所以随下次改部署文件时一起改。README 和 `upgrade.sh` 里的同一说法已在 2026-12-03 改正。
 
 评估过、不用做的：
 

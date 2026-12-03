@@ -174,7 +174,9 @@ SSH 会话不断，公网连接要重新建立。通常几秒后恢复（入口�
 
 ### 更新 sing-box 核心
 
-`prepare-core.sh` 固定下载并校验 `1.14.4` 的官方归档及 SHA256。升级核心版本时，在宿主机更新 `prepare-core.sh` 中的版本号与官方 SHA256 后重新执行 `bash prepare-core.sh`（或直接校验新的官方归档并放入 `bin/sing-box`），用新核心校验配置无误后，按下方「重建镜像」和「替换原容器」构建并通过 `docker-cycle.sh` 测试再切换，不要跳过校验直接替换正在运行的二进制。
+`prepare-core.sh` 固定下载并校验 `1.14.4`。换版本要改它的三处：第 5 行的归档名、第 6 行的官方 SHA-256、第 18 行下载地址里的 `v1.14.4`。然后运行 `bash prepare-core.sh`，它校验归档、用新核心对仓库模板执行 `sing-box check`，结果放在 `bin/sing-box`；宿主机下载不了时可以在容器里运行，`bin/` 在共享的家目录里。
+
+接着按下方「重建镜像」或「压平重建」构建，但要把其中的 `docker cp my-vscode-sandbox:/usr/local/bin/sing-box "$stage/bin/sing-box"` 换成 `cp bin/sing-box "$stage/bin/sing-box"`，否则复制进镜像的仍是容器里的旧核心。构建时会用新核心对本机配置执行 `sing-box check`，`docker-cycle.sh` 也用它跑一遍。最后按「替换原容器」切换，用 `docker exec my-vscode-sandbox sing-box version` 确认版本。不要直接替换运行中容器里的二进制。
 
 ### 修改容器内的 sshd 配置
 
@@ -186,15 +188,21 @@ docker exec my-vscode-sandbox sh -ec '
   kill -HUP "$(cat /run/sshd.pid)"'
 ```
 
-按 [Dockerfile.ssh-base](Dockerfile.ssh-base) 首次部署会关闭密码登录；从已有开发镜像迁移则保留原镜像的 `sshd` 登录策略（例如本机为方便同事临时使用而同时保留密码与公钥登录）。如果改错配置导致容器陷入反复重启，在宿主机先止住重启循环并放入修复后的配置：
+按 [Dockerfile.ssh-base](Dockerfile.ssh-base) 首次部署会关闭密码登录；从已有开发镜像迁移则保留原镜像的 `sshd` 登录策略（例如本机为方便同事临时使用而同时保留密码与公钥登录）。如果改错配置导致容器陷入反复重启，在宿主机先止住重启循环，把出错的文件取出来改好，再放回原处。`conf` 设为出错文件在容器里的路径，`sshd_config` 本身出错时就是 `/etc/ssh/sshd_config`：
 
 ```bash
+conf=/etc/ssh/sshd_config.d/出错的文件.conf
 docker update --restart=no my-vscode-sandbox &&
 docker stop my-vscode-sandbox &&
-docker cp fixed-sshd.conf my-vscode-sandbox:/etc/ssh/sshd_config.d/ &&
-docker start my-vscode-sandbox &&
+docker cp "my-vscode-sandbox:$conf" ./sshd-fix.conf
+# 在宿主机改好 ./sshd-fix.conf，然后：
+docker cp ./sshd-fix.conf "my-vscode-sandbox:$conf" &&
+docker start my-vscode-sandbox && sleep 5 &&
+docker exec my-vscode-sandbox sh -ec "/usr/sbin/sshd -t; ls -ln '$conf'" &&
 docker update --restart=always my-vscode-sandbox
 ```
+
+`docker exec` 那一步失败说明配置仍有错，容器会再次停下，重复上面的改法即可。放回的文件应属于 root（`ls -ln` 显示 `0 0`）；不是时执行 `docker exec my-vscode-sandbox chown root:root "$conf"`。
 
 ### 原地升级
 
@@ -216,7 +224,7 @@ cd ~/vpsinit/WIKI/DOCKER_TUN && bash upgrade.sh
 - `upgrade.sh` 不变更直连段。要调整直连网段，先改好本目录 `policy.py` 的 `DIRECT_CIDRS`，再按「重建镜像」和「替换原容器」重做；若用 `upgrade.sh` 升级且两边直连段不一致，脚本会拒绝并提示重建。
 - 升级被强行终止时（`kill -9`、断电），文件可能只换了一半，容器可能停着；断电或 Docker 服务重启之后，`--restart always` 会让它带着这些文件启动，可能反复重启。再运行一次 `bash upgrade.sh`，它会指出该放回哪个备份。
 - 从停着的或者本来就没通过验收的容器放回时，没有可以退回的状态：装好备份里的文件，验收没通过也留着，并返回非零。这时换下的文件另存为带 `-unverified` 后缀的目录，只作留底。
-- 文件以 root 属主写入。直接用 `docker cp` 放单个文件会保留它在宿主上的属主，容器里的普通用户就可能改写以 root 运行的程序，`docker-tun-status` 会报告 `[FAIL] 部署文件`。
+- 文件以 root 属主写入：打包时显式设为 0，不依赖 `docker cp` 对宿主文件属主的处理。部署文件若能被普通用户改写，`docker-tun-status` 会报告 `[FAIL] 部署文件`。
 
 原地升级只改容器写层。以后用 `docwork.sh` 或 `docker run` 从旧镜像重建时会回到旧文件，所以之后还应重建一次镜像。`HEALTHCHECK` 也要等重建后的容器才有。
 
@@ -248,7 +256,7 @@ docker tag ubuntu22-dev-env-tun:candidate ubuntu22-dev-env-tun:checked
 cd ~/vpsinit/WIKI/DOCKER_TUN &&
 docker inspect -f 'User={{.Config.User}} WorkingDir={{.Config.WorkingDir}} Env={{json .Config.Env}}' my-vscode-sandbox &&
 docker commit my-vscode-sandbox ubuntu22-dev-env-tun:snapshot &&
-docker rm -f tun-flat 2>/dev/null || true &&
+{ docker rm -f tun-flat 2>/dev/null || true; } &&
 docker run --name tun-flat --network none --no-healthcheck --entrypoint /bin/sh \
   ubuntu22-dev-env-tun:snapshot -ec 'find /tmp -mindepth 1 -delete; apt-get clean; du -sh /tmp' &&
 (
@@ -274,13 +282,13 @@ docker build --build-arg BASE_IMAGE=ubuntu22-dev-env-tun:flat \
   -t ubuntu22-dev-env-tun:candidate "$stage" &&
 rm -rf -- "$stage" &&
 docker run --rm --network none --no-healthcheck --entrypoint /bin/sh ubuntu22-dev-env-tun:candidate \
-  -c 'stat -c "%a %n" /tmp; ls /etc/ssh/ssh_host_*_key; getcap /usr/bin/ping; env' &&
+  -ec 'test "$(stat -c %a /tmp)" = 1777; ls /etc/ssh/ssh_host_*_key; getcap /usr/bin/ping | grep cap_net_raw; env' &&
 bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate &&
 docker tag ubuntu22-dev-env-tun:candidate ubuntu22-dev-env-tun:checked &&
 docker image rm ubuntu22-dev-env-tun:snapshot ubuntu22-dev-env-tun:flat
 ```
 
-确认 `/tmp` 权限仍为 `1777`、SSH 主机密钥和常用能力位保留，再按「替换原容器」切换即可。
+`/tmp` 不是 `1777`、缺少 SSH 主机密钥或 `ping` 丢了 `cap_net_raw` 时，命令在打 `:checked` 之前停下。核对输出的环境变量后，再按「替换原容器」切换。
 
 ### 验证路由与连通性
 
@@ -342,7 +350,7 @@ bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate
 - 只接管 IPv4。`169.254.0.0/16` 等直连段和局域网 DNS 不经代理。
 - 公网客户端连不进容器发布的端口。`eth0` 的 `rp_filter` 为 1（严格）：公网源地址的反向选路是 `sing-tun0`，核心停止时是 `unreachable`，都不是 `eth0`，入站包被内核丢弃。`ip route get 容器地址 from 8.8.8.8 iif eth0` 返回 `Invalid cross-device link`，换成局域网源地址则正常（2026-11-30，核心运行时）。放宽 `rp_filter` 后回复仍会进 TUN，到不了客户端。没有用真实公网客户端测过。
 - 上一条不能当防火墙用：方案不设置、也不检查 `rp_filter`；宿主上的 `docker-proxy`、SNAT 或端口转发工具会把来源换成网桥或局域网地址，这样的连接进得来。
-- 强绑 `eth0` 的选路不走默认网关，普通用户可把包指定到 `eth0`，但发不出去。2026-11-30 核对 `ip -4 route get 8.8.8.8 oif eth0` 返回 `dev eth0 src 172.17.0.2`、不带 `gateway`（`192.168.5.34 oif eth0` 则带 `via 172.17.0.1`），`SO_BINDTODEVICE("eth0")` 在普通用户下因缺少 `CAP_NET_RAW` 返回 `EPERM`。2026-12-03 在容器内以普通用户用 `IP_PKTINFO`、`IP_UNICAST_IF`、`ping -I eth0` 三种方式强绑 `eth0` 发公网包：内核均在网桥上为公网地址发送 ARP，默认网桥无人应答（`proxy_arp=0`），邻居项变为 `FAILED`，包没有发出。
+- 强绑 `eth0` 的选路不走默认网关，普通用户可把包指定到 `eth0`，但发不出去。2026-11-30 核对 `ip -4 route get 8.8.8.8 oif eth0` 返回 `dev eth0 src 172.17.0.2`、不带 `gateway`（`192.168.5.34 oif eth0` 则带 `via 172.17.0.1`），`SO_BINDTODEVICE("eth0")` 在普通用户下因缺少 `CAP_NET_RAW` 返回 `EPERM`。2026-12-03 在容器内以普通用户用 `IP_PKTINFO`、`IP_UNICAST_IF`、`ping -I eth0` 三种方式强绑 `eth0` 发公网包：内核均在网桥上为公网地址发送 ARP，默认网桥无人应答（容器内 `eth0` 的 `proxy_arp` 为 0，宿主网桥的设置没有直接读取），邻居项变为 `FAILED`，包没有发出。
 - 防直连只有路由一层。容器里有 root 权限的程序可以删掉它，`docker-tun-status` 和 `HEALTHCHECK` 能发现，但只在 sing-box 下次启动前自动补回。
 - 容器启动到入口装好拒绝路由之间，`docker exec` 进来的进程可能直连。SSH 在那之后才开放。
 - 家目录与宿主机共用（`-v /home/xuqian:/home/xuqian`）：本方案只通过容器网络命名空间隔离网络，**不隔离容器和宿主机**。

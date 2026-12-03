@@ -11,6 +11,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -21,6 +22,10 @@ LIBDIR = Path('/usr/local/lib/docker-tun')
 IF_INET6 = Path('/proc/net/if_inet6')
 LOADED = Path('/run/docker-tun.loaded')
 CORE = Path('/usr/local/bin/sing-box')
+# The kernel's socket tables, read instead of connecting: sshd -e logs every connection.
+SOCKETS = (Path('/proc/net/tcp'), Path('/proc/net/tcp6'))
+SSH_PORT = 22               # the container side of the published port
+LISTEN = '0A'
 DNS_QUESTION = b'\x07example\x03com\x00\x00\x01\x00\x01'
 STUN_COOKIE = 0x2112A442
 STUN_SERVER = 'stun.l.google.com:19302'
@@ -82,26 +87,66 @@ def exposed(info):
 
 
 def files_status():
-    """Root runs these. "docker cp" into a container keeps the owner that a file has on the host."""
-    paths = [*INSTALLED.values(), CORE, LIBDIR]
-    loose = [str(path) for path in paths if exposed(path.stat())]
-    if loose:
-        raise RuntimeError('非 root 用户可以改写 ' + '、'.join(loose))
+    """Root runs these: whoever else can change one of them, or the directory that holds the
+    configuration, can run code as root. Each is taken as it is, never through a symbolic link."""
+    paths = [*INSTALLED.values(), CORE, LIBDIR, INSTALLED['sing-box.json'].parent]
+    links, loose = [], []
+    for path in paths:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            links.append(str(path))
+        elif exposed(info):
+            loose.append(str(path))
+    if links or loose:
+        raise RuntimeError('；'.join(text for text in (
+            links and '是符号链接：' + '、'.join(links), loose and '非 root 用户可以改写 ' + '、'.join(loose)) if text))
     return f'{len(paths)} 项只有 root 能改写'
+
+
+def ssh_status():
+    """Who listens on the SSH port, from the kernel's socket tables: nothing is sent."""
+    owners = set()
+    for table in SOCKETS:
+        try:
+            lines = table.read_text().splitlines()[1:]
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) > 7 and fields[3] == LISTEN and int(fields[1].rpartition(':')[2], 16) == SSH_PORT:
+                owners.add(int(fields[7]))
+    if owners - {0}:
+        raise RuntimeError(f'端口 {SSH_PORT} 有 uid {"、".join(map(str, sorted(owners - {0})))} 的进程在监听，不是 sshd')
+    if not owners:
+        raise RuntimeError(f'端口 {SSH_PORT} 没有进程监听，SSH 不可用（入口约每 10 秒重试，原因见 docker logs）')
+    return f'root 在端口 {SSH_PORT} 监听'
 
 
 def policy_status(tun, upstream):
     return helper('policy.py', 'audit', tun, upstream)
 
 
+def digest(path):
+    hashed = hashlib.sha256()
+    with path.open('rb') as file:
+        for chunk in iter(lambda: file.read(1 << 20), b''):
+            hashed.update(chunk)
+    return hashed.hexdigest()
+
+
 def loaded_status(config):
+    """The configuration and, since 2026-12, the binary the core was started with, as the entrypoint recorded them."""
     try:
-        loaded = LOADED.read_text().strip()
+        loaded = LOADED.read_text().split()
     except FileNotFoundError:
         return Notice(f'没有 {LOADED}（入口版本较旧），无法核对核心加载的配置')
-    if loaded != hashlib.sha256(config.read_bytes()).hexdigest():
+    if loaded[:1] != [digest(config)]:
         raise RuntimeError(f'{config} 在核心启动之后改过，核心下次启动才生效')
-    return f'核心加载的就是 {config}'
+    if len(loaded) < 2:
+        return f'核心加载的就是 {config}（入口版本较旧，没有记录二进制）'
+    if loaded[1] != digest(CORE):
+        raise RuntimeError(f'{CORE} 在核心启动之后换过，核心下次启动才生效')
+    return f'核心加载的就是 {config} 和 {CORE}'
 
 
 def ipv6_status():
@@ -274,6 +319,7 @@ def main():
     check('IPv6', ipv6_status)
     check('核心配置', loaded_status, args.config)
     check('部署文件', files_status)
+    check('SSH 服务', ssh_status)
     public = '1.1.1.1' if upstream == '8.8.8.8' else '8.8.8.8'
     check('公网路由', route_status, public, tun, True)
     check(f'SOCKS5 上游路由（端口 {port}）', route_status, upstream, tun, False)

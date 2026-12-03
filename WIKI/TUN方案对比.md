@@ -1,6 +1,6 @@
 # 三套 TUN 方案对比
 
-整理日期：2026-11-30。对象是 [Docker TUN](DOCKER_TUN/README.md)、[WSL 全流量代理](WSL_TUN/README.md)（按 2026-11-27 修订通读；2026-11-28 修订 `54c83b0` 在整理后合入，下文只对照改了与它直接矛盾的地方，没有重新通读）和 [VPS 用户级 TUN](VPS_TUN/README.md)（便携包 `scripts/xq-user-tun`）。历史方案 `VPS_TUN/scripts/xq-tun`、`xq-user-proxy` 只作参考。结论来自通读三套代码、测试和文档；只有 Docker 方案在本机运行，另外两套没有在这里执行过。
+整理日期：2026-11-30，2026-12-03 第二轮：按现行代码重新通读三套（WSL 为 2026-11-28 修订 `54c83b0`），每套由一个代理提改进，再由另一个代理逐条反驳。对象是 [Docker TUN](DOCKER_TUN/README.md)、[WSL 全流量代理](WSL_TUN/README.md) 和 [VPS 用户级 TUN](VPS_TUN/README.md)（便携包 `scripts/xq-user-tun`）。历史方案 `VPS_TUN/scripts/xq-tun`、`xq-user-proxy` 只作参考。结论来自通读三套代码、测试和文档；只有 Docker 方案在本机运行，另外两套没有在这里执行过。
 
 ## 选哪一套
 
@@ -12,22 +12,22 @@
 
 | | Docker TUN | WSL 全局 | VPS 单用户 |
 | --- | --- | --- | --- |
-| 接管谁 | 容器内所有用户 | 发行版主网络命名空间内除核心专用账号外的所有用户；容器和其他命名空间不经 TUN | 宿主上一个 UID 的全部会话 |
-| 怎样选流量 | `ip rule` 110，无选择器，查表 `2022` | `ip rule` 18402，`iif lo`（本机发出的流量），查表 `20260`；端口 53 先由 18388/18389 处理 | nft 按 socket UID 打 fwmark，规则 18410 查表 `20261` |
-| 核心怎样不绕回自己 | 按目的地址：上游 `/32`（99）和私网段（100–104）查主表 | 按身份：核心 UID（18401）查主表 | 核心是 root，本来就不被选中 |
-| 防直连 | 路由一层：表内 `unreachable` 常驻 | 两层：表内黑洞常驻，加 nft `output` 默认丢弃 | nft 守卫丢弃；表内黑洞要靠 nft 打标才走得到 |
-| nft 规则集被清空 | 不受影响，没有用 nft | 未绑定网卡的公网连接，核心在时仍进 TUN，核心停后止于黑洞；发往 WSL 本地 resolver 的 DNS 直连，绑定网卡的程序可直达同网段主机 | 目标用户的新连接和 DNS 直连，直到执行 `xq_proxyon` 重建；`xq_proxystatus` 只能发现，没有定时检查 |
+| 接管谁 | 容器内所有用户 | 发行版主网络命名空间内除核心专用账号外的所有用户；容器和其他命名空间不经 TUN。WSL 虚拟机里的其他发行版共用这个命名空间，也会被接管（未验证）；与核心 UID 号相同的进程按核心对待 | 宿主上一个 UID 的全部会话 |
+| 怎样选流量 | `ip rule` 110，无选择器，查表 `2022` | `ip rule` 18402，`iif lo`（本机发出的流量），查表 `20260`；端口 53 先由 18388/18389 处理 | nft 按 socket UID 和目标用户连接的 ct mark 打 fwmark（内核代发的 RST、ICMP 跟随所属连接），规则 18410 查表 `20261` |
+| 核心怎样不绕回自己 | 按目的地址：私网段（100–104）查主表；上游在直连段之外时再加上游 `/32`（99），本机上游在直连段内，没有 99 | 按身份：核心 UID（18401）查主表 | 核心是 root，本来就不被选中 |
+| 防直连 | 路由一层：表内 `unreachable` 常驻。绑定网卡的 socket 走内核的同链路回退，只靠网桥上没人应答 ARP 挡住（2026-12-03 实测） | 两层：表内黑洞常驻，加 nft `output` 默认丢弃 | nft 守卫丢弃；表内黑洞要靠 nft 打标才走得到 |
+| nft 规则集被清空 | 不受影响，没有用 nft | 未绑定网卡的公网连接，核心在时仍进 TUN，核心停后止于黑洞；发往非本地解析器的 53 端口经 18388/18389 仍进 TUN 或黑洞；发往 WSL 本地 resolver 的 DNS 直连；绑定网卡的程序可直达同网段主机；核心 UID 可直达任意地址 | 目标用户的新连接和 DNS 直连，直到执行 `xq_proxyon` 重建；`xq_proxystatus` 只能发现，没有定时检查 |
 | 局域网 | 私网段直连 | 私网段直连（2026-11-28 起，此前全部交给 Karing），端口 53 除外 | 私网段直连 |
-| 从外面连进来 | 局域网和宿主可以；公网客户端不通：入站包在反向路径校验处被丢弃（`rp_filter=1`，选路查询已证实），放宽后回复也会进 TUN | localhost 转发可用；2026-11-28 修订放行 Windows 发起连接的回包 | 系统 sshd 不受影响（推断，未实测）；目标用户自己的服务，公网客户端不通，局域网可以 |
+| 从外面连进来 | 局域网和宿主可以；公网客户端不通：入站包在反向路径校验处被丢弃（`rp_filter=1`，选路查询已证实），放宽后回复也会进 TUN | localhost 转发可用；Windows 发起的访问 2026-11-29 实测可用；直连段以外的对端，回包进 TUN | 系统 sshd 不受影响（推断，未实测）；目标用户自己的服务，公网客户端不通，局域网可以 |
 | DNS | 公网 DNS 原样进 TUN，核心接管后走 DoH；不改写、无映射要清 | DNAT 到 `127.0.0.1:40`，独立 conntrack zone | 本机地址的查询 DNAT 到 `127.0.0.1:40`，公网 DNS 原样进 TUN |
-| 公网 UDP | 经 SOCKS5 UDP | 经 SOCKS5 UDP | 阻断 |
+| 公网 UDP | 经 SOCKS5 UDP | 经 SOCKS5 UDP | 阻断：进 TUN 后由核心的规则拒绝（出站只配 TCP），核心停止时进黑洞 |
 | IPv6 | 在容器内禁用 | 公网 IPv6 由规则和 nft 阻断；私网、链路本地、多播直连（2026-11-28 起） | 只对目标用户阻断公网 IPv6；ULA、链路本地、多播直连 |
-| 核心退出 | 一律原地重启，间隔最长 30 秒，会话不断；期间公网被拒 | 异常退出由 systemd 重启；正常退出（如 SIGTERM）或短时间内失败 5 次后停住，要 `xq_proxyon`；期间公网被拒 | 同 WSL |
-| 开关和状态 | 没有；停容器就是关 | ON/OFF 控制器、状态文件、锁 | ON/OFF 控制器、状态文件、锁 |
+| 核心退出 | 一律原地重启，间隔最长 30 秒，会话不断；期间公网被拒。只按进程是否存在判断，卡住的核心不会被重启。sshd 退出或配置写坏同样不结束容器（2026-12-03 起） | 异常退出由 systemd 重启；正常退出（如 SIGTERM）或短时间内失败 5 次后停住，要 `xq_proxyon`；期间公网被拒。开启失败后自动重启的核心会挂上路由，但不算开启完成，`status` 返回 1 | `Restart=on-failure`，间隔 2 秒，60 秒内 5 次后停住；每次重启都要通过 `prepare` 和 `attach` |
+| 开关和状态 | 没有开关，停容器就是关；`HEALTHCHECK` 每 60 秒做一次本机检查（只报告），另有核心加载记录 | ON/OFF 控制器、状态文件、锁 | ON/OFF 控制器、状态文件、锁 |
 | 重启之后 | 自动开启 | 默认 OFF | 默认 OFF |
 | 已部署机器的升级 | `upgrade.sh`，失败自动放回 | `upgrade.py`，失败自动恢复，可续作 | 没有工具，手工替换 |
-| 真实内核测试 | `docker-cycle.sh`，完整容器 | `netns-check.py`，不含真实核心 | `netns-check.py` 加 `core-check.py`，三个真实身份、真实核心 |
-| 代码规模 | 约 1200 行（不含测试） | 控制器约 2500 行，另有安装、升级工具 | 控制器约 1300 行，另有安装器 |
+| 真实内核测试 | `docker-cycle.sh`，完整容器；不覆盖绑定网卡的绕行 | `netns-check.py`（替身核心和 Karing），`tests/test_upgrade.py --netns`（真实 ip、nft、conntrack） | `netns-check.py` 加 `core-check.py`，三个真实身份、真实核心；当前控制器还没有以 root 重跑（最后一次是 11-24 的 `541771c`） |
+| 代码规模 | 约 1300 行（不含测试） | 控制器约 2500 行，另有安装、升级工具 | 控制器约 1300 行，另有安装器 |
 
 ## 各自的长处
 
@@ -35,7 +35,12 @@
 - **WSL**：开启之前先与上游握手、让核心校验配置，不通过就不动网络；已经开启时反过来，先恢复防直连再做检查；原地升级登记每个已发布版本，失败、信号、断电都有出路；文档把“宿主上观察过”“只有测试”“没有验证”分开写。
 - **VPS**：对核心加载的配置留有记录，改了文件没重启会如实报告；每一步都注入“失败”和“生效后中断”，再证明重复关闭能清理干净；真实核心的测试带反例对照；`xq_proxystatus` 逐个说明默认 DNS 的实际路径。
 
-## 这次已经互相学到的
+第二轮（2026-12-03）的整体判断：三套都已是各自用途下合适的设计，没有找到保证不变而明显更简单的方案。
+- **Docker**：路由层设计是三套里最好的。剩下的缺口在路由层之下（绑定网卡、核心以 uid 0 运行），加路由规则补不了。
+- **WSL**：复杂度来自四个事实：解析器是本地地址，只能靠 nft 改写；绑定网卡的程序能绕过路由，必须有 nft；虚拟机的命名空间由所有发行版共享；默认关闭，需要状态和清理。Docker 四样都没有，所以不能照搬它的简单。
+- **VPS**：配置、归属记录、故障注入是三套里最严的。唯一的结构性缺口是一张 nft 表同时承担选流量、防直连和 DNS。
+
+## 已经互相学到的
 
 ### Docker
 
@@ -51,6 +56,15 @@
 | 以 root 运行的文件必须只有 root 能改写 | WSL、VPS | status.py、upgrade.sh |
 | 不联网的本机检查供 `HEALTHCHECK` 使用；`install.sh --check` | VPS、WSL | status.py、[Dockerfile](DOCKER_TUN/Dockerfile) |
 | 直连网段只写一份；断言要有会失败的对照；任意一步中断后重跑必须补全；升级的每一步都注入失败和中断 | VPS、WSL | policy.py、[tests/](DOCKER_TUN/tests/) |
+
+第二轮（2026-12-03，A 批）。离线测试全部通过，新逻辑逐处改坏 38 种都有测试失败，独立审查和复核的发现已修正；2026-12-03 已用 `upgrade.sh` 部署到本机容器并通过验收：
+
+| 学到的 | 来自 | 落在哪里 |
+| --- | --- | --- |
+| 配置白名单：核心只能有那一个 SOCKS5 出站，不能有 `endpoints`，规则不能指向别的出站，任何位置都不能绑定网卡（`bind_interface`、`default_interface`、`auto_detect_interface`），DNS 服务器不能为空，必须保留 ICMP 拒绝规则。此前带 `direct` 出站或 `bind_interface: eth0` 的配置两道检查都放行 | VPS 的 `check_config` | config.py |
+| 部署文件不经符号链接，配置所在目录也只许 root 改写 | WSL 的 `unsafe()` | status.py「部署文件」 |
+| 核心加载记录加上二进制摘要，二进制被换而核心没重启会报异常 | VPS、WSL 的核心启动记录 | entrypoint.sh、status.py「核心配置」 |
+| sshd 像核心一样原地监管：配置写坏或 sshd 退出不再结束容器，约每 10 秒重试，修好自动开放；「SSH 服务」读内核套接字表核对 22 端口由 root 监听，不连 22（sshd 会把每次连接写进日志） | 仿 WSL、VPS 由 systemd 监管服务 | entrypoint.sh、status.py |
 
 同时修掉的问题：README 里升级、替换、回滚三段命令各有缺陷（按安装器部署的机器上基础镜像标签不存在；重建会把上游改回模板地址；`:checked` 在测试之前就打上；停了旧容器才发现改名冲突；回滚后 Docker 服务或宿主一重启，两个容器会抢同一端口），都已重写。实现原地重启时先试了 bash 的 `wait -n`，发现 bash 5.1 会漏掉调用之前已被信号杀死的作业，于是改为轮询。
 
@@ -69,11 +83,17 @@
 
 ## 有意不搬
 
-- **nft 守卫、按 UID 选流量、DNS 改写、ON/OFF 控制器** 不进 Docker：容器里没有 nft，也没有第二类用户要排除；按 UID 选流量会带来“内核代发的包没有 UID”这一整类问题，Docker 的无选择器规则天然没有。把 DNS 改写到 `127.0.0.1:40` 还有一个问题：Docker 给容器设了 `net.ipv4.ip_unprivileged_port_start=0`，普通用户也能绑定 40（2026-11-30 以 uid 1007 实测 TCP、UDP 都成功），核心停着时谁都能占住它来应答 DNS。
+- **按 UID 选流量、DNS 改写、ON/OFF 控制器** 不进 Docker：容器里没有第二类用户要排除；第二层出站过滤要做，但用 `iptables-legacy` 而不是 nft（见 Docker 待办）；按 UID 选流量会带来“内核代发的包没有 UID”这一整类问题，Docker 的无选择器规则天然没有。把 DNS 改写到 `127.0.0.1:40` 还有一个问题：Docker 给容器设了 `net.ipv4.ip_unprivileged_port_start=0`，普通用户也能绑定 40（2026-11-30 以 uid 1007 实测 TCP、UDP 都成功），核心停着时谁都能占住它来应答 DNS。
 - **上游握手失败就拒绝启动** 不进 Docker：容器已经在跑，上游坏了更要能登录进去修。
 - **无选择器的终结规则、开机自动开启** 不进 VPS：会接管 root 和其他账号；默认 OFF 是远程机器最后的退路。
 - **没有归属记录就拒绝清理（VPS 的做法）** 不进 WSL：WSL 的内核状态可能比发行版活得久，`boot-off` 必须能在没有记录时清理。
 - **只放 TUN 的独立命名空间（xq-tun）** 不进任何一套：核心要 `SYS_ADMIN`，容器会失去 SSH 和局域网直连。
+- 第二轮评估后不进 Docker：
+  - 健康检查探上游：上游 Karing 在会睡眠的 Windows 上，健康状态会来回跳，冲淡“防护被破坏”这个信号。
+  - 配置改为从宿主机挂载：单文件挂载会钉住 inode，用编辑器改完容器看不到。
+  - WSL 的启动记录（INVOCATION_ID）、`iif lo`、命名空间检查、开启前握手。
+  - 用 tc、VRF 或 nft 做第二层：要宿主机多加载模块。
+  - 邻居表技巧、卡死核心的看门狗。
 
 ## 待办
 
@@ -81,49 +101,105 @@
 
 现有容器已在 2026-11-30 用 `upgrade.sh` 升级并通过验收，见 [README 的验收记录](DOCKER_TUN/README.md#验收记录)。同一天又压平重建镜像并换上了新容器。`--rollback`、自动放回、新版 `install.sh`、「换上游」命令和宿主机上的 `--fingerprint` 比对没有在真实 Docker 上跑过。
 
-之后可做：核心改用专用 UID（来自 WSL）。现在核心仍是 uid 0，能改写属于 root 的 `policy.py`，收窄能力挡不住这一点。做法是 `setpriv --reuid/--regid/--clear-groups`，`net_admin`、`net_raw` 同时放进 inheritable 和 ambient，配置对它可读，`docker-cycle.sh` 断言核心的 UID 不是 0。要在真实容器里验证，所以没有和这一批一起做。
+A 批（见上）已在 2026-12-03 用 `upgrade.sh` 部署并通过验收。`config.py` 的两项防呆和 `status.py` 那条关于 `docker cp` 属主的注释已随 A 批改正。
 
-以下几项优先级低，等下次发新版时一起做，不值得单独升级和重建镜像：
+B 批，等下次重建镜像时一起做（都要在真实容器里跑 `docker-cycle.sh` 验证，`upgrade.sh` 带不进去）：
 
-- `config.py` 再拒绝两种 `sing-box check` 也放过的手改：`dns.servers` 为空数组，删掉 icmp 的 reject 规则（2026-11-30 实测两道检查都通过）。漏过之后的表现没有测；按路由规则推断不会直连，属于防呆。
+1. **第二层出站过滤**（来自 WSL、VPS 的 nft 守卫）：在容器里加一条 `iptables-legacy` 出站链，放行 `lo`、TUN、直连网段和上游 `/32`，其余丢弃。它确定性地堵住“绑定网卡走同链路回退”这条路；现在只靠网桥上没人应答 ARP，换成 macvlan 或 ipvlan 网络，或者宿主机开了 proxy ARP，就会真的泄漏。
+   - 宿主机已加载所需模块（`ip_tables`、`iptable_filter`），镜像缺 `iptables` 包。可以先在运行中的容器里 `apt-get install iptables`（经 TUN 下载），再按 README 重建镜像；Dockerfile 的检查加上 `test -x /usr/sbin/iptables-legacy`。
+   - 由 `policy.py` 按同一份 `DIRECT_CIDRS` 生成链，用 `iptables-legacy-restore --noflush` 一次装好，用 `iptables-legacy-save` 核对；装不上时按“配置不可用”处理（防护和 SSH 照常，核心不启动），不能让容器退出。
+   - 不要加匹配 IP 选项的 u32 规则：它要宿主机再加载 `xt_u32`，而源路由包本来就会被宿主机丢掉。
+   - 用 DROP 不用 REJECT（免得再加载模块），代价是绑定网卡的 TCP 连接会等到超时，要写进文档。容器里的 root 仍能清掉这条链，和路由层一样，健康检查以 root 运行时会报告。
+2. **核心改用专用 UID**（来自 WSL）：现在核心是 uid 0，能改写属于 root 的 `policy.py`、入口和 `/etc/passwd`，收窄能力挡不住。镜像里建系统账号，固定 UID 号；`setpriv --reuid/--regid/--clear-groups`，`net_admin`、`net_raw` 同时放进 inheritable 和 ambient；`docker-cycle.sh` 按数字断言核心的 UID。可以同时试去掉 `NET_RAW`。
+
+以下两项优先级低，随下次发新版顺手做：
+
+- 入口的一句日志不准：sshd 启动后不到 10 秒就因配置写坏而退出时（例如刚启动就改错配置并重载），日志说的是“端口被占或地址绑不上？”。下一次重试时 `sshd -t` 会报出真正的原因，所以只误导几秒。2026-12-03 的宿主机测试日志里能看到这一行。
+
 - `prepare-core.sh` 的 curl 加 `--disable --proto '=https' --proto-redir '=https'`。只影响新机器首次下载；归档的 SHA-256 已固定，收益小。
-- `status.py` 里 `files_status` 的说明写着“`docker cp` 会保留宿主机上的属主”，不对：本机 2026-11-29 在宿主机直接 `docker cp` 放入的入口脚本，在容器里属于 root。只是注释，单独改会让部署文件的指纹与仓库不一致，所以随下次改部署文件时一起改。README 和 `upgrade.sh` 里的同一说法已在 2026-12-03 改正。
 
 评估过、不用做的：
 
+- 健康检查顺带握手上游、配置改为从宿主机挂载、按上游网卡类型给警告（改成上面「已知限制」里的一句说明）：理由见「有意不搬」。
 - `config.py` 拒绝 `auto_redirect: true`：`sing-box check` 要求它与 `auto_route` 同开，而 `config.py` 已拒绝 `auto_route`，启动前两道检查都会跑。
 - `policy.py wait` 识别僵尸进程：核心是入口 bash 的子进程，bash 等待前台命令时就会回收它，`os.kill(pid, 0)` 随即报错。用同样的 bash 结构和真实的 `policy.py wait` 测过，核心 0.3 秒后退出，等待共 459 毫秒结束，退出码没有丢（bash 5.1）。
 
-### WSL：下一修订清单
+### WSL：迁移清单（到 WSL 机器上执行）
 
-按价值排列，行号为 2026-11-27 修订。都是静态阅读所得，没有复现。对照 2026-11-28 修订（只看代码，行号已变）：
+依据 2026-11-28 修订（`54c83b0`）的现行代码，`ctl` 指 `scripts/xq-proxy/xq-proxyctl`，行号是这一版的。都是读代码所得，每条提案都经过另一个代理反驳；要在 WSL 机器上实现、测试、验收。括号里的“原第 N 条”是 11-30 那份清单的编号。
 
-- **已解决**：第 2 条的 OFF 部分（出口查不到不再算 OFF 失败，并多试一个站点），第 10 条的网络命名空间检查。ON 的返回码仍取决于出口查询。
-- **仍在**：第 1、3、4、5、6、8、9 条，第 10 条的 `Restart=on-failure`。
-- **没有复核**：第 7、11、12 条，以及第 10 条的 OFF 记录。
+**下一修订先做**
 
+1. **干净开启前验证真实的 DoH 路径**（原第 5 条，来自 Docker 安装器的 HTTPS 验证）：`SOCKS_PROBE`（`ctl:170-183`）在握手之后，经 Karing 对 `1.1.1.1:443` 做 SOCKS5 CONNECT，再以 `cloudflare-dns.com` 完成 TLS，这正是核心 DoH 走的路（`ctl:1031-1034`）。只用在干净开启路径（`ctl:1697`），修复路径保留单纯握手。最常见的故障是 Karing 开着而节点已失效：今天开启后整个 WSL 断网，直到 `xq_proxyoff`；改后拒绝开启，网络不变。
+   - `preflight()`（`ctl:1081-1086`）现在只把退出码 3、4 映射成 Karing 的提示，新阶段要各有退出码和提示。
+   - 订阅失效时 CONNECT 往往仍回 `05 00`，失败只在 TLS 阶段出现。提示写“经 Karing 的 TLS 失败（节点不可用、订阅失效或被拦截）”，不要写成证书问题。
+   - `SOCKS_PROBE` 是 `str.format` 模板，新代码里的花括号要写双。
+   - Karing 自己的规则若把 `1.1.1.1` 直连，节点已死时这项检查仍会通过；文档里写明这个局限。
 
-1. **OFF 可能假成功**（`xq-proxyctl:475`）：`guard_loaded()` 把 `nft` 的任何失败都当成“表不存在”。OFF 期间 `nft` 一直失败时，它跳过删表、报告已关闭并返回 0，内核里的表仍拒绝出站。改为 `nft -j list tables` 成功后再找表，`off_residue` 的规则列表同理（1706）。
-2. **快捷函数的返回码**（`proxy.bash:26,36`）：开关成功后，返回码被公网出口查询覆盖。第三方站点不可用时 `xq_proxyon && claude` 不执行，`xq_proxyoff` 报失败，而且每次关闭都会直连访问该站点。返回码应只跟控制器走，OFF 不查询。
-3. **状态文件损坏时没有出路**（`xq-proxyctl:191`）：`state.json` 不是 JSON 时 `on`、`off`、`status`、`boot-off` 全部失败。OFF 应把坏文件改名后按内核对象清理。
-4. **命令超时**（`xq-proxyctl:169`）：35 秒超时抛出的异常很多调用点没有捕获，`status` 整体崩溃，OFF 在清理之后误报失败。应转成该检查项的异常。
-5. 干净 OFF 的预检只握手：Karing 在监听但节点不通时，开启后整个发行版断网。可以在握手之后再经它连一次 DoH 端点，完成 TLS 验证（Docker 的安装器就验证 HTTPS）。
-6. 修复式开启先替换配置、后校验（1441–1445）：新配置被拒绝时，磁盘上留下的是坏配置，核心此后崩溃就起不来。应先校验。
-7. 核心账号的 UID 变化后、规则替换前中断（1437、1452、1085），优先级 18401 会一直被当成“别人的规则”，ON 再也进不去。
-8. `status` 没有问内核实际选路：优先级数字小于 18400 的外来规则先命中时，流量已被守卫拒绝，状态仍报正常。应以非核心 UID 问一次 `ip -4 route get 1.1.1.1`（Docker 和 VPS 都这样做）。
-9. 增加 `check` 命令：只有 ON 且健康才返回 0。现在 `status` 在 OFF 时也返回 0，不能当门禁用。
-10. 控制器拒绝在别的网络命名空间里执行；OFF 完成时记下清掉了什么；核心单元 `Restart=always`，否则 `pkill` 之后不会再起。
-11. 测试：逐步失败注入（VPS 的做法，第 7 条就属于它能发现的一类），真实核心的命名空间测试，`config()` 和 `upgrade.py` 里重复常量的断言。测试要 Python 3.11 以上，文档没有写。
-12. 小处：`state.json` 缺 `uid` 时开启只报 `'uid'`（1373–1381）；`upgrade.py:1160` 打印的验收第 5 步在 OFF 之后重启，证明不了复位，要先 `xq_proxyon`；`--rollback` 没有信号保护（1515）；`netns-check.py:456` 比较整个 `stat` 结果，应只比设备号和 inode；`install.py:565` 在输出为空时抛未处理的异常；1174 行的注释与实测不符。
+**同一修订一起做**
 
-### VPS：要真实内核或宿主验收
+2. **关闭和状态不把 nft 出错当成“没有表”**（原第 1 条）：`guard_loaded()`（`ctl:548-549`）改为 `nft -j list tables` 成功后再找表，`upgrade.py:875-885` 已是这种写法；`off_residue` 改用出错会抛异常的 `rules(family)`，不用出错时返回空列表的 `json_result`（`ctl:2099`、`ctl:1937-1939`）。
+3. **命令超时变成检查项**（原第 4 条）：`run()`（`ctl:209-217`）把 `TimeoutExpired` 转成 `RuntimeError`，照 `upgrade.py:215-219`。现在一项超时会让整个 `status` 中止，关闭在清理完成后的最后一步报失败。
+4. **状态检查问内核实际选路**（原第 8 条，来自 Docker、VPS）：在 `configuration_issues()`（`ctl:2197-2279`）加只读查询。`ip -j -4 route get 1.1.1.1 uid 65534` 应走 `xq-tun`、表 `20260`。核对 18388/18389 要用直连段内的目的地址（例如记录里的 Karing 主机）加 `ipproto udp dport 53 uid 65534` 和 tcp 形式，应走 `xq-tun`；用 `8.8.8.8` 查不出差别，它不在直连段，没有这两条也会走 18402。
+5. **`check` 命令**（原第 9 条，来自 VPS）：只有开启且健康才返回 0；1 表示已开启但流量被阻断，是安全的；2 表示防护缺失，可能直连。“规则被改动”不一定会直连，单独说明。锁被别的命令占着时算跳过，不算失败。
+6. **快捷函数的返回码**（原第 2 条余下部分）：`xq_proxyon` 在控制器成功后只打印出口查询结果，不让它决定返回码（`proxy.bash:25-27`）。`xq_proxyoff` 每次直连查询第三方网站（`proxy.bash:35-38`），这是 11-28 修订有意保留的，去不去掉由你定。
+7. **核心退出后一律重启**（原第 10 条一部分，来自 Docker）：`xq-proxy.service` 改 `Restart=always`，加 `RestartSteps=`、`RestartMaxDelaySec=`（要 systemd 254 以上）和 `StartLimitIntervalSec=0`；保留 `ConditionPathExists`，关闭删掉标记后不会再起。systemd 的重启计数不会因运行稳定而清零，和 Docker 的“运行 60 秒后重置间隔”不完全一样。
+8. **修复式开启先校验再写配置**（原第 6 条）：在 `preflight`（`ctl:1774`）之后、`atomic(CONF, …)`（`ctl:1776`）之前调用 `check_candidate_config(s)`，去掉事后的检查（`ctl:1777-1779`）。
+9. **核心账号 UID 变化后的孤儿规则**（原第 7 条，比原来写的更容易触发）：重复开启时，新 UID 在握手（`ctl:1774`）和 `install_routes`（`ctl:1786`）之前就写进记录（`ctl:1771`）。握手一失败就留下旧 UID 的 18401，此后 `owned_rule`（`ctl:1974-1977`）不认它：开启被拒，关闭悄悄留下它。最省事的修法是新 UID 在 `install_routes` 成功之后再写，约 5 行。
+10. **`state.json` 存在但读不出**（原第 3 条）：关闭和 `boot-off` 把它改名为 `state.json.unreadable-<UTC>`，再用常量、`pwd.getpwnam('xq-proxy')`（要处理账号不存在）和 `gateway()` 推出需要的值。文件不存在时维持现状：没有记录时，连接跟踪区里的条目不算本功能的（`zone_conflict`，`ctl:719-729`）。
+11. **测试**（原第 11 条）：把 `interrupt_at()`（`test_dns_reliability.py:2400-2540`）推广为对开启、重复开启（UID 或网关变化）、关闭里的每一次 `run()` 分别注入“失败”和“生效后中断”。断言关闭能收敛，状态不在有残留时报干净，下一次干净开启不被自己的残留挡住（第 9 条就属于这类）。README 写明测试要 Python 3.11 以上。
+12. 小处（原第 10、12 条余下）：`state.json` 缺 `uid` 时只报 `'uid'`；`upgrade.py` 打印的验收第 5 步在 OFF 之后重启，证明不了复位；`--rollback` 没有信号保护；`netns-check.py` 比较整个 `stat` 结果；`install.py` 在输出为空时抛未处理的异常；关闭完成时记下清掉了什么。
 
-1. **不依赖 nft 的第二层**：这是三套里最大的差距。在表 `20261` 加直连网段的 `throw` 路由，再加一条 `pref 18411 uidrange UID-UID lookup 20261`；规则 18410 必须保留，因为改道时内核按 UID 0 查找。只阻断的形态要同时补 `oifname "xq-utun" drop`，否则它会变成转发。发往 `127.0.0.53` 的 DNS 由系统服务代发，这一层管不到。
-2. `settings.json` 写坏或账号改名之后 `off` 也拒绝执行：应允许 `off` 从可信的状态记录取 UID。
-3. 随包提供升级工具和 `set-upstream`（现在要手工同时改两份 JSON）。
-4. 核心单元 `Restart=always`；记录核心二进制的摘要；开关和修复写 journal；控制锁等待设上限；用不同的退出码区分“可能正在直连”。
-5. 安装器在写系统文件之前检查 `~/.bashrc`，现在符号链接会让安装停在半路。
-6. 与 WSL 2–5 条相同的问题：`xq_proxyon` 的返回码取决于单一出口站点（这是 VPS 唯一的端到端检查，应保留，但多试一个站点、用不同的返回码）；`state.json` 损坏时 `on`、`off` 没有出路；命令超时（`TimeoutExpired`）没有转成检查项的异常；从关闭状态开启的预检也只握手，可在握手之后经上游对 `1.1.1.1:443` 完成一次 TLS 验证。
-7. 公网 UDP：Docker 已用 STUN 证实上游能转发。nft 不变，要改核心模板、`check_config`（去掉 `network: tcp`，拒绝规则只留 icmp）和 `xq_proxystatus` 里写死的“仅 TCP”“普通 UDP 被阻断”；做成安装选项，真实核心测试补 UDP 往返和核心停止时不直出。只对主动出站有用，目标用户自己的 UDP 服务仍不通。
-8. 核心改用专用 UID：单元的 `User=` 加 `AmbientCapabilities=`，`prepare`、`attach` 加 `+` 前缀，`CORE_UID` 和 `sing-box.json` 的读权限一起改。
-9. 只报告的定时检查（来自 Docker 的 `HEALTHCHECK`）：开启期间定时执行 `xq-user-proxyctl check`，连续两次失败才写 journal 并在目标用户的 shell 里提示；不自动关闭，也不自动恢复。是否要做由你决定。
+**可选**
+
+- 去掉 18400、18401 两条规则，让核心按目的地址经直连段规则到 Karing（来自 Docker）：从根上消除第 9 条，也关掉“nft 清空后，UID 999 的任何进程可直达任意地址”。只用“网关在直连段外就拒绝开启”这种严格做法，不要加主机 `/32` 规则，否则会把同类孤儿问题带回来。代价比看上去大：`netns-check.py` 的主拓扑把 Windows 主机放在直连段外，要整体重做。
+- 删掉 11-28 之前的迁移代码（旧 TUN 解析器迁移、DNS 入口从 1053 搬到 40），约 200–300 行。`install.py` 和 `upgrade.py` 都只从干净状态安装，这些代码已走不到。行为不变，单独做一个修订。
+- 只报告的定时检查（来自 Docker 的 `HEALTHCHECK`）：依赖第 5 条的 `check`；锁被占时算跳过；排在 `xq-proxy-boot.service` 之后。
+- 真实核心的命名空间测试（来自 VPS 的 `core-check.py`）：真实配置的 DoH 要换成测试用上游，而控制器把任何与 `config(s)` 的差异报为漂移，要先想好怎么替换。
+
+**评估后不做**：黑洞改成 `unreachable`（黑洞返回的 EINVAL 是独有的诊断信号）；改用 sing-box 的 `auto_route`、`strict_route`；去掉 DNS 改写（本地解析器只能这样接管）；Docker 那条没有选择器的终结规则（会接管其他命名空间）；Docker 的整套规则归属审计；`attach` 在每次核心启动时补装防护；去掉 `state.json`；上游失效时自动关闭；把核心的 UDP 限到单个端口。
+
+### VPS：迁移清单（到 VPS 上执行）
+
+现状：VPS 主机仍在跑 11-25 的控制器 `77813af`。2026-11-30 的改动（开启前校验配置与握手、`path_fault` 选路核对、没有 `resolv.conf` 也能开启、`on()` 的返回码、部署包测试）只做了离线测试（134 + 16 个通过），没有部署；最近一次 root 三身份验收是 11-24 的 `541771c`。`ctl` 指仓库里现在的 `scripts/xq-user-tun/xq-user-proxyctl`。括号里的“原第 N 条”是 11-30 那份清单的编号。
+
+**先做**
+
+1. **不依赖 nft 的第二层**（原第 1 条，用 Docker 的方式）：加 `pref 18411 uidrange UID-UID lookup 20261`（`-4` 和 `-6`），在表 `20261` 为每个直连段（`LAN_V4`、`LAN_V6`）加 `throw` 路由；保留 18410 的 fwmark 规则，因为改道时内核查找不带 UID（`ctl:221-222`）。nft 表丢了（`nft flush ruleset`、nftables 服务重启或升级）以后，目标用户未绑定网卡的连接仍进 TUN，核心停着时进黑洞，DNS 仍进 TUN 被接管；孤儿 socket 的重传也走缓存的 TUN 路由。今天这时目标用户会悄悄直连。
+   - 顺序：先加黑洞、`unreachable` 和 `throw` 路由，最后加两条规则；删除时先删规则（照 Docker 的 `policy.py:124-130`）。
+   - 只阻断的形态要补 `oifname "xq-utun" drop`：现在它接受 `meta nfproto ipv4 oifname "xq-utun"`（`ctl:450`），有了 18411 就会变成经核心转发。
+   - 优先级占用检查要覆盖 18411：`preflight`（`ctl:695`），以及 `install_routes`、`attach_routes`、`check`（`ctl:770`、`ctl:916`、`ctl:1002`）。修复式开启不跑 `preflight`，所以 `install_routes` 必须拒绝 18411 上的外来规则。
+   - 按优先级、表和单个 UID 范围认自己的规则，只在 `check` 里比较 UID；删除时用从内核读到的选择器（WSL `ctl:1167` 的做法）。
+   - `has_route` 只认 `dst == default`（`ctl:261`），`throw` 路由要另写匹配；`ip` 打印 `255.255.255.255` 时不带 `/32`。`path_fault` 的直连段探测要接受查表出错。
+   - 副作用：目标用户公网连接的源地址变成 TUN 地址 `172.30.254.1`，会通告本机地址的程序（ICE、主动 FTP）看到私网地址。
+   - 可选配套：`pref 18412 from 172.30.254.1/32 lookup 20261`，nft 表丢失后让内核代发的 RST 回到 TUN，而不是带着对端地址从 `eth0` 出去。只在做了 18411 时才有意义，也要进同一套占用检查。
+
+**下一版一起做**
+
+2. **从关闭状态开启前验证 TLS**（原第 6 条一部分，来自 Docker）：`check_upstream`（`ctl:744-763`）在握手之后经上游 CONNECT `1.1.1.1:443`，再以 `cloudflare-dns.com` 完成 TLS。应答要按协议读：先读 VER、REP 并要求 `05 00`，再按 ATYP 读完 BND.ADDR 和 BND.PORT，不能固定读 10 字节。整个过程一个约 8 秒的期限。
+3. **核心单元 `Restart=always`**（原第 4 条一部分，来自 Docker）：保留 `RestartSec=2` 和启动次数上限。每次重启仍要过 `sing-box check`、`prepare`、`attach`；`off()` 先删标记再停服务，不会被重启。加一个检查单元文本的离线测试。
+4. **核心改用专用 UID**（原第 8 条，来自 WSL）：单元写 `User=`、`AmbientCapabilities=`，`prepare`、`attach` 加 `+` 前缀。`attach` 和 `check` 要核对 `systemctl show -p MainPID` 对应进程的 UID 就是核心账号，否则修复式开启会让旧的 root 核心继续跑。`NET_RAW` 可能用不到。
+5. **小修**（原第 4、5、6 条余下）：
+   - `run()`（`ctl:85-90`）把 `TimeoutExpired` 转成 `RuntimeError`，`status()` 才能把它当一项异常（`ctl:1269`）。
+   - 开关和修复写 journal。
+   - 核心加载记录加上二进制摘要（Docker 的 A 批已这样做）。
+   - `check` 用不同的退出码区分“可能直连”和“已阻断”。
+   - 安装器在写系统文件之前先检查 `~/.bashrc`，最后的检查保留。
+   - `xq_proxyon` 在出口查询失败时用单独的返回码（例如 3），并在文档里写明。
+6. **`settings.json` 写坏时 `off` 仍能执行**（原第 2 条）：`off` 从可信、与本次开机匹配的 `state.json` 取 UID 和用户名。
+
+**可选**
+
+- 升级工具（原第 3 条，来自 WSL 的 `upgrade.py`）：`install.py --upgrade`，只在干净的关闭状态运行，备份、校验、失败自动恢复。摘要表要从实际部署的 `77813af` 开始，用可重现的 `dist/` 从 git 重建。做第 4 条时最好一起做，否则从干净关闭手工换控制器更省事。
+- `set-upstream IP PORT` 命令（原第 3 条）：校验、生成、`sing-box check`、握手都通过后再写两份文件。权限和其他命令一样（`SUDO_UID` 为 0 或目标用户）；开启状态下在已持有的锁里走修复逻辑，不要再调用会重新取锁的 `on()`。
+- 只报告的定时检查（原第 9 条，来自 Docker 的 `HEALTHCHECK`）：第 1 条做完以后，nft 表丢失意味着“仍经代理，只有本机解析器的 DNS 直连”，价值比原来低，到时再定。要做的话由 `on`、`off` 启停，不挂在核心单元上，并写一个目标用户的 shell 能显示的标记文件。
+- 公网 UDP 作为安装选项（原第 7 条）：VPS 用的是同一个上游 `192.168.5.34:4066`，Docker 已实测它的 UDP 可用。默认关闭，53 端口接管规则放最前；`core-check.py` 断言 UDP 往返和“核心停止时不直出”。
+
+**评估后不做**：
+- systemd 的 `IPAddressDeny`/`IPAddressAllow` 或 `RestrictNetworkInterfaces` 加在目标用户的 slice 上：经 TUN 出去的包目的地址也是公网，按地址区分不了；按网卡限制又会挡住直连局域网。
+- 完全用 `uidrange` 取代 nft 打标：内核代发的包没有 UID。
+- 只靠路由挡住绑定网卡的 socket：内核会回退到同链路。
+- 给 nftables.service 加 drop-in，在它之后重新执行开启。
+- 照搬 Docker 的“没有状态文件”。
+- `state.json` 损坏的恢复路径、控制锁的等待上限。
+- `DynamicUser=`；不限次数的重启。

@@ -56,21 +56,28 @@ CORE = '''#!/bin/bash
 echo "core $1" >> "$LOG"
 if [[ $1 == check ]]; then [[ ! -e $ROOT/check-fails ]]; exit; fi
 [[ ! -e $ROOT/core-fails ]] || exit 7
-echo $$ > "$ROOT/core.pid"
+echo $$ > "$ROOT/core.pid.new" && mv "$ROOT/core.pid.new" "$ROOT/core.pid"
 exec /bin/sleep 90
 '''
 SSHD = '''#!/bin/bash
 echo "sshd $1" >> "$LOG"
+if [[ $1 == -t ]]; then
+    [[ ! -e $ROOT/sshd-bad ]] || { echo "line 1: Bad configuration option: $(<"$ROOT/sshd-bad")" >&2; exit 255; }
+    exit 0
+fi
 [[ $1 == -D ]] || exit 0
-echo $$ > "$ROOT/sshd.pid"
+[[ ! -e $ROOT/sshd-nobind ]] || { /bin/sleep 0.3; echo 'Cannot bind any address.' >&2; exit 255; }
 trap 'exit 3' USR1
-deadline=$((SECONDS + 90))
-while (( SECONDS < deadline )); do /bin/sleep 0.05; done
+trap 'exit 0' TERM
+echo $$ > "$ROOT/sshd.pid.new" && mv "$ROOT/sshd.pid.new" "$ROOT/sshd.pid"
+exec {idle}<> <(:)
+read -rt 90 -u "$idle" || true
 '''
 SLEEP = '''#!/bin/bash
 echo "sleep $1" >> "$LOG"
-/bin/sleep 0.02
-exit "${SLEEP_STATUS:-0}"
+[[ -n ${SLEEP_STATUS:-} ]] || exec /bin/sleep "${SLEEP_SECONDS:-0.02}"
+/bin/sleep "${SLEEP_SECONDS:-0.02}"
+exit "$SLEEP_STATUS"
 '''
 SETPRIV = '''#!/bin/bash
 options=
@@ -111,10 +118,10 @@ class EntrypointTests(unittest.TestCase):
         self.doCleanups()
         self.setUp()
 
-    def start(self, stable_after=60, **env):
+    def start(self, stable_after=60, also=(), **env):
         text = ENTRY.read_text()
         # Every real path and privilege of the script, each as often as it occurs.
-        for pattern, value, count in (
+        for pattern, value, count in (*also,
                 (r'(?m)^export PATH=.*$', f'export PATH={self.root}:/usr/bin:/bin', 1),
                 (r'(?m)^config=\S+', f'config={self.root}/sing-box.json', 1),
                 (r'(?m)^loaded=\S+', f'loaded={self.root}/loaded', 1),
@@ -123,6 +130,7 @@ class EntrypointTests(unittest.TestCase):
                 (r'(?m)^sshd=\S+', f'sshd={self.root}/sshd', 1),
                 (r'(?m)^poll=1\b', 'poll=0.05', 1),
                 (r'(?m)^stable_after=60\b', f'stable_after={stable_after}', 1),
+                (r'(?m)^sshd_retry=10\b', 'sshd_retry=1', 1),
                 (r'\$EUID == 0', '0 == 0', 1),
                 (r'/dev/net/tun \]\]', '/dev/null ]]', 1),
                 (r'/proc/sys/net/ipv6/conf/\$scope/disable_ipv6', f'{self.root}/ipv6', 1),
@@ -184,8 +192,8 @@ class EntrypointTests(unittest.TestCase):
         self.start()
         self.ready()
         self.until(lambda: 'sshd -D' in self.steps(), 'sshd')
-        self.assertEqual(self.steps(), ['config', 'prepare', 'sshd -t', 'config', 'prepare', 'core check',
-                                        'core run', 'wait', 'attach', 'sshd -D'])
+        self.assertEqual(self.steps(), ['config', 'prepare', 'config', 'prepare', 'core check',
+                                        'core run', 'wait', 'attach', 'sshd -t', 'sshd -D'])
 
     def cpu(self):
         fields = Path(f'/proc/{self.process.pid}/stat').read_text().rpartition(')')[2].split()
@@ -212,8 +220,9 @@ class EntrypointTests(unittest.TestCase):
         self.ready()
         self.assertEqual((self.root / "confined").read_text().splitlines(), [
             'setpriv --inh-caps=-all --ambient-caps=-all --bounding-set=-all,+net_admin,+net_raw --no-new-privs'])
-        self.assertEqual((self.root / 'loaded').read_text().strip(),
-                         hashlib.sha256((self.root / 'sing-box.json').read_bytes()).hexdigest())
+        self.assertEqual((self.root / 'loaded').read_text().split(),
+                         [hashlib.sha256((self.root / name).read_bytes()).hexdigest()
+                          for name in ('sing-box.json', 'sing-box')])
 
     def test_killed_core_restarts_in_place_and_sessions_stay(self):
         self.start()
@@ -320,7 +329,7 @@ class EntrypointTests(unittest.TestCase):
                 self.start()
                 self.ready()
                 steps = self.steps()
-                before = [*attempt, 'sshd -t', *attempt]
+                before = [*attempt, *attempt, 'sshd -t']
                 self.assertEqual(steps[:len(before)], before)
                 steps.remove('sshd -D')         # started next, and beside what follows
                 self.assertEqual(steps[len(before):], [
@@ -371,14 +380,117 @@ class EntrypointTests(unittest.TestCase):
                 self.assertEqual(code, 1, errors)
                 self.assertEqual(self.steps(), steps)
 
-    def test_sshd_exit_ends_the_container_with_its_status(self):
+    def test_sshd_that_exits_starts_again_in_place(self):
         self.start()
         self.ready()
-        core = self.pid('core')
-        os.kill(self.pid('sshd'), signal.SIGUSR1)
+        core, sshd = self.pid('core'), self.pid('sshd')
+        time.sleep(1.5)                                 # longer than sshd_retry: not "right after it started"
+        os.kill(sshd, signal.SIGUSR1)
+        self.until(lambda: self.pid('sshd') != sshd, 'a new sshd')
+        self.assertEqual(self.steps().count('sshd -D'), 2)
+        self.assertEqual(self.pid('core'), core)
+        os.kill(core, 0)
+        os.kill(self.process.pid, signal.SIGTERM)
         code, errors = self.finish()
-        self.assertEqual(code, 3, errors)
-        self.assert_gone(core)
+        self.assertEqual(code, 143, errors)
+        self.assertIn('sshd exited (status 3)', errors)
+
+    def test_rejected_sshd_configuration_takes_nothing_else_down(self):
+        # As after an edit with a typo, at boot or followed by a reload that sshd does not survive.
+        for when in ('boot', 'reload'):
+            with self.subTest(when=when):
+                self.again()
+                if when == 'boot':
+                    (self.root / 'sshd-bad').write_text('PasswordAuthentification')
+                self.start()
+                self.until(lambda: 'attach' in self.steps(), 'the core')
+                if when == 'reload':
+                    self.ssh()
+                    (self.root / 'sshd-bad').write_text('PasswordAuthentification')
+                    os.kill(self.pid('sshd'), signal.SIGUSR1)
+                    (self.root / 'sshd.pid').unlink()
+                self.until(lambda: self.steps().count('sshd -t') >= 3, 'retries')
+                tries = self.steps().count('sshd -t')
+                time.sleep(2.5)                         # 50 polls, and 2 or 3 tries at sshd_retry=1
+                self.assertLessEqual(self.steps().count('sshd -t') - tries, 3)
+                core = self.pid('core')
+                self.assertFalse((self.root / 'sshd.pid').exists())
+                self.assertIsNone(self.process.poll())
+                (self.root / 'sshd-bad').unlink()
+                self.ssh()
+                self.assertEqual(self.pid('core'), core)
+                self.assertEqual(self.steps().count('attach'), 1)
+                time.sleep(2.5)                         # sshd stays up for sshd_retry: then it is said to be open
+                os.kill(self.process.pid, signal.SIGTERM)
+                _, errors = self.finish()
+                # Logged once, however often it is tried, and once when it is over.
+                self.assertEqual(errors.count('Bad configuration option: PasswordAuthentification'), 1, errors)
+                self.assertEqual(errors.count('SSH is open again'), 1, errors)
+
+    def test_sshd_that_cannot_bind_is_tried_again_quietly(self):
+        # sshd -t passes, but port 22 is taken or an address is missing: sshd exits as soon as it starts.
+        (self.root / 'sshd-nobind').touch()
+        self.start()
+        self.until(lambda: self.steps().count('sshd -D') >= 4, 'retries')
+        self.assertFalse((self.root / 'sshd.pid').exists())
+        self.assertEqual(self.steps().count('attach'), 1)
+        tries = self.steps().count('sshd -D')
+        time.sleep(2.5)
+        self.assertLessEqual(self.steps().count('sshd -D') - tries, 3)
+        (self.root / 'sshd-nobind').unlink()
+        self.ssh()
+        time.sleep(2.5)
+        os.kill(self.process.pid, signal.SIGTERM)
+        _, errors = self.finish()
+        self.assertEqual(errors.count('sshd exited right after it started (status 255)'), 1, errors)
+        self.assertEqual(errors.count('SSH is open again'), 1, errors)
+
+    def test_sshd_is_looked_after_while_the_core_waits(self):
+        (self.root / 'core-fails').touch()
+        self.start(SLEEP_SECONDS='3')
+        self.ssh()
+        def pauses():
+            return sum(step.startswith('sleep ') for step in self.steps())
+        time.sleep(1.5)
+        before = pauses()
+        self.until(lambda: pauses() > before, 'a new pause')
+        before, sshd = pauses(), self.pid('sshd')
+        os.kill(sshd, signal.SIGUSR1)
+        self.until(lambda: self.pid('sshd') != sshd, 'a new sshd')
+        self.assertEqual(pauses(), before, 'still the same pause')
+
+    def test_terminate_during_a_pause_leaves_nothing_behind(self):
+        (self.root / 'core-fails').touch()
+        self.start(SLEEP_SECONDS='30')
+        self.until(lambda: any(step.startswith('sleep ') for step in self.steps()), 'a pause')
+        time.sleep(0.3)
+        os.kill(self.process.pid, signal.SIGTERM)
+        started = time.monotonic()
+        code, _ = self.finish()                         # waits for the end of everything that holds stderr
+        self.assertEqual(code, 143)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_clock_that_went_back_does_not_hold_sshd_back(self):
+        # As if the wall clock had been set back 1000 s after the last start: SECONDS lags behind.
+        self.start(also=((r'sshd_next=\$\(\(SECONDS \+ sshd_retry\)\)', 'sshd_next=$((SECONDS + sshd_retry + 1000))', 1),))
+        self.ready()
+        sshd = self.pid('sshd')
+        os.kill(sshd, signal.SIGUSR1)
+        self.until(lambda: self.pid('sshd') != sshd, 'a new sshd')
+
+    def test_what_the_log_says_of_the_core(self):
+        (self.root / 'check-fails').touch()
+        self.start()
+        self.until(lambda: self.steps().count('core check') >= 2, 'a retry')
+        (self.root / 'check-fails').unlink()
+        self.ready()
+        os.kill(self.pid('core'), signal.SIGKILL)
+        self.ready(times=2)
+        os.kill(self.process.pid, signal.SIGTERM)
+        _, errors = self.finish()
+        self.assertIn('sing-box did not start, public traffic is refused', errors)
+        self.assertIn('sing-box exited (status 137), public traffic is refused', errors)
+        self.assertNotIn('status 0', errors)
 
     def test_terminate_stops_both(self):
         self.start()

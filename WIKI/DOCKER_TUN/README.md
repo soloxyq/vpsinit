@@ -4,9 +4,9 @@
 
 `entrypoint.sh` 先装好或补齐拒绝公网直出的路由和策略规则，并核对结果。表 `2022` 或规则里有无法识别的条目、装不上时容器退出，SSH 不会启动。随后核对 TUN 名称和子网没有被占用、上游有路由，再启动 sing-box：TUN 具备配置的地址且接口标志含 `UP`，才安装转发路由，并重新核对整套规则和选路。第一次启动 sing-box 之后开放 SSH，不论它是否成功。公网 IPv6 在容器中禁用，公网 ICMP 被拒绝。
 
-sing-box 退出、被杀、起不来，或者配置写坏（JSON 读不出来、TUN 子网被占用等）时，容器和其中的会话继续运行。没有 TUN 时拒绝路由挡住公网，局域网和 SSH 照常，可以登录进去修；入口按 2、4、8 秒直到 30 秒的间隔在原地重启 sing-box，每次启动前先核对并补回规则和拒绝路由。只有这一步做不到（例如出现无法识别的策略规则）时容器才退出，由 Docker 重启。sing-box 以 root 运行，只保留 `NET_ADMIN`、`NET_RAW` 两项能力，并设置 `no_new_privs`。
+sing-box 退出、被杀、起不来，或者配置写坏（JSON 读不出来、TUN 子网被占用等）时，容器和其中的会话继续运行。没有 TUN 时拒绝路由挡住公网，局域网和 SSH 照常，可以登录进去修；入口按 2、4、8 秒直到 30 秒的间隔在原地重启 sing-box，每次启动前先核对并补回规则和拒绝路由。只有这一步做不到（例如出现无法识别的策略规则）时容器才退出，由 Docker 重启。sshd 也一样：它退出，或者 `sshd -t` 不接受配置时，容器照常运行，入口约每 10 秒重试一次，配置修好后 SSH 自动开放；反复出现的同一个错误只记一次日志。sing-box 以 root 运行，只保留 `NET_ADMIN`、`NET_RAW` 两项能力，并设置 `no_new_privs`。
 
-`docker-tun-status` 从容器的 sing-box 配置读取接口与上游地址，逐项报告 TUN 标志与地址、整套策略规则和拒绝路由、IPv6、核心加载的配置是否就是磁盘上的配置、部署文件是否只有 root 能改写、公网与直连选路、SOCKS5 握手、默认 DNS 的实际路由与应答，以及禁用显式代理的 HTTPS 探测。上游故障时可继续从局域网 SSH 登录执行诊断。
+`docker-tun-status` 从容器的 sing-box 配置读取接口与上游地址，逐项报告 TUN 标志与地址、整套策略规则和拒绝路由、IPv6、核心加载的配置和二进制是否就是磁盘上的、部署文件和配置目录是否只有 root 能改写（符号链接一律算异常）、22 端口是否由 root 监听（读内核的套接字表，不连接）、公网与直连选路、SOCKS5 握手、默认 DNS 的实际路由与应答，以及禁用显式代理的 HTTPS 探测。上游故障时可继续从局域网 SSH 登录执行诊断。
 
 ## 在其他机器上首次部署
 
@@ -54,7 +54,7 @@ curl --disable --noproxy '' --proxy socks5h://192.168.5.34:4066 \
   -4fsS --max-time 20 https://api.ipify.org
 ```
 
-`192.168.5.34:4066` 是原部署的局域网代理。换上游时只需修改 `sing-box.json` 中 SOCKS5 出站的 `server` 和 `server_port`，并在手工探测命令中使用新地址。启动器和诊断命令都读取该配置。上游在直连范围外时，会为其单个 IPv4 地址添加查主路由表的策略规则；这项例外对容器内访问该地址的所有端口生效。若与现有网络重叠，在同一 JSON 中调整 TUN 的 `address` 后再启动。`config.py` 在构建、启动和诊断时都会拒绝开启 `auto_route`、DNS 不经 SOCKS5 出站或缺少 53 端口接管的配置。
+`192.168.5.34:4066` 是原部署的局域网代理。换上游时只需修改 `sing-box.json` 中 SOCKS5 出站的 `server` 和 `server_port`，并在手工探测命令中使用新地址。启动器和诊断命令都读取该配置。上游在直连范围外时，会为其单个 IPv4 地址添加查主路由表的策略规则；这项例外对容器内访问该地址的所有端口生效。若与现有网络重叠，在同一 JSON 中调整 TUN 的 `address` 后再启动。`config.py` 在构建、启动和诊断时都会拒绝开启 `auto_route`、DNS 不经 SOCKS5 出站或缺少 53 端口接管的配置；核心也只能有这一个 SOCKS5 出站，不能有 `endpoints`，不能绑定网卡（`bind_interface`、`default_interface`、`auto_detect_interface`），DNS 服务器不能为空，ICMP 拒绝规则必须保留。
 
 ### 构建并启动新容器
 
@@ -180,7 +180,7 @@ SSH 会话不断，公网连接要重新建立。通常几秒后恢复（入口�
 
 ### 修改容器内的 sshd 配置
 
-不要在未校验前直接 `docker restart`：如果 `sshd` 配置写错导致启动失败，`entrypoint.sh` 会直接退出，容器在 `--restart always` 下反复重启、SSH 失联。安全改法是先写 drop-in 或改配置文件、用 `sshd -t` 校验通过再发 `SIGHUP` 热重载，新开一个终端确认登录正常后再关闭旧会话：
+先写 drop-in 或改配置文件，用 `sshd -t` 校验通过再发 `SIGHUP` 热重载，新开一个终端确认登录正常后再关闭旧会话：
 
 ```bash
 docker exec my-vscode-sandbox sh -ec '
@@ -188,7 +188,13 @@ docker exec my-vscode-sandbox sh -ec '
   kill -HUP "$(cat /run/sshd.pid)"'
 ```
 
-按 [Dockerfile.ssh-base](Dockerfile.ssh-base) 首次部署会关闭密码登录；从已有开发镜像迁移则保留原镜像的 `sshd` 登录策略（例如本机为方便同事临时使用而同时保留密码与公钥登录）。如果改错配置导致容器陷入反复重启，在宿主机先止住重启循环，把出错的文件取出来改好，再放回原处。`conf` 设为出错文件在容器里的路径，`sshd_config` 本身出错时就是 `/etc/ssh/sshd_config`：
+按 [Dockerfile.ssh-base](Dockerfile.ssh-base) 首次部署会关闭密码登录；从已有开发镜像迁移则保留原镜像的 `sshd` 登录策略（例如本机为方便同事临时使用而同时保留密码与公钥登录）。
+
+配置改错了也不必慌：sshd 退出后容器照常运行，核心和容器里的其他进程都不受影响，`docker logs` 里有 `sshd rejects its configuration` 和 `sshd -t` 的报错，`docker-tun-status` 的「SSH 服务」一项失败。在宿主机用 `docker exec` 改好文件（例如 `docker exec -it my-vscode-sandbox vi /etc/ssh/sshd_config.d/出错的文件.conf`）。入口约 10 秒内重新启动 sshd（sing-box 也在反复重启时可能再晚十来秒），sshd 稳定运行 10 秒后日志里出现 `SSH is open again`；以 `docker-tun-status` 的「SSH 服务」一项为准。
+
+重载只用上面的 `kill -HUP`，不要用 `service ssh restart` 或 `/etc/init.d/ssh`：它会停掉入口管理的 sshd，另起一个后台 sshd 占住 22 端口。SSH 仍由那个后台 sshd 提供，但入口此后每次启动的 sshd 都会因端口被占而立即退出，日志里有一行 `exited right after it started`。`sshd -t` 查不出的错误（例如 `ListenAddress` 写了容器里没有的地址）也是这样表现。
+
+2026-12-03 以前的入口不是这样：sshd 一退出整个容器就结束，在 `--restart always` 下反复重启，`docker exec` 也进不去。还在用旧入口的容器配置改错时，在宿主机先止住重启循环，把出错的文件取出来改好，再放回原处。`conf` 设为出错文件在容器里的路径，`sshd_config` 本身出错时就是 `/etc/ssh/sshd_config`：
 
 ```bash
 conf=/etc/ssh/sshd_config.d/出错的文件.conf
@@ -314,7 +320,7 @@ docker exec my-vscode-sandbox curl --disable --proxy '' --noproxy '*' -4fsS --ma
 
 `--private 10.20.0.1` 换一个私网测试地址，`--timeout 8` 设置每项联网检查的时限。`--udp` 另发一个普通 UDP 的 STUN 请求，核对事务 ID 并报告服务端看到的出口地址；上游不支持 UDP ASSOCIATE 时只有这一项会失败，因为 DNS 走 TCP 上的 DoH。`--local` 只检查本机状态，不发任何网络请求。
 
-用新版 `Dockerfile` 构建的镜像带 `HEALTHCHECK`，每 60 秒以 `--local` 检查一次。规则或拒绝路由被改动、TUN 消失、出现 IPv6 地址、配置改过而没有重启、部署文件能被普通用户改写，`docker ps` 都会显示 `unhealthy`。Docker 本身不会因此重启容器；装了 autoheal 之类的工具时它们会重启，请把这个容器排除在外。
+用新版 `Dockerfile` 构建的镜像带 `HEALTHCHECK`，每 60 秒以 `--local` 检查一次。规则或拒绝路由被改动、TUN 消失、出现 IPv6 地址、配置或核心二进制改过而没有重启、部署文件能被普通用户改写或成了符号链接、22 端口没有 root 在监听，`docker ps` 都会显示 `unhealthy`。Docker 本身不会因此重启容器；装了 autoheal 之类的工具时它们会重启，请把这个容器排除在外。
 
 ### 测试
 
@@ -324,7 +330,7 @@ for t in policy status entrypoint install upgrade; do python3 -B tests/test_$t.p
 bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate
 ```
 
-前五个文件离线运行，不需要 root、Docker 或网络，但要 Python 3.9 或更新（宿主机较旧时在容器里运行）。`test_policy.py` 断言规则的顺序和内容，包括在任意一步中断、换了上游之后重跑必然补全；`test_entrypoint.py` 用替身程序运行真实的入口脚本；`test_install.py`、`test_upgrade.py` 用替身 `docker` 演练两个宿主脚本，后者还让每一次 `docker` 调用依次失败或被中断，核对容器最后的文件与脚本自己的报告一致。`docker-cycle.sh` 必须在 Docker 宿主机上运行：它在一次性容器的独立命名空间里杀掉 sing-box，核对公网对 root 和普通用户、TCP 和 UDP 都被拒绝，并用删掉规则或拒绝路由的对照确认这些断言会失败，再检查原地恢复，核心起不来、配置写坏时 SSH 仍在且修好就恢复，以及同一命名空间内的再次启动。第二个参数可以是一个目录，其中的文件会替换镜像里对应的文件。
+前五个文件离线运行，不需要 root、Docker 或网络，但要 Python 3.9 或更新（宿主机较旧时在容器里运行）。`test_policy.py` 断言规则的顺序和内容，包括在任意一步中断、换了上游之后重跑必然补全；`test_entrypoint.py` 用替身程序运行真实的入口脚本；`test_install.py`、`test_upgrade.py` 用替身 `docker` 演练两个宿主脚本，后者还让每一次 `docker` 调用依次失败或被中断，核对容器最后的文件与脚本自己的报告一致。`docker-cycle.sh` 必须在 Docker 宿主机上运行：它在一次性容器的独立命名空间里杀掉 sing-box，核对公网对 root 和普通用户、TCP 和 UDP 都被拒绝，并用删掉规则或拒绝路由的对照确认这些断言会失败，再检查原地恢复，核心起不来、配置写坏时 SSH 仍在且修好就恢复，sshd 配置写坏后重载时核心和入口不受影响、修好后 SSH 自动恢复，以及同一命名空间内的再次启动。第二个参数可以是一个目录，其中的文件会替换镜像里对应的文件。
 
 ### 验收记录
 
@@ -339,6 +345,8 @@ bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate
 | 「重建镜像」命令：以现有容器快照为基底构建，`docker-cycle.sh` 通过后打 `:checked` | 宿主机运行通过，镜像 `6bb4549a5952` | 2026-11-30，`65bc880` |
 | 换用压平后的新镜像 `1cc90785dca2`（5.49 GB）重建容器 `2bb3cd8060b9`：`docker ps` 持续显示 `healthy`，`docker-tun-status` 12 项及 `--udp` 全部 `[PASS]`，5 项 `--fingerprint` 与 `bin/sing-box` 同仓库一致，`sing-box` 仅保留 `NET_ADMIN`、`NET_RAW`（`0x3000`）且 `NoNewPrivs=1`，HTTPS 与 STUN UDP 出口一致，发往 `8.8.8.8` 与保留地址 `198.51.100.53` 的 TCP/UDP 53 均由核心本地接管应答，公网 `ping` 被拒，5 个接口 `disable_ipv6=1` 且 IPv6 外连报 `EADDRNOTAVAIL`，5 套离线测试在容器内全过，`/tmp` 从 5.2 GB 降到不足 1 MB，SSH 主机密钥保留 | 宿主机 `docker ps`、`docker images`，其余在新容器里以普通用户只读核对 | 2026-11-30 |
 | 新容器连续稳定运行 2 天 17 小时，核心未重启、`sing-tun0` 零错误零丢包；`docker-tun-status` 12 项与 `--udp` 全部通过；普通用户以 `IP_PKTINFO`、`IP_UNICAST_IF`、`ping -I eth0` 三种方式强绑 `eth0` 发公网包，内核在网桥触发公网 ARP 后无人应答、邻居项置为 `FAILED`、包未发出 | 在容器内只读运行与实测 | 2026-12-03 |
+| A 批（从 WSL、VPS 借鉴）：sshd 原地监管（配置写坏或 sshd 退出不再结束容器）、配置白名单、「SSH 服务」检查、部署文件不经符号链接、核心二进制摘要 | 离线测试全部通过：策略 20 个、诊断 19 个、入口 24 个；入口测试在 3 倍 CPU 负载下连跑 5 遍无失败；新逻辑逐处改坏 38 种，每一种都有测试失败；两个独立审查者的 4 条发现和另一次复核的 2 条已修正。在本容器里以普通用户只读运行新诊断，全部通过 | 2026-12-03 |
+| A 批用 `upgrade.sh` 部署到现有容器：`--check` 和正式升级各跑一遍 `docker-cycle.sh`（含新增的 sshd 阶段：配置写坏后重载，核心和入口不受影响，修好后 SSH 自动恢复），都通过；备份 `my-vscode-sandbox-20261203T115510Z`。升级后四个文件与仓库相同，`docker-tun-status` 13 项及 `--udp` 全部 `[PASS]`，加载记录含核心二进制摘要 | 宿主机运行通过，其余在容器里以普通用户只读核对 | 2026-12-03 |
 | 「换上游」命令、宿主机上的 `--fingerprint` 比对、`upgrade.sh` 的自动放回和 `--rollback`、新版 `install.sh`、`HEALTHCHECK` 报 `unhealthy`、回滚命令 | **没有在宿主机上运行过** | — |
 
 以后再改入口时，在宿主机通过 `bash upgrade.sh --check` 之前，不要替换正在使用的容器。
@@ -350,7 +358,7 @@ bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate
 - 只接管 IPv4。`169.254.0.0/16` 等直连段和局域网 DNS 不经代理。
 - 公网客户端连不进容器发布的端口。`eth0` 的 `rp_filter` 为 1（严格）：公网源地址的反向选路是 `sing-tun0`，核心停止时是 `unreachable`，都不是 `eth0`，入站包被内核丢弃。`ip route get 容器地址 from 8.8.8.8 iif eth0` 返回 `Invalid cross-device link`，换成局域网源地址则正常（2026-11-30，核心运行时）。放宽 `rp_filter` 后回复仍会进 TUN，到不了客户端。没有用真实公网客户端测过。
 - 上一条不能当防火墙用：方案不设置、也不检查 `rp_filter`；宿主上的 `docker-proxy`、SNAT 或端口转发工具会把来源换成网桥或局域网地址，这样的连接进得来。
-- 强绑 `eth0` 的选路不走默认网关，普通用户可把包指定到 `eth0`，但发不出去。2026-11-30 核对 `ip -4 route get 8.8.8.8 oif eth0` 返回 `dev eth0 src 172.17.0.2`、不带 `gateway`（`192.168.5.34 oif eth0` 则带 `via 172.17.0.1`），`SO_BINDTODEVICE("eth0")` 在普通用户下因缺少 `CAP_NET_RAW` 返回 `EPERM`。2026-12-03 在容器内以普通用户用 `IP_PKTINFO`、`IP_UNICAST_IF`、`ping -I eth0` 三种方式强绑 `eth0` 发公网包：内核均在网桥上为公网地址发送 ARP，默认网桥无人应答（容器内 `eth0` 的 `proxy_arp` 为 0，宿主网桥的设置没有直接读取），邻居项变为 `FAILED`，包没有发出。
+- 强绑 `eth0` 的选路不走默认网关，普通用户可把包指定到 `eth0`，但发不出去。2026-11-30 核对 `ip -4 route get 8.8.8.8 oif eth0` 返回 `dev eth0 src 172.17.0.2`、不带 `gateway`（`192.168.5.34 oif eth0` 则带 `via 172.17.0.1`），`SO_BINDTODEVICE("eth0")` 在普通用户下因缺少 `CAP_NET_RAW` 返回 `EPERM`。2026-12-03 在容器内以普通用户用 `IP_PKTINFO`、`IP_UNICAST_IF`、`ping -I eth0` 三种方式强绑 `eth0` 发公网包：内核均在网桥上为公网地址发送 ARP，默认网桥无人应答（容器内 `eth0` 的 `proxy_arp` 为 0，宿主网桥的设置没有直接读取），邻居项变为 `FAILED`，包没有发出。所以这一点依赖网络：换成 macvlan 网络时取决于局域网有没有设备代答 ARP，换成 ipvlan 的 L3 模式（不做 ARP）则会直接泄漏；改网络模式之前，要先给容器加一层不依赖路由的出站过滤（见 [TUN 方案对比](../TUN方案对比.md) 的 Docker 待办）。
 - 防直连只有路由一层。容器里有 root 权限的程序可以删掉它，`docker-tun-status` 和 `HEALTHCHECK` 能发现，但只在 sing-box 下次启动前自动补回。
 - 容器启动到入口装好拒绝路由之间，`docker exec` 进来的进程可能直连。SSH 在那之后才开放。
 - 家目录与宿主机共用（`-v /home/xuqian:/home/xuqian`）：本方案只通过容器网络命名空间隔离网络，**不隔离容器和宿主机**。

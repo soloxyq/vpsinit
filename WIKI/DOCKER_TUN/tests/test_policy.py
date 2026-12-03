@@ -325,6 +325,37 @@ class ConfigTests(unittest.TestCase):
         hijack['port'] = [53, 5353]
         config.runtime_settings(self.settings)
 
+    def test_the_core_sends_only_to_the_upstream(self):
+        # What sing-box check accepts and the examples of sing-box are full of.
+        direct = {'type': 'direct', 'tag': 'direct'}
+        for name, change in (
+                ('another outbound', lambda s: s['outbounds'].append(direct)),
+                ('an endpoint', lambda s: s.update(endpoints=[{'type': 'wireguard', 'tag': 'wg'}])),
+                ('a rule to it', lambda s: s['route']['rules'].insert(0, {'ip_cidr': ['203.0.113.0/24'],
+                                                                       'outbound': 'direct'})),
+                ('bound outbound', lambda s: s['outbounds'][0].update(bind_interface='eth0')),
+                ('bound DNS', lambda s: s['dns']['servers'][0].update(bind_interface='eth0')),
+                ('default interface', lambda s: s['route'].update(default_interface='eth0')),
+                ('detected interface', lambda s: s['route'].update(auto_detect_interface=True)),
+                ('no DNS server', lambda s: s['dns'].update(servers=[])),
+                ('ICMP not rejected', lambda s: s['route']['rules'].pop()),
+                ('ICMP routed', lambda s: s['route']['rules'][-1].update(action='route'))):
+            with self.subTest(case=name):
+                settings = json.loads(json.dumps(self.settings))
+                change(settings)
+                with self.assertRaises(ValueError):
+                    config.runtime_settings(settings)
+        for name, change in (
+                ('rule to the proxy', lambda s: s['route']['rules'].insert(0, {'ip_cidr': ['203.0.113.0/24'],
+                                                                             'outbound': 'proxy'})),
+                ('no detection', lambda s: s['route'].update(auto_detect_interface=False)),
+                ('no endpoints', lambda s: s.update(endpoints=[])),
+                ('ICMP as a word', lambda s: s['route']['rules'][-1].update(network='icmp'))):
+            with self.subTest(case=name):
+                settings = json.loads(json.dumps(self.settings))
+                change(settings)
+                config.runtime_settings(settings)
+
 
 if __name__ == '__main__':
     unittest.main()

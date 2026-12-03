@@ -21,6 +21,11 @@ import status
 TUN = 'sing-tun0'
 DIRECT = status.ipaddress.ip_network('192.168.0.0/16'), status.ipaddress.ip_network('10.0.0.0/8')
 TRANSACTION = b'0123456789ab'
+HEADER = '   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n'
+
+
+def listener(local, uid, state='0A'):
+    return f'   0: {local} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000  {uid:>4}        0 4242 1 0 100 0 0 10 0\n'
 
 
 def stun(*attributes, kind=0x0101, transaction=TRANSACTION, cookie=status.STUN_COOKIE):
@@ -41,8 +46,13 @@ class StatusTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.config = self.root / 'docker-tun.json'
         self.config.write_text('{}')
+        self.core = self.root / 'sing-box'
+        self.core.write_bytes(b'core')
         self.loaded = self.root / 'loaded'
-        self.loaded.write_text(hashlib.sha256(b'{}').hexdigest() + '\n')
+        self.loaded.write_text(hashlib.sha256(b'{}').hexdigest() + '\n' + hashlib.sha256(b'core').hexdigest() + '\n')
+        self.tcp, self.tcp6 = self.root / 'tcp', self.root / 'tcp6'
+        self.tcp.write_text(HEADER + listener('00000000:0016', 0))
+        self.tcp6.write_text(HEADER)
         self.if_inet6 = self.root / 'if_inet6'
         self.routes = {'8.8.8.8': (TUN, '2022'), '192.168.5.34': ('eth0', None), '192.168.1.1': ('eth0', None)}
         self.link = {'flags': ['UP'], 'addr_info': [{'local': '172.31.255.1', 'prefixlen': 30}]}
@@ -51,7 +61,8 @@ class StatusTests(unittest.TestCase):
         self.files = 'all owned by root'
         self.network = []
         for target, name, value in (
-                (status, 'output', self.output), (status, 'LOADED', self.loaded),
+                (status, 'output', self.output), (status, 'LOADED', self.loaded), (status, 'CORE', self.core),
+                (status, 'SOCKETS', (self.tcp, self.tcp6)),
                 (status, 'IF_INET6', self.if_inet6), (status, 'nameservers', lambda: self.servers),
                 (status, 'dns_answer', self.probe('dns')), (status, 'https_status', self.probe('https')),
                 (status, 'socks_status', self.probe('socks')), (status, 'udp_status', self.probe('udp')),
@@ -125,6 +136,10 @@ class StatusTests(unittest.TestCase):
             'ipv6': lambda: self.if_inet6.write_text('fe80 02 40 20 80     eth0\n'),
             'config': lambda: self.config.write_text('{"changed": 1}'),
             'file owner': lambda: setattr(self, 'files', RuntimeError('loose')),
+            'core replaced': lambda: self.core.write_bytes(b'another core'),
+            'no sshd': lambda: self.tcp.write_text(HEADER),
+            'sshd only connected': lambda: self.tcp.write_text(HEADER + listener('0200A8C0:0016', 0, '01')),
+            'someone else on 22': lambda: self.tcp6.write_text(HEADER + listener('0' * 32 + ':0016', 1007)),
             'missing file': lambda: setattr(self, 'files', FileNotFoundError('policy.py')),
         }
         for name, fault in faults.items():
@@ -145,6 +160,24 @@ class StatusTests(unittest.TestCase):
         code, text = self.run_main('--local')
         self.assertEqual(code, 0)
         self.assertIn('[WARN] 核心配置', text)
+
+    def test_record_of_an_entrypoint_without_the_binary(self):
+        self.loaded.write_text(hashlib.sha256(b'{}').hexdigest() + '\n')
+        self.core.write_bytes(b'another core')          # cannot be told, and is not held against it
+        code, text = self.run_main('--local')
+        self.assertEqual(code, 0, text)
+        self.assertIn('没有记录二进制', text)
+
+    def test_sshd_on_either_family_and_other_ports_are_ignored(self):
+        for tcp, tcp6 in ((HEADER, HEADER + listener('0' * 32 + ':0016', 0)),
+                          (HEADER + listener('00000000:0050', 1007) + listener('0100007F:0016', 0), HEADER)):
+            with self.subTest(tcp=tcp, tcp6=tcp6):
+                self.tcp.write_text(tcp)
+                self.tcp6.write_text(tcp6)
+                self.assertEqual(status.ssh_status(), 'root 在端口 22 监听')
+        self.tcp6.unlink()
+        self.assertEqual(status.ssh_status(), 'root 在端口 22 监听')
+
 
     def test_dns_paths(self):
         self.routes.update({'127.0.0.11': ('lo', 'local'), '192.168.1.9': ('eth0', None),
@@ -200,6 +233,10 @@ class StatusTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
+    def test_both_socket_tables_are_read(self):
+        # sshd may listen on an IPv6 socket only ("ListenAddress ::"), which /proc/net/tcp does not list.
+        self.assertEqual(status.SOCKETS, (Path('/proc/net/tcp'), Path('/proc/net/tcp6')))
+
     def test_files_that_only_root_may_write(self):
         for uid, gid, mode, exposed in ((0, 0, 0o644, False), (0, 0, 0o755, False), (0, 0, 0o664, False),
                                         (0, 1007, 0o644, False), (0, 1007, 0o664, True), (1007, 0, 0o644, True),
@@ -211,15 +248,18 @@ class ProbeTests(unittest.TestCase):
     def test_every_file_that_root_runs_is_looked_at(self):
         root = types.SimpleNamespace(st_uid=0, st_gid=0, st_mode=0o100755)
         other = types.SimpleNamespace(st_uid=1007, st_gid=1007, st_mode=0o100755)
-        paths = [*status.INSTALLED.values(), status.CORE, status.LIBDIR]
+        link = types.SimpleNamespace(st_uid=0, st_gid=0, st_mode=0o120777)
+        paths = [*status.INSTALLED.values(), status.CORE, status.LIBDIR, Path('/etc/sing-box')]
+        self.assertEqual(status.files_status.__code__.co_names.count('lstat'), 1)
         for loose in (None, *paths):
-            with self.subTest(loose=loose), \
-                    mock.patch.object(Path, 'stat', lambda path: other if path == loose else root):
-                if loose is None:
-                    status.files_status()
-                else:
-                    with self.assertRaisesRegex(RuntimeError, f'{loose}$'):
-                        status.files_status()
+            for kind, info, said in (('owner', other, '可以改写'), ('link', link, '符号链接')):
+                with self.subTest(loose=loose, kind=kind), \
+                        mock.patch.object(Path, 'lstat', lambda path: info if path == loose else root):
+                    if loose is None:
+                        self.assertEqual(status.files_status(), f'{len(paths)} 项只有 root 能改写')
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, f'{said}.*{loose}$'):
+                            status.files_status()
 
     def test_timeout_is_an_ordinary_failure(self):
         with mock.patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('ip', 3)):

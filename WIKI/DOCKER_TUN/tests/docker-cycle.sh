@@ -21,6 +21,7 @@ docker run --rm -i --pull=never --network bridge --init --restart=no --no-health
     --sysctl net.ipv6.conf.all.disable_ipv6=1 --sysctl net.ipv6.conf.default.disable_ipv6=1 \
     "${mounts[@]}" --entrypoint /usr/bin/python3 "$1" -I -u - <<'PY'
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -148,6 +149,20 @@ assert status() == 0
 core = core_pid()
 credentials = dict(line.split(':', 1) for line in Path(f'/proc/{core}/status').read_text().splitlines())
 assert int(credentials['CapBnd'], 16) == 1 << 12 | 1 << 13 and int(credentials['NoNewPrivs']) == 1, credentials
+# What the core was started with, for docker-tun-status to compare: the configuration and the binary.
+record = Path('/run/docker-tun.loaded').read_text().split()
+assert record == [hashlib.sha256(path.read_bytes()).hexdigest() for path in (CONFIG, CORE)], record
+
+# A configuration that sshd rejects, as after an edit with a typo and a reload: SSH closes, the core
+# and the entrypoint stay, status fails, and SSH opens again once the file is repaired.
+typo = Path('/etc/ssh/sshd_config.d/zz-docker-cycle.conf')
+typo.write_text('PasswordAuthentification no\n')
+os.kill(int(Path('/run/sshd.pid').read_text()), signal.SIGHUP)
+until(lambda: not banner(), 10, 'sshd to go', first)
+assert first.poll() is None and forwarding() and core_pid() == core and status() == 1
+typo.unlink()
+until(banner, 30, 'sshd after the repair', first)
+assert forwarding() and status() == 0
 
 # Outage: public refused for root and others, TCP and UDP; LAN, upstream and SSH unaffected.
 fail_core(first)
@@ -201,5 +216,5 @@ for broken in (good[:-3], json.dumps(taken)):
     assert status() == 0
     stop(controller)
 print('PASS: fail-closed outage with controls, in-place recovery, SSH through a core that cannot start and '
-      'through a broken configuration, restart in the same namespace')
+      'through a broken configuration, sshd configuration repaired in place, restart in the same namespace')
 PY

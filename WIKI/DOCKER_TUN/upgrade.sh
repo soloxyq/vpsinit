@@ -205,7 +205,7 @@ if [[ -z $rollback ]]; then
     before=$(ranges "$stage/old")
     after=$(ranges "$stage/new")
     [[ $before == "$after" ]] ||
-        die "直连段不同：容器里是 $before，新文件是 $after。先改 $src/policy.py 的 DIRECT_CIDRS，使两边一致"
+        die "直连段不同：容器里是 $before，新文件是 $after。upgrade.sh 不变更直连段，请按 README 重建镜像并替换容器（或先让两边的 DIRECT_CIDRS 一致再升级）"
     printf '在隔离容器里测试新文件…\n'
     bash "$src/tests/docker-cycle.sh" "$(docker inspect -f '{{.Image}}' "$name")" "$stage/new" 9<&- ||
         die '隔离测试没有通过，现有容器没有改动'

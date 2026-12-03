@@ -49,9 +49,11 @@ with (root / 'calls').open('a') as log:
     print(json.dumps(args), file=log)
 
 def interrupt():
-    while box.exists() and not (root / 'pid').exists():
+    deadline = time.monotonic() + 90
+    while box.exists() and not (root / 'pid').exists() and time.monotonic() < deadline:
         time.sleep(0.01)
-    os.kill(int((root / 'pid').read_text()), signal.SIGTERM)
+    if (root / 'pid').exists():
+        os.kill(int((root / 'pid').read_text()), signal.SIGTERM)
 
 # One call, counted from 0, that fails (a copy half-way), or whose end is also the end of the script's patience.
 fault = os.environ.get('FAULT', ' ').split(' ')
@@ -83,7 +85,8 @@ verb, _, number = os.environ.get('PAUSE_AT', '').partition(' ')
 calls = [json.loads(line)[0] for line in (root / 'calls').read_text().splitlines()]
 if args[0] == verb and calls.count(verb) == int(number or 1):
     (root / 'paused').touch()
-    while box.exists() and not (root / 'go-on').exists():       # not beyond the end of a failed test
+    deadline = time.monotonic() + 90
+    while box.exists() and not (root / 'go-on').exists() and time.monotonic() < deadline:       # not beyond the end of a failed test
         time.sleep(0.01)
 if args[0] == 'inspect':
     if args[-1] != 'dev':

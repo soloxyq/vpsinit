@@ -57,14 +57,15 @@ echo "core $1" >> "$LOG"
 if [[ $1 == check ]]; then [[ ! -e $ROOT/check-fails ]]; exit; fi
 [[ ! -e $ROOT/core-fails ]] || exit 7
 echo $$ > "$ROOT/core.pid"
-exec /bin/sleep 1000
+exec /bin/sleep 90
 '''
 SSHD = '''#!/bin/bash
 echo "sshd $1" >> "$LOG"
 [[ $1 == -D ]] || exit 0
 echo $$ > "$ROOT/sshd.pid"
 trap 'exit 3' USR1
-while :; do /bin/sleep 0.05; done
+deadline=$((SECONDS + 90))
+while (( SECONDS < deadline )); do /bin/sleep 0.05; done
 '''
 SLEEP = '''#!/bin/bash
 echo "sleep $1" >> "$LOG"
@@ -299,7 +300,7 @@ class EntrypointTests(unittest.TestCase):
         self.ready(times=3)
         self.until(lambda: self.steps().count('core run') == 3, 'third core')
         os.kill(self.pid('core'), 0)
-        cores = subprocess.run(['pgrep', '-g', str(self.process.pid), '-fx', '/bin/sleep 1000'],
+        cores = subprocess.run(['pgrep', '-g', str(self.process.pid), '-fx', '/bin/sleep 90'],
                                capture_output=True, text=True).stdout.split()
         self.assertEqual(cores, [str(self.pid('core'))])
 

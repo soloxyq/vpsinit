@@ -136,7 +136,7 @@ docker start my-vscode-sandbox
 
 端口和数据卷按当前容器的实际参数填写，首次部署使用的 `docker-tun-home:/home/dev` 与原开发机的家目录挂载不同。任何一步失败都可以按[回滚](#回滚)恢复。
 
-`--network bridge` 配合显式公网 DNS，使系统 DNS 请求能经过 TUN。SSH `16798` 从局域网或宿主访问。换到其他私网时，Docker 宿主仍需能访问 SOCKS5 出口。如果局域网或自定义 Docker 网段使用其他地址范围，将实际 CIDR 加入 `policy.py` 的 `DIRECT_CIDRS`（最多 10 段），入口和诊断都读取这一份。从公网直接 SSH 连不进来（原因见[已知限制](#已知限制)），要先登录宿主，或走地址在直连网段内的 VPN。
+`--network bridge` 配合显式公网 DNS，使系统 DNS 请求能经过 TUN。SSH `16798` 从局域网或宿主访问。换到其他私网时，Docker 宿主仍需能访问 SOCKS5 出口。如果局域网或自定义 Docker 网段使用其他地址范围，将实际 CIDR 加入 `policy.py` 的 `DIRECT_CIDRS`（最多 10 段），入口和诊断都读取这一份；改过 `DIRECT_CIDRS` 后要重新「重建镜像」并「替换原容器」，`upgrade.sh` 只做原地更新、不负责变更直连段。从公网直接 SSH 连不进来（原因见[已知限制](#已知限制)），要先登录宿主，或走地址在直连网段内的 VPN。
 
 ## 验收与回滚
 
@@ -170,6 +170,32 @@ docker exec my-vscode-sandbox sh -ec '
 
 SSH 会话不断，公网连接要重新建立。通常几秒后恢复（入口等 2 秒再启动核心），核心刚失败过时下一次启动最多再等 30 秒；之后运行 `docker-tun-status` 确认。只适用于 2026-11-30 以后的入口，更早的入口在核心退出时结束容器。
 
+改动只在容器写层生效：以后如果用旧镜像（`docwork.sh` 或 `docker run`）重建容器，会回到旧上游；而且因为 `HEALTHCHECK` 只做 `--local` 检查、不联网探测上游，`docker ps` 仍会显示 `healthy`。确认新上游可用后，再按下方「重建镜像」固化到镜像。
+
+### 更新 sing-box 核心
+
+`prepare-core.sh` 固定下载并校验 `1.14.4` 的官方归档及 SHA256。升级核心版本时，在宿主机更新 `prepare-core.sh` 中的版本号与官方 SHA256 后重新执行 `bash prepare-core.sh`（或直接校验新的官方归档并放入 `bin/sing-box`），用新核心校验配置无误后，按下方「重建镜像」和「替换原容器」构建并通过 `docker-cycle.sh` 测试再切换，不要跳过校验直接替换正在运行的二进制。
+
+### 修改容器内的 sshd 配置
+
+不要在未校验前直接 `docker restart`：如果 `sshd` 配置写错导致启动失败，`entrypoint.sh` 会直接退出，容器在 `--restart always` 下反复重启、SSH 失联。安全改法是先写 drop-in 或改配置文件、用 `sshd -t` 校验通过再发 `SIGHUP` 热重载，新开一个终端确认登录正常后再关闭旧会话：
+
+```bash
+docker exec my-vscode-sandbox sh -ec '
+  /usr/sbin/sshd -t
+  kill -HUP "$(cat /run/sshd.pid)"'
+```
+
+按 [Dockerfile.ssh-base](Dockerfile.ssh-base) 首次部署会关闭密码登录；从已有开发镜像迁移则保留原镜像的 `sshd` 登录策略（例如本机为方便同事临时使用而同时保留密码与公钥登录）。如果改错配置导致容器陷入反复重启，在宿主机先止住重启循环并放入修复后的配置：
+
+```bash
+docker update --restart=no my-vscode-sandbox &&
+docker stop my-vscode-sandbox &&
+docker cp fixed-sshd.conf my-vscode-sandbox:/etc/ssh/sshd_config.d/ &&
+docker start my-vscode-sandbox &&
+docker update --restart=always my-vscode-sandbox
+```
+
 ### 原地升级
 
 `upgrade.sh` 在 Docker 宿主机上把现有容器里的入口、策略、配置读取和诊断换成本目录的版本。镜像、端口、数据卷、写层里的软件、SSH 主机密钥、sing-box 核心及其配置都不变。
@@ -187,7 +213,7 @@ cd ~/vpsinit/WIKI/DOCKER_TUN && bash upgrade.sh
 `--check` 比较文件、确认现有容器通过 `docker-tun-status`、用新的 `config.py` 读一遍容器里的配置、核对两边的直连网段相同，再以容器的镜像启动一个临时隔离容器、换上新文件运行 `tests/docker-cycle.sh`；它不停止、不改动现有容器。正式运行重复这些检查，把原来的文件备份到 `~/docker-tun-backup/`，然后停止容器、替换、启动并运行 `docker-tun-status`。容器里的会话会在这时断开。替换中途失败、被中断（包括终端断开）或验收不通过时自动放回原来的文件并重新启动，放回期间不理会 Ctrl-C。返回 0 才表示容器里已经是要装的文件并通过了验收。之后想退回，用它最后打印的 `--rollback` 命令。
 
 - 宿主机要有 GNU tar、util-linux 的 `flock` 和 `setsid`、Python 3.6 以上；缺少时在停止容器之前就会退出。
-- 改过直连网段的容器（旧版写在 `entrypoint.sh` 的 `direct_cidrs`），先把同样的网段写进本目录 `policy.py` 的 `DIRECT_CIDRS`，否则升级会拒绝。重建镜像之前也要先写好，那里没有这项检查。
+- `upgrade.sh` 不变更直连段。要调整直连网段，先改好本目录 `policy.py` 的 `DIRECT_CIDRS`，再按「重建镜像」和「替换原容器」重做；若用 `upgrade.sh` 升级且两边直连段不一致，脚本会拒绝并提示重建。
 - 升级被强行终止时（`kill -9`、断电），文件可能只换了一半，容器可能停着；断电或 Docker 服务重启之后，`--restart always` 会让它带着这些文件启动，可能反复重启。再运行一次 `bash upgrade.sh`，它会指出该放回哪个备份。
 - 从停着的或者本来就没通过验收的容器放回时，没有可以退回的状态：装好备份里的文件，验收没通过也留着，并返回非零。这时换下的文件另存为带 `-unverified` 后缀的目录，只作留底。
 - 文件以 root 属主写入。直接用 `docker cp` 放单个文件会保留它在宿主上的属主，容器里的普通用户就可能改写以 root 运行的程序，`docker-tun-status` 会报告 `[FAIL] 部署文件`。
@@ -213,6 +239,48 @@ docker tag ubuntu22-dev-env-tun:candidate ubuntu22-dev-env-tun:checked
 ```
 
 `docker commit` 期间容器会暂停几秒。测试通过后可按「替换原容器」换用新镜像，也可以留到下次需要重建时再用。
+
+#### 压平重建（清理叠加层与 `/tmp` 体积）
+
+如果容器写层反复叠加、`/tmp` 或 apt 缓存占用了大量空间，先通过 `export`/`import` 压成单层基础镜像，再按 `Dockerfile` 重新安装 TUN 文件和 `HEALTHCHECK`（`docker import` 会丢掉原镜像的元数据，因此必须显式保留 `ENV`；若原容器设置了非默认的 `User` 或 `WorkingDir`，也应一并加 `--change "USER ..."` / `--change "WORKDIR ..."`）：
+
+```bash
+cd ~/vpsinit/WIKI/DOCKER_TUN &&
+docker inspect -f 'User={{.Config.User}} WorkingDir={{.Config.WorkingDir}} Env={{json .Config.Env}}' my-vscode-sandbox &&
+docker commit my-vscode-sandbox ubuntu22-dev-env-tun:snapshot &&
+docker rm -f tun-flat 2>/dev/null || true &&
+docker run --name tun-flat --network none --no-healthcheck --entrypoint /bin/sh \
+  ubuntu22-dev-env-tun:snapshot -ec 'find /tmp -mindepth 1 -delete; apt-get clean; du -sh /tmp' &&
+(
+  set -euo pipefail
+  args=()
+  while IFS= read -r line; do
+    [[ -z $line ]] && continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    val="${val//\\/\\\\}"
+    val="${val//\"/\\\"}"
+    args+=(--change "ENV ${key}=\"${val}\"")
+  done < <(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' my-vscode-sandbox)
+  docker export tun-flat | docker import "${args[@]}" - ubuntu22-dev-env-tun:flat
+  docker rm tun-flat
+) &&
+stage=$(mktemp -d) &&
+mkdir "$stage/bin" &&
+cp Dockerfile .dockerignore entrypoint.sh status.py config.py policy.py "$stage/" &&
+docker cp my-vscode-sandbox:/usr/local/bin/sing-box "$stage/bin/sing-box" &&
+docker cp my-vscode-sandbox:/etc/sing-box/docker-tun.json "$stage/sing-box.json" &&
+docker build --build-arg BASE_IMAGE=ubuntu22-dev-env-tun:flat \
+  -t ubuntu22-dev-env-tun:candidate "$stage" &&
+rm -rf -- "$stage" &&
+docker run --rm --network none --no-healthcheck --entrypoint /bin/sh ubuntu22-dev-env-tun:candidate \
+  -c 'stat -c "%a %n" /tmp; ls /etc/ssh/ssh_host_*_key; getcap /usr/bin/ping; env' &&
+bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate &&
+docker tag ubuntu22-dev-env-tun:candidate ubuntu22-dev-env-tun:checked &&
+docker image rm ubuntu22-dev-env-tun:snapshot ubuntu22-dev-env-tun:flat
+```
+
+确认 `/tmp` 权限仍为 `1777`、SSH 主机密钥和常用能力位保留，再按「替换原容器」切换即可。
 
 ### 验证路由与连通性
 
@@ -262,7 +330,8 @@ bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate
 | 上述代码和 `install.sh`、`config.py` 的离线测试 | 全部通过，另把入口、`policy.py`、`status.py`、`upgrade.sh`、`install.sh` 逐处改坏（35、43、40、88、31 种），每一种都有测试失败 | 2026-11-30 |
 | 「重建镜像」命令：以现有容器快照为基底构建，`docker-cycle.sh` 通过后打 `:checked` | 宿主机运行通过，镜像 `6bb4549a5952` | 2026-11-30，`65bc880` |
 | 换用压平后的新镜像 `1cc90785dca2`（5.49 GB）重建容器 `2bb3cd8060b9`：`docker ps` 持续显示 `healthy`，`docker-tun-status` 12 项及 `--udp` 全部 `[PASS]`，5 项 `--fingerprint` 与 `bin/sing-box` 同仓库一致，`sing-box` 仅保留 `NET_ADMIN`、`NET_RAW`（`0x3000`）且 `NoNewPrivs=1`，HTTPS 与 STUN UDP 出口一致，发往 `8.8.8.8` 与保留地址 `198.51.100.53` 的 TCP/UDP 53 均由核心本地接管应答，公网 `ping` 被拒，5 个接口 `disable_ipv6=1` 且 IPv6 外连报 `EADDRNOTAVAIL`，5 套离线测试在容器内全过，`/tmp` 从 5.2 GB 降到不足 1 MB，SSH 主机密钥保留 | 宿主机 `docker ps`、`docker images`，其余在新容器里以普通用户只读核对 | 2026-11-30 |
-| `upgrade.sh` 的自动放回和 `--rollback`、新版 `install.sh`、`HEALTHCHECK` 报 `unhealthy`、回滚命令 | **没有在宿主机上运行过** | — |
+| 新容器连续稳定运行 2 天 17 小时，核心未重启、`sing-tun0` 零错误零丢包；`docker-tun-status` 12 项与 `--udp` 全部通过；普通用户以 `IP_PKTINFO`、`IP_UNICAST_IF`、`ping -I eth0` 三种方式强绑 `eth0` 发公网包，内核在网桥触发公网 ARP 后无人应答、邻居项置为 `FAILED`、包未发出 | 在容器内只读运行与实测 | 2026-12-03 |
+| 「换上游」命令、宿主机上的 `--fingerprint` 比对、`upgrade.sh` 的自动放回和 `--rollback`、新版 `install.sh`、`HEALTHCHECK` 报 `unhealthy`、回滚命令 | **没有在宿主机上运行过** | — |
 
 以后再改入口时，在宿主机通过 `bash upgrade.sh --check` 之前，不要替换正在使用的容器。
 
@@ -273,11 +342,14 @@ bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate
 - 只接管 IPv4。`169.254.0.0/16` 等直连段和局域网 DNS 不经代理。
 - 公网客户端连不进容器发布的端口。`eth0` 的 `rp_filter` 为 1（严格）：公网源地址的反向选路是 `sing-tun0`，核心停止时是 `unreachable`，都不是 `eth0`，入站包被内核丢弃。`ip route get 容器地址 from 8.8.8.8 iif eth0` 返回 `Invalid cross-device link`，换成局域网源地址则正常（2026-11-30，核心运行时）。放宽 `rp_filter` 后回复仍会进 TUN，到不了客户端。没有用真实公网客户端测过。
 - 上一条不能当防火墙用：方案不设置、也不检查 `rp_filter`；宿主上的 `docker-proxy`、SNAT 或端口转发工具会把来源换成网桥或局域网地址，这样的连接进得来。
-- 强绑 `eth0` 的选路不走默认网关。2026-11-30 在容器内（宿主机内核 `5.4.0-150-generic`，普通用户 `uid 1007`）核对：`SO_BINDTODEVICE("eth0")` 因缺少 `CAP_NET_RAW` 返回 `EPERM`；无特权的 `IP_UNICAST_IF(eth0)` 发起 TCP/UDP `connect` 时本地源地址仍为 `172.31.255.1`（仍进 `sing-tun0`）；`ip -4 route get 8.8.8.8 oif eth0` 返回 `dev eth0 src 172.17.0.2`、不带 `gateway`（`192.168.5.34 oif eth0` 则带 `via 172.17.0.1`），即内核把公网目标当作同一链路上的主机处理。以 root 实际调用 `SO_BINDTODEVICE("eth0")` 向外发包观察默认 bridge 不应答尚未实测。
+- 强绑 `eth0` 的选路不走默认网关，普通用户可把包指定到 `eth0`，但发不出去。2026-11-30 核对 `ip -4 route get 8.8.8.8 oif eth0` 返回 `dev eth0 src 172.17.0.2`、不带 `gateway`（`192.168.5.34 oif eth0` 则带 `via 172.17.0.1`），`SO_BINDTODEVICE("eth0")` 在普通用户下因缺少 `CAP_NET_RAW` 返回 `EPERM`。2026-12-03 在容器内以普通用户用 `IP_PKTINFO`、`IP_UNICAST_IF`、`ping -I eth0` 三种方式强绑 `eth0` 发公网包：内核均在网桥上为公网地址发送 ARP，默认网桥无人应答（`proxy_arp=0`），邻居项变为 `FAILED`，包没有发出。
 - 防直连只有路由一层。容器里有 root 权限的程序可以删掉它，`docker-tun-status` 和 `HEALTHCHECK` 能发现，但只在 sing-box 下次启动前自动补回。
 - 容器启动到入口装好拒绝路由之间，`docker exec` 进来的进程可能直连。SSH 在那之后才开放。
+- 家目录与宿主机共用（`-v /home/xuqian:/home/xuqian`）：本方案只通过容器网络命名空间隔离网络，**不隔离容器和宿主机**。
 
 ### 回滚
+
+本机现状：2026-11-30 完成镜像重建与容器替换后，旧容器、旧镜像及 `~/docker-tun-backup/` 中的备份均已清理，`ubuntu22-dev-env-tun:checked` 是宿主机上的唯一镜像，因此本机当前没有可回退的旧容器或旧镜像；以下回滚步骤留作日后再次替换容器时使用。
 
 在 Docker 宿主机运行。把 `old` 设为替换时打印的旧容器名，忘记时用 `docker ps -a --filter name=my-vscode-sandbox-` 查看。新容器不存在时前两步会跳过。
 

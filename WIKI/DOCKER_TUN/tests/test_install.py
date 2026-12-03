@@ -44,7 +44,8 @@ elif args[0] == 'create':
 elif args[0] == 'rm' and 'PAUSE_RM' in os.environ:
     signal.signal(signal.SIGINT, lambda *_: sys.exit('interrupted'))      # as a client that cancels what it does
     (root / 'paused').touch()
-    while root.exists() and not (root / 'go-on').exists():
+    deadline = time.monotonic() + 90
+    while root.exists() and not (root / 'go-on').exists() and time.monotonic() < deadline:
         time.sleep(0.01)
     (root / 'removed').touch()
 elif args[0] == 'logs' and 'FAIL_LOGS' in os.environ or args[0] == 'rm' and 'FAIL_RM' in os.environ:

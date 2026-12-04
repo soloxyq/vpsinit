@@ -1339,7 +1339,8 @@ def next_steps(out, backups, controller, renewed=False):
             f'“boot-off completed: … controller {prefix}”')
     out.say(f'     （{prefix} 是新版控制器 sha256 的前 12 位。WSL 不重启虚拟机时，-b 也列出升级前旧版控制器写的 '
             'boot-off completed，它们不带这个前缀，不算数。从 OFF 重启时 boot-off 没有东西可复位，'
-            '也会记下 boot-off completed（0 rules, 0 routes…），所以要在 ON 时重启）')
+            '也会记下 boot-off completed（0 rules, 0 routes…），所以要在 ON 时重启；wsl --shutdown 冷启动时内核本来是空的，'
+            '计数同样为 0，复位以重启前最后一条为 on completed、重启后为 OFF 为证）')
     out.say(f'  {first + 4}. xq_proxyon，然后 xq_proxystatus')
     out.say('     应返回 0：已开启，没有“检查异常”行，默认 DNS 探测成功')
     out.say(f'  {first + 5}. xq_proxyoff，然后 xq_proxystatus')

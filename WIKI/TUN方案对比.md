@@ -1,6 +1,6 @@
 # 三套 TUN 方案对比
 
-整理日期：2026-11-30，2026-12-03 第二轮：按现行代码重新通读三套（WSL 为 2026-11-28 修订 `54c83b0`），每套由一个代理提改进，再由另一个代理逐条反驳。对象是 [Docker TUN](DOCKER_TUN/README.md)、[WSL 全流量代理](WSL_TUN/README.md) 和 [VPS 用户级 TUN](VPS_TUN/README.md)（便携包 `scripts/xq-user-tun`）。历史方案 `VPS_TUN/scripts/xq-tun`、`xq-user-proxy` 只作参考。结论来自通读三套代码、测试和文档；只有 Docker 方案在本机运行，另外两套没有在这里执行过。
+整理日期：2026-11-30，2026-12-03 第二轮：按现行代码重新通读三套（WSL 为 2026-11-28 修订 `54c83b0`），每套由一个代理提改进，再由另一个代理逐条反驳。对象是 [Docker TUN](DOCKER_TUN/README.md)、[WSL 全流量代理](WSL_TUN/README.md) 和 [VPS 用户级 TUN](VPS_TUN/README.md)（便携包 `scripts/xq-user-tun`）。历史方案 `VPS_TUN/scripts/xq-tun`、`xq-user-proxy` 只作参考。结论来自通读三套代码、测试和文档；第二轮时只有 Docker 方案在本机运行。2026-12-03 起 WSL 方案也已安装在一台 WSL 机器上（见文末“WSL 机器上的印证记录”），VPS 方案没有在这里执行过。
 
 ## 选哪一套
 
@@ -203,3 +203,39 @@ B 批，等下次重建镜像时一起做（都要在真实容器里跑 `docker-
 - 照搬 Docker 的“没有状态文件”。
 - `state.json` 损坏的恢复路径、控制锁的等待上限。
 - `DynamicUser=`；不限次数的重启。
+
+## WSL 机器上的印证记录
+
+### 2026-12-03 · Ubuntu 首次安装后的移植评估
+
+这次评估回答哪些做法值得带进本机 WSL。仓库和 `origin/main` 均为 `c88f87f`，`WSL_TUN/SHA256SUMS` 的 25 项通过，四个安装文件逐一 `cmp` 相同。运行环境为 `6.18.58.1-microsoft-standard-WSL2`，只读检查以 UID 1000、`CapEff=0000000000000000` 执行。
+
+用户首次开启及随后的状态检查都报告配置正常，默认 DNS `10.255.255.254` 查询成功。本机首次开启记录为 `/home/wsl/xq-verify/first-on-20261203T154934Z-DjAidz.log`。新 Bash 的 `ip -4 route get` 显示，普通用户到 `1.1.1.1` 走 `dev xq-tun table 20260`，到 Windows 网关 `172.24.32.1` 走 `dev eth0`，到同一网关的 UDP 53 走 `dev xq-tun table 20260`。这些是内核选路结果；DNS 改写与 DNS 应答另由控制器检查。没有在运行中的 WSL 制造规则损坏、核心退出或关闭失败。
+
+本次补查同一网关的 TCP 选路。UID 1000 执行 `ip -4 route get 172.24.32.1 ipproto tcp dport 4066` 得 `dev eth0`，改成 `dport 53` 得 `dev xq-tun table 20260`。以下表中行号均相对本提交。WSL 控制器为 `WSL_TUN/scripts/xq-proxy/xq-proxyctl`，VPS 控制器为 `VPS_TUN/scripts/xq-user-tun/xq-user-proxyctl`。
+
+| 可移植的做法 | 结论和证据 | 建议 |
+| --- | --- | --- |
+| Docker 在接管前验证上游能转发；VPS 收满 SOCKS5 应答 | Docker 安装器确实经 SOCKS 请求 HTTPS（`DOCKER_TUN/install.sh:96`）。WSL 的 `preflight` 只读一次两字节握手（WSL:175、1078、1697），而 VPS:755 循环读满。离线给两个真实探测函数同一个合法应答，分两次各返回一字节，WSL 退出 4，VPS 退出 0；一次返回两字节时都成功。 | **优先做。** 两条开启路径都修短读。仅在干净 OFF 开启时加经 Karing 到实际配置端点的 CONNECT 和证书校验，覆盖 WSL:1032 的 `1.1.1.1:443` 和 `cloudflare-dns.com`。读完整协议应答，设置总期限，按失败阶段报告。TLS 成功只证明到端点的加密连接；如要报告“DoH 查询成功”，还需向 `/dns-query` 提交查询并校验 DNS 应答。保留 ON 后已有的默认 DNS 验收。坏节点的 REP、耗时及 Karing 是否对该 IP 直连，本次均未测。 |
+| Docker、VPS 向内核查询实际选路 | `DOCKER_TUN/status.py:165`、VPS:927 都向内核查询；WSL:2004、2240 主要枚举规则和表内路由。上面四种选路给出了本机的正反对照。 | **优先做。** 保留规则枚举、nft 和 DNS 检查，另用普通非核心 UID 查公网、私网、私网 UDP/TCP 53。结果写明目标、接口和表；Karing 出站检查另用实际核心 UID。网关从当前状态取值。 |
+| Docker 分项报告检查失败；WSL 升级器已有可靠的表枚举 | WSL:548 以一次 nft 返回码判表存在。离线给“表不存在”和“无权查询”两个错误，两次都返回 False。WSL:1937、2099 也可能把策略规则枚举失败当成空列表。Docker 的独立检查见 `DOCKER_TUN/status.py:308`，可靠枚举及超时转换见 WSL 同目录 `upgrade.py:876`、`:218`。 | **优先做。** 状态和关闭验收分开报告“确实没有”“无法核实”。子命令超时要点出失败项；会修改网络的操作遇到必要信息缺失就停止并报告。仅在统一执行函数里转换异常，还不能保证状态检查继续列出其余项。 |
+| VPS 在每次核心启动前检查配置；Docker 限定配置的实际含义 | VPS:835 每次 `prepare` 先调用 `check_config`。WSL:1492 在启动前记摘要，WSL:1523 在附加路由前比对启动记录；与预期配置的内容比较在 WSL:2260。若文件在自动重启前就已写错且语法有效，摘要仍可前后一致。另一路径中，修复式 ON 当前在正式文件写入后才做 `sing-box check`（WSL:1776）。这是两处不同的检查时机。 | **建议做。** 修复路径复用已有的候选配置校验（WSL:1052），通过后再替换；自动重启的 `prepare` 对同一次读取的内容比较 `config(s)` 并记录摘要，保留 InvocationID 和 `attach` 的复核。WSL 指定 Karing 出站接口是其设计的一部分，无须移植 Docker 的全局禁用绑定。 |
+| VPS 在每次干净开启前检查 TUN 名称是否已占用 | VPS:704 启动前检查；WSL 的 `install.py:705` 在首次安装时检查，之后干净 ON 主要检查规则、路由表和地址冲突（WSL:1575）。另一个程序后来创建的同名无地址接口不会造成子网路由冲突。此情形源自读代码。 | **可随开启预检做。** 成功枚举接口后发现已有同名接口就原样退出，报告设备名；只在干净 OFF 时应用。 |
+| VPS 逐步中断测试，另设真实核心的隔离测试 | VPS `tests/test_lifecycle.py:3219`、`:3379` 覆盖开启、关闭的各步；`tests/core-check.py:465` 以真实核心验收。WSL `test_dns_reliability.py:2400` 已对特定中断点有覆盖。WSL:1771 在新 UID 的规则安装成功前已保存状态，网关或 UID 变化值得专测。 | **先做离线中断，再单列真实核心测试。** 对关闭、修复、UID 变更分别测试命令未生效与已生效后中断，验证重试清理本功能资源且不误删。状态应能识别过渡期间新旧规则各自的归属；不能仅凭挪动一行保存操作就断定故障窗口已消除。 |
+| 健康检查和 Shell 开关返回码 | Docker `status.py:327` 区分本机检查和外部探测。WSL 的 `status` 在健康 ON 和干净 OFF 都返回 0（WSL:2312）；`proxy.bash:25` 的 ON 函数会把第三方出口站失败当作命令失败，`:35` 的 OFF 已避免这个问题。 | **小修先做。** ON 以控制器返回值为准，出口显示失败单独提示。若日后加供自动化调用的本机检查，分别定义 OFF、保护可证实但上游不通、防护缺失、无法核实以及锁忙；仅凭一个故障退出码不能声称所有流量已安全阻断。 |
+
+本机 systemd 为 255，核心单元实测为 `Restart=on-failure`、`StartLimitBurst=5`。Docker 的限速重试（`DOCKER_TUN/entrypoint.sh:160`）有可借鉴之处；永久写错的配置同样会触发重试。先补上启动前配置检查和故障诊断，再决定是否扩展重启策略。WSL 已有专用核心账号、二进制及配置摘要、常驻黑洞和 nft 守卫、带回滚的升级工具；VPS 的单 UID 选流量、Docker 的整容器接管与这台机器的全局开关需求不同。
+
+离线对照命令为 `/usr/bin/python3 -I -B /home/wsl/xq-verify/compare-wsl-preflight-c88f87f.py`，输出在 `/home/wsl/xq-verify/compare-wsl-preflight-c88f87f.log`。该脚本以普通用户运行，只在进程内模拟 socket 和 nft 调用。上游失效时的 Karing 应答和时限、自动重启遇到错误配置、真实网络异常后的关闭恢复均未在宿主上重演。
+
+### 2026-12-04 · 本机复核、冷启动验收与第三轮对拍
+
+只读复核（ON）：`sudo xq-proxyctl status` 返回 0，用时 0.43 秒；四个受管文件与仓库一致，核心启动记录的 `core_digest` 等于 `/usr/bin/sing-box`（1.14.4）的摘要，`invocation` 等于当前服务的 InvocationID；nft `output` 链最后一条 reject 为 0，核心 UID 的 reject 为 0，53 端口直连的 reject 为 0；普通账号的 reject 4 个包（240 字节）来自同时进行的 `curl --interface eth0` 强绑测试，该测试被拒绝；直接向 `8.8.8.8:53` 的 UDP 查询有应答（被改写到 `127.0.0.1:40`）；STUN 出口与 TCP 出口一致；IPv6 公网不通；`ping` Windows 网关成功。
+
+普通用户执行 `ip -4 route get … uid N` 无需 root：UID 65534 到 `1.1.1.1` 走 `xq-tun` 表 `20260`，到网关 `172.24.32.1` 与 TCP 4066 走 `eth0`，到网关 TCP/UDP 53 走 `xq-tun` 表 `20260`；UID 999 到 `1.1.1.1` 走 `eth0`。IPv6 公网 `No route to host`。
+
+冷启动（11:20，用户在 Windows 执行 `wsl --shutdown` 后重新进入）：`xq-proxy-boot.service` 为 `active (exited)`，日志 `boot-off completed: owned DNS mappings, routes and guard removed; controller a744affb0ad6`；`xq_proxystatus` 为“已关闭（恢复原网络）”、返回 0；`getent` 正常；直连 `curl https://api.ipify.org` 37 ms 失败，Windows 侧 `curl.exe --noproxy '*'` 同样 `Connection was reset`，`icanhazip.com` 与 `www.baidu.com` 直连 200，是线路对该站点的问题，不是残留；随后 `xq_proxyon` 健康，出口不变。
+
+第三轮对拍新发现：**核心配置缺公网 ICMP 拒绝**。Docker（`DOCKER_TUN/sing-box.json`、`config.py` 把它列为必需）和 VPS 模板都有 `{"network": ["icmp"], "action": "reject"}`，WSL 的 `config(s)` 没有；ON 时 `ping 203.0.113.1`（RFC 5737 文档保留地址）0% 丢包、0.3–3 ms，是 gVisor 栈伪造的回包，上游断流时公网 ping 也全部“在线”。另有：运行期状态不核对部署文件的权限（Docker `files_status()`、VPS `trusted()`），`proxy.bash` 未清 `ftp_proxy`/`FTP_PROXY`，`status` 没有不联网的 `--local` 和版本指纹（Docker `status.py`）。这些与上面的迁移清单合并为修订 A 的计划（ICMP 拒绝、干净开启前验证 DoH 路径、内核选路检查、区分“没有”与“无法核实”、配置先校验再写入、`prepare` 核对配置内容、UID 孤儿规则、TUN 名称占用、退避重启、`state.json` 读不出、`proxy.bash` 返回码、部署文件权限、`--local`/`--fingerprint`，以及中断注入、逐处改坏和宿主只读验收脚本）。
+
+观察项：ON 时有一次 `icanhazip.com` 解析等满 8 秒超时，随后 5 次解析 2–163 ms；核心日志级别为 `warn`，journal 中没有对应记录。

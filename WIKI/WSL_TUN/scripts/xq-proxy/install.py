@@ -52,6 +52,10 @@ UNIT_DIR = Path('/etc/systemd/system')
 STATE = Path('/var/lib/xq-proxy')
 CONFIG = Path('/etc/xq-proxy')
 BACKUPS = Path('/var/backups')
+# Read only; tests/test_install.py points them at files of its own to run preflight() offline.
+CORE = Path('/usr/bin/sing-box')
+TUN_DEVICE = Path('/dev/net/tun')
+RESOLVER = Path('/etc/resolv.conf')
 SOURCE = Path(__file__).resolve().parent
 SAFE_PATH = '/usr/sbin:/usr/bin:/sbin:/bin'
 # Nothing of the caller's environment or working directory reaches a command.
@@ -93,6 +97,27 @@ def command(name, *args, check=True, data=None):
 
 def lexists(path):
     return os.path.lexists(path)
+
+
+def listing(what, name, *args, key=None):
+    """What a listing command prints as JSON: a list of objects (with `key`, the list under that
+    key of the object printed). Output that is empty, or not that, is refused: no check may pass
+    on a listing it could not read, nor end in a traceback. Read-only, before any change."""
+    shown = ' '.join((name, *args))
+    output = command(name, *args).stdout
+    if not output.strip():
+        raise RuntimeError(f'{shown} printed nothing, so {what} cannot be checked; refused before any change.')
+    try:
+        value = json.loads(output)
+        if key is not None:
+            value = value[key]
+    except (ValueError, KeyError, TypeError):
+        value = None
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise RuntimeError(f'{shown} printed no JSON ' + (f'object with a list of objects under "{key}"' if key else
+                                                           'list of objects')
+                           + f' ({output.strip()[:80]!r}), so {what} cannot be checked; refused before any change.')
+    return value
 
 
 # ---- files: reached without symbolic links, writable only by whom they should be
@@ -549,6 +574,8 @@ def loaded_unit_issue():
                     '--property=CapabilityBoundingSet', SERVICE, check=False)
     if shown.returncode:
         return f'systemctl show {SERVICE} failed: {shown.stderr.strip()}'
+    if not shown.stdout.strip():
+        return f'systemctl show {SERVICE} printed nothing'
     values = dict(line.split('=', 1) for line in shown.stdout.splitlines() if '=' in line)
     for key in ('AmbientCapabilities', 'CapabilityBoundingSet'):
         missing = [name for name in CORE_CAPABILITIES if name.lower() not in values.get(key, '').split()]
@@ -577,6 +604,8 @@ def loaded_hook_issue():
                     *(f'--property={key}Ex' for key, _ in CORE_HOOKS), SERVICE, check=False)
     if shown.returncode:
         return f'systemctl show {SERVICE} failed: {shown.stderr.strip()}'
+    if not shown.stdout.strip():
+        return f'systemctl show {SERVICE} printed nothing'
     values = {}
     for line in shown.stdout.splitlines():
         name, separator, value = line.partition('=')
@@ -640,22 +669,28 @@ def preflight():
     if missing:
         raise RuntimeError('Install prerequisites first; the controller runs these by their absolute paths, '
                            'missing: ' + ', '.join(missing))
-    if command('wslinfo', '--networking-mode').stdout.strip().lower() != 'nat':
-        raise RuntimeError('This archived controller expects WSL NAT networking, not mirrored networking.')
-    tun = Path('/dev/net/tun')
+    mode = command('wslinfo', '--networking-mode').stdout.strip().lower()
+    if not mode:
+        raise RuntimeError('wslinfo --networking-mode printed nothing, so WSL NAT networking cannot be confirmed; '
+                           'refused before any change.')
+    if mode != 'nat':
+        raise RuntimeError(f'This archived controller expects WSL NAT networking, not {mode} networking.')
+    tun = TUN_DEVICE
     if not tun.exists() or not stat.S_ISCHR(tun.stat().st_mode):
-        raise RuntimeError('/dev/net/tun must be an available character device.')
-    if not Path('/usr/bin/sing-box').is_file():
-        raise RuntimeError('Install the official package with its binary at /usr/bin/sing-box.')
-    version = command('/usr/bin/sing-box', 'version').stdout
-    if version.splitlines()[0].strip() != f'sing-box version {VERSION}' or 'with_gvisor' not in version:
-        raise RuntimeError(f'This bundle was validated with official sing-box {VERSION} including with_gvisor.')
+        raise RuntimeError(f'{TUN_DEVICE} must be an available character device.')
+    if not CORE.is_file():
+        raise RuntimeError(f'Install the official package with its binary at {CORE}.')
+    version = command(str(CORE), 'version').stdout
+    first = version.strip().splitlines()[0].strip() if version.strip() else ''
+    if first != f'sing-box version {VERSION}' or 'with_gvisor' not in version:
+        raise RuntimeError(f'This bundle was validated with official sing-box {VERSION} including with_gvisor; '
+                           f'{CORE} version printed ' + (repr(first) if first else 'nothing') + '.')
     dns_port = scope['DNS_PORT']
     issue = threshold_issue(dns_port)
     if issue:
         raise RuntimeError(issue)
 
-    resolver = Path('/etc/resolv.conf')
+    resolver = RESOLVER
     resolved_resolver = resolver.resolve(strict=True)
     if not resolved_resolver.is_file():
         raise RuntimeError('The current resolver must resolve to a readable regular file.')
@@ -682,43 +717,52 @@ def preflight():
             continue
         raise RuntimeError('An xq-proxy account or group already exists; inspect previous installation before proceeding.')
     for unit in UNITS:
+        # systemd names a unit it has no file of 'not-found'; no answer is no sign of its absence.
         result = command('systemctl', 'show', unit, '-p', 'LoadState', '--value', check=False)
-        if result.stdout.strip() not in ('', 'not-found'):
+        state = result.stdout.strip()
+        if result.returncode or not state:
+            raise RuntimeError(f'Cannot read whether systemd knows {unit} (systemctl show -p LoadState printed '
+                               + (repr(state) if state else 'nothing')
+                               + (f', exit {result.returncode}: {result.stderr.strip()}' if result.returncode else '')
+                               + '); refused before any change.')
+        if state != 'not-found':
             raise RuntimeError(f'Existing systemd unit: {unit}')
     if (command('systemctl', 'is-active', '--quiet', 'sing-box.service', check=False).returncode == 0
             or command('systemctl', 'is-enabled', 'sing-box.service', check=False).stdout.strip()
             in ('enabled', 'enabled-runtime', 'linked', 'linked-runtime')):
         raise RuntimeError('The stock sing-box.service is active/enabled. Resolve that separate setup first.')
 
-    nft = json.loads(command('nft', '-j', 'list', 'ruleset').stdout)
-    for item in nft.get('nftables', []):
-        name = item.get('table', {}).get('name', '')
-        if name in ('xq_proxy', 'xq_proxy_validation'):
+    nft = listing('the nftables ruleset', 'nft', '-j', 'list', 'ruleset', key='nftables')
+    for item in nft:
+        table = item.get('table')
+        if isinstance(table, dict) and table.get('name') in ('xq_proxy', 'xq_proxy_validation'):
             raise RuntimeError('Existing XQ firewall state; use its original OFF/recovery procedure first.')
     # Same rule as the controller's ON check: it owns conntrack zone 20262, the DNS mark
     # bit 0x02000000 and the core-connection mark bit 0x04000000, which any other ct
     # mark/zone rule may touch.
-    for item in nft.get('nftables', []):
-        if tracks_conntrack(item.get('rule', {}).get('expr', [])):
+    for item in nft:
+        rule = item.get('rule')
+        if isinstance(rule, dict) and tracks_conntrack(rule.get('expr')):
             raise RuntimeError('Another nftables rule uses conntrack mark/zone; the controller refuses to '
                                f'share DNS zone {scope["DNS_ZONE"]}, mark 0x02000000 and core mark 0x04000000 with it.')
-    links = json.loads(command('ip', '-j', 'link', 'show').stdout)
+    links = listing('the network interfaces', 'ip', '-j', 'link', 'show')
     if any(link.get('ifname') == 'xq-tun' for link in links):
         raise RuntimeError('Existing xq-tun interface; no network changes were made.')
     ipv6 = (SYSCTL / 'ipv6').is_dir()     # a kernel booted with ipv6.disable=1 has no IPv6 rules at all
     for family in ('-4', '-6') if ipv6 else ('-4',):
-        issue = reserved_issue(scope, family, json.loads(command('ip', '-N', '-j', family, 'rule', 'show').stdout))
+        issue = reserved_issue(scope, family, listing(f'the {family} policy routing rules',
+                                                      'ip', '-N', '-j', family, 'rule', 'show'))
         if issue:
             raise RuntimeError(issue)
-        routes = json.loads(command('ip', '-N', '-j', family, 'route', 'show', 'table', 'all').stdout)
+        routes = listing(f'the {family} routes', 'ip', '-N', '-j', family, 'route', 'show', 'table', 'all')
         if any(str(route.get('table')) == scope['TABLE'] for route in routes):
             raise RuntimeError(f'Routing table {scope["TABLE"]} is already in use.')
-    routes = json.loads(command('ip', '-j', '-4', 'route', 'show', 'table', 'main').stdout)
+    routes = listing('the main IPv4 routing table', 'ip', '-j', '-4', 'route', 'show', 'table', 'main')
     upstream = default_gateway(routes)
     if upstream is None:
         raise RuntimeError('No physical IPv4 default gateway was found.')
     gateway, interface = upstream
-    info = json.loads(command('ip', '-j', 'link', 'show', 'dev', interface).stdout)
+    info = listing(f'the interface {interface}', 'ip', '-j', 'link', 'show', 'dev', interface)
     if not info or 'UP' not in info[0].get('flags', []) or info[0].get('mtu', 0) < 1280:
         raise RuntimeError('The physical default-route interface must be UP with MTU at least 1280.')
     for route in routes:
@@ -830,8 +874,10 @@ def install(account, target_home, sources, original, updated):
         command('systemctl', 'enable', 'xq-proxy-boot.service')
         record['boot_unit_enabled'] = True
         save_record()
-        if command('systemctl', 'is-enabled', SERVICE, check=False).stdout.strip() != 'disabled':
-            raise RuntimeError('Unexpected core autostart state; inspect systemd before using the switch.')
+        autostart = command('systemctl', 'is-enabled', SERVICE, check=False).stdout.strip()
+        if autostart != 'disabled':
+            raise RuntimeError(f'Unexpected core autostart state ({autostart or "systemctl is-enabled printed nothing"}); '
+                               'inspect systemd before using the switch.')
         print(f'Installed for {account.pw_name}. Backup and manifest: {backup}')
         print('Current mode: OFF. No TUN was started; DNS, routes and firewall were not changed.')
         print('Open a new Bash terminal, or run: source ~/.bashrc')

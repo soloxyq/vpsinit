@@ -623,6 +623,190 @@ class HookContractTests(unittest.TestCase):
                 self.assertEqual(found, said)
 
 
+class EmptyOutputTests(unittest.TestCase):
+    """A command that prints nothing, or not what it lists, never ends install.py in a traceback (json.loads('') of
+    ip, nft or systemctl, IndexError on an empty sing-box version) nor lets a check pass: preflight() refuses with
+    what was asked and what came back, at that command, before any change; install() stops with the same clarity.
+    Empty output that means "none" (conntrack zone, ss listeners, is-enabled of a unit that is not there) is accepted.
+
+    preflight() runs offline here: its host checks, the controller's tools and the files it reads are stood in for
+    (the controller and units are this directory's), and every command is answered from memory."""
+
+    VERSION_TEXT = ('sing-box version 1.14.4\n\nEnvironment: go1.26.10 linux/amd64\n'
+                    'Tags: with_gvisor,with_quic,with_dhcp\nRevision: c005f35300ce76427dc285481ec5695f5b179cd2\n')
+    NFT = {'nftables': [{'metainfo': {'version': '1.0.9', 'release_name': 'Old Doc Yak #3', 'json_schema_version': 1}},
+                        {'table': {'family': 'inet', 'name': 'someone_else', 'handle': 1}}]}
+    LINKS = [{'ifindex': 1, 'ifname': 'lo', 'flags': ['LOOPBACK', 'UP', 'LOWER_UP'], 'mtu': 65536},
+             {'ifindex': 2, 'ifname': 'eth0', 'flags': ['BROADCAST', 'MULTICAST', 'UP', 'LOWER_UP'], 'mtu': 1500}]
+    RULES = {'-4': [{'priority': 0, 'src': 'all', 'table': '255'}, {'priority': 32766, 'src': 'all', 'table': '254'},
+                    {'priority': 32767, 'src': 'all', 'table': '253'}],
+             '-6': [{'priority': 0, 'src': 'all', 'table': '255'}, {'priority': 32766, 'src': 'all', 'table': '254'}]}
+    ROUTES = {'-4': [{'dst': 'default', 'gateway': '172.21.32.1', 'dev': 'eth0', 'flags': []},
+                     {'type': '2', 'dst': '127.0.0.1', 'dev': 'lo', 'table': '255', 'flags': []}],
+              '-6': [{'dst': 'fe80::/64', 'dev': 'eth0', 'metric': 256, 'flags': []},
+                     {'type': '2', 'dst': '::1', 'dev': 'lo', 'table': '255', 'flags': []}]}
+    MAIN = [{'dst': 'default', 'gateway': '172.21.32.1', 'dev': 'eth0', 'flags': []},
+            {'dst': '172.21.32.0/20', 'dev': 'eth0', 'protocol': 'kernel', 'scope': 'link', 'prefsrc': '172.21.38.15',
+             'flags': []}]
+    PROBE = ('unshare', '--net', '--', '/bin/sh', '-c')
+
+    def setUp(self):
+        self.tree = Tree(self)
+        core = self.tree.tmp / 'sing-box'
+        core.write_bytes(b'#!/bin/false\n')
+        resolver = self.tree.tmp / 'resolv.conf'
+        resolver.write_bytes(b'nameserver 10.255.255.254\n')
+        sysctl = self.tree.tmp / 'proc-sys-net'
+        (sysctl / 'ipv6').mkdir(parents=True)
+        sources = {name: (HERE.parent / name).read_bytes()
+                   for name in ('xq-proxyctl', 'xq-proxy.service', 'xq-proxy-boot.service', 'proxy.bash')}
+        self.scope = I.controller_scope(sources['xq-proxyctl'])
+        for name, value in (('CORE', core), ('RESOLVER', resolver), ('SYSCTL', sysctl), ('TUN_DEVICE', Path(os.devnull)),
+                            ('target_account', lambda: (ACCOUNT, HOME)), ('host_issue', lambda: None),
+                            ('read_sources', lambda: dict(sources)), ('missing_tools', lambda scope: []),
+                            ('threshold_issue', lambda port: None), ('lexists', lambda path: False),
+                            ('directory_issue', lambda account, home: None), ('command', self.command)):
+            self.enterContext(mock.patch.object(I, name, value))
+        self.enterContext(mock.patch.object(I.os, 'geteuid', return_value=0))
+        self.enterContext(mock.patch.object(I.platform, 'release', return_value='6.18.58.1-microsoft-standard-WSL2'))
+        self.enterContext(mock.patch.object(I.shutil, 'which', lambda name, path=None: '/usr/bin/' + name))
+        for module in (I.pwd, I.grp):
+            lookup = 'getpwnam' if module is I.pwd else 'getgrnam'
+            self.enterContext(mock.patch.object(module, lookup, side_effect=KeyError('no xq-proxy here')))
+        self.calls = []
+        self.replies = {
+            ('wslinfo', '--networking-mode'): done(0, 'nat\n'),
+            (str(core), 'version'): done(0, self.VERSION_TEXT),
+            **{('systemctl', 'show', unit, '-p', 'LoadState', '--value'): done(0, 'not-found\n') for unit in I.UNITS},
+            ('systemctl', 'is-active', '--quiet', 'sing-box.service'): done(3),
+            ('systemctl', 'is-enabled', 'sing-box.service'): done(1, '', 'Failed to get unit file state for '
+                                                                         'sing-box.service: No such file or directory'),
+            ('nft', '-j', 'list', 'ruleset'): done(0, json.dumps(self.NFT)),
+            ('ip', '-j', 'link', 'show'): done(0, json.dumps(self.LINKS)),
+            **{('ip', '-N', '-j', family, 'rule', 'show'): done(0, json.dumps(rules)) for family, rules in self.RULES.items()},
+            **{('ip', '-N', '-j', family, 'route', 'show', 'table', 'all'): done(0, json.dumps(routes))
+               for family, routes in self.ROUTES.items()},
+            ('ip', '-j', '-4', 'route', 'show', 'table', 'main'): done(0, json.dumps(self.MAIN)),
+            ('ip', '-j', 'link', 'show', 'dev', 'eth0'): done(0, json.dumps(self.LINKS[1:])),
+            (self.scope['CONNTRACK'], '-L', '-f', 'ipv4', '--zone', str(self.scope['DNS_ZONE'])):
+                done(0, '', 'conntrack v1.4.8 (conntrack-tools): 0 flow entries have been shown.\n'),
+            tuple(I.listener_command(self.scope['DNS_PORT'])): done(0, ''),
+            ('nft', '--check', '-f', '-'): done(),
+            ('bash', '-n'): done(),
+        }
+
+    def command(self, name, *args, check=True, data=None):
+        """install.py's command(), answered from memory: a failure with check raises as the real one does."""
+        call = (name, *args)
+        self.calls.append(call)
+        if call[:5] == self.PROBE and len(call) == 6:
+            result = done()
+        elif call in self.replies:
+            result = self.replies[call]
+        else:
+            raise AssertionError(f'install.py issued an unexpected command: {call}')
+        if check and result.returncode:
+            raise RuntimeError(f'{name} {" ".join(args)} failed: {result.stderr.strip()}')
+        return result
+
+    def test_preflight_passes_on_what_the_commands_print_here(self):
+        before = self.tree.snapshot()
+        account, home, _, original, _, port = I.preflight()
+        self.assertEqual((account, home, original, port), (ACCOUNT, HOME, BASHRC, 40))
+        self.assertEqual(self.tree.snapshot(), before)
+        self.assertEqual(sum(call[:5] == self.PROBE for call in self.calls), 1, 'the routing probe ran')
+        self.assertIn(('nft', '--check', '-f', '-'), self.calls)
+
+    def test_each_listing_that_prints_nothing_or_no_list_is_refused_where_it_is_read(self):
+        lists = {('nft', '-j', 'list', 'ruleset'): 'the nftables ruleset',
+                 ('ip', '-j', 'link', 'show'): 'the network interfaces',
+                 ('ip', '-N', '-j', '-4', 'rule', 'show'): 'the -4 policy routing rules',
+                 ('ip', '-N', '-j', '-6', 'rule', 'show'): 'the -6 policy routing rules',
+                 ('ip', '-N', '-j', '-4', 'route', 'show', 'table', 'all'): 'the -4 routes',
+                 ('ip', '-N', '-j', '-6', 'route', 'show', 'table', 'all'): 'the -6 routes',
+                 ('ip', '-j', '-4', 'route', 'show', 'table', 'main'): 'the main IPv4 routing table',
+                 ('ip', '-j', 'link', 'show', 'dev', 'eth0'): 'the interface eth0'}
+        for call, what in lists.items():
+            nft = call[0] == 'nft'
+            shape = 'object with a list of objects under "nftables"' if nft else 'list of objects'
+            for printed in ('', '\n', '  \n'):
+                said = f'{" ".join(call)} printed nothing, so {what} cannot be checked; refused before any change.'
+                self.assert_refused_at(call, done(0, printed), said)
+            for printed in ('not json', '{"nftables":', '[1, 2]', '["lo"]', '{}', 'null', '[]' if nft else '{"x": []}',
+                            '{"nftables": {}}' if nft else '[{"ifname": "lo"}, "eth0"]'):
+                said = (f'{" ".join(call)} printed no JSON {shape} ({printed!r}), so {what} cannot be checked; '
+                        'refused before any change.')
+                self.assert_refused_at(call, done(0, printed), said)
+
+    def test_a_command_that_prints_nothing_is_refused_where_it_is_read(self):
+        version = (str(I.CORE), 'version')
+        cases = {
+            ('wslinfo', '--networking-mode'): (done(0, ''), 'wslinfo --networking-mode printed nothing, so WSL NAT '
+                                                            'networking cannot be confirmed; refused before any change.'),
+            version: (done(0, ''), 'This bundle was validated with official sing-box 1.14.4 including with_gvisor; '
+                                   f'{I.CORE} version printed nothing.'),
+            **{('systemctl', 'show', unit, '-p', 'LoadState', '--value'):
+               (done(0, '\n'), f'Cannot read whether systemd knows {unit} (systemctl show -p LoadState printed nothing); '
+                               'refused before any change.') for unit in I.UNITS},
+        }
+        for call, (result, said) in cases.items():
+            self.assert_refused_at(call, result, said)
+        # What they print otherwise is named too, and a failed systemctl is no "not-found".
+        self.assert_refused_at(('wslinfo', '--networking-mode'), done(0, 'mirrored\n'),
+                               'This archived controller expects WSL NAT networking, not mirrored networking.')
+        self.assert_refused_at(version, done(0, 'sing-box version 1.13.0\n'),
+                               'This bundle was validated with official sing-box 1.14.4 including with_gvisor; '
+                               f"{I.CORE} version printed 'sing-box version 1.13.0'.")
+        self.assert_refused_at(('systemctl', 'show', I.SERVICE, '-p', 'LoadState', '--value'),
+                               done(1, '', 'Failed to connect to bus: No such file or directory'),
+                               f'Cannot read whether systemd knows {I.SERVICE} (systemctl show -p LoadState printed '
+                               'nothing, exit 1: Failed to connect to bus: No such file or directory); refused before any '
+                               'change.')
+        self.assert_refused_at(('systemctl', 'show', I.SERVICE, '-p', 'LoadState', '--value'), done(0, 'loaded\n'),
+                               f'Existing systemd unit: {I.SERVICE}')
+
+    def assert_refused_at(self, call, result, said):
+        """preflight() with `call` answered by `result`: RuntimeError `said`, raised at that call (nothing asked
+        after it), and nothing changed."""
+        with self.subTest(call=' '.join(call), printed=result.stdout):
+            saved = self.replies[call]
+            self.replies[call] = result
+            self.calls.clear()
+            before = self.tree.snapshot()
+            try:
+                with self.assertRaises(RuntimeError) as raised:
+                    I.preflight()
+            finally:
+                self.replies[call] = saved
+            self.assertEqual(str(raised.exception), said)
+            self.assertEqual(self.calls[-1], call, 'refused where the output was read')
+            self.assertEqual(self.tree.snapshot(), before)
+
+    def test_install_stops_clearly_when_systemd_prints_nothing_after_the_reload(self):
+        capabilities = ('systemctl', 'show', '--property=AmbientCapabilities', '--property=CapabilityBoundingSet',
+                        I.SERVICE)
+        for label, call, said in (
+                ('capabilities', capabilities, 'Unexpected core unit after daemon-reload (systemctl show xq-proxy.service '
+                                               'printed nothing); inspect systemd before using the switch.'),
+                ('hooks', HOOKS_SHOW, 'Unexpected core unit after daemon-reload (systemctl show xq-proxy.service '
+                                      'printed nothing); inspect systemd before using the switch.'),
+                ('autostart', ('systemctl', 'is-enabled', I.SERVICE), 'Unexpected core autostart state (systemctl '
+                                                                      'is-enabled printed nothing); inspect systemd '
+                                                                      'before using the switch.')):
+            with self.subTest(label):
+                tree = Tree(self)
+                answer = tree.command
+
+                def command(name, *args, call=call, answer=answer, **options):
+                    return done(0, '') if (name, *args) == call else answer(name, *args, **options)
+
+                self.enterContext(mock.patch.object(I, 'command', command))
+                with self.assertRaisesRegex(RuntimeError, '^' + re.escape(said) + '$'):
+                    tree.install()
+                (backup,) = tree.path('/var/backups').iterdir()
+                self.assertTrue(json.loads((backup / 'installation.json').read_text())['created_files'])
+
+
 class HostTests(unittest.TestCase):
     """host_issue(), with a /proc of the test's own: PID 1 must be systemd, and this process in its network namespace."""
 

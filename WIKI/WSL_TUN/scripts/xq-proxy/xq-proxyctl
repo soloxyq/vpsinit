@@ -45,6 +45,8 @@ CONF = Path('/etc/xq-proxy/sing-box.json')
 RESOLV = Path('/etc/resolv.conf')
 USER = 'xq-proxy'
 SERVICE = 'xq-proxy.service'
+BOOT_SERVICE = 'xq-proxy-boot.service'
+UNIT_DIR = Path('/etc/systemd/system')
 TUN = 'xq-tun'
 TUN_ADDRESS = '172.30.255.1/30'
 # What attach waits for: exactly this one IPv4 address on the TUN, as ip lists it.
@@ -151,6 +153,8 @@ UNCONFIRMED = '核心的这次启动没有完成确认'
 NOT_RECORDED = '核心启动期间配置或二进制被修改，或核心不是由本版本服务单元启动；guard 保留，拒绝附加路由'
 STALE_GUARD = ('已加载的防直连规则不是本版本控制器生成的规则（升级后尚未重新加载）；'
                '防直连仍然有效，请执行 xq_proxyon 重新加载')
+# status when nft cannot list its tables: neither a guard that is there nor one that is not is claimed.
+UNKNOWN_GUARD = '无法列出 nft 规则表，无法核实防直连规则和 DNS 接管'
 CONTINUE = '请执行 xq_proxyon 继续，或执行 xq_proxyoff 关闭'
 NEED_ROOT = ('需要 root 权限：请用 sudo 执行（sudo /usr/local/sbin/xq-proxyctl on|off|status），'
              '或在 Bash 中使用 xq_proxyon、xq_proxyoff、xq_proxystatus')
@@ -165,14 +169,27 @@ MAXNS = 3       # glibc asks only the first three nameservers of resolv.conf
 # What glibc asks when it accepts no nameserver (or cannot open resolv.conf); under ON its
 # queries are taken over like those to any other IPv4 address.
 GLIBC_DEFAULT = ipaddress.IPv4Address('127.0.0.1')
+# The core's one DNS server (config()): DoH to this address and port, by this name and path, through
+# Karing. A first ON from a clean OFF proves the whole of it before the first change (DOH_PROBE).
+DOH_SERVER = '1.1.1.1'
+DOH_PORT = 443
+DOH_NAME = 'cloudflare-dns.com'
+DOH_PATH = '/dns-query'
+DOH_LIMIT = 8           # seconds for the whole of DOH_PROBE, from the connection to the DNS answer
 # SOCKS5 greeting run as the dedicated account. Exit 3: no connection or no reply;
-# exit 4: the port answered, but not as a no-authentication SOCKS5 server.
+# exit 4: the port answered, but not as a no-authentication SOCKS5 server. The two bytes of
+# the reply are read until both are there (a reply may come in pieces) or the port closes.
 SOCKS_PROBE = '''import socket, sys
 try:
     connection = socket.create_connection(({host!r}, {port}), timeout=4)
     connection.settimeout(4)
     connection.sendall(bytes([5, 1, 0]))
-    reply = connection.recv(2)
+    reply = b""
+    while len(reply) < 2:
+        part = connection.recv(2 - len(reply))
+        if not part:
+            break
+        reply += part
     connection.close()
 except OSError as exc:
     print(type(exc).__name__ + ": " + str(exc), file=sys.stderr)
@@ -180,6 +197,100 @@ except OSError as exc:
 if reply != bytes([5, 0]):
     print("unexpected SOCKS5 reply " + (reply.hex() or "(connection closed)"), file=sys.stderr)
     sys.exit(4)
+'''
+# The core's DNS path as a first ON from a clean OFF proves it, run as the dedicated account like
+# SOCKS_PROBE, within DOH_LIMIT seconds in all: the same greeting (exit 3, 4 as there), then a
+# SOCKS5 CONNECT to the DoH server whose whole reply is read by its address type (exit 5: refused
+# or not understood), TLS by the server's name with the system's CAs (exit 6: a dead node or an
+# expired subscription mostly shows here, as Karing answers the CONNECT all the same), and one DoH
+# query whose answer has to be a DNS answer to it (exit 7). HTTP/1.0: the reply ends with the
+# connection, never chunked. Nothing but the exit status and one line on stderr comes out of it.
+DOH_PROBE = '''import base64, os, socket, ssl, struct, sys, time
+deadline = time.monotonic() + {limit}
+def fail(code, reason):
+    if isinstance(reason, BaseException):
+        reason = type(reason).__name__ + ": " + str(reason)
+    print(reason, file=sys.stderr)
+    sys.exit(code)
+def left():
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("timed out")
+    return remaining
+def read(stream, size, partial=False):
+    data = b""
+    while len(data) < size:
+        stream.settimeout(left())
+        part = stream.recv(size - len(data))
+        if not part:
+            if partial:
+                break
+            raise EOFError("connection closed")
+        data += part
+    return data
+try:
+    connection = socket.create_connection(({host!r}, {port}), timeout=min(4, left()))
+    connection.settimeout(left())
+    connection.sendall(bytes([5, 1, 0]))
+    greeting = read(connection, 2, partial=True)
+except OSError as exc:
+    fail(3, exc)
+if greeting != bytes([5, 0]):
+    fail(4, "unexpected SOCKS5 reply " + (greeting.hex() or "(connection closed)"))
+try:
+    connection.settimeout(left())
+    connection.sendall(bytes([5, 1, 0, 1]) + socket.inet_aton({server!r}) + struct.pack("!H", {server_port}))
+    head = read(connection, 4)
+    if head[0] != 5 or head[2] != 0:
+        fail(5, "malformed SOCKS5 CONNECT reply " + head.hex())
+    if head[1] != 0:
+        fail(5, "SOCKS5 CONNECT reply code " + str(head[1]))
+    if head[3] == 1:
+        read(connection, 6)
+    elif head[3] == 4:
+        read(connection, 18)
+    elif head[3] == 3:
+        read(connection, read(connection, 1)[0] + 2)
+    else:
+        fail(5, "SOCKS5 CONNECT reply address type " + str(head[3]))
+except (OSError, EOFError) as exc:
+    fail(5, exc)
+try:
+    context = ssl.create_default_context()
+    connection.settimeout(left())
+    stream = context.wrap_socket(connection, server_hostname={name!r})
+except (OSError, ValueError) as exc:
+    fail(6, exc)
+ident = os.urandom(2)
+query = ident + struct.pack("!HHHHH", 0x0100, 1, 0, 0, 0) + b"\\x07example\\x03com\\x00\\x00\\x01\\x00\\x01"
+request = ("GET " + {path!r} + "?dns=" + base64.urlsafe_b64encode(query).decode().rstrip("=") + " HTTP/1.0\\r\\n"
+           "Host: " + {name!r} + "\\r\\nAccept: application/dns-message\\r\\nConnection: close\\r\\n\\r\\n")
+answer = b""
+try:
+    stream.settimeout(left())
+    stream.sendall(request.encode())
+    while len(answer) < 65536:
+        stream.settimeout(left())
+        try:
+            part = stream.recv(65536 - len(answer))
+        except ssl.SSLEOFError:
+            part = b""
+        if not part:
+            break
+        answer += part
+except (OSError, EOFError) as exc:
+    fail(7, exc)
+head, separator, body = answer.partition(b"\\r\\n\\r\\n")
+status = head.split(b"\\r\\n", 1)[0].decode("latin-1")
+if not separator or status.split()[1:2] != ["200"]:
+    fail(7, "DoH HTTP status " + (status or "(no reply)"))
+if len(body) < 12 or body[:2] != ident:
+    fail(7, "DoH reply is not the answer to this query")
+flags, questions, answers = struct.unpack("!HHH", body[2:8])
+if not flags & 0x8000 or flags & 0x020f or questions != 1 or not answers:
+    fail(7, "DoH reply carries no answer (flags " + format(flags, "04x") + ")")
+if len(body) <= len(query):
+    fail(7, "DoH reply body was truncated")
 '''
 
 
@@ -210,8 +321,13 @@ def run(args, *, check=True, data=None, timeout=35):
     # Nothing of the caller's reaches a command: not its PATH, locale or other environment
     # (sudo -E, su without -), not its working directory (runuser keeps it, and so would
     # the core account's interpreter), not an inherited descriptor such as the lock's.
-    r = subprocess.run(args, input=data, text=True, capture_output=True, timeout=timeout,
-                       cwd='/', env=ENV, close_fds=True)
+    # A command that does not finish in time is a failure like any other, named as one:
+    # every caller that handles RuntimeError handles it (status names it among the rest).
+    try:
+        r = subprocess.run(args, input=data, text=True, capture_output=True, timeout=timeout,
+                           cwd='/', env=ENV, close_fds=True)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(' '.join(args) + f'：{timeout} 秒内没有完成') from None
     if check and r.returncode:
         raise RuntimeError(' '.join(args) + ': ' + r.stderr.strip())
     return r
@@ -238,8 +354,42 @@ def atomic(path, data, mode=0o600):
         os.close(directory)
 
 
+class UnreadableState(RuntimeError):
+    """state.json is there but cannot be read as a JSON object. ON and status refuse over it;
+    OFF and boot-off set it aside and clean up by what can still be known (set_aside_state())."""
+
+
 def load():
-    return json.loads(STATEFILE.read_text()) if STATEFILE.exists() else {}
+    if not os.path.lexists(STATEFILE):
+        return {}
+    try:
+        s = json.loads(STATEFILE.read_text())
+    except (OSError, ValueError) as exc:
+        s = exc
+    if not isinstance(s, dict):
+        reason = f'{type(s).__name__}: {s}' if isinstance(s, Exception) else '不是 JSON 对象'
+        raise UnreadableState(f'状态记录 {STATEFILE} 无法读取（{reason}）；'
+                              '请执行 xq_proxyoff：它会把这个文件改名留存，并按能推出的信息清理本功能的配置')
+    return s
+
+
+def set_aside_state(exc):
+    """OFF over a state.json that cannot be read (exc): renamed beside itself, never deleted, and
+    what OFF needs of it taken from what does not depend on it. The zone, mark and entry are this
+    feature's constants (every revision since 2026-11-27 records exactly these), the gateway the
+    current one. The core UID is left out: a rule at 18401 is this feature's by its shape whatever
+    UID it names (owned_rule() without a UID), and without it OFF leaves the loaded guard as it
+    is (no block-only form) until it deletes it."""
+    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    # Never over an earlier one set aside within the same second.
+    kept = STATEFILE.with_name(f'{STATEFILE.name}.unreadable-{stamp}-{os.urandom(4).hex()}')
+    os.rename(STATEFILE, kept)
+    event(f'{exc}; set aside as {kept}', syslog.LOG_WARNING)
+    print(f'警告：{exc}。已改名为 {kept}，按本功能的固定值和当前网关清理', file=sys.stderr)
+    s = {'dns_zone': DNS_ZONE, 'dns_mark': DNS_MARK, 'dns_port': DNS_PORT}
+    with contextlib.suppress(RuntimeError, OSError, ValueError, KeyError):
+        s['host'], s['interface'] = gateway()
+    return s
 
 
 def save(s):
@@ -546,7 +696,18 @@ def guard_text(s, dns_active=True):
 
 
 def guard_loaded():
-    return run([NFT, 'list', 'table', 'inet', 'xq_proxy'], check=False).returncode == 0
+    """Whether the guard table is loaded, from nft's listing of every table: a listing that fails
+    (or cannot be read) raises, never taken for a table that is not there."""
+    result = run([NFT, '-j', 'list', 'tables'], check=False)
+    if result.returncode:
+        raise RuntimeError('无法列出 nft 规则表，无法核实防直连规则：'
+                           + (result.stderr.strip() or f'exit {result.returncode}'))
+    try:
+        items = json.loads(result.stdout)['nftables']
+        return any(item['table']['family'] == 'inet' and item['table']['name'] == 'xq_proxy'
+                   for item in items if 'table' in item)
+    except (ValueError, KeyError, TypeError):
+        raise RuntimeError('nft -j list tables 的输出无法解析，无法核实防直连规则') from None
 
 
 def firewall_digest():
@@ -1027,11 +1188,15 @@ def dns_probe(timeout=4):
 
 
 def config(s):
+    # route: DNS from the entry and from the TUN is the core's to answer; ICMP cannot be carried by
+    # SOCKS5, and without a rule the core's stack answers an echo to any public address itself, so
+    # every host looks up (and seems near) even while Karing's node is dead: it is refused instead.
+    # Private destinations never reach the TUN (the LAN rules), so ping there is unchanged.
     return {
         'log': {'level': 'warn', 'timestamp': True},
-        'dns': {'servers': [{'type': 'https', 'tag': 'proxied-dns', 'server': '1.1.1.1',
-            'server_port': 443, 'path': '/dns-query',
-            'tls': {'enabled': True, 'server_name': 'cloudflare-dns.com'}, 'detour': 'karing'}],
+        'dns': {'servers': [{'type': 'https', 'tag': 'proxied-dns', 'server': DOH_SERVER,
+            'server_port': DOH_PORT, 'path': DOH_PATH,
+            'tls': {'enabled': True, 'server_name': DOH_NAME}, 'detour': 'karing'}],
             'final': 'proxied-dns', 'strategy': 'ipv4_only'},
         'inbounds': [{'type': 'tun', 'tag': 'tun-in', 'interface_name': TUN,
             'address': [TUN_ADDRESS], 'mtu': 1280, 'auto_route': False,
@@ -1040,7 +1205,8 @@ def config(s):
         'outbounds': [{'type': 'socks', 'tag': 'karing', 'server': s['host'],
             'server_port': PORT, 'version': '5', 'bind_interface': s['interface']}],
         'route': {'rules': [{'inbound': 'dns-in', 'action': 'hijack-dns'},
-                            {'inbound': 'tun-in', 'port': 53, 'action': 'hijack-dns'}],
+                            {'inbound': 'tun-in', 'port': 53, 'action': 'hijack-dns'},
+                            {'network': ['icmp'], 'action': 'reject'}],
             'final': 'karing'},
     }
 
@@ -1066,8 +1232,11 @@ def check_candidate_config(s):
         raise RuntimeError('代理核心配置未通过 sing-box check：' + (detail or f'exit {result.returncode}'))
 
 
-def preflight(s):
-    """SOCKS5 greeting to Karing as the dedicated UID, which an installed guard allows.
+def preflight(s, path=False):
+    """SOCKS5 greeting to Karing as the dedicated UID, which an installed guard allows; with path
+    (a first ON from a clean OFF, where nothing is installed yet), the core's whole DNS path through
+    Karing as well (DOH_PROBE): a Karing that answers while its node is dead or its subscription has
+    expired would otherwise have this ON cut off every public destination and every name.
 
     The interpreter runs isolated (-I): runuser keeps the working directory, and without it a
     socket.py there, or anything PYTHONPATH names, would run as the dedicated UID, which the
@@ -1075,15 +1244,23 @@ def preflight(s):
     from the DNS entry count. (Every UID reaches the Windows host directly, as a private
     address.) run() starts it from / as well.
     """
-    probe = SOCKS_PROBE.format(host=s['host'], port=PORT)
+    probe = (DOH_PROBE if path else SOCKS_PROBE).format(
+        host=s['host'], port=PORT, server=DOH_SERVER, server_port=DOH_PORT, name=DOH_NAME,
+        path=DOH_PATH, limit=DOH_LIMIT)
     result = run([RUNUSER, '-u', USER, '--', PYTHON, '-I', '-c', probe], check=False)
-    detail = result.stderr.strip()
+    detail = (result.stderr.strip().splitlines() or ['无错误输出'])[-1]
+    target = f'{DOH_NAME}（{DOH_SERVER}:{DOH_PORT}）'
     if result.returncode in (3, 4):
-        raise RuntimeError(f'Karing {s["host"]}:{PORT} SOCKS5 握手失败：'
-                           + (detail.splitlines() or ['无错误输出'])[-1])
+        raise RuntimeError(f'Karing {s["host"]}:{PORT} SOCKS5 握手失败：' + detail)
+    if path and result.returncode == 5:
+        raise RuntimeError(f'Karing {s["host"]}:{PORT} 没有接受到 {target} 的代理连接：' + detail)
+    if path and result.returncode == 6:
+        raise RuntimeError(f'经 Karing 与 {target} 的 TLS 失败（节点不可用、订阅失效或被拦截）：' + detail)
+    if path and result.returncode == 7:
+        raise RuntimeError(f'经 Karing 向 {target} 的 DoH 查询没有得到应答：' + detail)
     if result.returncode:
         raise RuntimeError(f'无法以 {USER} 身份执行 Karing 握手检查：'
-                           + (detail or f'exit {result.returncode}'))
+                           + (result.stderr.strip() or f'exit {result.returncode}'))
 
 
 def check_dns_port(s):
@@ -1216,6 +1393,13 @@ def route_selector(route):
     return words
 
 
+def recorded_uids(s, extra=None):
+    """Every core UID the state record (and an extra previous_uid) still owns at 18401."""
+    uids = {s.get('uid'), s.get('replaced_uid'), *s.get('replaced_uids', ()), extra}
+    uids.discard(None)
+    return uids
+
+
 def install_routes(s, previous_uid=None, replace_legacy=True):
     """This feature's rules and resident fallback routes: adds what is missing.
 
@@ -1238,10 +1422,11 @@ def install_routes(s, previous_uid=None, replace_legacy=True):
             run([IP, family, 'route', 'replace', *words, 'table', TABLE])
     listed = {family: rules(family) for family in ('-4', '-6')}
     steps = []
+    prior_uids = (recorded_uids(s, previous_uid) - {s['uid']}) if replace_legacy else set()
     for family, priority, selector in wanted_rules(s):
         found = [r for r in listed[family] if r.get('priority') == priority]
-        if (priority == PRIORITIES[1] and previous_uid not in (None, s['uid']) and len(found) == 1
-                and owned_rule(found[0], {'uid': previous_uid}, family)):
+        if (priority == PRIORITIES[1] and len(found) == 1
+                and any(owned_rule(found[0], {'uid': old}, family) for old in prior_uids)):
             steps.append((family, 'del', priority, rule_selector(found[0], family)))
             found = []
         legacy = [r for r in found if legacy_rule(r)]
@@ -1281,7 +1466,9 @@ def remove_routes(s):
     same priority, and a rule of ours found behind one its selector also matches stays.
     The rule at 18402 of the controllers before 2026-11-28 goes last, from a new listing:
     its selector names no device, and would take ours with iif lo where that came first.
+    Returns how many rules and routes it deleted, for OFF's completion event.
     """
+    removed = [0, 0]
     for family in families():
         failed = ''
         for legacy in (False, True):
@@ -1302,13 +1489,16 @@ def remove_routes(s):
                     failed = result.stderr.strip()
                 else:
                     gone.add(index)
+                    removed[0] += 1
         if any(owned_rule(r, s, family) for r in rules(family)):
             raise RuntimeError(f'本功能的 {family} 策略路由删除失败；guard 保留：' + failed)
         for route in [r for r in table_routes(family) if owned_route(r, family)]:
             result = run([IP, family, 'route', 'del', *route_selector(route), 'table', TABLE], check=False)
             failed = result.stderr.strip() if result.returncode else failed
+            removed[1] += not result.returncode
         if any(owned_route(r, family) for r in table_routes(family)):
             raise RuntimeError(f'路由表 {TABLE} 中本功能的 {family} 路由删除失败；guard 保留：' + failed)
+    return tuple(removed)
 
 
 def tun_link():
@@ -1321,6 +1511,17 @@ def tun_link():
     found = [(a.get('local'), a.get('prefixlen')) for link in links
              for a in link.get('addr_info', []) if a.get('family') == 'inet']
     return result, found, any('UP' in link.get('flags', []) for link in links)
+
+
+def foreign_tun():
+    """Refuse a first ON while a device of the TUN's name exists (read-only). In a clean OFF no core
+    runs, and the core's TUN goes with its process: one there now is someone else's."""
+    links = json.loads(run([IP, '-j', 'link', 'show']).stdout)
+    if not isinstance(links, list):
+        raise ValueError('ip -j link show did not return a JSON list')
+    if any(isinstance(link, dict) and link.get('ifname') == TUN for link in links):
+        raise RuntimeError(f'已有名为 {TUN} 的网络接口，而代理核心没有运行：它不是本功能的；拒绝启用。'
+                           f'请先查明是哪个程序创建了它（ip -d link show {TUN}）')
 
 
 def disable_tun_ipv6():
@@ -1479,8 +1680,11 @@ def prepare():
 
     Written before the core reads its configuration: what the core loads is what is recorded,
     unless the files change before it has read them, and then attach, which finds them changed
-    since, refuses the start. attach confirms it once the core runs. Files only, no command:
-    this is done well within the unit's TimeoutStartSec.
+    since, refuses the start. attach confirms it once the core runs. The configuration is read
+    once, and has to be what this controller generates for the state on record (config()), or
+    the core is not started: an automatic restart (Restart=) would otherwise load whatever the
+    file says by then, a valid configuration with another outbound among it. Files only, no
+    command: this is done well within the unit's TimeoutStartSec.
     """
     if not ENABLED.exists():
         raise RuntimeError('代理开关为 OFF（没有 ON 标记）；拒绝启动核心')
@@ -1489,10 +1693,23 @@ def prepare():
         raise RuntimeError(f'没有 systemd 的 $INVOCATION_ID：prepare 只由 {SERVICE} 的 ExecStartPre 执行；拒绝启动核心')
     private_dir()
     try:
-        identity = disk_identity()
+        data = CONF.read_bytes()
+        core = file_digest(CORE)
     except OSError as exc:
         raise RuntimeError(f'代理核心配置或二进制不可检查（{exc}）；拒绝启动核心') from None
-    write_record({'invocation': invocation, **identity, 'loaded': False})
+    try:
+        wanted = config(load())
+    except (RuntimeError, KeyError) as exc:
+        raise RuntimeError(f'无法按状态记录生成预期的代理核心配置（{type(exc).__name__}: {exc}）；拒绝启动核心') from None
+    try:
+        found = json.loads(data)
+    except ValueError:
+        found = None
+    if found != wanted:
+        raise RuntimeError(f'代理核心配置 {CONF} 不是控制器按状态记录生成的配置（被改动或写坏）；拒绝启动核心。'
+                           '请执行 xq_proxyon 重新生成')
+    write_record({'invocation': invocation, 'config_digest': hashlib.sha256(data).hexdigest(),
+                  'core_digest': core, 'loaded': False})
 
 
 def attach():
@@ -1678,8 +1895,16 @@ def on():
     # An ON marker or any residue keeps the guard-first order below: protection goes
     # up, or stays up, before anything that may fail, and a failure never removes it.
     # A runtime marker left behind is no protection and changes no network: it does not
-    # keep a first ON from the checks of a clean OFF.
-    clean = not was_on and not off_residue(s=s, runtime=False)
+    # keep a first ON from the checks of a clean OFF. What cannot be listed is never taken
+    # for residue (which would enter the guard-first branch before proving Karing and the
+    # configuration): a listing failure without an ON marker refuses before any change.
+    if was_on:
+        clean = False
+    else:
+        try:
+            clean = not off_residue(s=s, runtime=False, unknown='raise')
+        except Exception as exc:
+            raise refusal(exc) from exc
     moved_from = None
     if clean:
         try:
@@ -1694,7 +1919,12 @@ def on():
             if issues:
                 raise RuntimeError('；'.join(issues))
             s = planned_state(s, was_on)
-            preflight(s)
+            # A device of the TUN's name in a clean OFF is someone else's (no core runs, and the
+            # core's TUN goes with it): the core could not create its own, or would share one.
+            foreign_tun()
+            # Karing, and through it the core's whole DNS path: a Karing that answers while its
+            # node is dead would otherwise have this ON cut off every public destination.
+            preflight(s, path=True)
             check_candidate_config(s)
             # Once nothing refuses: what this feature's rules left in the DNS zone (no guard
             # is loaded, so nothing adds to it) goes before its first guard. None of it is a
@@ -1761,6 +1991,17 @@ def on():
         # stops this ON removes the mappings of the guard it loads.
         STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
         save(s)
+    elif previous_endpoint[2] not in (None, s['uid']) or s.get('replaced_uids') or 'replaced_uid' in s:
+        # The core account has another UID now (it was made again), or an earlier ON stopped before
+        # finishing that replacement. Until install_routes() has put the new UID's rule at 18401, the
+        # record keeps every previous core UID: OFF deletes any of them as this feature's, and a later
+        # ON replaces it, even across multiple UID changes.
+        prior = recorded_uids(s, previous_endpoint[2]) - {s['uid']}
+        if prior:
+            s['replaced_uids'] = sorted(prior)
+        else:
+            s.pop('replaced_uids', None)
+        s.pop('replaced_uid', None)
     # With a marker the record keeps the endpoint of the guard that is loaded (saved above)
     # until the guard for the endpoint planned_state found has replaced it: an ON that stops
     # in between leaves a record that still describes the loaded guard. Its gateway or
@@ -1773,10 +2014,12 @@ def on():
     if not clean:
         preflight(s)
     CONF.parent.mkdir(mode=0o755, exist_ok=True)
-    atomic(CONF, config_text(s), 0o644)
     if not clean:
-        # The clean path installs exactly the candidate the core has already approved.
-        run([str(CORE), 'check', '-c', str(CONF)])
+        # The core judges the new configuration before it replaces the one on disk: a refusal
+        # leaves the file a running core and an automatic restart (prepare) go by as it was.
+        # The clean path has had exactly this candidate approved before its first change.
+        check_candidate_config(s)
+    atomic(CONF, config_text(s), 0o644)
     # During migration, put back the validated resolver baseline once. New
     # sessions may replace this WSL symlink freely; DNS interception is in nft.
     if current_dns_managed():
@@ -1784,6 +2027,9 @@ def on():
     # Rules and the resident blackhole go in before any core starts: until the TUN route
     # exists, IPv4 of every UID but the core's ends there, not in the main table.
     install_routes(s, previous_uid=previous_endpoint[2])
+    if s.pop('replaced_uids', None) is not None or s.pop('replaced_uid', None) is not None:
+        # Rule 18401 is the new UID's alone now.
+        save(s)
     if not was_on or core_faults(s, previous_endpoint, moved_from):
         if was_on:
             # Not complete until attach has confirmed the new core's start (checked below).
@@ -1819,7 +2065,11 @@ def on():
 
 
 def off(*, from_boot=False):
-    s = load()
+    try:
+        s = load()
+    except UnreadableState as exc:
+        s = set_aside_state(exc)
+    core_was_active = run([SYSTEMCTL, 'is-active', '--quiet', SERVICE], check=False).returncode == 0
     guard_exists = guard_loaded()
     legacy_dns = current_dns_managed()
     cleanup = ENABLED.exists() or guard_exists or legacy_dns
@@ -1840,9 +2090,10 @@ def off(*, from_boot=False):
     # xq-proxy-boot.service is left as it is. Stopped, it would be started again by a start of
     # multi-user.target (isolate, systemctl default) in the middle of a later ON, and its
     # boot-off would end that ON; boot-off refuses outside a start of the system as well.
-    if uses_dns_nat and guard_exists:
+    if uses_dns_nat and guard_exists and {'uid', 'host', 'interface'} <= s.keys():
         # Keep replies/classification and the independent guard, but reject new
-        # DNS flows before conntrack and stop creating fresh NAT bindings.
+        # DNS flows before conntrack and stop creating fresh NAT bindings. (Over a state that
+        # was set aside the core UID is not known: the loaded guard stays as it is until deleted.)
         install_guard(s, dns_active=False)
     if cleanup:
         ENABLED.unlink(missing_ok=True)
@@ -1860,7 +2111,7 @@ def off(*, from_boot=False):
         delete_dns_connections()
     # Only this feature's own rules and routes, the blackhole included; each one is
     # shown to be gone, or OFF stops here with the guard still loaded.
-    remove_routes(s)
+    removed = remove_routes(s)
     if legacy_dns and current_dns_managed():
         restore_resolver(snapshot)
         s['resolver_before'] = snapshot
@@ -1885,6 +2136,8 @@ def off(*, from_boot=False):
     if s:
         s['phase'] = 'off'
         s['dns_active'] = False
+        s.pop('replaced_uids', None)
+        s.pop('replaced_uid', None)
         save(s)
     outcome = {}
     result = status(outcome)
@@ -1895,11 +2148,14 @@ def off(*, from_boot=False):
     if zone_only:
         print(ZONE_AFTER_OFF)
         result = 0
+    # What this OFF itself took away, so that the journal shows whether there was anything to.
+    done = (f'{removed[0]} rules, {removed[1]} routes, guard table ' + ('deleted' if guard_exists else 'absent')
+            + ', core ' + ('stopped' if core_was_active else 'not running'))
     event(('boot-off' if from_boot else 'off') + ' completed: ' +
           ('residual configuration detected' if result else
            'owned DNS mappings, routes and guard removed'
            + (', but the DNS conntrack zone keeps the next ON from starting' if zone_only else ''))
-          + '; ' + controller_identity(),
+          + f' ({done}); ' + controller_identity(),
           syslog.LOG_WARNING if result or zone_only else syslog.LOG_INFO)
     return result
 
@@ -1909,7 +2165,7 @@ def system_state():
     be read: systemctl fails or answers something else, does not answer in time, or cannot be run."""
     try:
         result = run([SYSTEMCTL, 'show', '--property=SystemState', '--value'], check=False)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, RuntimeError, subprocess.SubprocessError):
         return None
     state = result.stdout.strip()
     return state if result.returncode == 0 and re.fullmatch(r'[a-z-]+', state) else None
@@ -1972,9 +2228,12 @@ def owned_rule(r, s, family='-4'):
     if family == '-4' and priority == PRIORITIES[0]:
         return r.get('iif') == TUN and extra <= {'iif', 'iif_detached'} and table in ('main', '254')
     if family == '-4' and priority == PRIORITIES[1]:
-        # Without a recorded core UID (a lost or very old state file) the shape alone tells.
+        # Without a recorded core UID (a lost or very old state file) the shape alone tells. While
+        # one or more ONs that found the core account's UID changed have not finished replacing the
+        # old UID's rule, the record keeps every previous UID as well (replaced_uids).
         return (extra == {'uid_start', 'uid_end'} and r['uid_start'] == r['uid_end']
-                and s.get('uid') in (None, r['uid_start']) and table in ('main', '254'))
+                and (s.get('uid') is None or r['uid_start'] in recorded_uids(s))
+                and table in ('main', '254'))
     # Any other device (or none known as this one) is someone else's.
     return priority == PRIORITIES[2] and (not extra or (extra == {'iif'} and r['iif'] == 'lo')) and table == TABLE
 
@@ -1986,7 +2245,10 @@ def legacy_rule(r):
 
 
 def wanted_rule(r, s, family='-4'):
-    """One of this feature's rules as this version adds it: owned, and not the one before 2026-11-28."""
+    """One of this feature's rules as this version wants it now: owned, not the one before 2026-11-28,
+    and at 18401 for the current core UID on record (never a replaced one)."""
+    if family == '-4' and r.get('priority') == PRIORITIES[1] and s.get('uid') is not None:
+        return owned_rule(r, s, family) and r.get('uid_start') == s['uid']
     return owned_rule(r, s, family) and not legacy_rule(r)
 
 
@@ -2003,11 +2265,17 @@ def rule_label(family, priority):
 
 def route_issues(s):
     issues = []
-    listed = {family: json_result([IP, '-N', '-j', family, 'rule', 'show']) for family in ('-4', '-6')}
     for family in ('-4', '-6'):
+        try:
+            listed = rules(family)
+        except (RuntimeError, ValueError) as exc:
+            # Never taken for no rules at all: what cannot be listed is not known to be there.
+            issues.append(f'无法列出 {family} 策略路由，无法核实本功能的规则：{exc}')
+            continue
         for priority in RULE_ORDER[family]:
-            found = [r for r in listed[family] if r.get('priority') == priority]
-            # The rule before 2026-11-28 at 18402 is ours, but not the one this version wants.
+            found = [r for r in listed if r.get('priority') == priority]
+            # The rule before 2026-11-28 at 18402 is ours, but not the one this version wants; so is
+            # an old core UID's at 18401 that an ON has not replaced yet (wanted_rule()).
             if (len(found) != 1 or not wanted_rule(found[0], s, family)
                     or (priority == PRIORITIES[1] and s.get('uid') is None)):
                 issues.append(rule_label(family, priority) + '缺失或不匹配')
@@ -2021,6 +2289,106 @@ def route_issues(s):
         issues.append('IPv4 黑洞回退路由缺失（TUN 消失后 IPv4 不再失败关闭）')
     if not any(unreachable_route(r) for r in routes6):
         issues.append('IPv6 不可达路由缺失')
+    return issues
+
+
+# What the kernel's lookups are asked about by status (path_issues()): a public destination, and an
+# ordinary UID that is not the core's (nobody; status takes another one should the core have it).
+PATH_PROBE = '1.1.1.1'
+PATH_UID = 65534
+
+
+def route_get(destination, uid, *selector):
+    """((device, table), None) of the kernel's route for what uid would send to destination now, or
+    (None, why it cannot be told); read-only, as any user may ask. Tables by number (-N); the main
+    table is the one ip does not name."""
+    result = run([IP, '-N', '-j', '-4', 'route', 'get', destination, 'uid', str(uid), *selector], check=False)
+    if result.returncode:
+        return None, result.stderr.strip() or f'ip 退出码 {result.returncode}'
+    try:
+        route = json.loads(result.stdout)[0]
+        table = str(route.get('table', 'main'))
+        return (route['dev'], 'main' if table == '254' else table), None
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+        return None, 'ip 的输出无法解析'
+
+
+def path_issues(s):
+    """Where the kernel's own lookups send traffic, against where this feature's rules are meant to:
+    a rule of someone else's ahead of them (a VPN's, Tailscale's) takes traffic while every rule of
+    ours is in place. Asked only once the rules and TABLE are as wanted (route_issues())."""
+    uid = PATH_UID if s.get('uid') != PATH_UID else PATH_UID - 1
+    host, interface = s.get('host'), s.get('interface')
+    tun = (TUN, TABLE)
+    wanted = [(PATH_PROBE, uid, (), tun, f'UID {uid} 到公网 {PATH_PROBE}')]
+    if host and interface:
+        wanted += [(host, uid, ('ipproto', transport, 'dport', '53'), tun, f'UID {uid} 到 {host} 的 {transport.upper()} 53（DNS）')
+                   for transport in ('udp', 'tcp')]
+        if in_lan(host):
+            wanted.append((host, uid, (), (interface, 'main'), f'UID {uid} 到 Windows 宿主 {host}（私网直连）'))
+        if s.get('uid') is not None:
+            wanted.append((host, s['uid'], ('ipproto', 'tcp', 'dport', str(PORT)), (interface, 'main'),
+                           f'核心 UID {s["uid"]} 到 Karing {host}:{PORT}'))
+    issues = []
+    for destination, who, selector, expected, label in wanted:
+        found, failure = route_get(destination, who, *selector)
+        if failure:
+            issues.append(f'内核选路无法核实：{label}（{failure}）')
+        elif found != expected:
+            issues.append(f'内核选路不符：{label}，实际走 {found[0]}（表 {found[1]}），应走 {expected[0]}（表 {expected[1]}）；'
+                          '可能有其他程序的策略路由或路由排在本功能之前')
+    return issues
+
+
+# What runs as root, or decides what root runs and loads, for this feature: whoever else can change
+# one of these (or a directory above one) can run code as root or replace the core's configuration.
+# Checked by status as they are, never through a symbolic link (Docker's files_status, VPS trusted()).
+DEPLOYED = (Path(INSTALLED), UNIT_DIR / SERVICE, UNIT_DIR / BOOT_SERVICE, CORE, CONF.parent, CONF, STATE, STATEFILE)
+# Generated only on the first ON; missing before then is normal once their parent directories pass.
+OPTIONAL_DEPLOYED = frozenset({CONF, STATEFILE})
+# Where the walk up from each of them ends (inclusive): the root of the file system.
+DEPLOY_ROOT = Path('/')
+
+
+def deployment_chain(path):
+    """The directories from DEPLOY_ROOT down to path, then path itself."""
+    chain = []
+    for item in (path, *path.parents):
+        chain.append(item)
+        if item == DEPLOY_ROOT:
+            break
+    return list(reversed(chain))
+
+
+def deployment_issues():
+    """Read-only: which of DEPLOYED, or of the directories above them from DEPLOY_ROOT down, is a
+    symbolic link (walk stops at the link, never following it), or can be written by anyone but root
+    (LOCK_OWNER; group write only counts for a group other than root's)."""
+    links, loose, unknown = [], [], []
+    for path in DEPLOYED:
+        for item in deployment_chain(path):
+            try:
+                info = os.lstat(item)
+            except FileNotFoundError as exc:
+                if item == path and path in OPTIONAL_DEPLOYED:
+                    break
+                unknown.append(f'{item}（{exc.strerror}）')
+                break
+            except OSError as exc:
+                unknown.append(f'{item}（{exc.strerror}）')
+                break
+            if stat.S_ISLNK(info.st_mode):
+                links.append(str(item))
+                break
+            if info.st_uid != LOCK_OWNER or info.st_mode & 0o002 or (info.st_mode & 0o020 and info.st_gid):
+                loose.append(str(item))
+    issues = []
+    if links:
+        issues.append('部署文件或其上级目录是符号链接：' + '、'.join(dict.fromkeys(links)))
+    if loose:
+        issues.append('非 root 用户可以改写部署文件或其上级目录：' + '、'.join(dict.fromkeys(loose)))
+    if unknown:
+        issues.append('无法检查部署文件：' + '、'.join(unknown))
     return issues
 
 
@@ -2081,27 +2449,51 @@ def resolver_notes():
 
 def off_residue(*, core=None, guard=None, s=None, runtime=True, unknown=True):
     """What a clean OFF must not have of this feature, with counts. status reports it; ON
-    keeps its guard-first order over it (all but the runtime marker, with runtime=False).
-    Someone else's objects at the reserved priorities or in TABLE are no residue: OFF never
-    deletes them, and a first ON refuses over them. With unknown=False, what cannot be
-    listed is left out: only what is known to be left."""
+    keeps its guard-first order over it (all but the runtime marker, with runtime=False, and
+    unknown='raise' so a listing failure never passes for residue). Someone else's objects at
+    the reserved priorities or in TABLE are no residue: OFF never deletes them, and a first ON
+    refuses over them. With unknown=False, what cannot be listed is left out: only what is
+    known to be left."""
     s = load() if s is None else s
-    if core is None:
-        core = run([SYSTEMCTL, 'is-active', '--quiet', SERVICE], check=False).returncode == 0
-    if guard is None:
-        guard = guard_loaded()
     issues = []
+    if core is None:
+        try:
+            core = run([SYSTEMCTL, 'is-active', '--quiet', SERVICE], check=False).returncode == 0
+        except RuntimeError as exc:
+            if unknown == 'raise':
+                raise
+            core = False
+            if unknown:
+                issues.append(f'无法核实代理核心是否仍在运行：{exc}')
+    if guard is None:
+        try:
+            guard = guard_loaded()
+        except RuntimeError as exc:
+            if unknown == 'raise':
+                raise
+            guard = False
+            if unknown:
+                issues.append(str(exc))
     if core or guard or current_dns_managed():
         issues.append('OFF 状态仍有代理核心、防火墙或 TUN DNS 残留')
     if runtime and os.path.lexists(RUNTIME):
         issues.append(f'OFF 状态仍有运行期标记 {RUNTIME}（新开的 Bash 仍按 ON 清除代理环境变量）')
     for family in families():
-        owned = [r for r in json_result([IP, '-N', '-j', family, 'rule', 'show']) if owned_rule(r, s, family)]
+        try:
+            owned = [r for r in rules(family) if owned_rule(r, s, family)]
+        except (RuntimeError, ValueError) as exc:
+            if unknown == 'raise':
+                raise
+            if unknown:
+                issues.append(f'无法列出 {family} 策略路由：{exc}')
+            owned = []
         if owned:
             issues.append(f'OFF 状态仍有 {len(owned)} 条 {family} 策略路由残留')
         try:
             routes = table_routes(family)
         except (RuntimeError, ValueError) as exc:
+            if unknown == 'raise':
+                raise
             if unknown:
                 issues.append(f'无法列出路由表 {TABLE} 的 {family} 路由：{exc}')
             continue
@@ -2113,6 +2505,9 @@ def off_residue(*, core=None, guard=None, s=None, runtime=True, unknown=True):
         try:
             left = len(dns_mappings())
         except RuntimeError as exc:
+            if unknown == 'raise':
+                check_dns_reservations(s)
+                raise
             if unknown:
                 issues.append(str(exc))
         else:
@@ -2194,17 +2589,24 @@ def lan_notes(s):
     return notes
 
 
-def configuration_issues(s, *, core=None, guard=None, condition=None):
+def configuration_issues(s, *, core=None, guard=None, condition=None, guard_error=None):
     """What keeps an ON from being complete and healthy, in this order: an ON that has not
     completed, what keeps the DNS entry from being the core's alone, an entry still to be
     moved, the core, the guard, the runtime marker, then the rest."""
     issues = []
     if core is None:
         core = run([SYSTEMCTL, 'is-active', '--quiet', SERVICE], check=False).returncode == 0
-    if guard is None:
-        guard = guard_loaded()
-    if condition is None:
-        condition = guard_condition(s, exists=guard)
+    if guard is None and condition is None:
+        try:
+            guard = guard_loaded()
+            condition = guard_condition(s, exists=guard)
+        except RuntimeError as exc:
+            condition, guard_error = 'unknown', str(exc)
+    elif condition is None:
+        try:
+            condition = guard_condition(s, exists=guard)
+        except RuntimeError as exc:
+            condition, guard_error = 'unknown', str(exc)
     if condition == 'blocking':
         issues.append(PENDING + BLOCKING + '。' + CONTINUE)
     elif s.get('phase') == 'repairing':
@@ -2226,6 +2628,8 @@ def configuration_issues(s, *, core=None, guard=None, condition=None):
         issues.append('代理核心未运行')
     if condition == 'missing':
         issues.append('防直连规则表缺失')
+    elif condition == 'unknown':
+        issues.append(guard_error or UNKNOWN_GUARD)
     elif condition == 'altered':
         issues.append('DNS 接管或防直连规则与已安装摘要不匹配')
     elif condition == 'stale':
@@ -2237,7 +2641,11 @@ def configuration_issues(s, *, core=None, guard=None, condition=None):
         issues.append('TUN 接口不存在或未启用')
     elif issue := tun_ipv6_issue():
         issues.append(issue)
-    issues.extend(route_issues(s))
+    routing = route_issues(s)
+    issues.extend(routing)
+    if not routing and any('UP' in link.get('flags', []) for link in links):
+        # Every rule and route of ours is in place: where the kernel's own lookups go now.
+        issues.extend(path_issues(s))
     if s.get('interface') and (issue := rp_filter_issue(s['interface'], s.get('host'))):
         issues.append(issue)
     issues.extend(resolver_issues())
@@ -2276,6 +2684,8 @@ def configuration_issues(s, *, core=None, guard=None, condition=None):
             issues.append('代理上游与当前 Windows 网关或网卡不一致')
     except RuntimeError:
         issues.append('物理默认网关不可用')
+    # Last: nothing an xq_proxyon mends, but what decides what root runs and the core loads.
+    issues.extend(deployment_issues())
     return issues
 
 
@@ -2293,6 +2703,8 @@ def dns_takeover(s, condition):
     """
     if condition == 'blocking':
         return 'DNS 接管：暂停（防直连规则停在只阻断形态，新 DNS 被拒绝，不是直连）'
+    if condition == 'unknown':
+        return 'DNS 接管：未知（无法列出 nft 规则表）'
     if condition in ('full', 'stale'):
         # A stale guard was generated by another controller version: its entry is the one on record.
         port = DNS_PORT if condition == 'full' else recorded_entry(s)
@@ -2309,31 +2721,40 @@ def dns_takeover(s, condition):
             f'新 DNS 不会被改写到 {DNS_LISTEN}:{DNS_PORT}）')
 
 
-def status(outcome=None):
+def status(outcome=None, local_only=False):
     """Exit status 0 for an ON that is complete and healthy (its default DNS answers too) or
     an OFF without residue that an ON could start from; 1 for anything listed, an ON not
     complete included. outcome, a dict when given, is told whether anything listed is this
     feature's (residue) and, of an OFF, what keeps an ON from starting in the DNS zone alone
-    (zone): never this feature's own there, which OFF and a clean ON delete."""
+    (zone): never this feature's own there, which OFF and a clean ON delete. local_only (status
+    --local) leaves out the one check that sends a packet out, the default DNS probe: what is
+    left reads this host alone."""
     s = load()
     enabled = ENABLED.exists()
     core = run([SYSTEMCTL, 'is-active', '--quiet', SERVICE], check=False).returncode == 0
-    guard = guard_loaded()
-    condition = guard_condition(s, exists=guard) if enabled else None
+    try:
+        guard, guard_error = guard_loaded(), None
+        condition = guard_condition(s, exists=guard) if enabled else None
+    except RuntimeError as exc:
+        # Neither a guard that is there nor one that is not: named, and the status is 1.
+        guard, condition, guard_error = None, ('unknown' if enabled else None), str(exc)
     if enabled:
         # configuration_issues() names what is in the zone among the rest.
-        residue = issues = configuration_issues(s, core=core, guard=guard, condition=condition)
+        residue = issues = configuration_issues(s, core=core, guard=guard, condition=condition,
+                                                guard_error=guard_error)
         zone = []
     else:
         # This feature's residue, which OFF removes; then what in the DNS zone, someone
-        # else's, would keep a first ON from starting, as the ON itself judges it.
-        residue = off_residue(core=core, guard=guard, s=s)
+        # else's, would keep a first ON from starting, as the ON itself judges it. A guard that
+        # cannot be listed is not known to be gone: that OFF is not known to be clean.
+        residue = ([guard_error] if guard_error else []) + off_residue(core=core, guard=bool(guard), s=s)
         zone = zone_issues(s)
         issues = residue + zone
     if outcome is not None:
         outcome.update(residue=bool(residue), zone=zone)
     print('代理状态：' + ('已开启（公网经代理；私网直连）' if enabled and not issues else
           'ON，但配置异常' if enabled else
+          'OFF，但无法核实是否还有残留' if guard_error else
           'OFF，但存在残留配置' if residue else
           'OFF，但开启会被拒绝' if issues else '已关闭（恢复原网络）'))
     try:
@@ -2347,7 +2768,7 @@ def status(outcome=None):
     print(('代理 IP：' if enabled else '原代理 IP：') + s.get('host', '未设置'))
     print('代理端口：' + str(s.get('port', PORT)))
     if enabled:
-        print('防直连：' + ('已开启' if guard else '缺失'))
+        print('防直连：' + ('未知（无法列出 nft 规则表）' if guard is None else '已开启' if guard else '缺失'))
         print(dns_takeover(s, condition))
         print('配置检查：' + ('异常' if issues else 'DNS 入口、接管规则、路由和运行版本正常'))
         # How glibc reads resolv.conf: what costs a query a failed first try, what is never asked;
@@ -2361,7 +2782,9 @@ def status(outcome=None):
                             'xq_proxyoff 清理残留配置' if residue else
                             '先处理上面列出的问题（xq_proxyoff 不会删除不属于本功能的连接），再执行 xq_proxyon'))
     dns_ok = True
-    if enabled and not issues:
+    if enabled and not issues and local_only:
+        print('默认 DNS 连通性：未探测（--local 只检查本机）')
+    elif enabled and not issues:
         try:
             dns_ok, detail = dns_probe(timeout=4)
         except (OSError, ValueError) as exc:
@@ -2446,28 +2869,47 @@ def host_fault():
     return None
 
 
+def fingerprint():
+    """xq-proxyctl fingerprint: the first 12 hex digits of the sha256 of every file this feature has
+    installed that root reads (proxy.bash is the account's, in its home: compare it there), and of
+    the core and its configuration; read-only, nothing else is looked at. 'missing' for one that is
+    not there; never 1 for that: the output is what tells."""
+    for path in (Path(INSTALLED), UNIT_DIR / SERVICE, UNIT_DIR / BOOT_SERVICE, CORE, CONF):
+        try:
+            shown = file_digest(path)[:12]
+        except OSError as exc:
+            shown = 'missing' if isinstance(exc, FileNotFoundError) else f'unreadable ({exc.strerror})'
+        print(f'{shown}  {path}')
+    return 0
+
+
 def main():
     # Before anything is read: the state and the lock are root's alone.
     if os.geteuid() != 0:
         raise NeedRoot(NEED_ROOT)
-    action = sys.argv[1] if len(sys.argv) == 2 else ''
-    if action not in ('on', 'off', 'status', 'prepare', 'attach', 'boot-off'):
-        raise RuntimeError('Usage: xq-proxyctl on|off|status')
+    argv = tuple(sys.argv[1:])
+    if argv not in (('on',), ('off',), ('status',), ('status', '--local'), ('status', '--fingerprint'),
+                    ('fingerprint',), ('prepare',), ('attach',), ('boot-off',)):
+        raise RuntimeError('Usage: xq-proxyctl on|off|status [--local|--fingerprint]|fingerprint')
     # Before anything is read or changed: the namespace and the system this controller manages.
     fault = host_fault()
     if fault:
         raise NotHost(fault)
     # prepare and attach are called by systemd while on() waits for the restart, with the lock held.
-    if action == 'prepare':
+    if argv == ('prepare',):
         prepare()
         return
-    if action == 'attach':
+    if argv == ('attach',):
         attach()
         return
+    if argv in (('fingerprint',), ('status', '--fingerprint')):
+        return fingerprint()
     with locked():
-        if action == 'boot-off':
+        if argv == ('boot-off',):
             return boot_off()
-        return {'on': on, 'off': off, 'status': status}[action]()
+        if argv == ('status', '--local'):
+            return status(local_only=True)
+        return {'on': on, 'off': off, 'status': status}[argv[0]]()
 
 
 def recovery_hint():
@@ -2502,6 +2944,10 @@ if __name__ == '__main__':
         print('xq-proxy: ' + str(exc), file=sys.stderr)
         sys.exit(1)
     except Exception as exc:
+        if isinstance(exc, KeyError) and exc.args and exc.args[0] in ('uid', 'host', 'interface', 'port'):
+            # A field of the state record the code reads is not there: say so, not just its name.
+            exc = RuntimeError(f'状态记录 {STATEFILE} 缺少字段 {exc}（可能损坏或来自很旧的版本）；'
+                               '请执行 xq_proxyoff 清理后再执行 xq_proxyon')
         event('controller failed: ' + str(exc), syslog.LOG_ERR)
         print('xq-proxy: ' + str(exc), file=sys.stderr)
         # One that waited out another controller's hold changed nothing, and what is on record

@@ -23,12 +23,15 @@ HERE = Path(__file__).resolve().parent
 PROXY_BASH = HERE.parent / 'proxy.bash'
 BASH = '/bin/bash'
 CONTROLLER = '/usr/local/sbin/xq-proxyctl'
-SITES = ('api.ipify.org', 'icanhazip.com')
+# In the order proxy.bash asks them: icanhazip.com first since 2026-12 (a direct route on a WSL host reset
+# api.ipify.org, 2026-12-04).
+SITES = ('icanhazip.com', 'api.ipify.org')
 # Documentation addresses (RFC 5737) for what the query sites answer.
 EXIT = '192.0.2.10'
 DIRECT = '198.51.100.20'
-PROXY_ENV = ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY')
-ON_FAILED = '公网出口 IP：获取失败，请检查隧道或上游代理。\n'
+PROXY_ENV = ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY',
+             'ftp_proxy', 'FTP_PROXY')
+ON_FAILED = '公网出口 IP：获取失败，代理已开启且自检正常；这两个查询站点暂时没有应答，可稍后用 xq_proxystatus 复查。\n'
 OFF_FAILED = '直连出口 IP：获取失败，代理已关闭；原网络可能不通，或这两个查询站点直连不可达。\n'
 # Only shell builtins: PATH has nothing else.
 SUDO = '''#!/bin/sh
@@ -117,13 +120,15 @@ class ProxyBashTests(unittest.TestCase):
     def test_off_with_arguments_runs_nothing(self):
         self.assertEqual(self.call('xq_proxyoff', 'now'), (2, '', '', [], list(PROXY_ENV)))
 
-    def test_on_is_unchanged(self):
+    def test_on_returns_the_controllers_result_and_reports_the_exit_ip(self):
         self.assertEqual(self.call('xq_proxyon'),
                          (0, f'公网出口 IP：{EXIT}\n', '', [f'sudo {CONTROLLER} on', *self.queries(SITES[0])], []))
+        # 2026-12: ON has completed (the controller's status, its DNS probe included, returned 0); two
+        # third-party sites that do not answer are said on stderr, not a failure of ON (it was 1).
         for site in SITES:
             self.site(site, 22)
         self.assertEqual(self.call('xq_proxyon'),
-                         (1, '', ON_FAILED, [f'sudo {CONTROLLER} on', *self.queries(*SITES)], []))
+                         (0, '', ON_FAILED, [f'sudo {CONTROLLER} on', *self.queries(*SITES)], []))
         self.sudo(1)
         self.assertEqual(self.call('xq_proxyon'), (1, '', '', [f'sudo {CONTROLLER} on'], list(PROXY_ENV)))
         self.assertEqual(self.call('xq_proxyon', '16791'),

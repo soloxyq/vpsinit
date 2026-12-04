@@ -28,6 +28,7 @@ import runpy
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import struct
 import subprocess
@@ -74,7 +75,7 @@ OFF_HINT = '未自动回退直连。恢复原网络请执行 sudo xq-proxyctl of
 BAD_BASELINE = '原 DNS 备份无效，且无法核实 WSL 原 DNS；保留保护规则，拒绝误恢复 TUN DNS'
 # Read-only probes by which ON decides whether it starts from a clean OFF (conntrack,
 # when it is installed, is also asked for leftover DNS mappings).
-RESIDUE_PROBES = [('systemctl','is-active','--quiet','xq-proxy.service'), ('nft','list','table','inet','xq_proxy'),
+RESIDUE_PROBES = [('systemctl','is-active','--quiet','xq-proxy.service'), ('nft','-j','list','tables'),
                   ('ip','-N','-j','-4','rule','show'), ('ip','-N','-j','-4','route','show','table','all'),
                   ('ip','-N','-j','-6','rule','show'), ('ip','-N','-j','-6','route','show','table','all')]
 PENDING = '开启尚未完成（上一次 xq_proxyon 中断、失败或被拒绝）：'
@@ -265,7 +266,11 @@ BLOCK_ONLY_LEFTOVER = ('tcp      6 299 ESTABLISHED src=172.30.255.1 dst=203.0.11
 # What OFF prints after its status when it has completed, but what is in the DNS zone keeps an ON from it.
 ZONE_AFTER_OFF = ('警告：关闭已完成；上面列出的 DNS conntrack zone 问题不影响现在的网络，'
                   '但下一次 xq_proxyon 会因此拒绝启用')
-ZONE_KEEPS_ON = 'owned DNS mappings, routes and guard removed, but the DNS conntrack zone keeps the next ON from starting; '
+# What OFF's completion event says it took away, from a healthy ON: every rule and both IPv4 routes of this
+# feature (the IPv6 unreachable goes too, but table 20260 of the fake kernel lists it alone), its guard, its core.
+OFF_DONE = ' (17 rules, 2 routes, guard table deleted, core stopped)'
+ZONE_KEEPS_ON = ('owned DNS mappings, routes and guard removed, but the DNS conntrack zone keeps the next ON from starting'
+                 + OFF_DONE + '; ')
 LOCK_BUSY = '另一个 xq-proxyctl 正在执行：等待 60 秒后仍未拿到控制锁 {}；请等它结束后重试'
 CONTROLLER_ID = 'controller ' + hashlib.sha256(CONTROLLER.read_bytes()).hexdigest()[:12]
 
@@ -549,6 +554,7 @@ class FakeKernel:
         # (no answer in time, no systemctl to run).
         self.system_state = 'starting'
         self.on_call = None             # called with each command before it is answered (an interruption)
+        self.after_call = None          # called after the command has taken effect in the simulated kernel
         # The core unit as systemd has loaded it, property by property (one value per command it holds),
         # or (returncode, stderr) of a failing show.
         self.unit = {'AmbientCapabilities': CORE_CAPS, 'CapabilityBoundingSet': CORE_CAPS, 'NeedDaemonReload': 'no',
@@ -573,7 +579,14 @@ class FakeKernel:
                             {'dst':'172.21.32.0/20','dev':'eth0'}]
         # The Windows Karing SOCKS5 port, as the controller's handshake probe sees it.
         self.karing_connect_error = None    # raised by connect(), e.g. ConnectionRefusedError
-        self.karing_reply = b'\x05\x00'     # reply to the greeting, or an exception raised by recv()
+        # Reply to the greeting: bytes, a list of the pieces it arrives in, or an exception raised by recv().
+        self.karing_reply = b'\x05\x00'
+        # What the DoH path probe (DOH_PROBE) meets after the greeting: Karing's reply to its CONNECT (bytes,
+        # or an exception raised by recv()), what the TLS handshake raises (None: it succeeds), and the
+        # HTTP reply to its query (None: a DNS answer to it; a callable of the query; bytes).
+        self.connect_reply = b'\x05\x00\x00\x01' + bytes(4) + b'\x01\xbb'
+        self.tls_error = None
+        self.doh_reply = None
         self.runuser_error = None       # (returncode, stderr): runuser fails before the probe runs
         self.handshakes = []            # one record per executed probe
         self.on_handshake = None
@@ -584,6 +597,12 @@ class FakeKernel:
         self.rules4, self.rules6 = copy.deepcopy(RULES4), copy.deepcopy(RULES6)
         self.routes4 = [dict(TUN_ROUTE), dict(BLACKHOLE_ROUTE)]
         self.routes6 = [dict(UNREACHABLE_ROUTE)]
+        self.tables_error = None        # (returncode, stderr) of nft -j list tables
+        self.foreign_tables = []        # other tables nft -j list tables shows: (family, name)
+        self.foreign_links = []         # further devices ip -j link show lists, by name
+        # The device of a route in a table someone else's rule leads to: {table: device}.
+        self.foreign_route_devices = {}
+        self.route_get_error = None     # (returncode, stderr) of every ip route get
 
     def forget_routes(self):
         """Without any command: no rule at a reserved priority and an empty table 20260."""
@@ -730,6 +749,52 @@ class FakeKernel:
                                 'expr': [{'mangle': {'key': {'ct': {'key': 'zone'}}, 'value': 20262}}]}}]
         return json.dumps({'nftables': items})
 
+    def tables(self):
+        """nft -j list tables: the guard's table while it is loaded, and anyone else's."""
+        items = [{'metainfo': {'version': '1.0.9', 'release_name': 'Old Doc Yak #3', 'json_schema_version': 1}}]
+        tables = [('inet', 'xq_proxy')] if self.guard else []
+        for handle, (family, name) in enumerate(self.foreign_tables + tables, 3):
+            items.append({'table': {'family': family, 'name': name, 'handle': handle}})
+        return json.dumps({'nftables': items})
+
+    def route_get(self, destination, words):
+        """ip -N -j -4 route get DESTINATION uid N [ipproto P dport D], as the kernel looks it up for
+        what N would send: the rules in order (only those for what is sent from lo), then the route
+        in the table they lead to (observed on the host, iproute2 6.1: the main table is not named)."""
+        if self.route_get_error:
+            return (*self.route_get_error[:1], '', self.route_get_error[1])
+        options = dict(zip(words[0::2], words[1::2]))
+        uid, transport, port = int(options['uid']), options.get('ipproto'), options.get('dport')
+        address = ipaddress.IPv4Address(destination)
+        for rule in self.listed_rules('-4'):
+            if rule.get('iif', 'lo') != 'lo' or 'iif_detached' in rule:
+                continue
+            if 'ipproto' in rule and rule['ipproto'] != {'udp': 'ipproto-17', 'tcp': 'ipproto-6'}.get(transport):
+                continue
+            if 'dport' in rule and str(rule['dport']) != port:
+                continue
+            if 'dst' in rule and address not in ipaddress.ip_network(f"{rule['dst']}/{rule.get('dstlen', 32)}"):
+                continue
+            if 'uid_start' in rule and not rule['uid_start'] <= uid <= rule['uid_end']:
+                continue
+            table, found = str(rule.get('table')), None
+            if table == '20260':
+                if self.link_up and any(route.get('dev') == 'xq-tun' for route in self.routes4):
+                    found = 'xq-tun'
+                elif any(route.get('type') == 'blackhole' for route in self.routes4):
+                    return 2, '', 'RTNETLINK answers: Invalid argument'
+            elif table == '254':
+                found = next((route['dev'] for route in self.main_routes if route.get('dst') != 'default'
+                              and address in ipaddress.ip_network(route['dst'])), None)
+                found = found or next((route['dev'] for route in self.main_routes if route.get('dst') == 'default'), None)
+            elif table in self.foreign_route_devices:
+                found = self.foreign_route_devices[table]
+            if found:
+                route = {'dst': destination, 'dev': found, **({} if table == '254' else {'table': table}),
+                         'prefsrc': '172.30.255.1' if found == 'xq-tun' else '172.21.38.15', 'flags': [], 'uid': uid, 'cache': []}
+                return 0, json.dumps([route]), ''
+        return 2, '', 'RTNETLINK answers: Network is unreachable'
+
     def listen(self, line, *holders):
         """Another socket on port 40, as ss -e lists it, held by these (pid, name) processes."""
         self.foreign_listeners.append(line)
@@ -786,29 +851,82 @@ class FakeKernel:
         return [named(line) for line in lines]
 
     def socks_probe(self, source):
-        """Execute the controller's handshake probe against the simulated Karing port.
+        """Execute the controller's handshake probe (SOCKS_PROBE), or its DoH path probe (DOH_PROBE),
+        against the simulated Karing port.
 
         The probe is the Python source the controller hands to runuser. It runs here in
-        this process with stand-ins for its only two imports, so no socket is opened.
+        this process with stand-ins for what it imports, so no socket is opened: Karing
+        answers the greeting (karing_reply), the CONNECT (connect_reply), the TLS handshake
+        (tls_error) and the DoH query (doh_reply) as the kernel's attributes say.
         """
         attempt = {}
         self.handshakes.append(attempt)
         kernel = self
+        replies = kernel.karing_reply
+        pending = [replies] if isinstance(replies, BaseException) else (
+            [bytes(piece) for piece in replies] if isinstance(replies, list) else [bytes(replies)])
 
         class Connection:
             def settimeout(self, value):
+                attempt.setdefault('timeouts', []).append(value)
                 attempt['timeout'] = value
 
             def sendall(self, data):
-                attempt['greeting'] = data
+                if 'greeting' not in attempt:
+                    attempt['greeting'] = data
+                else:
+                    attempt['connect'] = data
+                    reply = kernel.connect_reply
+                    pending.append(reply if isinstance(reply, BaseException) else bytes(reply))
 
             def recv(self, size):
-                if isinstance(kernel.karing_reply, BaseException):
-                    raise kernel.karing_reply
-                return kernel.karing_reply[:size]
+                while pending and pending[0] == b'':
+                    pending.pop(0)
+                if not pending:
+                    return b''
+                if isinstance(pending[0], BaseException):
+                    raise pending[0]
+                piece, pending[0] = pending[0][:size], pending[0][size:]
+                return piece
 
             def close(self):
                 attempt['closed'] = True
+
+        class Stream:
+            """The TLS stream to the DoH server: one HTTP/1.0 request, one reply, then the end."""
+            reply = b''
+
+            def settimeout(self, value):
+                attempt.setdefault('timeouts', []).append(value)
+
+            def sendall(self, data):
+                attempt['request'] = data
+                query = base64.urlsafe_b64decode(re.search(rb'\?dns=([A-Za-z0-9_-]+) ', data).group(1) + b'==')
+                given = kernel.doh_reply
+                if given is None:
+                    answer = query[:2] + struct.pack('!HHHHH', 0x8180, 1, 1, 0, 0) + query[12:]
+                    answer += b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x01\x2c\x00\x04\x60\x07\x80\xc6'
+                    given = b'HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n\r\n' + answer
+                elif callable(given):
+                    given = given(query)
+                self.reply = given
+
+            def recv(self, size):
+                piece, self.reply = self.reply[:size], self.reply[size:]
+                return piece
+
+            def close(self):
+                attempt['tls_closed'] = True
+
+        class Context:
+            def wrap_socket(self, connection, server_hostname=None):
+                attempt['server_hostname'] = server_hostname
+                leftover = b''.join(part for part in pending if isinstance(part, bytes))
+                if leftover:
+                    raise ssl.SSLError(1, 'unread SOCKS5 reply bytes before TLS: ' + leftover.hex())
+                if kernel.tls_error:
+                    raise kernel.tls_error
+                return Stream()
 
         def create_connection(address, timeout=None):
             attempt.update(address=address, connect_timeout=timeout)
@@ -817,8 +935,13 @@ class FakeKernel:
             return Connection()
 
         stderr = io.StringIO()
-        modules = {'socket': SimpleNamespace(create_connection=create_connection),
+        modules = {'socket': SimpleNamespace(create_connection=create_connection, inet_aton=socket.inet_aton),
                    'sys': SimpleNamespace(stderr=stderr, exit=sys.exit)}
+        if source.startswith('import base64, os, socket, ssl, struct, sys, time\n'):
+            attempt['doh'] = True
+            modules.update(base64=base64, struct=struct, time=time, os=SimpleNamespace(urandom=os.urandom),
+                           ssl=SimpleNamespace(create_default_context=Context, SSLEOFError=ssl.SSLEOFError,
+                                               SSLError=ssl.SSLError))
 
         def importer(name, *args, **kwargs):
             if name not in modules:
@@ -939,6 +1062,11 @@ class FakeKernel:
                                  for value in ([values] if isinstance(values, str) else values))
         elif a == ('nft','list','table','inet','xq_proxy'):
             code = 0 if self.guard else 1
+        elif a == ('nft','-j','list','tables'):
+            if self.tables_error:
+                code, stderr = self.tables_error
+            else:
+                stdout = self.tables() + '\n'
         elif a == ('nft','--stateless','list','table','inet','xq_proxy'):
             code, stdout = (0, self.table) if self.guard else (1, '')
         elif a in (('nft','--check','-f','-'), ('nft','-f','-')):
@@ -1023,6 +1151,11 @@ class FakeKernel:
             stdout = json.dumps([route for route in self.main_routes if route.get('dst') == 'default'])
         elif a == ('ip','-j','link','show','xq-tun'):
             stdout = json.dumps([{'flags':['UP']}]) if self.link_up else '[]'
+        elif a == ('ip','-j','link','show'):
+            names = sorted(self.devices) + (['xq-tun'] if self.link_up else []) + self.foreign_links
+            stdout = json.dumps([{'ifindex': index, 'ifname': name, 'flags': ['UP']} for index, name in enumerate(names, 1)])
+        elif a[:6] == ('ip','-N','-j','-4','route','get') and len(a) >= 9 and a[7] == 'uid':
+            code, stdout, stderr = self.route_get(a[6], a[7:])
         elif a == ('ip','-j','-4','address','show','dev','xq-tun'):
             code, stdout, stderr = self.tun_addresses()
         elif a == ('ip','-j','-4','address','show'):
@@ -1041,6 +1174,8 @@ class FakeKernel:
             code, stderr = self.runuser_error or self.socks_probe(a[7])
         else:
             raise AssertionError('Unexpected simulated command; no process was run: '+repr(a))
+        if self.after_call:
+            self.after_call(a, data)
         if check and code:
             # As the controller's run() says it: the command as given, by its absolute path.
             raise RuntimeError(' '.join(args) + ': ' + stderr.strip())
@@ -1142,8 +1277,12 @@ class ControllerTests(unittest.TestCase):
                       pwd=SimpleNamespace(getpwnam=lambda _:SimpleNamespace(pw_uid=999)),
                       guard_text=self.original['guard_text'],
                       status=self.original['status'], dns_probe=self.fake_probe, syslog=self.syslog,
-                      time=SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=self.sleeps.append),
-                      socket=PureSocket('socket'), subprocess=PureSubprocess('subprocess'))
+                      time=SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=self.sleeps.append,
+                                           strftime=time.strftime, gmtime=time.gmtime),
+                      socket=PureSocket('socket'), subprocess=PureSubprocess('subprocess'),
+                      # The installed files, as status checks who may write them: none here, but in the
+                      # tests of that check (deployment tree of their own, below DEPLOY_ROOT).
+                      DEPLOYED=(), DEPLOY_ROOT=self.root)
         # systemd runs ExecStartPre=+/usr/local/sbin/xq-proxyctl prepare before each start of the core,
         # and ExecStartPost=+/usr/local/sbin/xq-proxyctl attach after it, unless there is no ON marker.
         self.kernel.on_prepare = self.original['prepare']
@@ -1294,10 +1433,10 @@ class ControllerTests(unittest.TestCase):
         def read_only(call):
             head, rest = call[0], call[1:]
             if head == 'ip':
-                return 'show' in rest
+                return 'show' in rest or 'get' in rest
             if head == 'nft':
                 return rest in (('list','table','inet','xq_proxy'), ('--stateless','list','table','inet','xq_proxy'),
-                                ('-j','list','ruleset'), ('--check','-f','-'))
+                                ('-j','list','ruleset'), ('-j','list','tables'), ('--check','-f','-'))
             if head == 'systemctl':
                 return rest[0] in ('is-active', 'show')
             if head == str(self.conntrack):
@@ -1311,6 +1450,20 @@ class ControllerTests(unittest.TestCase):
     def call_index(self, matches):
         """Position of the first simulated command accepted by matches."""
         return next(index for index, call in enumerate(self.kernel.calls) if matches(call))
+
+    def assert_doh_attempt(self, attempt):
+        """The DoH path probe as a first ON from a clean OFF runs it, against the simulated Karing."""
+        self.assertEqual(set(attempt), {'doh', 'address', 'connect_timeout', 'timeouts', 'timeout', 'greeting',
+                                        'connect', 'server_hostname', 'request'})
+        self.assertEqual(attempt['address'], ('172.21.32.1', 4066))
+        self.assertLessEqual(attempt['connect_timeout'], 4)
+        self.assertTrue(all(0 < value <= 8 for value in attempt['timeouts']), attempt['timeouts'])
+        self.assertEqual(attempt['greeting'], b'\x05\x01\x00')
+        self.assertEqual(attempt['connect'], b'\x05\x01\x00\x01' + socket.inet_aton('1.1.1.1') + b'\x01\xbb')
+        self.assertEqual(attempt['server_hostname'], 'cloudflare-dns.com')
+        self.assertRegex(attempt['request'], rb'^GET /dns-query\?dns=[A-Za-z0-9_-]+ HTTP/1\.0\r\n'
+                                             rb'Host: cloudflare-dns\.com\r\nAccept: application/dns-message\r\n'
+                                             rb'Connection: close\r\n\r\n$')
 
     def handshake_index(self):
         return self.call_index(lambda call: call[0] == 'runuser')
@@ -1623,8 +1776,11 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual([timeout for call, timeout in self.kernel.timeouts if call == RESTART], [45])
         config = json.loads(self.config.read_text())
         self.assertIn({'type':'direct','tag':'dns-in','listen':'127.0.0.1','listen_port':40}, config['inbounds'])
+        # DNS from the entry and the TUN is the core's to answer; ICMP, which SOCKS5 cannot carry, is refused
+        # rather than answered by the core's own stack (an echo to any public address would seem to come back).
         self.assertEqual(config['route']['rules'], [{'inbound':'dns-in','action':'hijack-dns'},
-                                                    {'inbound':'tun-in','port':53,'action':'hijack-dns'}])
+                                                    {'inbound':'tun-in','port':53,'action':'hijack-dns'},
+                                                    {'network':['icmp'],'action':'reject'}])
         self.assertEqual(config['dns']['servers'][0]['detour'], 'karing')
         self.assertTrue(self.enabled.exists())
         self.assertTrue(self.runtime.exists())
@@ -1867,7 +2023,7 @@ class ControllerTests(unittest.TestCase):
             self.assertLess(calls.index(delete), calls.index(listing, calls.index(delete)))
             self.assertEqual(self.kernel.zone_entries, [])
             self.assertEqual(self.syslog.records[-1],
-                             (syslog.LOG_INFO, 'off completed: owned DNS mappings, routes and guard removed; ' + CONTROLLER_ID))
+                             (syslog.LOG_INFO, 'off completed: owned DNS mappings, routes and guard removed' + OFF_DONE + '; ' + CONTROLLER_ID))
             result, output = self.capture('on')
             self.assertEqual(result, 0, output)
         # Where the block-only guard is loaded while ON: a repair over a lost guard, and an entry move.
@@ -1961,7 +2117,7 @@ class ControllerTests(unittest.TestCase):
                           'Operation not permitted', output)
             self.assertNotIn(ZONE_AFTER_OFF, output)
             self.assertEqual(self.syslog.records[-1],
-                             (syslog.LOG_WARNING, 'off completed: residual configuration detected; ' + CONTROLLER_ID))
+                             (syslog.LOG_WARNING, 'off completed: residual configuration detected' + OFF_DONE + '; ' + CONTROLLER_ID))
 
     def test_on_refuses_foreign_dns_port_listener(self):
         with self.subTest('another process while the core holds 127.0.0.1:40'):
@@ -2253,10 +2409,10 @@ class ControllerTests(unittest.TestCase):
                 self.assertLess(self.handshake_index(), self.core_check_index())
                 self.assertLess(self.core_check_index(), calls.index(('nft','--check','-f','-')))
                 self.assertLess(calls.index(('nft','--check','-f','-')), first_change)
-                # One handshake as the service account, with bounded waits.
+                # One probe of the core's whole DNS path as the service account, with bounded waits:
+                # the greeting, a CONNECT to the DoH server, TLS by its name, one DoH query.
                 (attempt,) = self.kernel.handshakes
-                self.assertEqual(attempt, {'address': ('172.21.32.1', 4066), 'connect_timeout': 4, 'timeout': 4,
-                                           'greeting': b'\x05\x01\x00', 'closed': True})
+                self.assert_doh_attempt(attempt)
                 # One check: the candidate the core approved is what was installed afterwards.
                 ((path, text),) = self.kernel.checked
                 self.assertNotEqual(Path(path), self.config)
@@ -3743,7 +3899,7 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(self.runtime.exists())
         self.assertFalse(self.kernel.guard)
         self.assertEqual(self.syslog.records,
-                         [(syslog.LOG_INFO, 'off completed: owned DNS mappings, routes and guard removed; '
+                         [(syslog.LOG_INFO, 'off completed: owned DNS mappings, routes and guard removed' + OFF_DONE + '; '
                                             + CONTROLLER_ID)])
 
     def test_off_leaves_rewritten_resolver_untouched(self):
@@ -3759,7 +3915,7 @@ class ControllerTests(unittest.TestCase):
         before = self.world()
         with self.assertRaisesRegex(RuntimeError, re.escape(NEED_CONNTRACK)):
             self.capture('off')
-        self.assertEqual(self.kernel.calls, [('nft','list','table','inet','xq_proxy')])
+        self.assertEqual(self.kernel.calls, [('systemctl','is-active','--quiet','xq-proxy.service'), ('nft','-j','list','tables')])
         self.assertEqual(self.world(), before)
 
     def test_off_conntrack_failure_keeps_guard_and_resumes(self):
@@ -3883,7 +4039,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(result,0,output)
         self.assertNotIn(('systemctl','stop','xq-proxy-boot.service'),self.kernel.calls)
         self.assertEqual(self.syslog.records[-1],
-                         (syslog.LOG_INFO, 'boot-off completed: owned DNS mappings, routes and guard removed; '
+                         (syslog.LOG_INFO, 'boot-off completed: owned DNS mappings, routes and guard removed' + OFF_DONE + '; '
                                            + CONTROLLER_ID))
 
     def test_boot_off_after_terminated_on_session_needs_conntrack(self):
@@ -3912,7 +4068,7 @@ class ControllerTests(unittest.TestCase):
         result, output = self.capture('off', from_boot=True)
         self.assertEqual(result, 0, output)
         self.assertEqual(self.syslog.records[-1],
-                         (syslog.LOG_INFO, 'boot-off completed: owned DNS mappings, routes and guard removed; ' + own))
+                         (syslog.LOG_INFO, 'boot-off completed: owned DNS mappings, routes and guard removed' + OFF_DONE + '; ' + own))
         result, output = self.capture('on')
         self.assertEqual(result, 0, output)
         self.assertEqual(self.syslog.records[-1],
@@ -3920,7 +4076,7 @@ class ControllerTests(unittest.TestCase):
         result, output = self.capture('off')
         self.assertEqual(result, 0, output)
         self.assertEqual(self.syslog.records[-1],
-                         (syslog.LOG_INFO, 'off completed: owned DNS mappings, routes and guard removed; ' + own))
+                         (syslog.LOG_INFO, 'off completed: owned DNS mappings, routes and guard removed' + OFF_DONE + '; ' + own))
         # Read from its file when the event is written: another file, another name; none, unknown.
         other = self.root/'another-revision'
         other.write_bytes(CONTROLLER.read_bytes() + b'# another revision\n')
@@ -3945,7 +4101,7 @@ class ControllerTests(unittest.TestCase):
         return self.run_entry(None, argv=['xq-proxyctl', 'boot-off'])
 
     def test_boot_off_resets_the_switch_only_while_the_system_starts(self):
-        done = (syslog.LOG_INFO, 'boot-off completed: owned DNS mappings, routes and guard removed; ' + CONTROLLER_ID)
+        done = (syslog.LOG_INFO, 'boot-off completed: owned DNS mappings, routes and guard removed' + OFF_DONE + '; ' + CONTROLLER_ID)
         for state in ('initializing', 'starting'):
             with self.subTest(state):
                 self.reset()
@@ -4262,8 +4418,10 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.resolver_identity(), before)
         self.assertFalse(self.enabled.exists())
         self.assertEqual(self.load_state()['phase'], 'off')
+        # Nothing was left in the kernel to take away: the event says so.
         self.assertEqual(self.syslog.records[-1],
-                         (syslog.LOG_INFO, 'boot-off completed: owned DNS mappings, routes and guard removed; '
+                         (syslog.LOG_INFO, 'boot-off completed: owned DNS mappings, routes and guard removed'
+                                           ' (0 rules, 0 routes, guard table absent, core not running); '
                                            + CONTROLLER_ID))
 
     def test_repeated_on_ignores_obsolete_baseline_of_unmanaged_resolver(self):
@@ -5675,6 +5833,660 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(probes, [text.replace('table inet xq_proxy {', 'table inet xq_install_probe_1 {', 1)
                                   for text in expected])
         self.assertTrue(all(probe.startswith('table inet xq_install_probe_1 {\n') for probe in probes))
+
+    # Revision A (2026-12): what the Docker and VPS schemes do that this one lacked.
+
+    def test_clean_on_refuses_when_karing_cannot_carry_the_cores_dns_path(self):
+        # Karing answers its greeting while its node is dead or its subscription has expired: the
+        # CONNECT is often still granted, and only TLS or the DoH answer fail. Each stage refuses a
+        # first ON from a clean OFF, with its own words, and changes nothing.
+        target = 'cloudflare-dns.com（1.1.1.1:443）'
+        connect = 'Karing 172.21.32.1:4066 没有接受到 ' + target + ' 的代理连接：'
+        tls = '经 Karing 与 ' + target + ' 的 TLS 失败（节点不可用、订阅失效或被拦截）：'
+        doh = '经 Karing 向 ' + target + ' 的 DoH 查询没有得到应答：'
+        def http(status, body=b''):
+            return lambda query: b'HTTP/1.1 ' + status + b'\r\n\r\n' + body
+        def answer(flags, answers, ident=None, rr=b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x01\x2c\x00\x04\x60\x07\x80\xc6'):
+            return lambda query: (b'HTTP/1.1 200 OK\r\n\r\n' + (ident or query[:2])
+                                  + struct.pack('!HHHHH', flags, 1, answers, 0, 0) + query[12:] + rr)
+        cases = (('CONNECT refused', {'connect_reply': b'\x05\x05\x00\x01' + bytes(6)}, connect + 'SOCKS5 CONNECT reply code 5'),
+                 ('CONNECT reply not SOCKS5', {'connect_reply': b'HTTP'}, connect + 'malformed SOCKS5 CONNECT reply 48545450'),
+                 ('CONNECT reply wrong SOCKS version', {'connect_reply': b'\x04\x00\x00\x01' + bytes(6)},
+                  connect + 'malformed SOCKS5 CONNECT reply 04000001'),
+                 ('CONNECT reply non-zero RSV', {'connect_reply': b'\x05\x00\x01\x01' + bytes(6)},
+                  connect + 'malformed SOCKS5 CONNECT reply 05000101'),
+                 ('CONNECT reply cut short', {'connect_reply': b'\x05\x00\x00\x01\x01'}, connect + 'EOFError: connection closed'),
+                 ('CONNECT unanswered', {'connect_reply': TimeoutError('timed out')}, connect + 'TimeoutError: timed out'),
+                 ('unknown address type', {'connect_reply': b'\x05\x00\x00\x09' + bytes(6)}, connect + 'SOCKS5 CONNECT reply address type 9'),
+                 ('TLS certificate', {'tls_error': ssl.SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed')},
+                  tls + 'SSLCertVerificationError: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'),
+                 ('TLS reset by a dead node', {'tls_error': ConnectionResetError(104, 'Connection reset by peer')},
+                  tls + 'ConnectionResetError: [Errno 104] Connection reset by peer'),
+                 ('TLS unanswered', {'tls_error': TimeoutError('_ssl.c:989: The handshake operation timed out')},
+                  tls + 'TimeoutError: _ssl.c:989: The handshake operation timed out'),
+                 ('HTTP error', {'doh_reply': http(b'502 Bad Gateway')}, doh + 'DoH HTTP status HTTP/1.1 502 Bad Gateway'),
+                 ('HTTP 200 without header terminator', {'doh_reply': b'HTTP/1.1 200 OK\r\n'},
+                  doh + 'DoH HTTP status HTTP/1.1 200 OK'),
+                 ('no reply', {'doh_reply': b''}, doh + 'DoH HTTP status (no reply)'),
+                 ('answer to another query', {'doh_reply': answer(0x8180, 1, ident=b'\x00\x00')},
+                  doh + 'DoH reply is not the answer to this query'),
+                 ('query echoed (QR=0)', {'doh_reply': answer(0x0180, 1)},
+                  doh + 'DoH reply carries no answer (flags 0180)'),
+                 ('truncated flag (TC=1)', {'doh_reply': answer(0x8380, 1)},
+                  doh + 'DoH reply carries no answer (flags 8380)'),
+                 ('SERVFAIL with CNAME record', {'doh_reply': answer(0x8182, 1)},
+                  doh + 'DoH reply carries no answer (flags 8182)'),
+                 ('no answer record', {'doh_reply': answer(0x8180, 0, rr=b'')},
+                  doh + 'DoH reply carries no answer (flags 8180)'),
+                 ('body cut short before RR', {'doh_reply': answer(0x8180, 1, rr=b'')},
+                  doh + 'DoH reply body was truncated'))
+        for label, upstream, reason in cases:
+            with self.subTest(label):
+                self.reset()
+                self.make_off()
+                vars(self.kernel).update(upstream)
+                self.assert_clean_on_refused(reason)
+                (attempt,) = self.kernel.handshakes
+                self.assertTrue(attempt['doh'])
+                # The core's DNS path is proven before the core is asked about its configuration.
+                self.assertEqual(self.kernel.checked, [])
+
+    def test_whole_socks5_replies_are_read_in_the_pieces_they_come_in(self):
+        # A reply is a byte stream: the greeting's two bytes, and the CONNECT reply by its address type,
+        # may come in pieces. Before 2026-12 the greeting was read by one recv(2): a reply in two
+        # pieces failed the handshake (exit 4) though Karing had answered it correctly.
+        for label, greeting, connect in (('greeting in two pieces', [b'\x05', b'\x00'], None),
+                                         ('IPv6 bound address', b'\x05\x00', b'\x05\x00\x00\x04' + bytes(18)),
+                                         ('domain bound address', b'\x05\x00', b'\x05\x00\x00\x03\x09localhost\x01\xbb')):
+            with self.subTest(label, path='clean ON: the DoH path'):
+                self.reset()
+                self.make_off()
+                self.kernel.karing_reply = greeting
+                if connect:
+                    self.kernel.connect_reply = connect
+                result, output = self.capture('on')
+                self.assertEqual(result, 0, output)
+                self.assertTrue(self.kernel.handshakes[0]['doh'])
+            if connect:
+                continue
+            with self.subTest(label, path='repeated ON: the greeting alone'):
+                self.reset()
+                self.kernel.karing_reply = greeting
+                result, output = self.capture('on')
+                self.assertEqual(result, 0, output)
+                (attempt,) = self.kernel.handshakes
+                self.assertNotIn('doh', attempt)
+                self.assertEqual(attempt['greeting'], b'\x05\x01\x00')
+
+    def test_the_cores_configuration_refuses_icmp_to_public_destinations(self):
+        # SOCKS5 cannot carry ICMP; without the rule the core's own stack answered an echo to any public
+        # address (2026-12-04, on the host: ping 203.0.113.1, 0% loss, 0.3-3 ms) whatever Karing's state.
+        rules = self.g['config'](self.state)['route']['rules']
+        self.assertEqual(rules[-1], {'network': ['icmp'], 'action': 'reject'})
+        # Nothing ahead of it takes ICMP: only DNS is answered by the core.
+        self.assertTrue(all(rule['action'] == 'hijack-dns' for rule in rules[:-1]))
+        self.assertEqual(self.g['config'](self.state)['route']['final'], 'karing')
+
+    def test_status_asks_the_kernel_where_traffic_goes(self):
+        gets = [call for call in self.capture('status') and self.kernel.calls if call[4:6] == ('route', 'get')]
+        self.assertEqual(gets, [('ip','-N','-j','-4','route','get','1.1.1.1','uid','65534'),
+                                ('ip','-N','-j','-4','route','get','172.21.32.1','uid','65534','ipproto','udp','dport','53'),
+                                ('ip','-N','-j','-4','route','get','172.21.32.1','uid','65534','ipproto','tcp','dport','53'),
+                                ('ip','-N','-j','-4','route','get','172.21.32.1','uid','65534'),
+                                ('ip','-N','-j','-4','route','get','172.21.32.1','uid','999','ipproto','tcp','dport','4066')])
+        with self.subTest('a VPN rule ahead of every rule of ours takes the public traffic'):
+            self.reset()
+            self.add_rules('-4', {'priority': 100, 'src': 'all', 'table': '51820'})
+            self.kernel.foreign_route_devices = {'51820': 'wg0'}
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('检查异常：内核选路不符：UID 65534 到公网 1.1.1.1，实际走 wg0（表 51820），应走 xq-tun（表 20260）；'
+                          '可能有其他程序的策略路由或路由排在本功能之前', output)
+            # Every rule of ours is in place: only the kernel's own answer shows it.
+            self.assertEqual(self.g['route_issues'](self.load_state()), [])
+            self.assertEqual(self.mutations(), [])
+        with self.subTest('a rule that sends DNS elsewhere'):
+            self.reset()
+            self.add_rules('-4', {'priority': 200, 'src': 'all', 'iif': 'lo', 'ipproto': 'ipproto-17', 'dport': 53, 'table': '254'})
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('检查异常：内核选路不符：UID 65534 到 172.21.32.1 的 UDP 53（DNS），实际走 eth0（表 main），'
+                          '应走 xq-tun（表 20260）', output)
+            self.assertNotIn('TCP 53', output)
+        with self.subTest('a lookup that fails is not taken for either answer'):
+            self.reset()
+            self.kernel.route_get_error = (2, 'RTNETLINK answers: Operation not permitted')
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('检查异常：内核选路无法核实：UID 65534 到公网 1.1.1.1（RTNETLINK answers: Operation not permitted）', output)
+        with self.subTest('the core account with UID 65534: another UID is asked'):
+            self.reset()
+            self.patch_state(uid=65534)
+            self.replace_rule('-4', 18401, {'priority': 18401, 'src': 'all', 'uid_start': 65534,
+                                            'uid_end': 65534, 'table': '254'})
+            self.kernel.calls.clear()
+            self.assertEqual(self.g['path_issues'](self.load_state()), [])
+            self.assertIn(('ip','-N','-j','-4','route','get','1.1.1.1','uid','65533'), self.kernel.calls)
+            self.assertNotIn(('ip','-N','-j','-4','route','get','1.1.1.1','uid','65534'), self.kernel.calls)
+        with self.subTest('numeric main table 254 normalized to main'):
+            self.reset()
+            run = self.g['run']
+            self.g['run'] = lambda args, **kw: SimpleNamespace(
+                returncode=0, stdout='[{"dst":"172.21.32.1","dev":"eth0","table":"254"}]', stderr='')
+            try:
+                self.assertEqual(self.g['route_get']('172.21.32.1', 65534), (('eth0', 'main'), None))
+            finally:
+                self.g['run'] = run
+        with self.subTest('not asked while a rule of ours is missing: that is named on its own'):
+            self.reset()
+            self.drop_rule('-4', 18402)
+            self.kernel.calls.clear()
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('检查异常：IPv4 TUN 路由规则缺失或不匹配', output)
+            self.assertFalse([call for call in self.kernel.calls if call[4:6] == ('route', 'get')])
+        with self.subTest('Karing outside the private ranges: no direct path to it is expected'):
+            self.reset()
+            self.kernel.main_routes = [{'dst': 'default', 'gateway': '198.18.0.1', 'dev': 'eth0'},
+                                       {'dst': '198.18.0.0/24', 'dev': 'eth0'}]
+            self.patch_state(host='198.18.0.1')
+            gets = [call[6:] for call in self.capture('status') and self.kernel.calls if call[4:6] == ('route', 'get')]
+            self.assertNotIn(('198.18.0.1', 'uid', '65534'), gets)
+            self.assertIn(('198.18.0.1', 'uid', '999', 'ipproto', 'tcp', 'dport', '4066'), gets)
+
+    def test_an_nft_listing_that_fails_is_never_taken_for_no_guard(self):
+        # Before 2026-12 any failing nft list was taken for \"no table\": status could call a guard gone
+        # (or an OFF clean) that it could not see, and OFF went on without deleting it.
+        failure = (1, 'netlink: Error: cache initialization failed: Operation not permitted')
+        unknown = '无法列出 nft 规则表，无法核实防直连规则：netlink: Error: cache initialization failed: Operation not permitted'
+        with self.subTest('ON: neither there nor gone'):
+            self.kernel.tables_error = failure
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('防直连：未知（无法列出 nft 规则表）', output)
+            self.assertIn('DNS 接管：未知（无法列出 nft 规则表）', output)
+            self.assertIn('检查异常：' + unknown, output)
+            self.assertNotIn('防直连规则表缺失', output)
+            self.assertEqual(self.mutations(), [])
+        with self.subTest('OFF: not known to be clean'):
+            self.reset()
+            self.make_off()
+            self.kernel.tables_error = failure
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('代理状态：OFF，但无法核实是否还有残留', output)
+            self.assertIn('检查异常：' + unknown, output)
+        with self.subTest('OFF refuses before its first change'):
+            self.reset()
+            self.kernel.tables_error = failure
+            before = self.world()
+            code, out, err = self.run_entry('off')
+            self.assertEqual(code, 1)
+            self.assertTrue(err.startswith('xq-proxy: ' + unknown + '\n'), err)
+            self.assertEqual(self.mutations(), [])
+            self.assertEqual(self.world(), before)
+        with self.subTest('a listing nft answers with what is not JSON'):
+            self.reset()
+            self.kernel.tables = lambda: 'table inet xq_proxy'
+            with self.assertRaisesRegex(RuntimeError, '^nft -j list tables 的输出无法解析'):
+                self.g['guard_loaded']()
+        with self.subTest('a table of that name in another family is not the guard'):
+            self.reset()
+            self.make_off()
+            self.kernel.foreign_tables = [('ip', 'xq_proxy'), ('inet', 'filter')]
+            self.assertFalse(self.g['guard_loaded']())
+            result, output = self.capture('status')
+            self.assertEqual(result, 0, output)
+        with self.subTest('ON: table exists in list tables, but stateless listing fails'):
+            self.reset()
+            run = self.kernel.run
+            def stateless_fails(args, **kw):
+                if tuple(args) == ('/usr/sbin/nft', '--stateless', 'list', 'table', 'inet', 'xq_proxy'):
+                    raise RuntimeError('/usr/sbin/nft --stateless list table inet xq_proxy：35 秒内没有完成')
+                return run(args, **kw)
+            self.g['run'] = stateless_fails
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('防直连：未知（无法列出 nft 规则表）', output)
+            self.assertIn('检查异常：/usr/sbin/nft --stateless list table inet xq_proxy：35 秒内没有完成', output)
+        with self.subTest('clean OFF: transient listing failure in off_residue refuses ON before any change'):
+            self.reset()
+            self.make_off()
+            run = self.kernel.run
+            calls = []
+            def transient(args, **kw):
+                if tuple(args) == ('/usr/sbin/nft', '-j', 'list', 'tables') and not calls:
+                    calls.append(1)
+                    return SimpleNamespace(returncode=failure[0], stdout='', stderr=failure[1])
+                return run(args, **kw)
+            self.g['run'] = transient
+            self.assert_clean_on_refused(unknown)
+        with self.subTest('recovery_hint still reports known rule residue when nft listing fails'):
+            self.reset()
+            self.enabled.unlink()
+            self.kernel.tables_error = failure
+            self.assertEqual(self.g['recovery_hint'](), INCOMPLETE_OFF)
+
+    def test_a_rule_listing_that_fails_is_named_not_taken_for_no_rules(self):
+        listing = ('ip','-N','-j','-4','rule','show')
+        run = self.kernel.run
+        def failing(args, **kwargs):
+            if tuple(args) == ('/usr/sbin/ip', *listing[1:]):
+                self.kernel.calls.append(listing)
+                if kwargs.get('check', True):
+                    raise RuntimeError('/usr/sbin/ip -N -j -4 rule show: Dump terminated')
+                return SimpleNamespace(returncode=2, stdout='', stderr='Dump terminated')
+            return run(args, **kwargs)
+        self.g['run'] = failing
+        result, output = self.capture('status')
+        self.assertEqual(result, 1, output)
+        self.assertIn('检查异常：无法列出 -4 策略路由，无法核实本功能的规则：/usr/sbin/ip -N -j -4 rule show: Dump terminated', output)
+        self.assertNotIn('缺失或不匹配', output)
+        self.g['run'] = run
+        self.make_off()
+        self.g['run'] = failing
+        result, output = self.capture('status')
+        self.assertEqual(result, 1, output)
+        self.assertIn('检查异常：无法列出 -4 策略路由：/usr/sbin/ip -N -j -4 rule show: Dump terminated', output)
+
+    def test_a_command_that_does_not_finish_in_time_is_a_failure_named_as_one(self):
+        def slow(args, **kwargs):
+            raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+        self.g['subprocess'] = SimpleNamespace(run=slow, TimeoutExpired=subprocess.TimeoutExpired,
+                                               SubprocessError=subprocess.SubprocessError)
+        with self.assertRaises(RuntimeError) as caught:
+            self.original['run']([self.g['NFT'], '-j', 'list', 'tables'])
+        self.assertEqual(str(caught.exception), '/usr/sbin/nft -j list tables：35 秒内没有完成')
+        with self.assertRaises(RuntimeError) as caught:
+            self.original['run']([self.g['SYSTEMCTL'], 'restart', 'xq-proxy.service'], timeout=45)
+        self.assertEqual(str(caught.exception), '/usr/bin/systemctl restart xq-proxy.service：45 秒内没有完成')
+        # boot-off still resets the switch when systemd does not tell its state in time.
+        self.g['run'] = lambda args, **kwargs: slow(args, timeout=35) if args[1:2] == ['show'] else self.kernel.run(args, **kwargs)
+        self.assertIsNone(self.g['system_state']())
+
+    def test_repaired_on_has_the_core_judge_the_configuration_before_it_replaces_the_file(self):
+        # A repeated ON that writes a new configuration (here: another physical interface) and the core
+        # refuses it: before 2026-12 the file was replaced first, so an automatic restart would load it.
+        self.kernel.main_routes = [{'dst': 'default', 'gateway': '172.21.32.1', 'dev': 'eth1'},
+                                   {'dst': '172.21.32.0/20', 'dev': 'eth1'}]
+        self.kernel.devices.add('eth1')
+        self.kernel.core_check_error = 'FATAL[0000] decode config at {}: bad\n'
+        before = self.config.read_bytes()
+        code, out, err = self.run_entry('on')
+        self.assertEqual(code, 1)
+        self.assertIn('代理核心配置未通过 sing-box check：FATAL[0000] decode config at <待安装的 sing-box.json>: bad', err)
+        self.assertEqual(self.config.read_bytes(), before)
+        ((path, text),) = self.kernel.checked
+        self.assertNotEqual(Path(path), self.config)
+        self.assertIn('"bind_interface": "eth1"', text)
+        self.assertNotIn(RESTART, self.kernel.calls)
+
+    def test_prepare_starts_no_core_on_a_configuration_this_controller_did_not_generate(self):
+        extra = json.loads(self.config.read_text())
+        extra['outbounds'].append({'type': 'direct', 'tag': 'direct'})
+        cases = (('another outbound beside Karing\'s', json.dumps(extra, indent=2) + '\n'),
+                 ('not JSON', '{"outbounds": ['),
+                 ('for another gateway', json.dumps(self.g['config'](dict(self.state, host='172.21.32.9')), indent=2) + '\n'))
+        for label, text in cases:
+            with self.subTest(label):
+                self.reset()
+                self.config.write_text(text)
+                record = self.record.read_bytes()
+                with mock.patch.dict(os.environ, {'INVOCATION_ID': self.kernel.new_start()}), \
+                        self.assertRaisesRegex(RuntimeError, '不是控制器按状态记录生成的配置（被改动或写坏）；拒绝启动核心'):
+                    self.original['prepare']()
+                self.assertEqual(self.record.read_bytes(), record)
+        with self.subTest('a state record that cannot be read'):
+            self.reset()
+            self.statefile.write_text('{"uid": ')
+            with mock.patch.dict(os.environ, {'INVOCATION_ID': self.kernel.new_start()}), \
+                    self.assertRaisesRegex(RuntimeError, '^无法按状态记录生成预期的代理核心配置（UnreadableState: 状态记录 '):
+                self.original['prepare']()
+        with self.subTest('what it generates: recorded by the digest of the bytes it read'):
+            self.reset()
+            initial = self.config.read_bytes()
+            loads = json.loads
+            def mutate_after_read(data):
+                parsed = loads(data)
+                # Mutate the file on disk after prepare() read it once: prepare() must hash the bytes it read.
+                self.config.write_bytes(initial + b'\n')
+                return parsed
+            with mock.patch.dict(self.g, {'json': SimpleNamespace(loads=mutate_after_read, dumps=json.dumps)}), \
+                    mock.patch.dict(os.environ, {'INVOCATION_ID': self.kernel.new_start()}):
+                self.original['prepare']()
+            record = self.read_record()
+            self.assertEqual((record['config_digest'], record['loaded']), (sha256(initial), False))
+        with self.subTest('systemd restarts the core onto an altered file: no core, no routes'):
+            self.reset()
+            self.config.write_text(cases[0][1])
+            self.kernel.restart()
+            self.assertFalse(self.kernel.core)
+
+    def test_a_core_account_made_again_leaves_no_rule_behind_whatever_step_fails(self):
+        # The account xq-proxy now has UID 1001; rule 18401 of the core still names 999. Before 2026-12
+        # the record took 1001 before the rule was replaced: an ON that failed in between left 999's rule
+        # to nobody, OFF kept it and every later ON refused over it.
+        old = {'priority': 18401, 'src': 'all', 'uid_start': 999, 'uid_end': 999, 'table': '254'}
+        def failed_on():
+            self.reset()
+            self.g['pwd'] = SimpleNamespace(getpwnam=lambda _: SimpleNamespace(pw_uid=1001))
+            # The old account's core has gone (with a running one, its sockets of UID 999 on the entry
+            # keep any ON from going on); the next core runs as 1001.
+            self.kernel.core = self.kernel.link_up = False
+            self.kernel.listener_uid = 1001
+            self.kernel.karing_connect_error = ConnectionRefusedError(111, 'Connection refused')
+            code, out, err = self.run_entry('on')
+            self.assertEqual(code, 1)
+            state = self.load_state()
+            self.assertEqual((state['uid'], state['replaced_uids']), (1001, [999]))
+            self.assertIn(old, self.kernel.rules4)
+            self.kernel.karing_connect_error = None
+        with self.subTest('status names the rule as not the one wanted'):
+            failed_on()
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('检查异常：代理用户路由规则缺失或不匹配', output)
+        with self.subTest('OFF deletes it as this feature\'s'):
+            failed_on()
+            result, output = self.capture('off')
+            self.assertEqual(result, 0, output)
+            self.assertFalse([rule for rule in self.kernel.rules4 if rule['priority'] in RESERVED4])
+            self.assertNotIn('replaced_uids', self.load_state())
+        with self.subTest('the next ON replaces it'):
+            failed_on()
+            result, output = self.capture('on')
+            self.assertEqual(result, 0, output)
+            (rule,) = [rule for rule in self.kernel.rules4 if rule['priority'] == 18401]
+            self.assertEqual((rule['uid_start'], rule['uid_end']), (1001, 1001))
+            self.assertNotIn('replaced_uids', self.load_state())
+        with self.subTest('two UID changes when the first ON stopped after replacing 18401 before save'):
+            for recover in ('off', 'on'):
+                self.reset()
+                self.g['pwd'] = SimpleNamespace(getpwnam=lambda _: SimpleNamespace(pw_uid=1001))
+                self.kernel.core = self.kernel.link_up = False
+                self.kernel.listener_uid = 1001
+                # ON #1 replaces 999 with 1001 in the kernel, then gets cut short before save(s) pops replaced_uids.
+                self.kernel.after_call = lambda args, _: (
+                    setattr(self.kernel, 'after_call', None) or (_ for _ in ()).throw(Interrupted('18401'))
+                    if args == ('ip', '-4', 'rule', 'add', 'pref', '18401', 'uidrange', '1001-1001', 'lookup', 'main') else None)
+                with self.assertRaises(Interrupted):
+                    self.capture('on')
+                self.assertEqual(self.load_state()['replaced_uids'], [999])
+                self.assertIn({'priority': 18401, 'src': 'all', 'uid_start': 1001, 'uid_end': 1001, 'table': '254'},
+                              self.kernel.rules4)
+                # Account recreated a second time as 1002; ON #2 fails at preflight after saving state.
+                self.g['pwd'] = SimpleNamespace(getpwnam=lambda _: SimpleNamespace(pw_uid=1002))
+                self.kernel.listener_uid = 1002
+                self.kernel.karing_connect_error = ConnectionRefusedError(111, 'Connection refused')
+                self.assertEqual(self.run_entry('on')[0], 1)
+                self.assertEqual(self.load_state()['replaced_uids'], [999, 1001])
+                self.kernel.karing_connect_error = None
+                result, output = self.capture(recover)
+                self.assertEqual(result, 0, output)
+                self.assertNotIn('replaced_uids', self.load_state())
+                if recover == 'off':
+                    self.assertFalse([rule for rule in self.kernel.rules4 if rule['priority'] in RESERVED4])
+                else:
+                    (rule,) = [rule for rule in self.kernel.rules4 if rule['priority'] == 18401]
+                    self.assertEqual((rule['uid_start'], rule['uid_end']), (1002, 1002))
+
+    def test_clean_on_refuses_a_device_of_the_tuns_name(self):
+        self.make_off()
+        self.kernel.foreign_links = ['xq-tun']
+        self.assert_clean_on_refused('已有名为 xq-tun 的网络接口，而代理核心没有运行：它不是本功能的；拒绝启用。'
+                                     '请先查明是哪个程序创建了它（ip -d link show xq-tun）')
+        self.assertEqual(self.kernel.handshakes, [])
+        # Empty stdout from ip -j link show is an error, never taken for no links.
+        self.kernel.foreign_links = []
+        run = self.kernel.run
+        self.g['run'] = lambda args, **kw: (SimpleNamespace(returncode=0, stdout='', stderr='')
+                                            if tuple(args) == ('/usr/sbin/ip', '-j', 'link', 'show') else run(args, **kw))
+        code, out, err = self.run_entry('on')
+        self.assertEqual((code, out), (1, ''))
+        self.assertIn('未改变网络', err)
+
+    def test_the_core_unit_restarts_the_core_whatever_ends_it_backing_off(self):
+        unit = Path(__file__).with_name('xq-proxy.service').read_text()
+        lines = [line for line in unit.splitlines() if line and not line.startswith('#')]
+        for wanted in ('Restart=always', 'RestartSec=2', 'RestartSteps=5', 'RestartMaxDelaySec=60',
+                       'StartLimitIntervalSec=0', 'ConditionPathExists=/var/lib/xq-proxy/enabled'):
+            self.assertEqual(lines.count(wanted), 1, wanted)
+        self.assertFalse([line for line in lines if line.startswith(('StartLimitBurst=', 'Restart=on-'))])
+        # OFF removes the marker before it stops the core: a restart after it is skipped by the condition.
+        calls = []
+        self.kernel.on_stop = lambda: calls.append(self.enabled.exists())
+        result, output = self.capture('off')
+        self.assertEqual((result, calls), (0, [False]), output)
+
+    def test_a_state_record_that_cannot_be_read(self):
+        for broken in ('{"uid": 999,', '[1, 2]', ''):
+            with self.subTest(broken=broken, action='ON and status refuse, naming it'):
+                self.reset()
+                self.statefile.write_text(broken)
+                for action in ('on', 'status'):
+                    before = self.world()
+                    code, out, err = self.run_entry(action)
+                    self.assertEqual(code, 1)
+                    self.assertTrue(err.startswith(f'xq-proxy: 状态记录 {self.statefile} 无法读取（'), err)
+                    self.assertIn('请执行 xq_proxyoff', err)
+                    self.assertEqual(self.world(), before)
+            for from_boot in (False, True):
+                with self.subTest(broken=broken, action='boot-off' if from_boot else 'off'):
+                    self.reset()
+                    for kept in self.state_dir.glob('state.json.unreadable-*'):
+                        kept.unlink()
+                    self.statefile.write_text(broken)
+                    self.kernel.zone_entries = [ZONE_ENTRY.format(mark=DNS_MARK)]
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        result, output = self.capture('off', from_boot=from_boot)
+                    self.assertEqual(result, 0, output)
+                    (kept,) = self.state_dir.glob('state.json.unreadable-*')
+                    self.assertEqual(kept.read_text(), broken)
+                    self.assertIn(f'已改名为 {kept}', err.getvalue())
+                    # Every rule, route, DNS mapping and the guard of this feature went.
+                    self.assertEqual(self.kernel.zone_entries, [])
+                    self.assertNotIn(ZONE_AFTER_OFF, output)
+                    self.assertFalse([rule for rule in self.kernel.rules4 if rule['priority'] in RESERVED4])
+                    self.assertFalse([rule for rule in self.kernel.rules6 if rule['priority'] in RESERVED6])
+                    self.assertEqual((self.kernel.routes4, self.kernel.routes6, self.kernel.guard), ([], [], False))
+                    self.assertEqual(self.load_state()['phase'], 'off')
+                    self.assertIn('代理状态：已关闭（恢复原网络）', output)
+        with self.subTest('a dangling symlink at state.json is also unreadable, not absent'):
+            self.reset()
+            self.statefile.unlink()
+            self.statefile.symlink_to(self.state_dir / 'nowhere')
+            self.assertEqual(self.run_entry('status')[0], 1)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.capture('off')[0], 0)
+            self.assertEqual(self.load_state()['phase'], 'off')
+
+    def test_a_state_record_without_a_field_says_so(self):
+        state = self.load_state()
+        del state['uid']
+        self.save(state)
+        self.kernel.guard = False
+        code, out, err = self.run_entry('on')
+        self.assertEqual(code, 1)
+        self.assertTrue(err.startswith(f"xq-proxy: 状态记录 {self.statefile} 缺少字段 'uid'（可能损坏或来自很旧的版本）；"
+                                       '请执行 xq_proxyoff 清理后再执行 xq_proxyon\n'), err)
+
+    def deployment_tree(self):
+        """Files and directories as status checks them, below a root of their own (DEPLOY_ROOT)."""
+        top = self.root/'deploy'
+        shutil.rmtree(top, ignore_errors=True)
+        (top/'usr'/'bin').mkdir(parents=True)
+        (top/'etc'/'xq-proxy').mkdir(parents=True)
+        (top/'var'/'lib'/'xq').mkdir(parents=True)
+        (top/'usr'/'bin'/'sing-box').write_text('core\n')
+        (top/'etc'/'xq-proxy'/'sing-box.json').write_text('{}\n')
+        for path in (top, top/'usr', top/'usr'/'bin', top/'etc', top/'etc'/'xq-proxy',
+                     top/'var', top/'var'/'lib', top/'var'/'lib'/'xq'):
+            path.chmod(0o755)
+        (top/'usr'/'bin'/'sing-box').chmod(0o755)
+        (top/'etc'/'xq-proxy'/'sing-box.json').chmod(0o644)
+        self.g.update(DEPLOYED=(top/'usr'/'bin'/'sing-box', top/'etc'/'xq-proxy',
+                                top/'etc'/'xq-proxy'/'sing-box.json', top/'var'/'lib'/'xq'),
+                      OPTIONAL_DEPLOYED=frozenset({top/'etc'/'xq-proxy'/'sing-box.json'}),
+                      DEPLOY_ROOT=top)
+        return top
+
+    def test_status_names_installed_files_others_could_change(self):
+        with self.subTest('root\'s alone, with or without optional config file: nothing to name'):
+            top = self.deployment_tree()
+            self.assertEqual(self.g['deployment_issues'](), [])
+            (top/'etc'/'xq-proxy'/'sing-box.json').unlink()
+            self.assertEqual(self.g['deployment_issues'](), [])
+            result, output = self.capture('status')
+            self.assertEqual(result, 0, output)
+        cases = (('world-writable only (0o646)', lambda top: (top/'usr'/'bin'/'sing-box').chmod(0o757),
+                  '非 root 用户可以改写部署文件或其上级目录：{top}/usr/bin/sing-box'),
+                 ('group-writable only (0o664) with non-root gid',
+                  lambda top: (top/'etc'/'xq-proxy'/'sing-box.json').chmod(0o664),
+                  '非 root 用户可以改写部署文件或其上级目录：{top}/etc/xq-proxy/sing-box.json'),
+                 ('a directory above one', lambda top: (top/'usr').chmod(0o757),
+                  '非 root 用户可以改写部署文件或其上级目录：{top}/usr'),
+                 ('a dangling link in place of a parent directory stops at the link',
+                  lambda top: (shutil.rmtree(top/'usr'/'bin'), (top/'usr'/'bin').symlink_to(top/'nowhere')),
+                  '部署文件或其上级目录是符号链接：{top}/usr/bin'),
+                 ('a link in place of a directory', lambda top: (shutil.rmtree(top/'var'/'lib'/'xq'),
+                                                                 (top/'var'/'lib'/'xq').symlink_to(top/'usr')),
+                  '部署文件或其上级目录是符号链接：{top}/var/lib/xq'),
+                 ('one that is gone', lambda top: (top/'usr'/'bin'/'sing-box').unlink(),
+                  '无法检查部署文件：{top}/usr/bin/sing-box（No such file or directory）'),
+                 ('another owner', lambda top: self.g.update(LOCK_OWNER=os.getuid() + 1),
+                  '非 root 用户可以改写部署文件或其上级目录：{top}、{top}/usr、{top}/usr/bin、{top}/usr/bin/sing-box'))
+        for label, change, issue in cases:
+            with self.subTest(label):
+                self.reset()
+                top = self.deployment_tree()
+                change(top)
+                result, output = self.capture('status')
+                self.assertEqual(result, 1, output)
+                self.assertIn('检查异常：' + issue.format(top=top), output)
+                self.g['LOCK_OWNER'] = os.getuid()
+
+    def test_status_local_reads_this_host_alone_and_fingerprint_names_the_files(self):
+        result, output = self.capture('status', local_only=True)
+        self.assertEqual(result, 0, output)
+        self.assertEqual(self.probes, [])
+        self.assertIn('默认 DNS 连通性：未探测（--local 只检查本机）', output)
+        self.g['os'] = Euid(0)
+        self.g['locked'] = contextlib.nullcontext
+        code, out, err = self.run_entry(None, argv=['xq-proxyctl', 'status', '--local'])
+        self.assertEqual((code, err, self.probes), (0, '', []), out)
+        # Single space-containing argument is rejected, not split into two.
+        for bad_argv in (['xq-proxyctl', 'status', '--probe'], ['xq-proxyctl', 'status --local']):
+            code, out, err = self.run_entry(None, argv=bad_argv)
+            self.assertEqual((code, out), (1, ''))
+            self.assertTrue(err.startswith('xq-proxy: Usage: xq-proxyctl on|off|status [--local|--fingerprint]|fingerprint\n'), err)
+        units = self.root/'units'
+        units.mkdir()
+        (units/'xq-proxy.service').write_text('[Unit]\n')
+        self.g.update(INSTALLED=str(CONTROLLER), UNIT_DIR=units)
+        expected = [
+            sha256(CONTROLLER.read_bytes())[:12] + f'  {CONTROLLER}',
+            sha256(b'[Unit]\n')[:12] + f'  {units}/xq-proxy.service',
+            f'missing  {units}/xq-proxy-boot.service',
+            sha256(self.core_binary.read_bytes())[:12] + f'  {self.core_binary}',
+            sha256(self.config.read_bytes())[:12] + f'  {self.config}']
+        for argv in (['xq-proxyctl', 'fingerprint'], ['xq-proxyctl', 'status', '--fingerprint']):
+            code, out, err = self.run_entry(None, argv=argv)
+            self.assertEqual((code, err), (0, ''))
+            self.assertEqual(out.splitlines(), expected)
+
+    def is_mutation(self, call):
+        return call in self.mutations_of([call])
+
+    def mutations_of(self, calls):
+        saved = self.kernel.calls
+        try:
+            self.kernel.calls = list(calls)
+            return self.mutations()
+        finally:
+            self.kernel.calls = saved
+
+    def test_off_converges_whichever_change_of_on_or_off_is_cut_short_or_fails(self):
+        # Every command ON or OFF runs is, in turn, made to fail before taking effect (run() raises),
+        # cut short before taking effect, or cut short right AFTER taking effect in the kernel
+        # ("生效后中断"): status never reports a dirty/incomplete state as healthy/clean, retrying ON
+        # directly after an interrupted ON converges to 0, and OFF always converges to a clean OFF
+        # from which the next ON succeeds.
+        def first_on():
+            self.make_off()
+        def new_gateway():
+            self.kernel.main_routes = [{'dst': 'default', 'gateway': '172.21.32.9', 'dev': 'eth0'},
+                                       {'dst': '172.21.32.0/20', 'dev': 'eth0'}]
+        def new_account():
+            self.g['pwd'] = SimpleNamespace(getpwnam=lambda _: SimpleNamespace(pw_uid=1001))
+            self.kernel.core = self.kernel.link_up = False
+            self.kernel.listener_uid = 1001
+        scenarios = (('first ON', first_on, 'on'), ('repeated ON, new gateway', new_gateway, 'on'),
+                     ('repeated ON, core account made again', new_account, 'on'), ('OFF', lambda: None, 'off'))
+        for label, arrange, action in scenarios:
+            self.reset()
+            arrange()
+            result, output = self.capture(action)
+            self.assertEqual(result, 0, output)
+            total_calls = len(self.kernel.calls)
+            self.assertGreater(total_calls, 5, label)
+            for index in range(total_calls):
+                for how in ('fails', 'after'):
+                    with self.subTest(label, call=index, how=how):
+                        self.reset()
+                        arrange()
+                        seen = []
+                        def before(args, data):
+                            seen.append(args)
+                            if how == 'fails' and len(seen) == index + 1:
+                                self.kernel.on_call = None
+                                raise RuntimeError(' '.join(args) + '：35 秒内没有完成')
+                        def after(args, data):
+                            if how == 'after' and len(seen) == index + 1:
+                                self.kernel.after_call = None
+                                raise Interrupted(' '.join(args))
+                        self.kernel.on_call = before
+                        self.kernel.after_call = after
+                        with contextlib.suppress(Interrupted, RuntimeError), contextlib.redirect_stdout(io.StringIO()):
+                            self.g[action]()
+                        self.kernel.on_call = self.kernel.after_call = None
+                        stopped_at = seen[-1] if seen else None
+                        # Whenever an incomplete ON or any OFF residue exists, status must return 1.
+                        has_incomplete_on = self.enabled.exists() and self.load_state().get('phase') != 'active'
+                        has_off_residue = not self.enabled.exists() and bool(self.g['off_residue']())
+                        if has_incomplete_on or has_off_residue:
+                            self.assertEqual(self.capture('status')[0], 1, stopped_at)
+                        if action == 'on':
+                            # Retrying ON directly must converge to a healthy ON.
+                            saved_world = (copy.deepcopy(self.kernel.rules4), copy.deepcopy(self.kernel.rules6),
+                                           copy.deepcopy(self.kernel.routes4), copy.deepcopy(self.kernel.routes6),
+                                           self.kernel.guard, self.kernel.table, self.kernel.core, self.kernel.link_up,
+                                           self.kernel.invocation, self.kernel.main_pid,
+                                           self.statefile.read_bytes() if self.statefile.exists() else None,
+                                           self.enabled.exists(), self.runtime.exists(),
+                                           self.config.read_bytes() if self.config.exists() else None,
+                                           self.record.read_bytes() if self.record.exists() else None)
+                            result, output = self.capture('on')
+                            self.assertEqual(result, 0, f'retry ON after {how} {stopped_at}: {output}')
+                            # Restore the interrupted state so we also prove OFF converges from it.
+                            (self.kernel.rules4, self.kernel.rules6, self.kernel.routes4, self.kernel.routes6,
+                             self.kernel.guard, self.kernel.table, self.kernel.core, self.kernel.link_up,
+                             self.kernel.invocation, self.kernel.main_pid, state_bytes, en, rt, cfg, rec) = saved_world
+                            for path, data in ((self.statefile, state_bytes), (self.config, cfg), (self.record, rec)):
+                                path.write_bytes(data) if data is not None else path.unlink(missing_ok=True)
+                            self.enabled.write_text('on\n') if en else self.enabled.unlink(missing_ok=True)
+                            self.runtime.write_text('on\n') if rt else self.runtime.unlink(missing_ok=True)
+                        result, output = self.capture('off')
+                        self.assertEqual(result, 0, f'{how} {stopped_at}: {output}')
+                        self.assertFalse([rule for rule in self.kernel.rules4 if rule['priority'] in RESERVED4], stopped_at)
+                        self.assertFalse([rule for rule in self.kernel.rules6 if rule['priority'] in RESERVED6], stopped_at)
+                        self.assertEqual((self.kernel.routes4, self.kernel.routes6, self.kernel.guard, self.kernel.core),
+                                         ([], [], False, False), stopped_at)
+                        self.assertFalse(self.enabled.exists() or self.runtime.exists(), stopped_at)
+                        result, output = self.capture('status')
+                        self.assertEqual(result, 0, f'{how} {stopped_at}: {output}')
+                        result, output = self.capture('on')
+                        self.assertEqual(result, 0, f'{how} {stopped_at}: {output}')
 
 
 if __name__ == '__main__':

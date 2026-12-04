@@ -5,8 +5,9 @@ After=local-fs.target
 Before=shutdown.target
 Conflicts=shutdown.target
 ConditionPathExists=/var/lib/xq-proxy/enabled
-StartLimitIntervalSec=30
-StartLimitBurst=5
+# No start limit: Restart= below backs off on its own. OFF removes the marker above before it
+# stops the core, so no restart follows an OFF.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -23,8 +24,14 @@ NoNewPrivileges=yes
 ExecStartPre=+/usr/local/sbin/xq-proxyctl prepare
 ExecStart=/usr/bin/sing-box run -c /etc/xq-proxy/sing-box.json
 ExecStartPost=+/usr/local/sbin/xq-proxyctl attach
-Restart=on-failure
+# Whatever ends the core (a crash, a clean exit, a kill) while the switch is ON, it is started
+# again, through prepare (which refuses a configuration this controller did not generate) and
+# attach; the delay grows from 2 s to at most 60 s over 5 restarts (systemd 254+; an older one
+# ignores the two settings and keeps 2 s).
+Restart=always
 RestartSec=2
+RestartSteps=5
+RestartMaxDelaySec=60
 TimeoutStartSec=15
 TimeoutStopSec=10
 KillMode=control-group

@@ -43,7 +43,12 @@ SIGHUP (the terminal closed) and SIGTERM; output that can no longer be shown
 upgrade.log. An --install that ended without recording its result (killed, or
 the machine stopped) leaves a manifest that still says backed-up: the next
 --install finishes its verification and names that backup for --rollback.
---rollback restores such a backup, also only from a clean OFF. The controller's
+--rollback restores such a backup, also only from a clean OFF. Ctrl-C, SIGHUP and
+SIGTERM stop it only before its first change; from then on they are ignored and it
+completes, its output kept in upgrade.log whether or not it can be shown. One ended
+outright (killed, the machine stopped) leaves a manifest that says rolling-back:
+the next --rollback of that backup finishes it, and --check and --install name it
+and replace nothing until then. The controller's
 lock is not taken: do not switch the proxy while this runs.
 
 --root DIR puts DIR in front of every absolute path. It exists for
@@ -147,19 +152,22 @@ RELEASES = {
         '73c988924fb669fa28512e2b0153d7e996c5a3708105dbc4311ae8ace282e1f3': '2026-11-15',
         '13d565953691edf55f28845e2d86b415f7b9db5cfc37bc9631aa9bfadeb6be5e': '2026-11-27',
         'a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78': '2026-11-28',
+        '6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be': '2026-12-04',
     },
     SERVICE: {
         'c1d5352ada541ee0eccfbe8381181e83c451b5f3cf44c3788ceb0573ce412a37': '2026-11-14、2026-11-15',
         'bb58a34dfd8f4df94b5624baf4b4ef5ace20f92ff71964f5de992a404a3b97e0': '2026-11-27',
         '0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6': '2026-11-28',
+        'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04',
     },
     BOOT: {
         '5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4':
-            '2026-11-14、2026-11-15、2026-11-27、2026-11-28',
+            '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04',
     },
     'proxy.bash': {
         '7497fe2cdac850694e68e4b23867b87223638bf9c46433db33c58f6ba5928799': '2026-11-14、2026-11-15、2026-11-27',
         'b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c': '2026-11-28',
+        'd20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305': '2026-12-04',
     },
 }
 
@@ -511,6 +519,7 @@ class Plan:
         self.sums = False               # every source is the reviewed one of SHA256SUMS
         self.revision = []              # what the new revision needs of this machine and does not find
         self.pending = []               # unfinished --install of this revision: (backup, manifest, entries)
+        self.rollbacks = []             # --rollback that ended after it began changing files: (backup, manifest)
 
     @property
     def changes(self):
@@ -533,7 +542,15 @@ class Plan:
     def blockers(self):
         """The problems, and what stands in the way only because files are to be replaced."""
         return (self.problems + ([self.backups] if self.changes and self.backups else [])
-                + (self.revision if self.changes else []))
+                + (self.revision if self.changes else []) + (self.unfinished_rollbacks() if self.needed else []))
+
+    def unfinished_rollbacks(self):
+        """An interrupted --rollback left some files as its backup has them and some as the upgrade
+        installed them. An upgrade over that would back up a mixture, and undoing it would take both
+        backups in the right order: the rollback is finished first."""
+        return [f'{backup} 的回滚（{manifest.get("rollback_started", "?")} 开始）没有完成：已安装的文件可能一部分'
+                f'已放回、一部分仍是升级换上的版本。先补完回滚：sudo python3 -I {SCRIPT} --rollback {backup}，'
+                '再重新检查和升级' for backup, manifest in self.rollbacks]
 
     def refused(self):
         return bool(self.blockers()) or (self.needed and bool(self.residue))
@@ -1147,6 +1164,7 @@ def examine(system, source, user):
         plan.revision = attempt(lambda: revision_issues(system, plan)) or []
     if plan.sources:
         plan.pending = unfinished(system, plan)
+    plan.rollbacks = interrupted_rollbacks(system)
     attempt(lambda: check_core(system, plan))
     attempt(lambda: check_core_user(system, plan))
     shown = attempt(lambda: unit_issues(system))
@@ -1217,6 +1235,9 @@ def describe(plan, out):
     for backup, manifest, _ in plan.pending:
         out.say(f'未完成的升级：{backup}（{manifest.get("created", "?")} 建立，清单结果仍是 backed-up：'
                 '文件换上之后没有记下结果）；--install 补做验证')
+    for backup, manifest in plan.rollbacks:
+        out.say(f'未完成的回滚：{backup}（{manifest.get("rollback_started", "?")} 开始，清单结果仍是 rolling-back：'
+                f'可能只放回了一部分文件）；用 sudo python3 -I {SCRIPT} --rollback {backup} 补完')
     if plan.residue:
         out.say('开关与残留：' + ('ON' if plan.on else 'OFF，但不干净'))
         for issue in plan.residue:
@@ -1295,7 +1316,11 @@ def rollback_commands(out, backups, lead):
 def next_steps(out, backups, controller, renewed=False):
     """What to try after an upgrade. `backups`: what --rollback takes, newest first;
     `controller`: the installed controller, whose boot-off the journal must show; `renewed`:
-    proxy.bash got new content, whose functions a shell started before it does not have."""
+    proxy.bash got new content, whose functions a shell started before it does not have.
+
+    The restart comes while ON, before any OFF: started from OFF, boot-off has nothing to reset
+    and still records the same 'boot-off completed', which proves nothing about resetting an ON.
+    Only then ON again, and the OFF last, from a proxy that was reset and switched on afresh."""
     prefix = digest(controller)[:12]
     first = 2 if renewed else 1
     out.say('下一步请在自己的终端执行（开启后 WSL 发往公网的流量经过 TUN，私网地址直连；依赖本机网络的会话会受影响）：')
@@ -1308,13 +1333,17 @@ def next_steps(out, backups, controller, renewed=False):
     out.say('     应返回 0：已开启，没有“检查异常”行，默认 DNS 探测成功')
     out.say(f'  {first + 2}. systemctl show -p MainPID --value xq-proxy.service')
     out.say('     记下核心 PID；再执行一次 xq_proxyon，PID 应不变（重复 ON 不重启健康的核心）')
-    out.say(f'  {first + 3}. xq_proxyoff，然后 xq_proxystatus')
-    out.say('     应为已关闭，且没有残留')
-    out.say(f'  {first + 4}. 在 Windows PowerShell 执行 wsl --terminate <发行版名>，完整重启发行版；重新进入后先不要 ON：')
+    out.say(f'  {first + 3}. 保持 ON（不要先 xq_proxyoff），在 Windows PowerShell 执行 wsl --terminate <发行版名>，'
+            '完整重启发行版（wsl --shutdown 关闭所有发行版并冷启动 WSL 虚拟机，也可以）；重新进入后先不要 ON：')
     out.say('     xq_proxystatus 应为 OFF；sudo journalctl -b -t xq-proxyctl --no-pager 中应有一条'
             f'“boot-off completed: … controller {prefix}”')
     out.say(f'     （{prefix} 是新版控制器 sha256 的前 12 位。WSL 不重启虚拟机时，-b 也列出升级前旧版控制器写的 '
-            'boot-off completed，它们不带这个前缀，不算数）')
+            'boot-off completed，它们不带这个前缀，不算数。从 OFF 重启时 boot-off 没有东西可复位，'
+            '也会记下 boot-off completed（0 rules, 0 routes…），所以要在 ON 时重启）')
+    out.say(f'  {first + 4}. xq_proxyon，然后 xq_proxystatus')
+    out.say('     应返回 0：已开启，没有“检查异常”行，默认 DNS 探测成功')
+    out.say(f'  {first + 5}. xq_proxyoff，然后 xq_proxystatus')
+    out.say('     应为已关闭，且没有残留')
     rollback_commands(out, backups, '回到升级前的版本（同样须先 OFF）')
 
 
@@ -1603,11 +1632,9 @@ def install(system, plan, out):
                 save_log(system, pending[0], out, 'completion.log')
 
 
-def unfinished(system, plan):
-    """The backups of an --install of this revision that ended before it recorded its result:
-    the manifest still says backed-up, and every file it lists was to become this directory's
-    version. Oldest first, as (backup, manifest, entries); one that does not load is skipped."""
-    new = {name: digest(data) for name, data in plan.sources.items()}
+def own_backups(system):
+    """Every backup below /var/backups that load_backup() accepts, oldest first, as (backup,
+    manifest, entries); one that does not load is skipped."""
     try:
         directory = open_dir(system, BACKUPS)
     except FAILURES:
@@ -1622,10 +1649,18 @@ def unfinished(system, plan):
             manifest, entries = load_backup(system, BACKUPS / name)
         except FAILURES:
             continue
-        if (manifest.get('result') == 'backed-up' and entries
-                and all(entry.installed == new.get(entry.name) for entry in entries)):
-            found.append((BACKUPS / name, manifest, entries))
+        found.append((BACKUPS / name, manifest, entries))
     return found
+
+
+def unfinished(system, plan):
+    """The backups of an --install of this revision that ended before it recorded its result:
+    the manifest still says backed-up, and every file it lists was to become this directory's
+    version. Oldest first, as (backup, manifest, entries); one that does not load is skipped."""
+    new = {name: digest(data) for name, data in plan.sources.items()}
+    return [(backup, manifest, entries) for backup, manifest, entries in own_backups(system)
+            if manifest.get('result') == 'backed-up' and entries
+            and all(entry.installed == new.get(entry.name) for entry in entries)]
 
 
 # ---- rollback
@@ -1679,10 +1714,37 @@ def load_backup(system, logical):
 
 
 def rollback(system, given, out):
+    """Put a backup that --install made back, from a clean OFF.
+
+    Ctrl-C, SIGHUP and SIGTERM stop it only while it reads and checks: nothing has been changed
+    then. Once the first change is near they are ignored, as by install()'s restore (and so by
+    the commands it runs): a rollback that has begun completes. What no handler sees (SIGKILL,
+    the machine stopping) can still end it between two files; the manifest says rolling-back
+    from before the first write until the result is recorded. Each file is then either the
+    backup's copy or still what the upgrade installed, which the next --rollback of that backup
+    accepts as it is, putting back the rest (with the daemon-reload a stale unit needs) and
+    saying that it finishes the interrupted one; --check and --install name such a backup and
+    replace nothing until it is finished."""
     logical = Path(os.path.abspath(given))
+    with Interruptions() as interruptions:
+        try:
+            return restore(system, logical, out, interruptions)
+        except KeyboardInterrupt as exc:        # raised only while armed: before any change
+            out.say(f'回滚中断：{str(exc) or type(exc).__name__}。还没有放回任何文件（未改动任何东西）；'
+                    f'需要时重新执行：sudo python3 -I {SCRIPT} --rollback {logical}')
+            return 1
+
+
+def restore(system, logical, out, interruptions):
+    """rollback() under its Interruptions: the checks, then the restore, which nothing stops."""
     problems = list(system.host_issues())
     manifest, entries = load_backup(system, logical)
     out.say(f'备份目录：{logical}（{manifest.get("created", "?")} 建立，结果 {manifest.get("result", "?")}）')
+    # An earlier --rollback of this backup ended after it began changing files (rolling_back()).
+    finishing = manifest.get('result') == 'rolling-back'
+    if finishing:
+        out.say(f'上次回滚（{manifest.get("rollback_started", "?")} 开始）没有记下结果，可能只放回了一部分文件；'
+                '本次逐个核对，放回其余的文件，再检查状态')
     pending = []
     for entry in entries:
         now = inspect(system, entry.path, entry.account)
@@ -1696,11 +1758,11 @@ def rollback(system, given, out):
                     f'（{mode_text(entry.mode)} {entry.uid}:{entry.gid}）')
     if manifest.get('state'):
         out.say(f'状态文件 {STATEFILE} 保持现状（升级前的副本 {logical / "state.json"} 只供核对）')
-    # A restore whose daemon-reload failed leaves the right files but a stale systemd.
+    # A restore whose daemon-reload failed, or never came, leaves the right files but a stale systemd.
     stale = [unit for unit in UNITS if unit_properties(system, unit)['NeedDaemonReload'] == 'yes']
     if stale:
         out.say('systemd：' + '、'.join(stale) + ' 在内存中的副本与磁盘不同，将执行 systemctl daemon-reload')
-    on, residue = off_residue(system) if pending or stale else (False, [])
+    on, residue = off_residue(system) if pending or stale or finishing else (False, [])
     if residue:
         out.say('开关与残留：' + ('ON' if on else 'OFF，但不干净'))
         for issue in residue:
@@ -1712,27 +1774,48 @@ def rollback(system, given, out):
         guidance(out, '回滚', problems, on=on, residue=residue,
                  then=[f'sudo python3 -I {SCRIPT} --rollback {logical}'], leftovers_off=clears_leftovers(system, newer))
         return 1
-    if not pending and not stale:
+    if not pending and not stale and not finishing:
         out.say('已是备份中的版本，无需回滚。')
         return 0
-    failed, reload_failed = put_back(system, pending, bool(stale) or any(entry.name in UNITS for entry in pending),
-                                     out)
-    healthy = after_restore(system, out)
-    incomplete = bool(failed or reload_failed)
-    manifest['result'] = 'rollback-failed' if incomplete else 'rolled-back'
-    manifest['rolled_back'] = utc()
-    with contextlib.suppress(*FAILURES):
-        write_manifest(system, logical, manifest)
-    save_log(system, logical, out)
-    system.event(f'rollback from {logical}: '
-                 + ('failed: ' + '; '.join(filter(None, failed + [reload_failed])) if incomplete else 'files restored'),
-                 syslog.LOG_WARNING if incomplete or not healthy else syslog.LOG_INFO)
-    if incomplete:
-        report_put_back(out, failed, reload_failed, logical)
-        return 1
-    out.say('回滚完成：代理保持 OFF，网络和服务没有改动。' if healthy else
-            '文件已恢复，但恢复后的检查不正常；请执行 xq_proxystatus 查看。')
-    return 0 if healthy else 1
+    # From here on nothing stops the rollback: not a signal, not output that cannot be shown.
+    interruptions.disarm()
+    if not finishing:
+        manifest['result'] = 'rolling-back'
+        manifest['rollback_started'] = utc()
+        try:
+            write_manifest(system, logical, manifest)
+        except FAILURES as exc:
+            out.say(f'不能回滚（未改动任何东西）：无法在 {logical / MANIFEST} 中记下回滚开始（{exc}）；'
+                    '被中断的回滚要靠这条记录才能被认出')
+            return 1
+    try:
+        failed, reload_failed = put_back(system, pending,
+                                         bool(stale) or any(entry.name in UNITS for entry in pending), out)
+        healthy = after_restore(system, out)
+        incomplete = bool(failed or reload_failed)
+        manifest['result'] = 'rollback-failed' if incomplete else 'rolled-back'
+        manifest['rolled_back'] = utc()
+        with contextlib.suppress(*FAILURES):
+            write_manifest(system, logical, manifest)
+        system.event(f'rollback from {logical}: '
+                     + ('failed: ' + '; '.join(filter(None, failed + [reload_failed])) if incomplete else 'files restored')
+                     + ('; finished an interrupted rollback' if finishing else ''),
+                     syslog.LOG_WARNING if incomplete or not healthy else syslog.LOG_INFO)
+        if incomplete:
+            report_put_back(out, failed, reload_failed, logical)
+            return 1
+        out.say('回滚完成：代理保持 OFF，网络和服务没有改动。' if healthy else
+                '文件已恢复，但恢复后的检查不正常；请执行 xq_proxystatus 查看。')
+        return 0 if healthy else 1
+    finally:
+        save_log(system, logical, out)
+
+
+def interrupted_rollbacks(system):
+    """The backups whose --rollback ended after it began changing files, before it recorded its
+    result (the manifest still says rolling-back), oldest first, as (backup, manifest)."""
+    return [(backup, manifest) for backup, manifest, _ in own_backups(system)
+            if manifest.get('result') == 'rolling-back']
 
 
 # ---- command line

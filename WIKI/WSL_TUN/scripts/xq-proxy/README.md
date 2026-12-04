@@ -6,10 +6,14 @@
 
 | 版本 | 文件 | SHA256 | 状态 |
 | --- | --- | --- | --- |
-| 2026-11-28 修订（本目录） | `xq-proxyctl` | `a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78` | 原机器 2026-11-29 00:33 起运行，验收通过 |
-| 2026-11-28 修订（本目录） | `xq-proxy.service` | `0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6` | 原机器 2026-11-29 00:33 起运行；比 2026-11-27 多 `ExecStartPre=+/usr/local/sbin/xq-proxyctl prepare` |
-| 2026-11-28 修订（本目录） | `proxy.bash` | `b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c` | 原机器 2026-11-29 00:33 起运行；2026-11-14 以来第一次改动 |
-| 2026-11-28 修订（本目录） | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变，2026-11-29 升级时没有替换 |
+| 2026-12-04 修订（本目录） | `xq-proxyctl` | `6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be` | 修订 A：公网 ICMP 拒绝、干净 ON 前 DoH 路径预检、内核实际选路与部署文件检查、区分“没有”与“无法核实”、`prepare` 校验配置内容、消除多次 UID 变更孤儿规则、`state.json` 损坏留存清理、`status --local`/`--fingerprint` |
+| 2026-12-04 修订（本目录） | `xq-proxy.service` | `a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb` | `Restart=always`、`RestartSteps=5`、`RestartMaxDelaySec=60`、`StartLimitIntervalSec=0`（保留 `ConditionPathExists`） |
+| 2026-12-04 修订（本目录） | `proxy.bash` | `d20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305` | `xq_proxyon` 返回码以控制器为准、优先查询 `icanhazip.com`、清理 `ftp_proxy`/`FTP_PROXY` |
+| 2026-12-04 修订（本目录） | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变 |
+| 2026-11-28 修订 | `xq-proxyctl` | `a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78` | 原机器 2026-11-29 00:33 起运行，验收通过 |
+| 2026-11-28 修订 | `xq-proxy.service` | `0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6` | 原机器 2026-11-29 00:33 起运行；比 2026-11-27 多 `ExecStartPre=+/usr/local/sbin/xq-proxyctl prepare` |
+| 2026-11-28 修订 | `proxy.bash` | `b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c` | 原机器 2026-11-29 00:33 起运行；2026-11-14 以来第一次改动 |
+| 2026-11-28 修订 | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变，2026-11-29 升级时没有替换 |
 | 2026-11-27 修订 | `xq-proxyctl` | `13d565953691edf55f28845e2d86b415f7b9db5cfc37bc9631aa9bfadeb6be5e` | 原机器 2026-11-28 02:18:37 至 2026-11-29 00:33 运行，验收通过，已被替换；旧文件在升级备份 `/var/backups/xq-proxy-before-upgrade-20261129T083305Z-75ff7da9/` 中 |
 | 2026-11-27 修订 | `xq-proxy.service` | `bb58a34dfd8f4df94b5624baf4b4ef5ace20f92ff71964f5de992a404a3b97e0` | 同上；比 2026-11-14 多 `CAP_NET_BIND_SERVICE` |
 | 2026-11-27 修订 | `xq-proxy-boot.service`、`proxy.bash` | 与 2026-11-14 相同 | 不变，2026-11-28 升级时没有替换 |
@@ -702,8 +706,9 @@ sudo python3 -I upgrade.py --rollback /var/backups/xq-proxy-before-upgrade-<UTC>
 1. `xq_proxyon`：应返回 0 并显示公网出口 IP。
 2. `xq_proxystatus`：应返回 0，已开启，没有“检查异常”行，默认 DNS 探测成功。
 3. `systemctl show -p MainPID --value xq-proxy.service` 记下核心 PID，再执行一次 `xq_proxyon`，PID 应不变。
-4. `xq_proxyoff`，然后 `xq_proxystatus`：已关闭，没有残留。
-5. 在 Windows PowerShell 执行 `wsl --terminate <发行版名>` 完整重启发行版，重新进入后先不要 ON：`xq_proxystatus` 应为 OFF，`sudo journalctl -b -t xq-proxyctl --no-pager` 中应有一条 `boot-off completed: … controller <新控制器 sha256 的前 12 位>`（本修订为 `controller a744affb0ad6`，2026-11-28 部署 2026-11-27 修订时为 `controller 13d565953691`）。WSL 虚拟机没有重启时，`-b` 也会列出旧控制器写下的 `boot-off completed`：2026-11-14、2026-11-15 版本的不带这一段，2026-11-27 修订的以 `controller 13d565953691` 结尾，都不算数（`upgrade.py` 的提示只说它们不带这个前缀）。
+4. 保持 ON（不要先 `xq_proxyoff`），在 Windows PowerShell 执行 `wsl --terminate <发行版名>` 完整重启发行版（或 `wsl --shutdown` 冷启动 WSL 虚拟机），重新进入后先不要 ON：`xq_proxystatus` 应为 OFF，`sudo journalctl -b -t xq-proxyctl --no-pager` 中应有一条 `boot-off completed: … controller <新控制器 sha256 的前 12 位>`（2026-12-04 修订为 `controller 6b45c3c2b2e1`，2026-11-28 修订为 `controller a744affb0ad6`）。
+5. `xq_proxyon`，然后 `xq_proxystatus`：应返回 0，已开启，默认 DNS 探测成功。
+6. `xq_proxyoff`，然后 `xq_proxystatus`：已关闭，没有残留。
 
 本修订在原机器上的部署顺序如下，从 2026-11-27 修订干净的 OFF 升级，**2026-11-29 已由用户在自己的终端按此执行**，输出与预期一致（见本节下文和部署记录的“2026-11-29 部署与验收”）。按原机器写出的命令和预期输出见部署记录的“2026-11-28 修订（2026-11-29 部署到本机）”。与下面 2026-11-28 那次一样，整套步骤由用户在自己的终端执行，不要在依赖本机网络的会话里执行；OFF 期间经代理的连接会断开：
 
@@ -749,14 +754,15 @@ xq_proxyon                                            # 改动网络：新控制
 
 以下命令在本目录运行。只有带 `sudo` 的两条以 root 运行；所有网络对象只建在新建的一次性网络命名空间中，不改动宿主网络，在宿主的网络命名空间中运行会被拒绝。
 
-| 套件 | 命令 | 结果（2026-11-28，本修订的最终文件） |
+| 套件 | 命令 | 结果（2026-12-04 修订） |
 | --- | --- | --- |
-| 控制器离线回归 | `python3 -I -B test_dns_reliability.py` | 159 项 OK |
-| 升级工具离线演练 | `python3 -I -B tests/test_upgrade.py` | 76 项 OK |
-| 安装器写入演练 | `python3 -I -B tests/test_install.py` | 23 项 OK |
-| `proxy.bash` 离线测试 | `python3 -I -B tests/test_proxy_bash.py` | 8 项 OK（新增） |
-| 包级与路由，rootless | `unshare --user --map-root-user --net python3 -I -B tests/netns-check.py` | 36 条 PASS，1 条 SKIPPED（`exercise` 需要两个真实 UID），退出码 0 |
-| 包级与路由，root | `sudo unshare --net python3 -I -B tests/netns-check.py` | 41 条 PASS（全部组），0 条 SKIPPED，退出码 0 |
+| 控制器离线回归 | `python3 -I -B test_dns_reliability.py` | 176 项 OK（含全调用失败与生效后中断收敛测试；70 个单点变异体 100% 杀死） |
+| 升级工具离线演练 | `python3 -I -B tests/test_upgrade.py` | 81 项 OK |
+| 安装器写入演练 | `python3 -I -B tests/test_install.py` | 27 项 OK |
+| `proxy.bash` 离线测试 | `python3 -I -B tests/test_proxy_bash.py` | 8 项 OK |
+| 宿主验收脚本离线测试 | `python3 -I -B tests/test_host_accept.py` | 44 项 OK（新增） |
+| 包级与路由，rootless | `unshare --user --map-root-user --net python3 -I -B tests/netns-check.py` | 39 条 PASS，1 条 SKIPPED（`exercise` 需要两个真实 UID），退出码 0 |
+| 包级与路由，root | `sudo unshare --net python3 -I -B tests/netns-check.py` | 44 条 PASS（全部组），0 条 SKIPPED，退出码 0 |
 | 升级工具对真实内核，rootless | `unshare --user --map-root-user --net python3 -I -B tests/test_upgrade.py --netns` | 6 项 OK，其中 1 项跳过（与 `/proc/1/ns/net` 的比较需要 root） |
 | 升级工具对真实内核，root | `sudo unshare --net python3 -I -B tests/test_upgrade.py --netns` | 6 项 OK |
 
@@ -820,7 +826,7 @@ ON 期间本表被清空后的结果（2026-11-28 修订，按代码和 `tests/n
 
 ## 已知限制
 
-- 干净 OFF 的预检和核心启动之间仍有间隔：握手通过之后 Karing 才不可用时，ON 照常完成，状态报告默认 DNS 探测失败，防直连规则保留；需要普通网络时执行 OFF。
+- 干净 OFF 的预检（`DOH_PROBE`）和核心启动之间仍有间隔：预检通过之后 Karing 才不可用时，ON 照常完成，状态报告默认 DNS 探测失败，防直连规则保留；需要普通网络时执行 OFF。此外，若用户在 Karing 自身的分流规则中把 `1.1.1.1`（`cloudflare-dns.com`）设为直连，则 Karing 的代理节点已死或订阅过期时，这项经 Karing 的 DoH 预检仍会通过，需要保持 Karing 全代理端口对 `1.1.1.1` 走节点转发。
 - 整张 `inet xq_proxy` 表被清空（如 `nft flush ruleset`）时，发往 `10.255.255.254` 的 DNS 直达 WSL DNS（本修订中，发往其他地址的 53 端口查询由策略规则留在 TUN 或黑洞），绑定了设备的程序可直达 on-link 主机（Windows 宿主等），未绑定设备的公网 IPv4 进入 TUN 或被黑洞拦下；`status` 与恢复提示会如实报告，但只能在下一次执行命令时发现。见上一节。
 - conntrack 是离开 ON 的必要条件：ON 期间不要卸载它；缺少时 OFF 和 `boot-off` 会在改动前拒绝执行。
 - conntrack 条目被他人清空（`conntrack -F`）后，核心的连接失去标记，之后的收尾包被拒（失败关闭）；DNS 映射由之后的查询重建。

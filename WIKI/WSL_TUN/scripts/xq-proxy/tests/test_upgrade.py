@@ -633,15 +633,18 @@ class ReleaseAndSourceTests(Rehearsal):
             'xq-proxyctl': {'6bf4c30a0fd4e5bb42d519aa7ddf586a09ebd1fe2ed65eec55d8b6a136880708': '2026-11-14',
                             '73c988924fb669fa28512e2b0153d7e996c5a3708105dbc4311ae8ace282e1f3': '2026-11-15',
                             '13d565953691edf55f28845e2d86b415f7b9db5cfc37bc9631aa9bfadeb6be5e': '2026-11-27',
-                            'a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78': '2026-11-28'},
+                            'a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78': '2026-11-28',
+                            '6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be': '2026-12-04'},
             SERVICE: {'c1d5352ada541ee0eccfbe8381181e83c451b5f3cf44c3788ceb0573ce412a37': '2026-11-14、2026-11-15',
                       'bb58a34dfd8f4df94b5624baf4b4ef5ace20f92ff71964f5de992a404a3b97e0': '2026-11-27',
-                      '0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6': '2026-11-28'},
+                      '0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6': '2026-11-28',
+                      'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04'},
             BOOT: {'5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4':
-                   '2026-11-14、2026-11-15、2026-11-27、2026-11-28'},
+                   '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04'},
             'proxy.bash': {'7497fe2cdac850694e68e4b23867b87223638bf9c46433db33c58f6ba5928799':
                            '2026-11-14、2026-11-15、2026-11-27',
-                           'b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c': '2026-11-28'},
+                           'b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c': '2026-11-28',
+                           'd20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305': '2026-12-04'},
         }
         self.assertEqual(sorted(PUBLISHED), sorted(U.NAMES))
         for name, revisions in known.items():
@@ -2134,7 +2137,8 @@ class InstallTests(Rehearsal):
         box = self.box(sources=NEW_ALL)
         out = self.install(box)
         self.assertIn(renewed, out)
-        self.assertIn('\n  6. 在 Windows PowerShell 执行 wsl --terminate', out)
+        self.assertEqual(self.steps(out)[0], 'source ~/.bashrc')
+        self.assertEqual(self.steps(out)[1:], self.ACCEPTANCE)
         box = self.box(sources=NEW_ALL)
         self.interrupted(box, (str(U.CONTROLLER), 'status'))
         out = self.install(box)
@@ -2147,8 +2151,51 @@ class InstallTests(Rehearsal):
                 apply(box)
                 out = self.install(box)
                 self.assertIn(lead + '  1. xq_proxyon\n', out)
-                self.assertIn('\n  5. 在 Windows PowerShell 执行 wsl --terminate', out)
+                self.assertEqual(self.steps(out), self.ACCEPTANCE)
                 self.assertNotIn('source ~/.bashrc', out)
+
+    # The acceptance steps after an upgrade, in their order, each by what it runs: the restart comes
+    # while ON, so that boot-off has an ON to reset; ON again from what it left, and OFF last.
+    ACCEPTANCE = ['xq_proxyon', 'xq_proxystatus', 'MainPID', 'wsl --terminate', 'xq_proxyon, xq_proxystatus',
+                  'xq_proxyoff, xq_proxystatus']
+
+    def steps(self, out):
+        """The numbered steps that --install printed, numbered from 1 without a gap, each by what it runs."""
+        found = re.findall(r'^  (\d+)\. (.*)$', out.split('下一步请在自己的终端执行', 1)[1], re.M)
+        self.assertEqual([int(number) for number, _ in found], list(range(1, len(found) + 1)), out)
+        named = []
+        for _, text in found:
+            if 'source ~/.bashrc' in text:
+                named.append('source ~/.bashrc')
+            elif 'MainPID' in text:
+                named.append('MainPID')
+            elif 'wsl --terminate' in text:
+                named.append('wsl --terminate')
+            else:
+                named.append(', '.join(re.findall(r'xq_proxy(?:on|off|status)', text)))
+        return named
+
+    def test_the_restart_comes_while_on_and_its_boot_off_is_checked_before_any_on(self):
+        """Restarted from OFF, boot-off has nothing to reset and still records the same 'boot-off completed': the
+        restart is asked for while ON, before any OFF, and what it is to show (OFF, the new controller's boot-off in
+        this boot's journal) is checked before the next ON. wsl --shutdown, which cold-boots the VM, is named too."""
+        box = self.box(sources=NEW)
+        out = self.install(box)
+        tail = out.split('下一步请在自己的终端执行', 1)[1]
+        restart = tail.index('  4. 保持 ON（不要先 xq_proxyoff），在 Windows PowerShell 执行 wsl --terminate <发行版名>')
+        self.assertNotIn('xq_proxyoff，然后', tail[:restart], 'no OFF before the restart')
+        self.assertIn('wsl --shutdown 关闭所有发行版并冷启动 WSL 虚拟机', tail[restart:].splitlines()[0])
+        journal = tail.index(f'sudo journalctl -b -t xq-proxyctl --no-pager 中应有一条'
+                             f'“boot-off completed: … controller {sha(CTL_NEW)[:12]}”')
+        self.assertLess(restart, journal)
+        self.assertLess(journal, tail.index('  5. xq_proxyon，然后 xq_proxystatus'))
+        self.assertLess(tail.index('  5. xq_proxyon'), tail.index('  6. xq_proxyoff，然后 xq_proxystatus'))
+        self.assertIn('重新进入后先不要 ON', tail[restart:journal])
+        self.assertIn('xq_proxystatus 应为 OFF', tail[restart:journal])
+        (backup,) = box.backups()
+        self.assertLess(tail.index('  6. xq_proxyoff'),
+                        tail.index(f'回到升级前的版本（同样须先 OFF）：sudo python3 -I {U.SCRIPT} --rollback '
+                                   f'/var/backups/{backup.name}'))
 
 
 class RollbackTests(Rehearsal):
@@ -2341,6 +2388,157 @@ class RollbackTests(Rehearsal):
             code, out = box.main('--rollback', elsewhere)
             self.assertEqual(code, 1, out)
             self.assertIn('不是本工具在 /var/backups 下建立的备份目录', out)
+
+    # What a rollback of an upgrade from the 2026-11-14 layout to NEW_ALL puts back, in the order of the backup's
+    # manifest: the order --rollback writes the files in.
+    RESTORED = ((U.CONTROLLER, 'xq-proxyctl'), (U.UNIT_DIR / SERVICE, SERVICE), (U.UNIT_DIR / BOOT, BOOT),
+                (Path(USER_FILE), 'proxy.bash'))
+    SIGNALS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
+
+    def assert_rolled_back(self, box, backup):
+        for logical, name in self.RESTORED:
+            self.assertEqual(box.installed(logical)[0], LAYOUTS['2026-11-14'][name], logical)
+        self.assertEqual(box.host.loaded, {SERVICE: SERVICE_OLD, BOOT: BOOT_OLD})
+        self.assertFalse(any(box.host.stale(unit) for unit in U.UNITS))
+        self.assertEqual(box.manifest(backup)['result'], 'rolled-back')
+
+    def ended_by_default(self):
+        """Each of the signals as its default action would take it, here as Died (never KeyboardInterrupt,
+        which would end the whole test run); the handlers are put back after the test."""
+        def ended(signum, frame):
+            raise Died(f'{signal.Signals(signum).name}: the default action ends the process here')
+        for number in self.SIGNALS:
+            self.addCleanup(signal.signal, number, signal.signal(number, ended))
+        return ended
+
+    def test_a_signal_while_the_rollback_puts_files_back_does_not_stop_it(self):
+        """Ctrl-C, a closed terminal (SIGHUP) or SIGTERM before each file in turn is put back, and again during the
+        daemon-reload: ignored, not merely caught (the commands the restore runs inherit that), as by --install's
+        restore. The rollback completes and its log has all of it; the caller's handlers are back afterwards."""
+        ended = self.ended_by_default()
+        for number in self.SIGNALS:
+            for target, _ in self.RESTORED:
+                with self.subTest(signal=signal.Signals(number).name, before=str(target)):
+                    box, logical, backup = self.upgraded(layout='2026-11-14', sources=NEW_ALL)
+                    real, seen = U.write_file, []
+
+                    def write_file(system, path, data, *rest, target=target, number=number, **options):
+                        if Path(path) == target and not seen:
+                            seen.extend(signal.getsignal(each) for each in self.SIGNALS)
+                            os.kill(os.getpid(), number)
+                        return real(system, path, data, *rest, **options)
+
+                    box.host.hooks[('systemctl', 'daemon-reload')] = lambda number=number: os.kill(os.getpid(), number)
+                    with mock.patch.object(U, 'write_file', write_file):
+                        try:
+                            code, out = box.main('--rollback', logical)
+                        except (Died, KeyboardInterrupt) as exc:
+                            self.fail(f'a signal stopped the rollback: {exc!r}')
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual(seen, [signal.SIG_IGN] * 3)
+                    self.assert_rolled_back(box, backup)
+                    self.assertEqual(box.host.reloads, 2)
+                    self.assertIn('回滚完成：代理保持 OFF', out)
+                    self.assertIn('回滚完成：代理保持 OFF', (backup / 'upgrade.log').read_text())
+                    self.assertTrue(all(signal.getsignal(each) is ended for each in self.SIGNALS),
+                                    'the handlers of the caller are back afterwards')
+
+    def test_a_signal_while_the_rollback_checks_changes_nothing(self):
+        """Until the first change a signal stops the rollback as a refusal does: nothing put back, the manifest as
+        it was, and the command that runs it again."""
+        ended = self.ended_by_default()
+        for number in self.SIGNALS:
+            name = signal.Signals(number).name
+            for where in (('nft', '-j', 'list', 'tables'), (U.CONNTRACK, '-L', '-f', 'ipv4', '--zone', str(U.DNS_ZONE))):
+                with self.subTest(signal=name, during=' '.join(where)):
+                    box, logical, backup = self.upgraded(layout='2026-11-14', sources=NEW_ALL)
+                    box.host.calls.clear()
+                    before = box.snapshot()
+                    box.host.hooks[where] = lambda number=number: os.kill(os.getpid(), number)
+                    try:
+                        code, out = box.main('--rollback', logical)
+                    except (Died, KeyboardInterrupt) as exc:
+                        self.fail(f'the signal was not handled: {exc!r}')
+                    self.assertEqual(code, 1, out)
+                    said = 'KeyboardInterrupt' if number == signal.SIGINT else f'收到 {name}'
+                    self.assertIn(f'回滚中断：{said}。还没有放回任何文件（未改动任何东西）；需要时重新执行：'
+                                  f'sudo python3 -I {U.SCRIPT} --rollback {logical}', out)
+                    self.assertEqual(box.snapshot(), before)
+                    self.assertTrue(all(read_only(args) for args in box.host.calls), box.host.calls)
+                    self.assertEqual(box.manifest(backup)['result'], 'installed')
+                    self.assertTrue(all(signal.getsignal(each) is ended for each in self.SIGNALS))
+
+    def test_a_rollback_ended_outright_is_named_and_finished_by_the_next(self):
+        """SIGKILL or the machine stopping, which no handler sees: before each file in turn, during the
+        daemon-reload, during the check of the controller put back. The manifest says rolling-back from before the
+        first write, and each file is either the backup's or still the upgrade's. --check and --install name the
+        backup and replace nothing over the mixture; the next --rollback of it says that it finishes the interrupted
+        one, puts back the rest (reloading a stale systemd) and records the result."""
+        places = ([('write', logical) for logical, _ in self.RESTORED]
+                  + [('command', ('systemctl', 'daemon-reload')), ('command', (str(U.CONTROLLER), 'status'))])
+        for position, (kind, where) in enumerate(places):
+            with self.subTest(f'{kind} {where}'):
+                box, logical, backup = self.upgraded(layout='2026-11-14', sources=NEW_ALL)
+                real = U.write_file
+
+                def write_file(system, path, data, *rest, kind=kind, where=where, **options):
+                    if kind == 'write' and Path(path) == where:
+                        raise Died(f'ended before {path} was put back')
+                    return real(system, path, data, *rest, **options)
+
+                def end(where=where):
+                    raise Died(f'ended during {where}')
+
+                if kind == 'command':
+                    box.host.hooks[where] = end
+                with mock.patch.object(U, 'write_file', write_file), self.assertRaises(Died):
+                    box.main('--rollback', logical)
+                box.host.hooks.clear()
+                manifest = box.manifest(backup)
+                self.assertEqual(manifest['result'], 'rolling-back')
+                started = manifest['rollback_started']
+                restored = min(position, len(self.RESTORED))         # the files put back before the end
+                for index, (path, name) in enumerate(self.RESTORED):
+                    self.assertEqual(box.installed(path)[0],
+                                     (LAYOUTS['2026-11-14'] if index < restored else NEW_ALL)[name], path)
+                self.assertIn('已恢复' if restored else '恢复', (backup / 'upgrade.log').read_text())
+                before = box.snapshot()
+                for action in ('--check', '--install'):
+                    code, out = box.main(action)
+                    self.assertIn(f'未完成的回滚：/var/backups/{backup.name}（{started} 开始，清单结果仍是 rolling-back', out)
+                    if restored:
+                        self.assertEqual(code, 1, out)
+                        self.assertIn('不能升级（未改动任何东西）：', out)
+                        self.assertIn(f'/var/backups/{backup.name} 的回滚（{started} 开始）没有完成', out)
+                        self.assertIn(f'先补完回滚：sudo python3 -I {U.SCRIPT} --rollback /var/backups/{backup.name}', out)
+                    else:                       # nothing was put back: every file is this directory's still
+                        self.assertEqual(code, 0, out)
+                        self.assertIn('已是本目录的版本，无需升级', out)
+                    self.assertEqual(box.snapshot(), before, action)
+                code, out = box.main('--rollback', logical)
+                self.assertEqual(code, 0, out)
+                self.assertIn(f'上次回滚（{started} 开始）没有记下结果，可能只放回了一部分文件', out)
+                self.assertIn('回滚完成：代理保持 OFF', out)
+                self.assert_rolled_back(box, backup)
+                self.assertIn('finished an interrupted rollback', box.system.events[-1])
+                code, out = box.main('--check')
+                self.assertNotIn('未完成的回滚', out)
+
+    def test_output_that_can_no_longer_be_shown_stops_no_rollback(self):
+        """| head, or a terminal gone, from the plan of the rollback on: it completes; the log has it all."""
+        box, logical, backup = self.upgraded(layout='2026-11-14', sources=NEW_ALL)
+        screen, errors = Unshown('  恢复  '), io.StringIO()
+        with contextlib.redirect_stdout(screen), contextlib.redirect_stderr(errors):
+            code = U.main(['--rollback', logical, '--root', str(box.root), '--user', 'chris'], system=box.system)
+        self.assertTrue(screen.broken)
+        self.assertEqual(errors.getvalue(), '')
+        self.assertEqual(code, 0)
+        self.assert_rolled_back(box, backup)
+        log = (backup / 'upgrade.log').read_text()
+        self.assertNotIn('回滚完成', screen.getvalue())
+        for line in ('  恢复  /usr/local/sbin/xq-proxyctl', '已恢复 /usr/local/sbin/xq-proxyctl', '已执行 systemctl daemon-reload',
+                     '回滚完成：代理保持 OFF'):
+            self.assertIn(line, log)
 
 
 class HostTests(unittest.TestCase):

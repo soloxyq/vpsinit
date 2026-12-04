@@ -712,6 +712,8 @@ def main():
         assert {family: set(found) for family, found in scope['RESERVED'].items()} == RESERVED, scope['RESERVED']
         assert (scope['LAN_V4'], scope['LAN_V6']) == (LAN_V4, LAN_V6), (scope['LAN_V4'], scope['LAN_V6'])
         lifecycle(ctl, scope, events, full)
+        guard_listing(ctl, scope, full)
+        foreign_tun_check(ctl)
         core_connections(ctl)
         dns_entry_packets(ctl, full)
         entry_ownership(ctl, scope, full)
@@ -720,6 +722,7 @@ def main():
         privileged_entry(ctl, full)
         entry_migration(ctl, scope, events, full)
         lan_direct(ctl, scope, full)
+        path_verification(ctl, scope, full)
         windows_initiated(ctl, scope, full)
         docker_bridge(ctl, scope, full)
         ipv6_lan(ctl, scope, full)
@@ -1313,6 +1316,12 @@ def lifecycle(ctl, scope, events, full):
                     assert ctl['record_issues'](ctl['disk_identity']()) == [ctl['NO_RECORD']]
                     SYSTEMD['invocation'] = invocation
                 assert scope['STATEFILE'].read_bytes() == saved, 'attach saved the state'
+            ctl['core_record_path']().unlink(missing_ok=True)
+            scope['CONF'].write_text(json.dumps(dict(ctl['config'](state), log={'level': 'info'})))
+            refused(ctl['prepare'],
+                    f'代理核心配置 {scope["CONF"]} 不是控制器按状态记录生成的配置（被改动或写坏）；拒绝启动核心。'
+                    '请执行 xq_proxyon 重新生成', 'prepare with an altered configuration')
+            assert ctl['core_record']() is None
         finally:
             os.environ.pop('INVOCATION_ID', None)
             SYSTEMD.update(main_pid='0', invocation='')
@@ -1320,10 +1329,11 @@ def lifecycle(ctl, scope, events, full):
             scope['CONF'].unlink(missing_ok=True)
             ctl['core_record_path']().unlink(missing_ok=True)
         ctl['attach_routes'](state)
-        print('PASS: as the core unit runs them, prepare records this start (its $INVOCATION_ID, the digests '
-              'of the configuration and binary, not loaded; root\'s file, 0600) and attach routes the TUN, '
-              'confirms the record and saves no state; status takes it as this start\'s only for the unit\'s '
-              'InvocationID; a configuration changed after prepare gets no route', flush=True)
+        print('PASS: as the core unit runs them, prepare verifies CONF against config(load()) and records this start '
+              '(its $INVOCATION_ID, the digests of the configuration and binary, not loaded; root\'s file, 0600), '
+              'refusing an altered CONF without writing a record, and attach routes the TUN, confirms the record and '
+              'saves no state; status takes it as this start\'s only for the unit\'s InvocationID; a configuration '
+              'changed after prepare gets no route', flush=True)
 
         # Reverse-path filtering, against the kernel's own input lookup of Karing's reply, from a Windows
         # host outside LAN_V4 (the realistic one, inside it, is windows_initiated()'s).
@@ -1494,6 +1504,90 @@ def lifecycle(ctl, scope, events, full):
     assert [item['ifname'] for item in json.loads(run([IP, '-j', 'link', 'show']))] == ['lo']
     assert routing() == (([], []), ([], [])) and run([NFT, 'list', 'ruleset']) == ''
     assert {name: sysctl(f'ipv4/conf/{name}/rp_filter') for name in ('all',)} == {'all': rp_before['all']}
+
+
+def guard_listing(ctl, scope, full):
+    """guard_loaded() against real nft -j list tables: True when inet xq_proxy is loaded, False in an
+    empty ruleset, after deleting inet xq_proxy, and when tables of another family (ip xq_proxy) or
+    another name (inet filter) are loaded without it (control: True once inet xq_proxy is loaded
+    beside them); raises RuntimeError, never returning False, when nft -j list tables fails or its
+    output cannot be parsed."""
+    state = {'uid': CORE_UID if full else NOBODY, 'host': HOST, 'interface': 'test-wan', 'port': 4066}
+    run([IP, 'link', 'set', 'lo', 'up'])
+    inner = scope['run']
+    try:
+        assert ctl['guard_loaded']() is False
+        ctl['install_guard'](state)
+        assert ctl['guard_loaded']() is True
+        run([NFT, 'delete', 'table', 'inet', TABLE])
+        assert ctl['guard_loaded']() is False
+        run([NFT, 'add', 'table', 'ip', TABLE])
+        run([NFT, 'add', 'table', 'inet', 'filter'])
+        listed = {(item['table']['family'], item['table']['name'])
+                  for item in json.loads(run([NFT, '-j', 'list', 'tables']))['nftables'] if 'table' in item}
+        assert listed == {('ip', TABLE), ('inet', 'filter')}, listed
+        assert ctl['guard_loaded']() is False
+        ctl['install_guard'](state)
+        assert ctl['guard_loaded']() is True
+        for family, name in (('ip', TABLE), ('inet', 'filter')):
+            run([NFT, 'delete', 'table', family, name])
+        assert ctl['guard_loaded']() is True
+        for reply, said in (
+                (subprocess.CompletedProcess([NFT, '-j', 'list', 'tables'], 1, '',
+                                             'netlink: Error: cache initialization failed\n'),
+                 '无法列出 nft 规则表，无法核实防直连规则：netlink: Error: cache initialization failed'),
+                (subprocess.CompletedProcess([NFT, '-j', 'list', 'tables'], 2, '', ''),
+                 '无法列出 nft 规则表，无法核实防直连规则：exit 2'),
+                (subprocess.CompletedProcess([NFT, '-j', 'list', 'tables'], 0, 'not-json\n', ''),
+                 'nft -j list tables 的输出无法解析，无法核实防直连规则'),
+                (subprocess.CompletedProcess([NFT, '-j', 'list', 'tables'], 0, '{}', ''),
+                 'nft -j list tables 的输出无法解析，无法核实防直连规则')):
+            def wrapped(args, **kwargs):
+                if list(args) == [NFT, '-j', 'list', 'tables']:
+                    return reply
+                return inner(args, **kwargs)
+            scope['run'] = wrapped
+            try:
+                refused(ctl['guard_loaded'], said, 'guard_loaded over broken nft listing')
+            finally:
+                scope['run'] = inner
+        assert scope['run'] is inner and ctl['guard_loaded']() is True
+        run([NFT, 'delete', 'table', 'inet', TABLE])
+        assert ctl['guard_loaded']() is False
+        print('PASS: guard_loaded() reads real nft -j list tables: True when inet xq_proxy is loaded, False after '
+              'nft delete table inet xq_proxy and when ip xq_proxy and inet filter are loaded without it (control: '
+              'True with inet xq_proxy beside them), and raises RuntimeError when nft -j list tables fails or '
+              'cannot be parsed', flush=True)
+    finally:
+        scope['run'] = inner
+        for family, name in (('inet', TABLE), ('ip', TABLE), ('inet', 'filter')):
+            run([NFT, 'delete', 'table', family, name], check=False)
+    fresh()
+
+
+def foreign_tun_check(ctl):
+    """foreign_tun() against the real kernel in a clean OFF (no core running): None with lo alone and
+    with another TUN device (control), RuntimeError naming xq-tun when ip tuntap add dev xq-tun mode tun
+    has created a persistent TUN of that name, and None again once ip link del xq-tun removes it."""
+    said = ('已有名为 xq-tun 的网络接口，而代理核心没有运行：它不是本功能的；拒绝启用。'
+            '请先查明是哪个程序创建了它（ip -d link show xq-tun）')
+    run([IP, 'link', 'set', 'lo', 'up'])
+    try:
+        assert ctl['foreign_tun']() is None
+        run([IP, 'tuntap', 'add', 'dev', 'other-tun', 'mode', 'tun'])
+        assert ctl['foreign_tun']() is None
+        run([IP, 'link', 'del', 'other-tun'])
+        run([IP, 'tuntap', 'add', 'dev', 'xq-tun', 'mode', 'tun'])
+        refused(ctl['foreign_tun'], said, 'foreign_tun with persistent xq-tun')
+        run([IP, 'link', 'del', 'xq-tun'])
+        assert ctl['foreign_tun']() is None
+        print('PASS: in a clean state with no core running, foreign_tun() ignores another TUN (control), raises '
+              'RuntimeError naming xq-tun when ip tuntap add dev xq-tun mode tun creates one, and succeeds once '
+              'ip link del xq-tun removes it', flush=True)
+    finally:
+        for name in ('xq-tun', 'other-tun'):
+            run([IP, 'link', 'del', name], check=False)
+    fresh()
 
 
 class Karing:
@@ -2454,6 +2548,106 @@ def lan_direct(ctl, scope, full):
         run([NFT, 'delete', 'table', 'inet', EXITS], check=False)
         run([IP, 'address', 'del', WSL_DNS + '/32', 'dev', 'lo'], check=False)
         forget(('--zone', '20262'), ('--mark', f'{dns:#x}/{dns:#x}'), ('--mark', f'{bit:#x}/{bit:#x}'))
+    fresh()
+
+
+def path_verification(ctl, scope, full):
+    """route_get() and path_issues() against the real kernel in the realistic WSL topology, with every
+    rule and route of this feature installed and the TUN up and routed: path_issues() returns [] while
+    route_get() reports (device, table) for public IPv4, private DNS, Windows direct and the core UID's
+    path to Karing; a foreign rule ahead of ours into table 100, a UDP-only DNS rule ahead of 18388 into
+    main (leaving TCP 53 in the TUN), and rules ahead of 18401 that make the core UID's path to Karing
+    unreachable or send it into table 20260 are each caught with the exact message while route_issues()
+    stays empty, and removing each restores []."""
+    suffix = '；可能有其他程序的策略路由或路由排在本功能之前'
+    dns_hijack = ['pref', '200', 'iif', 'lo', 'ipproto', 'udp', 'dport', '53', 'lookup', 'main']
+    run([IP, 'link', 'set', 'lo', 'up'])
+    win = on = None
+    try:
+        win = windows()
+        on = On(ctl, scope, full)
+        on.attach(True)
+        on.become('core')
+        state = on.state
+        core = state['uid']
+        assert ctl['route_issues'](state) == []
+        assert ctl['route_get']('1.1.1.1', 65534) == (('xq-tun', '20260'), None)
+        assert ctl['route_get'](WIN, 65534) == (('test-wan', 'main'), None)
+        for proto in ('udp', 'tcp'):
+            assert ctl['route_get'](WIN, 65534, 'ipproto', proto, 'dport', '53') == (('xq-tun', '20260'), None)
+        assert ctl['route_get'](WIN, core, 'ipproto', 'tcp', 'dport', '4066') == (('test-wan', 'main'), None)
+        assert ctl['path_issues'](state) == []
+
+        # A foreign rule ahead of ours, sending traffic out of test-wan by table 100 while every rule
+        # and route of ours is untouched.
+        run([IP, '-4', 'route', 'add', 'default', 'dev', 'test-wan', 'table', '100'])
+        run([IP, '-4', 'rule', 'add', 'pref', '100', 'lookup', '100'])
+        try:
+            assert ctl['route_issues'](state) == []
+            assert ctl['route_get']('1.1.1.1', 65534) == (('test-wan', '100'), None)
+            assert ctl['path_issues'](state) == [
+                '内核选路不符：UID 65534 到公网 1.1.1.1，实际走 test-wan（表 100），应走 xq-tun（表 20260）' + suffix,
+                f'内核选路不符：UID 65534 到 {WIN} 的 UDP 53（DNS），实际走 test-wan（表 100），应走 xq-tun（表 20260）' + suffix,
+                f'内核选路不符：UID 65534 到 {WIN} 的 TCP 53（DNS），实际走 test-wan（表 100），应走 xq-tun（表 20260）' + suffix,
+                f'内核选路不符：UID 65534 到 Windows 宿主 {WIN}（私网直连），实际走 test-wan（表 100），应走 test-wan（表 main）' + suffix,
+                f'内核选路不符：核心 UID {core} 到 Karing {WIN}:4066，实际走 test-wan（表 100），应走 test-wan（表 main）' + suffix,
+            ]
+        finally:
+            run([IP, '-4', 'rule', 'del', 'pref', '100', 'lookup', '100'], check=False)
+            run([IP, '-4', 'route', 'del', 'default', 'dev', 'test-wan', 'table', '100'], check=False)
+        assert ctl['path_issues'](state) == []
+
+        # A UDP-only DNS hijacking rule ahead of 18388: UDP 53 to the gateway escapes to main while
+        # TCP 53 and every other probe stay on their expected paths.
+        run([IP, '-4', 'rule', 'add', *dns_hijack])
+        try:
+            assert ctl['route_issues'](state) == []
+            assert ctl['route_get'](WIN, 65534, 'ipproto', 'udp', 'dport', '53') == (('test-wan', 'main'), None)
+            assert ctl['route_get'](WIN, 65534, 'ipproto', 'tcp', 'dport', '53') == (('xq-tun', '20260'), None)
+            assert ctl['path_issues'](state) == [
+                f'内核选路不符：UID 65534 到 {WIN} 的 UDP 53（DNS），实际走 test-wan（表 main），应走 xq-tun（表 20260）' + suffix
+            ]
+        finally:
+            run([IP, '-4', 'rule', 'del', *dns_hijack], check=False)
+        assert ctl['path_issues'](state) == []
+
+        # Rules breaking the core UID's path to Karing: unreachable (lookup fails) and diverted into
+        # table 20260 (wrong device and table), while UID 65534's paths stay right.
+        core_unreachable = ['pref', '300', 'uidrange', f'{core}-{core}', 'unreachable']
+        run([IP, '-4', 'rule', 'add', *core_unreachable])
+        try:
+            assert ctl['route_issues'](state) == []
+            found, failure = ctl['route_get'](WIN, core, 'ipproto', 'tcp', 'dport', '4066')
+            assert found is None and failure, (found, failure)
+            assert ctl['path_issues'](state) == [f'内核选路无法核实：核心 UID {core} 到 Karing {WIN}:4066（{failure}）']
+        finally:
+            run([IP, '-4', 'rule', 'del', *core_unreachable], check=False)
+        assert ctl['path_issues'](state) == []
+
+        core_diverted = ['pref', '300', 'uidrange', f'{core}-{core}', 'lookup', '20260']
+        run([IP, '-4', 'rule', 'add', *core_diverted])
+        try:
+            assert ctl['route_issues'](state) == []
+            assert ctl['route_get'](WIN, core, 'ipproto', 'tcp', 'dport', '4066') == (('xq-tun', '20260'), None)
+            assert ctl['path_issues'](state) == [
+                f'内核选路不符：核心 UID {core} 到 Karing {WIN}:4066，实际走 xq-tun（表 20260），应走 test-wan（表 main）' + suffix
+            ]
+        finally:
+            run([IP, '-4', 'rule', 'del', *core_diverted], check=False)
+        assert ctl['path_issues'](state) == []
+
+        print('PASS: in the realistic topology with the TUN up and routed, route_get() and path_issues() confirm '
+              'public IPv4, UDP/TCP 53 to the gateway, Windows direct and the core UID to Karing ([]); while '
+              'route_issues() stays empty, path_issues() flags a foreign rule ahead of ours (table 100), a UDP-only '
+              'DNS hijack ahead of 18388 (leaving TCP 53 unaffected), and rules making the core UID\'s path to Karing '
+              'unreachable or diverting it into xq-tun, returning [] once each is removed', flush=True)
+    finally:
+        if on is not None:
+            on.close()
+        if win is not None:
+            win.close()
+        forget(('--zone', '20262'), ('--mark', f'{ctl["DNS_MARK"]:#x}/{ctl["DNS_MARK"]:#x}'),
+               ('--mark', f'{ctl["CORE_MARK"]:#x}/{ctl["CORE_MARK"]:#x}'))
     fresh()
 
 

@@ -14,7 +14,9 @@
 
 2026-11-29：用户在自己的终端从干净的 OFF 用 `upgrade.py` 升级，00:33:05 换成 2026-11-28 修订（`xq-proxyctl` `a744affb0ad6…`），00:33:16–17 第一次 ON，00:33–00:46 验收：重复 ON 不重启核心、私网直连、Windows 经 WSL IP 访问 WSL 内的服务、新函数的 OFF 返回 0、ON 标记在时的虚拟机冷启动复位为 OFF，之后再次开启。经过、结果和没有做的检查见“2026-11-29 部署与验收”。下文除注明外描述的都是现在运行的 2026-11-28 修订；2026-11-27 修订（本机运行到 2026-11-29 00:33，文件备份在 `/var/backups/xq-proxy-before-upgrade-20261129T083305Z-75ff7da9`）和更早版本的内容都标明版本。两版差异、部署步骤和回滚见“2026-11-28 修订（2026-11-29 部署到本机）”。
 
-另一台全新 WSL 请执行 [从零复现指南](../WSL_TUN/WSL-从零复现指南.md)，安装文件见 [WSL_TUN/scripts/xq-proxy](../WSL_TUN/scripts/xq-proxy/README.md)。本页的 IP、UID、PID、备份名和 ON/OFF 是原机器在不同测试时点的记录，不是新机器的固定配置或实时状态。
+2026-12-04：在另一台全新安装的 Ubuntu 24.04 WSL2 机器（2026-12-03 由 `install.py` 首次安装 2026-11-28 修订，2026-12-04 完成冷启动 `boot-off` 验收）上完成跨方案第三轮对拍与 **2026-12-04 修订（修订 A）**（`xq-proxyctl` `6b45c3c2b2e1…`、`xq-proxy.service` `a8eeb9fecf95…`、`proxy.bash` `d20218c94525…`）：补齐核心公网 ICMP 拒绝规则（消除 gVisor 栈对不存在公网地址的假 ping 回应）、干净 ON 前经 Karing 验证真实 DoH/TLS 路径、`status` 查询内核实际选路与部署文件权限、区分“不存在”与“命令报错/超时”、`prepare` 校验配置内容与修复式 ON 先校验后写入、消除多次核心 UID 变更的孤儿规则窗口、核心退避自愈（`Restart=always`）、`state.json` 损坏时改名留存并清理、`status --local`/`--fingerprint`、`upgrade.py --rollback` 信号保护，以及新增只读宿主验收脚本 `tests/host-accept.py`。当天通过离线 5 套件、70 个单点变异体（100% 杀死）、隔离命名空间 rootless/root 测试与独立审查后，用 `upgrade.py --install` 部署到该机，并完成 `--rollback` 回滚演练、再升级、核心 `SIGKILL` 自愈和 `host-accept.py` 全项验收，见“2026-12-04 修订（修订 A）与验收”。
+
+另一台全新 WSL 请执行 [从零复现指南](../WSL_TUN/WSL-从零复现指南.md)，安装文件见 [WSL_TUN/scripts/xq-proxy](../WSL_TUN/scripts/xq-proxy/README.md)。本页的 IP、UID、PID、备份名和 ON/OFF 是不同测试时点的记录，不是新机器的固定配置或实时状态。
 
 ## 当前效果
 
@@ -152,6 +154,40 @@ ON 期间本表被清空后（现在运行的 2026-11-28 修订）：
 2026-11-14 版本（2026-11-15 修订相同）没有常驻黑洞：同样情况下，绑定物理网卡的程序在核心存活期间就可以直连，核心停止后 TUN 和表 `20260` 的 IPv4 默认路由一起消失，IPv4 流量直连出站；`attach` 同样因找不到本表而报错；`xq_proxyon` 通过只读检查后才装回防直连规则，再做握手等步骤。这些现象于 2026-11-15 在无特权的一次性网络命名空间中用真实内核确认（用的是 2026-11-15 修订的控制器；systemd、核心和 Karing 为替身，自动重启一项只确认了 `attach` 拒绝附加路由），没有在本机宿主上清空过规则集。
 
 记录这些是为了说明保证到哪里为止，不代表清空规则集是安全操作：ON 期间不要执行这些操作。
+
+## 2026-12-04 修订（修订 A）与验收
+
+**状态：2026-12-04 在第二台 WSL 机器（Ubuntu 24.04，内核 `6.18.58.1-microsoft-standard-WSL2`，systemd 255）上用 `upgrade.py --install` 从 2026-11-28 修订原地升级、演练 `--rollback` 后再升级，完成 OFF 与 ON 全项验收。**
+
+| 受管文件 | 2026-11-28 修订 | 2026-12-04 修订（修订 A） |
+| --- | --- | --- |
+| `xq-proxyctl` → `/usr/local/sbin/xq-proxyctl` | `a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78` | `6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be` |
+| `xq-proxy.service` | `0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6` | `a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb` |
+| `xq-proxy-boot.service` | `5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4` | 不变 |
+| `proxy.bash` → `~/.config/xq/proxy.bash` | `b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c` | `d20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305` |
+
+主要变更（吸收 Docker TUN 与 VPS 用户级 TUN 的设计并结合实机发现）：
+
+1. **核心配置拒绝公网 ICMP（A1）**：`config(s)` 的 `route.rules` 增加 `{"network": ["icmp"], "action": "reject"}`。升级前 ON 状态 `ping 203.0.113.1`（RFC 5737 不可路由保留地址）由 gVisor 栈伪造回包（0% 丢包、0.3–3 ms）；升级后诚实拒绝（`+2 errors, 100% packet loss`），私网网关 `ping` 仍走 `eth0` 0% 丢包。
+2. **干净 ON 前验证真实 DoH 路径并修掉 SOCKS5 短读（A2）**：`SOCKS_PROBE` 循环读满 2 字节握手；干净 OFF → ON 使用 `DOH_PROBE`（8 秒总时限：SOCKS5 握手 → CONNECT `1.1.1.1:443` 完整应答 → `cloudflare-dns.com` TLS 证书校验 → DoH 查询并校验 DNS 应答与非截断标志），Karing 开着但节点已死时在改动网络前直接拒绝开启。
+3. **内核实际选路与部署文件权限检查（A3、A12）**：`status` 在规则与路由齐全后用 `ip -N -j -4 route get` 校验非核心 UID 到公网、私网网关、网关 TCP/UDP 53 以及核心 UID 到 Karing 的真实选路（防止优先级 < 18388 的外来规则截流而不自知），并自顶向下校验控制器、单元、核心二进制、配置与状态目录非符号链接且仅 root 可写。
+4. **区分“确实不存在”与“无法核实”（A4）**：`guard_loaded()` 改用 `nft -j list tables`，失败或输出异常一律抛错；`route_issues`、`off_residue` 改用会报错的 `rules()`，干净 OFF 判定遇到列举失败立即拒绝开启（不误入先装守卫分支）；`run()` 将 `TimeoutExpired` 转为可读的 `RuntimeError`。
+5. **配置校验前移、核心自愈与多次 UID 变更保护（A5–A10）**：修复式 ON 先 `check_candidate_config(s)` 通过再覆盖配置；`prepare` 单次读取配置文件并核对内容等于 `config(load())`；`replaced_uids` 集合跨多次核心账号重建与中途中断保留全部待替换旧 UID，彻底消除 `18401` 孤儿规则；干净 ON 预检同名 `xq-tun` 未被占用；`xq-proxy.service` 改为 `Restart=always`、`RestartSteps=5`、`RestartMaxDelaySec=60`、`StartLimitIntervalSec=0`（保留 `ConditionPathExists`）；`state.json` 损坏或为悬空链接时，OFF 与 `boot-off` 将其改名为 `state.json.unreadable-<UTC>-<随机>` 留存并按固定值清理。
+6. **易用性、工具加固与宿主只读验收脚本（A11、A13、A14、T4）**：`proxy.bash` 的 `xq_proxyon` 返回码以控制器为准、优先查 `icanhazip.com`、补清 `ftp_proxy`/`FTP_PROXY`；控制器新增 `status --local` 与 `status --fingerprint`（及 `fingerprint`）；`off completed` 记录清理数量；`upgrade.py` 调整重启验收顺序至 ON 状态并为 `--rollback` 增加信号保护与 `rolling-back` 续作；`install.py` 补齐空输出拦截；新增无需 root 的只读宿主验收脚本 `tests/host-accept.py`（含绑定物理网卡的 TCP + UDP 双重防直连探测）。
+
+测试、变异验证与审查：
+- 离线回归：控制器 176 项（含全命令失败与生效后中断的双重故障注入收敛测试）、升级器 81 项、安装器 27 项、`proxy.bash` 8 项、`host-accept.py` 44 项全部 OK。
+- 变异测试：对新增与修改逻辑构造 70 个单点变异体（首轮 60 个杀死 47 个，补齐断言并修复独立审查发现后复测 23 个全部杀死），**70/70（100%）杀死**。
+- 隔离网络命名空间测试：`netns-check.py` rootless 39 条 PASS / 1 条 SKIPPED，root 44 条 PASS / 0 条 SKIPPED；`test_upgrade.py --netns` rootless/root 各 6 项 OK；宿主接口、策略路由与仓库文件属主零变动。
+- 独立对抗式代码审查：发现的 1 条 blocker（跨两次核心 UID 重建且首次中断在规则替换与保存之间时的孤儿规则）、6 条 should-fix 与 5 条 nit 全部修复并纳入回归与变异测试。
+
+本机升级、回滚演练与验收实录（2026-12-04 17:32–17:46 +08:00）：
+1. ON 状态下只读运行 `upgrade.py --check`：准确识别已安装的 2026-11-28 版本并给出替换计划，因处于 ON 拒绝改动（退出码 1）。
+2. 执行 `off` 后进入干净 OFF，`upgrade.py --check` 通过（退出码 0）；17:37:45 `--install` 备份至 `/var/backups/xq-proxy-before-upgrade-20261204T093745Z-85d9f3f5` 并原子替换三个文件、`daemon-reload`、校验通过。
+3. OFF 状态下运行 `python3 -I -B scripts/xq-proxy/tests/host-accept.py --expect off`：**PASS 12，FAIL 0，UNVERIFIED 0（退出码 0）**，直连 `icanhazip.com` HTTP 200（`<直连出口 IP>`）。
+4. **回滚演练（首次在真实宿主执行）**：`upgrade.py --rollback /var/backups/xq-proxy-before-upgrade-20261204T093745Z-85d9f3f5` 成功恢复 2026-11-28 的三个文件（`a744affb0ad6…`）并重载校验通过；随后 17:37:47 再次 `--install`（备份 `/var/backups/xq-proxy-before-upgrade-20261204T093747Z-768bdda7`）升回 2026-12-04 修订。
+5. 开启与自愈验收：从干净 OFF 执行 `xq_proxyon`（通过 `DOH_PROBE` 全链路预检），输出 `公网出口 IP：<代理出口 IP>`；重复 `xq_proxyon` 核心 MainPID 不变（`84726` → `84726`）；`status --fingerprint` 与 `status --local` 均正常返回 0；执行 `sudo systemctl kill -s KILL xq-proxy.service` 模拟核心崩溃，systemd 自动退避重启为新进程（`85504`，`NRestarts=1`），经 `prepare` 校验配置、`attach` 挂回路由后 `status` 返回 0；执行交互式 `xq_proxyoff` 输出 `直连出口 IP：<直连出口 IP>`（日志记录 `off completed: … (17 rules, 2 routes, guard table deleted, core stopped); controller 6b45c3c2b2e1`），等待 3 秒确认核心保持 `inactive` 不再自启；再次 `xq_proxyon` 恢复健康 ON。
+6. ON 状态下运行 `python3 -I -B scripts/xq-proxy/tests/host-accept.py --expect on`：**PASS 21，FAIL 0，UNVERIFIED 0（退出码 0）**（升级前唯一失败的 `203.0.113.1` 公网假 ping 已变为 `PASS`，绑定 `eth0` 的 TCP 与 UDP 防直连、DNS 接管、私网直连、HTTPS 与 UDP STUN 出口一致性及四项部署指纹全部通过）。新版控制器的冷启动 `boot-off`（`controller 6b45c3c2b2e1`）待下次在 Windows 执行 `wsl --shutdown` 时顺带核对。
 
 ## 2026-11-28 修订（2026-11-29 部署到本机）
 

@@ -437,7 +437,7 @@ getent ahostsv4 ip.sb
 curl --disable -4 --connect-timeout 5 --max-time 15 https://icanhazip.com
 ```
 
-预期 TUN 核心停止；本功能的 DNS 接管规则、DNS 连接映射和 DNS zone 中本功能留下的其他连接、自有策略规则、表 `20260` 中的自有路由（TUN 路由、黑洞和 IPv6 unreachable）以及 guard 被移除，每一类删除后控制器都重新列出核对；保留优先级或表 `20260` 中不属于本功能的规则和路由原样保留。`/etc/resolv.conf` 没有被改动，查询直接回到 WSL/Windows DNS，普通网络可用。`xq_proxyoff` 关闭成功后最后打印 `直连出口 IP：…`；两个查询站点都不可达时改在 stderr 打印 `直连出口 IP：获取失败，代理已关闭；原网络可能不通，或这两个查询站点直连不可达。`，仍返回 0（2026-11-27 修订的函数这时返回 1）。状态显示 `代理状态：已关闭（恢复原网络）` 并返回 0，不再显示 DNS 行，也不做 DNS 探测；`sudo journalctl -t xq-proxyctl -n 5 --no-pager` 中有 `off completed: owned DNS mappings, routes and guard removed (…); controller 6b45c3c2b2e1`（末尾是控制器 sha256 的前 12 位，2026-11-28 修订为 `a744affb0ad6`，见第 9 节）。`ip link show xq-tun` 此时应报设备不存在，这是期望结果；`sudo nft list table inet xq_proxy` 应报表不存在，`ss -H -l -n -t -u sport = :40` 应无输出，`ip -4 rule show` 中没有 18388–18395 和 18400–18402，`ip -6 rule show` 中没有 18388–18392 和 18402，`ip -4 route show table 20260` 不再列出路由，核心的启动记录 `/run/xq-proxyctl/core.json` 已删除。
+预期 TUN 核心停止；本功能的 DNS 接管规则、DNS 连接映射和 DNS zone 中本功能留下的其他连接、自有策略规则、表 `20260` 中的自有路由（TUN 路由、黑洞和 IPv6 unreachable）以及 guard 被移除，每一类删除后控制器都重新列出核对；保留优先级或表 `20260` 中不属于本功能的规则和路由原样保留。`/etc/resolv.conf` 没有被改动，查询直接回到 WSL/Windows DNS，普通网络可用。`xq_proxyoff` 关闭成功后最后打印 `直连出口 IP：…`；两个查询站点都不可达时改在 stderr 打印 `直连出口 IP：获取失败，代理已关闭；原网络可能不通，或这两个查询站点直连不可达。`，仍返回 0（2026-11-27 修订的函数这时返回 1）。状态显示 `代理状态：已关闭（恢复原网络）` 并返回 0，不再显示 DNS 行，也不做 DNS 探测；`sudo journalctl -t xq-proxyctl -n 5 --no-pager` 中有 `off completed: owned DNS mappings, routes and guard removed (…); controller a77a5d894e08`（末尾是控制器 sha256 的前 12 位，2026-12-04 修订 A 为 `6b45c3c2b2e1`，2026-11-28 修订为 `a744affb0ad6`，见第 9 节）。`ip link show xq-tun` 此时应报设备不存在，这是期望结果；`sudo nft list table inet xq_proxy` 应报表不存在，`ss -H -l -n -t -u sport = :40` 应无输出，`ip -4 rule show` 中没有 18388–18395 和 18400–18402，`ip -6 rule show` 中没有 18388–18392 和 18402，`ip -4 route show table 20260` 不再列出路由，核心的启动记录 `/run/xq-proxyctl/core.json` 已删除。
 
 如果 conntrack zone `20262` 中有不属于本功能的连接，OFF 照常完成，控制器返回 0，但状态显示 `OFF，但开启会被拒绝`，并在最后打印 `警告：关闭已完成；上面列出的 DNS conntrack zone 问题不影响现在的网络，但下一次 xq_proxyon 会因此拒绝启用`；处理办法见第 10 节。
 
@@ -469,7 +469,7 @@ sudo journalctl -b -t xq-proxyctl --no-pager
 sha256sum /usr/local/sbin/xq-proxyctl
 ```
 
-预期默认 OFF（`代理状态：已关闭（恢复原网络）`，返回 0）且普通联网可用；本次启动的 `xq-proxyctl` 日志包含 `boot-off completed: owned DNS mappings, routes and guard removed (…); controller 6b45c3c2b2e1`。ON、OFF 和 boot-off 的完成事件都以 `controller <控制器 sha256 的前 12 位>` 结尾，用来确认记录来自哪一版控制器：这里应等于上面 `sha256sum` 输出的前 12 位，当前 2026-12-04 修订 A 为 `6b45c3c2b2e1`（2026-11-28 修订为 `a744affb0ad6`，2026-11-27 修订为 `13d565953691`）。
+预期默认 OFF（`代理状态：已关闭（恢复原网络）`，返回 0）且普通联网可用；本次启动的 `xq-proxyctl` 日志包含 `boot-off completed: owned DNS mappings, routes and guard removed (…); controller a77a5d894e08`。ON、OFF 和 boot-off 的完成事件都以 `controller <控制器 sha256 的前 12 位>` 结尾，用来确认记录来自哪一版控制器：这里应等于上面 `sha256sum` 输出的前 12 位（也可用免密码的 `xq_proxystatus --fingerprint` 直接查看），当前 2026-12-05 修订 B 为 `a77a5d894e08`（2026-12-04 修订 A 为 `6b45c3c2b2e1`，2026-11-28 修订为 `a744affb0ad6`，2026-11-27 修订为 `13d565953691`）。
 
 `wsl --terminate` 只停止发行版，不一定重启 WSL 虚拟机，没有别的发行版在运行时也可能如此。前后两次 `boot_id` 相同就说明虚拟机没有重启（2026-11-27 修订的第 7 节隔离测试可能留下的 `dummy0` 也还在）：ON 时的防直连规则表、策略路由、表 `20260` 的黑洞路由和 DNS 映射在发行版停止期间一直留在内核里，由这次启动的启动复位删除；`journalctl -b` 列出的是虚拟机这次启动以来的全部记录，还有 terminate 之前的 ON、OFF 和更早的 `boot-off completed`，只认带上述控制器后缀、时间在这次重新打开之后的那一条。`boot_id` 变了就说明虚拟机也重启了：内核里没有残留，启动复位只删除磁盘上的 ON 标记，`-b` 也只有这次启动的记录。两种情形的预期结果相同；要让虚拟机一起重启，可改用 `wsl --shutdown`（会同时停止全部发行版）。
 
@@ -541,12 +541,12 @@ sudo /usr/local/sbin/xq-proxyctl off
 
 本节只适用于已经按本方案安装过、要换成本修订的 WSL（原机器 2026-11-28 从 2026-11-14 控制器升级到 2026-11-27 修订、2026-11-29 再升级到本修订，经过见本节末尾），新机器按第 1–11 节操作。不要在这样的机器上再次运行 `install.py`：它只做首次安装，发现已有控制器、单元、`proxy.bash`、运行期标记或控制锁就拒绝（`Fresh installation only; existing files must be reviewed manually: …`）。`upgrade.py` 只管理下面四个已安装文件，原地替换其中有变化的；`xq-proxy` 账号、`.bashrc` 加载段和状态文件保持不变：
 
-| 源文件 | 安装位置 | 当前 2026-12-04 修订（修订 A） |
+| 源文件 | 安装位置 | 当前 2026-12-05 修订（修订 B） |
 | --- | --- | --- |
-| `xq-proxyctl` | `/usr/local/sbin/xq-proxyctl`（0755 root:root） | `6b45c3c2…`，替换（2026-11-28 修订为 `a744affb…`） |
-| `xq-proxy.service` | `/etc/systemd/system/xq-proxy.service`（0644 root:root） | `a8eeb9fe…`，改为 `Restart=always` 加指数退避 `2s→60s`（2026-11-28 修订为 `0014f835…`） |
+| `xq-proxyctl` | `/usr/local/sbin/xq-proxyctl`（0755 root:root） | `a77a5d89…`，替换（2026-12-04 修订 A 为 `6b45c3c2…`，2026-11-28 修订为 `a744affb…`） |
+| `xq-proxy.service` | `/etc/systemd/system/xq-proxy.service`（0644 root:root） | `a8eeb9fe…`，与 2026-12-04 修订 A 相同（`Restart=always` 加指数退避 `2s→60s`） |
 | `xq-proxy-boot.service` | `/etc/systemd/system/xq-proxy-boot.service`（0644 root:root） | `5c71563b…`，2026-11-14 以来没有变 |
-| `proxy.bash` | `~/.config/xq/proxy.bash`（0644，归目标账号） | `d20218c9…`，`xq_proxyon` 返回码以控制器为准、优先 `icanhazip.com`、补清 `ftp_proxy`（2026-11-28 修订为 `b581cc3e…`） |
+| `proxy.bash` | `~/.config/xq/proxy.bash`（0644，归目标账号） | `1a42807a…`，`xq_proxystatus` 支持 `--local`/`--quick`/`--fingerprint`（2026-12-04 修订 A 为 `d20218c9…`） |
 
 已安装的每个文件必须与本目录版本相同，或是 `upgrade.py` 中登记的发布版（`RELEASES`）；其他内容视为本地修改，拒绝覆盖，并给出 `diff -u` 核对命令。源文件（包括不被安装、但其检查会用在新版本上的 `install.py`）必须与 `WSL_TUN/SHA256SUMS` 一致。
 
@@ -579,11 +579,11 @@ sudo python3 -I "$XQ_WSL_TUN/scripts/xq-proxy/upgrade.py" --install
 
 然后按它打印的步骤与第 9 节标准顺序验收（改动网络）：
 
-1. 新开一个 Bash 终端，或在本终端执行 `source ~/.bashrc`：`proxy.bash` 已更新，之前打开的终端（包括执行升级的这个）里仍是旧版 `xq_proxy*` 函数，下面几步要用新版。`xq_proxystatus x; echo $?` 打印 `用法：xq_proxystatus（不带参数）` 并输出 2，就说明已是新函数（这一步不调用控制器）。
+1. 新开一个 Bash 终端，或在本终端执行 `source ~/.bashrc`：`proxy.bash` 已更新，之前打开的终端（包括执行升级的这个）里仍是旧版 `xq_proxy*` 函数，下面几步要用新版。`xq_proxystatus x; echo $?` 打印 `用法：xq_proxystatus [--local|--quick|--fingerprint]` 并输出 2，且 `xq_proxystatus --fingerprint` 无需密码即可输出 5 个文件的指纹，就说明已是新函数。
 2. `xq_proxyon`：应返回 0 并显示公网出口 IP。
-3. `xq_proxystatus`：应返回 0，`代理状态：已开启（公网经代理；私网直连）`，没有 `检查异常：` 行，DNS 行为 `127.0.0.1:40`，默认 DNS 探测成功；另可运行普通用户只读验收 `python3 -I -B "$XQ_WSL_TUN/scripts/xq-proxy/tests/host-accept.py" --expect on`。
+3. `xq_proxystatus`：应返回 0，`代理状态：已开启（公网经代理；私网直连）`，没有 `检查异常：` 行，DNS 行为 `127.0.0.1:40`，默认 DNS 探测成功；另可运行免密码快速查看 `xq_proxystatus --quick` 与普通用户只读验收 `python3 -I -B "$XQ_WSL_TUN/scripts/xq-proxy/tests/host-accept.py" --expect on`。
 4. `systemctl show -p MainPID --value xq-proxy.service` 记下核心 PID；再执行一次 `xq_proxyon`，PID 应不变。
-5. **保持 ON（不要先 `xq_proxyoff`）**，按第 9 节记下 `cat /proc/sys/kernel/random/boot_id` 并在 Windows PowerShell 查看 `wsl --list --verbose`，然后执行 `wsl --terminate <发行版名>`（或 `wsl --shutdown` 冷启动虚拟机）完整重启；重新进入后先不要 ON：核对新的 `boot_id`、`xq_proxystatus` 应为 OFF、执行第 9 节的 OFF 态 DNS（`getent ahostsv4 ip.sb`）与直连 HTTPS（`curl --disable -4 --connect-timeout 5 --max-time 15 https://icanhazip.com`）检查，并确认 `sudo journalctl -b -t xq-proxyctl --no-pager` 中有 `boot-off completed: … controller 6b45c3c2b2e1`（WSL 虚拟机未重启时，`-b` 也会列出旧版控制器写下的 `boot-off completed`，只认带新版控制器前缀且时间在本次启动之后的那一条）。
+5. **保持 ON（不要先 `xq_proxyoff`）**，按第 9 节记下 `cat /proc/sys/kernel/random/boot_id` 并在 Windows PowerShell 查看 `wsl --list --verbose`，然后执行 `wsl --terminate <发行版名>`（或 `wsl --shutdown` 冷启动虚拟机）完整重启；重新进入后先不要 ON：核对新的 `boot_id`、`xq_proxystatus` 应为 OFF、执行第 9 节的 OFF 态 DNS（`getent ahostsv4 ip.sb`）与直连 HTTPS（`curl --disable -4 --connect-timeout 5 --max-time 15 https://icanhazip.com`）检查，并确认 `sudo journalctl -b -t xq-proxyctl --no-pager` 中有 `boot-off completed: … controller a77a5d894e08`（WSL 虚拟机未重启时，`-b` 也会列出旧版控制器写下的 `boot-off completed`，只认带新版控制器前缀且时间在本次启动之后的那一条）。
 6. `xq_proxyon`，然后 `xq_proxystatus`（返回 0 且默认 DNS 探测成功），并在**第二个终端**执行 `xq_proxystatus` 与 `getent ahostsv4 ip.sb` 确认新会话不关闭代理且解析正常。
 7. `xq_proxyoff`，然后 `xq_proxystatus`：应为已关闭、没有残留；`xq_proxyoff` 最后打印 `直连出口 IP：…` 并返回 0（可运行 `python3 -I -B "$XQ_WSL_TUN/scripts/xq-proxy/tests/host-accept.py" --expect off` 复核）。
 

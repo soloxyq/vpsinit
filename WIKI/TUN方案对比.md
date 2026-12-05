@@ -260,3 +260,16 @@ B 批，等下次重建镜像时一起做（都要在真实容器里跑 `docker-
 | 宿主验收的 IPv6 选路可能误报通过 | 读代码：`tests/host-accept.py:235` 把 route get 的非零退出统一返回为无路由结果，`:394` 直接记 PASS。因此连 netlink 权限出错也会被这一项记为已阻断；后面的 TCP 探测有独立结果。 | 仅在有明确不可达证据时记 PASS；工具/权限异常记 UNVERIFIED。用模拟命令结果分别覆盖，不动宿主 IPv6。 |
 
 复现使用 WSL 已有的 `test_dns_reliability.py` 中的 `ControllerTests` 和 `FakeKernel`。上表前两项是离线实测，后两项的异常场景是代码核对。没有在宿主制造故障。发布文档仍有旧版预期：从零指南第 9 节仍要求核对 `a744affb0ad6`，第 12 节的编号步骤先 OFF 后重启；修订 A 实际应从 ON 重启，核对 `6b45c3c2b2e1`。修订 A 本次冷启动后、手动 ON 前的直连 DNS 和 HTTPS 仍缺当次记录，可留到下一次正常重启补测。
+
+### 2026-12-05 · 修订 B 实现与离线/隔离验证
+
+按上节复核结论与日常查询改进在仓库实现 **2026-12-05 修订 B**（控制器 `a77a5d894e08…`、`proxy.bash` `1a42807ada7f…`，两个 systemd 单元不变）：
+
+- **修复上表全部四项可靠性缺口**：
+  1. `set_aside_state()` 在改名留存损坏 `state.json`（普通文件优先 `os.link` 零空窗，目录/符号链接走 `os.rename`）的同时原子写入并 `fsync` 持久恢复记录（`phase='disabling'`、`unreadable_recovery=True`、`dns_zone=20262`、`dns_mark=0x02000000`），使首次 OFF 在任意步骤中断后第二次 OFF 仍能完整清理自有映射与无标记残留、保留外来连接，且中途 `on`/`prepare` 失败关闭、恢复完成自动清除标志。
+  2. `core_unit_state()` 改用 `systemctl show --property=ActiveState --property=SubState xq-proxy.service`：systemd 查询报错时报告 `OFF，但无法核实是否还有残留`（退出 1）并拒绝干净 ON，`activating`/`deactivating`/`reloading` 等过渡态计入未稳定/残留。
+  3. 控制器 `status`（`boot_unit_issues()`）与 `tests/host-accept.py`（`check_boot_unit`）独立核对 `xq-proxy-boot.service` 的 `LoadState`、`UnitFileState`、`FragmentPath`、`DropInPaths`、`NeedDaemonReload`：未启用或异常时单独提示下次开机风险并使独立 `status` 返回 1，不阻断当次 `on`/`off`/`boot-off`。
+  4. `tests/host-accept.py` 的 `check_ipv6` 仅对明确的内核不可达应答（`Network is unreachable`、`No route to host`、`Address family not supported`）记 `PASS`，权限/语法/工具错误记 `UNVERIFIED` 且继续执行真实 IPv6 TCP 连接探测。
+- **日常查询与备份盘点**：
+  - 允许普通用户免密码运行 `xq-proxyctl fingerprint`、`status --fingerprint` 与 `status --quick`（不碰 root 状态目录、控制锁、`/proc/1/ns/net` 与 journal，`--quick` 首行明确声明未核查 `nft`/`conntrack` 的范围边界，同时核对运行期标记、单元状态、策略路由/路由表与有效选路）；`proxy.bash` 的 `xq_proxystatus` 支持 `--local`（`sudo`）、`--quick`（免密码）、`--fingerprint`（免密码）。
+  - `upgrade.py` 新增只读 `--list`，区分升级备份（`xq-proxy-before-upgrade-*`，走 `load_backup()` 与 `metadata_problem()` 完整校验）与首次安装备份（`xq-proxy-before-install-*`，明确标注不可作为 `--rollback` 目标），损坏/畸形/未知条目统一报 `无法核验` 并返回 1。

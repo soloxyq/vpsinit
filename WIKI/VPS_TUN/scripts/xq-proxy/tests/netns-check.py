@@ -132,6 +132,10 @@ HOOK = ('{{ path=/usr/local/sbin/xq-proxyctl ; argv[]=/usr/local/sbin/xq-proxyct
         'start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }}')
 UNIT_SHOW = (f'AmbientCapabilities={CORE_CAPS}\nCapabilityBoundingSet={CORE_CAPS}\nNeedDaemonReload=no\n'
              f'ExecStartPreEx={HOOK.format("prepare")}\nExecStartPostEx={HOOK.format("attach")}\n')
+BOOT_PROPERTIES = ['--property=LoadState', '--property=UnitFileState', '--property=FragmentPath',
+                   '--property=DropInPaths', '--property=NeedDaemonReload']
+BOOT_SHOW = ('LoadState=loaded\nUnitFileState=enabled\n'
+             'FragmentPath=/etc/systemd/system/xq-proxy-boot.service\nDropInPaths=\nNeedDaemonReload=no\n')
 LEGACY_PORT = 1053              # the entry of every controller before the privileged one
 PORT_START = {}                 # the namespace's ip_unprivileged_port_start as main() found it
 SETPRIV = '/usr/bin/setpriv'
@@ -623,6 +627,11 @@ def simulated_systemctl(args):
     """No unit runs in the namespace, and none may be started, stopped or reset from it."""
     if args[1:] == ['is-active', '--quiet', 'xq-proxy.service']:
         return subprocess.CompletedProcess(args, 3, '', '')
+    if args[1:] == ['show', '--property=ActiveState', '--property=SubState', 'xq-proxy.service']:
+        active = 'active\nSubState=running\n' if SYSTEMD['main_pid'] != '0' else 'inactive\nSubState=dead\n'
+        return subprocess.CompletedProcess(args, 0, 'ActiveState=' + active, '')
+    if args[1:] == ['show', *BOOT_PROPERTIES, 'xq-proxy-boot.service']:
+        return subprocess.CompletedProcess(args, 0, BOOT_SHOW, '')
     if args[1:] == ['show', '--property=MainPID', '--value', 'xq-proxy.service']:
         return subprocess.CompletedProcess(args, 0, SYSTEMD['main_pid'] + '\n', '')
     if args[1:] == ['show', '--property=InvocationID', '--value', 'xq-proxy.service']:

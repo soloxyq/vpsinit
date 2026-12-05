@@ -244,6 +244,49 @@ class IPv6Test(Base):
         ha.tcp_connect.side_effect = OSError(errno.EAFNOSUPPORT, 'Address family not supported')
         self.assertEqual(self.statuses(ha.check_ipv6)[0], ['PASS', 'PASS'])
 
+    def test_ipv6_permission_or_tool_errors_are_unverified_and_keep_tcp_probe(self):
+        for bad_err in ('RTNETLINK answers: Permission denied\n',
+                        'RTNETLINK answers: Operation not permitted\n',
+                        'RTNETLINK answers: Invalid argument\n',
+                        'Cannot open netlink socket: Operation not permitted\n',
+                        ''):
+            with self.subTest(bad_err=bad_err):
+                self.fake_run({get(ha.PUBLIC_V6, 65534, family=6): (2, '', bad_err)})
+                ha.tcp_connect.side_effect = None
+                ha.tcp_connect.return_value = (None, None, '2001:db8::2')
+                statuses, out, code = self.statuses(ha.check_ipv6)
+                self.assertEqual((statuses, code), (['UNVERIFIED', 'FAIL'], 1), out)
+        # Even if ip times out or returns unparseable JSON, check_ipv6 yields UNVERIFIED for route and still runs TCP probe.
+        self.fake_run({get(ha.PUBLIC_V6, 65534, family=6): subprocess.TimeoutExpired([IP], 10)})
+        ha.tcp_connect.side_effect = None
+        ha.tcp_connect.return_value = (None, OSError(errno.ENETUNREACH, 'Network is unreachable'), None)
+        self.assertEqual(self.statuses(ha.check_ipv6)[0], ['UNVERIFIED', 'PASS'])
+
+
+class BootUnitTest(Base):
+    def boot_cmd(self):
+        return (f'{ha.SYSTEMCTL} show xq-proxy-boot.service '
+                '--property=LoadState,UnitFileState,FragmentPath,DropInPaths,NeedDaemonReload')
+
+    def boot_out(self, **overrides):
+        base = {'LoadState': 'loaded', 'UnitFileState': 'enabled',
+                'FragmentPath': '/etc/systemd/system/xq-proxy-boot.service',
+                'DropInPaths': '', 'NeedDaemonReload': 'no'}
+        base.update(overrides)
+        return ''.join(f'{k}={v}\n' for k, v in base.items())
+
+    def test_boot_unit_enabled_disabled_and_unverified(self):
+        self.fake_run({self.boot_cmd(): ok(self.boot_out())})
+        self.assertEqual(self.statuses(ha.check_boot_unit)[0], ['PASS'])
+        for bad in ({'UnitFileState': 'disabled'}, {'LoadState': 'not-found'},
+                    {'FragmentPath': '/run/systemd/system/xq-proxy-boot.service'},
+                    {'DropInPaths': '/etc/systemd/system/xq-proxy-boot.service.d/x.conf'},
+                    {'NeedDaemonReload': 'yes'}):
+            self.fake_run({self.boot_cmd(): ok(self.boot_out(**bad))})
+            self.assertEqual(self.statuses(ha.check_boot_unit)[0], ['FAIL'], bad)
+        self.fake_run({self.boot_cmd(): (1, '', 'Failed to connect to bus: Host is down\n')})
+        self.assertEqual(self.statuses(ha.check_boot_unit)[0], ['UNVERIFIED'])
+
 
 class ResolverAndDnsTest(Base):
     def test_resolver(self):
@@ -646,13 +689,14 @@ class RunnerTest(Base):
             ha.command([IP, 'rule', 'show'])
 
     def test_checks_are_read_only(self):
-        # No check may run anything that writes: only ip queries and ping, by absolute path.
+        # No check may run anything that writes: only ip queries, systemctl show and ping, by absolute path.
         source = (HERE / 'host-accept.py').read_text(encoding='utf-8')
         for word in ('sudo', "'add'", "'del'", "'delete'", "'flush'", "'change'", 'nft', 'sysctl',
                      'write_text', 'write_bytes', 'unlink', 'mkdir'):
             self.assertFalse(word in source, word)
         self.assertNotRegex(source, r'(?<![.\w])open\(')     # opener.open() is the HTTP request
-        self.assertEqual(set(re.findall(r"command\(\[(\w+)", source)), {'PING'})
+        self.assertEqual(set(re.findall(r"command\(\[(\w+)", source)), {'PING', 'SYSTEMCTL'})
+        self.assertEqual(re.findall(r"command\(\[SYSTEMCTL,\s*'(\w+)'", source), ['show'])
         self.assertEqual(set(re.findall(r"\[(IP), '-N', '-j'", source)), {'IP'})
 
 

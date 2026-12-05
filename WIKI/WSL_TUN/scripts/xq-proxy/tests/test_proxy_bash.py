@@ -59,11 +59,15 @@ class ProxyBashTests(unittest.TestCase):
             (self.bin / name).write_text(text)
             (self.bin / name).chmod(0o755)
         self.sudo(0)
+        self.ctl(0)
         for site in SITES:
             self.site(site, 0, EXIT)
 
     def sudo(self, code):
         (self.dir / 'sudo').write_text(f'{code}\n')
+
+    def ctl(self, code, out=''):
+        (self.dir / 'ctl').write_text(f'{code}\n{out}')
 
     def site(self, site, code, body=''):
         """What `curl` prints for this query site, and its exit status (22: --fail on an HTTP error)."""
@@ -71,7 +75,12 @@ class ProxyBashTests(unittest.TestCase):
 
     def call(self, *words):
         """(status, stdout, stderr, the commands run, the proxy variables left) of one call in a new bash."""
-        script = ('. "$XQ_PROXY_BASH"\n'
+        script = (f'{CONTROLLER}() {{\n'
+                  '  printf "ctl %s\\n" "$*" >> "$XQ_TEST_DIR/calls"\n'
+                  '  local c line\n'
+                  '  { read -r c; while IFS= read -r line; do printf "%s\\n" "$line"; done; return "$c"; } < "$XQ_TEST_DIR/ctl"\n'
+                  '}\n'
+                  '. "$XQ_PROXY_BASH"\n'
                   + ''.join(f'export {name}=http://127.0.0.1:3128\n' for name in PROXY_ENV)
                   + '"$@"\nstatus=$?\n'
                   'for name in ' + ' '.join(PROXY_ENV) + '; do\n'
@@ -140,13 +149,20 @@ class ProxyBashTests(unittest.TestCase):
                 self.sudo(code)
                 self.assertEqual(self.call('xq_proxystatus'),
                                  (code, '', '', [f'sudo {CONTROLLER} status'], list(PROXY_ENV)))
+                self.assertEqual(self.call('xq_proxystatus', '--local'),
+                                 (code, '', '', [f'sudo {CONTROLLER} status --local'], list(PROXY_ENV)))
+                self.ctl(code, 'out\n')
+                self.assertEqual(self.call('xq_proxystatus', '--quick'),
+                                 (code, 'out\n', '', [f'ctl status --quick'], list(PROXY_ENV)))
+                self.assertEqual(self.call('xq_proxystatus', '--fingerprint'),
+                                 (code, 'out\n', '', [f'ctl fingerprint'], list(PROXY_ENV)))
 
     def test_status_with_arguments_is_refused_with_its_usage(self):
         """C8: an argument used to be ignored silently."""
-        for words in (('-v',), ('on',), ('a', 'b')):
+        for words in (('-v',), ('on',), ('a', 'b'), ('--local', 'x'), ('--quick', '--local')):
             with self.subTest(words=words):
                 self.assertEqual(self.call('xq_proxystatus', *words),
-                                 (2, '', '用法：xq_proxystatus（不带参数）\n', [], list(PROXY_ENV)))
+                                 (2, '', '用法：xq_proxystatus [--local|--quick|--fingerprint]\n', [], list(PROXY_ENV)))
 
 
 if __name__ == '__main__':

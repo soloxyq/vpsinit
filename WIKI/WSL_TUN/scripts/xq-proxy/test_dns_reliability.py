@@ -75,7 +75,8 @@ OFF_HINT = '未自动回退直连。恢复原网络请执行 sudo xq-proxyctl of
 BAD_BASELINE = '原 DNS 备份无效，且无法核实 WSL 原 DNS；保留保护规则，拒绝误恢复 TUN DNS'
 # Read-only probes by which ON decides whether it starts from a clean OFF (conntrack,
 # when it is installed, is also asked for leftover DNS mappings).
-RESIDUE_PROBES = [('systemctl','is-active','--quiet','xq-proxy.service'), ('nft','-j','list','tables'),
+RESIDUE_PROBES = [('systemctl','show','--property=ActiveState','--property=SubState','xq-proxy.service'),
+                  ('nft','-j','list','tables'),
                   ('ip','-N','-j','-4','rule','show'), ('ip','-N','-j','-4','route','show','table','all'),
                   ('ip','-N','-j','-6','rule','show'), ('ip','-N','-j','-6','route','show','table','all')]
 PENDING = '开启尚未完成（上一次 xq_proxyon 中断、失败或被拒绝）：'
@@ -112,10 +113,16 @@ RESET_FAILED = ('systemctl','reset-failed','xq-proxy.service')
 # tool's short name, and fails any command given by a bare name (found through PATH).
 TOOLS = {'/usr/sbin/ip': 'ip', '/usr/sbin/nft': 'nft', '/usr/bin/ss': 'ss',
          '/usr/bin/systemctl': 'systemctl', '/usr/sbin/runuser': 'runuser'}
-# The one systemctl show of the core unit as systemd has it loaded (unit_fault()).
+# The one systemctl show of the core unit as systemd has it loaded (unit_fault()), of its ActiveState,
+# and of the boot-reset unit's persistence.
 UNIT_SHOW = ('systemctl','show','--property=AmbientCapabilities','--property=CapabilityBoundingSet',
              '--property=NeedDaemonReload','--property=ExecStartPreEx','--property=ExecStartPostEx',
              'xq-proxy.service')
+CORE_STATE_SHOW = ('systemctl','show','--property=ActiveState','--property=SubState','xq-proxy.service')
+BOOT_UNIT_SHOW = ('systemctl','show','--property=LoadState','--property=UnitFileState','--property=FragmentPath',
+                  '--property=DropInPaths','--property=NeedDaemonReload','xq-proxy-boot.service')
+QUICK_CORE_SHOW = ('systemctl','show','--property=ActiveState','--property=SubState','--property=MainPID',
+                   'xq-proxy.service')
 INVOCATION_SHOW = ('systemctl','show','--property=InvocationID','--value','xq-proxy.service')
 # What systemctl show prints for the unit of this version (lower case, its own order).
 CORE_CAPS = 'cap_net_bind_service cap_net_admin cap_net_raw'
@@ -512,7 +519,7 @@ def dns_answer(flags=0x8180, questions=1, answers=1, same_id=True):
 class FakeKernel:
     """Answers only the exact commands the controller is expected to issue."""
 
-    def __init__(self, conntrack, core, sysctl=None):
+    def __init__(self, conntrack, core, sysctl=None, unit_dir=None):
         self.conntrack, self.core_path = conntrack, core
         self.calls = []
         self.loads = []                 # rulesets applied with nft -f
@@ -561,6 +568,13 @@ class FakeKernel:
                      'ExecStartPreEx': [HOOK.format('prepare', 'privileged')],
                      'ExecStartPostEx': [HOOK.format('attach', 'privileged')]}
         self.unit_show_error = None
+        self.core_active_state = None   # None -> 'active'/'running' while self.core else 'inactive'/'dead'; or (state, substate)
+        self.core_state_error = None    # (returncode, stderr) when querying xq-proxy.service ActiveState fails
+        boot_fragment = str((Path(unit_dir) if unit_dir else Path('/etc/systemd/system')) / 'xq-proxy-boot.service')
+        self.boot_unit = {'LoadState': 'loaded', 'UnitFileState': 'enabled',
+                          'FragmentPath': boot_fragment,
+                          'DropInPaths': '', 'NeedDaemonReload': 'no'}
+        self.boot_show_error = None
         self.argv = []                  # every command as the controller gave it, before the short names
         self.timeouts = []              # (command, timeout) of every command given a timeout of its own
         # The starts of the core unit: the InvocationID of the last one ('' before the first), and the
@@ -1024,7 +1038,25 @@ class FakeKernel:
         if self.no_ipv6 and a[:1] == ('ip',) and '-6' in a:
             code, stderr = 2, 'RTNETLINK answers: Address family not supported by protocol'
         elif a == ('systemctl','is-active','--quiet','xq-proxy.service'):
-            code = 0 if self.core else 3
+            if self.core_state_error:
+                code, stderr = self.core_state_error
+            elif self.core_active_state is not None:
+                code = 0 if self.core_active_state[0] == 'active' else 3
+            else:
+                code = 0 if self.core else 3
+        elif a in (CORE_STATE_SHOW, QUICK_CORE_SHOW):
+            if self.core_state_error:
+                code, stderr = self.core_state_error
+            else:
+                active, sub = self.core_active_state or (('active', 'running') if self.core else ('inactive', 'dead'))
+                stdout = f'ActiveState={active}\nSubState={sub}\n'
+                if a == QUICK_CORE_SHOW:
+                    stdout += f'MainPID={self.main_pid if active == "active" else "0"}\n'
+        elif a == BOOT_UNIT_SHOW:
+            if self.boot_show_error:
+                code, stderr = self.boot_show_error
+            else:
+                stdout = ''.join(f'{key}={value}\n' for key, value in self.boot_unit.items())
         elif a == ('systemctl','stop','xq-proxy.service'):
             if self.on_stop:
                 self.on_stop()
@@ -1191,9 +1223,10 @@ class ControllerTests(unittest.TestCase):
         self.addCleanup(self.proc_root.cleanup)
         mod = runpy.run_path(str(CONTROLLER), run_name='offline_controller_test')
         self.g = mod['on'].__globals__
-        # Unpatched functions: run directly or restored by reset().
+        # Unpatched functions and globals: run directly or restored by reset().
         self.original = {name: mod[name] for name in ('prepare', 'attach', 'dns_probe', 'status', 'gateway',
-                                                      'preflight', 'guard_text', 'run', 'main')}
+                                                      'preflight', 'guard_text', 'run', 'main',
+                                                      'INSTALLED', 'os', 'load', 'locked')}
         # $INVOCATION_ID only where the fake systemd gives it (FakeKernel.restart(), self.attach()), never
         # the one of a unit that may run these tests.
         environment = mock.patch.dict(os.environ)
@@ -1243,7 +1276,12 @@ class ControllerTests(unittest.TestCase):
                             ('ipv6/conf/eth0/disable_ipv6', '0'), ('ipv6/conf/xq-tun/disable_ipv6', '1')):
             (self.sysctl/name).parent.mkdir(parents=True, exist_ok=True)
             (self.sysctl/name).write_text(value + '\n')
-        self.kernel = FakeKernel(str(self.conntrack), str(self.core_binary), self.sysctl)
+        self.unit_dir = Path(self.proc_root.name)/'units'
+        shutil.rmtree(self.unit_dir, ignore_errors=True)
+        self.unit_dir.mkdir(parents=True)
+        for name in ('xq-proxy.service', 'xq-proxy-boot.service'):
+            (self.unit_dir/name).write_text('[Unit]\n')
+        self.kernel = FakeKernel(str(self.conntrack), str(self.core_binary), self.sysctl, unit_dir=self.unit_dir)
         # The processes and their descriptors, as root reads them in /proc: the fake kernel's,
         # outside the sandbox that world() compares.
         self.kernel.proc = Path(self.proc_root.name)/'proc'
@@ -1272,6 +1310,8 @@ class ControllerTests(unittest.TestCase):
                       CORE=self.core_binary, CONNTRACK=str(self.conntrack), SYSCTL=self.sysctl,
                       PROC=self.kernel.proc, NETNS=self.host/'self-net', PID1=self.host/'1',
                       RUNTIME=self.runtime, LOCK_DIR=self.lock_dir, LOCK_OWNER=os.getuid(),
+                      UNIT_DIR=self.unit_dir, INSTALLED=self.original['INSTALLED'],
+                      os=self.original['os'], load=self.original['load'], locked=self.original['locked'],
                       run=self.kernel.run, main=self.original['main'],
                       gateway=self.original['gateway'], preflight=self.original['preflight'],
                       pwd=SimpleNamespace(getpwnam=lambda _:SimpleNamespace(pw_uid=999)),
@@ -3915,7 +3955,7 @@ class ControllerTests(unittest.TestCase):
         before = self.world()
         with self.assertRaisesRegex(RuntimeError, re.escape(NEED_CONNTRACK)):
             self.capture('off')
-        self.assertEqual(self.kernel.calls, [('systemctl','is-active','--quiet','xq-proxy.service'), ('nft','-j','list','tables')])
+        self.assertEqual(self.kernel.calls, [CORE_STATE_SHOW, ('nft','-j','list','tables')])
         self.assertEqual(self.world(), before)
 
     def test_off_conntrack_failure_keeps_guard_and_resumes(self):
@@ -6379,10 +6419,12 @@ class ControllerTests(unittest.TestCase):
         for bad_argv in (['xq-proxyctl', 'status', '--probe'], ['xq-proxyctl', 'status --local']):
             code, out, err = self.run_entry(None, argv=bad_argv)
             self.assertEqual((code, out), (1, ''))
-            self.assertTrue(err.startswith('xq-proxy: Usage: xq-proxyctl on|off|status [--local|--fingerprint]|fingerprint\n'), err)
+            self.assertTrue(err.startswith('xq-proxy: Usage: xq-proxyctl on|off|status [--local|--quick|--fingerprint]|fingerprint\n'), err)
         units = self.root/'units'
         units.mkdir()
         (units/'xq-proxy.service').write_text('[Unit]\n')
+        (units/'xq-proxy-boot.service').write_text('[Unit]\n')
+        self.kernel.boot_unit['FragmentPath'] = str(units/'xq-proxy-boot.service')
         self.g.update(INSTALLED=str(CONTROLLER), UNIT_DIR=units)
         expected = [
             sha256(CONTROLLER.read_bytes())[:12] + f'  {CONTROLLER}',
@@ -6390,10 +6432,256 @@ class ControllerTests(unittest.TestCase):
             f'missing  {units}/xq-proxy-boot.service',
             sha256(self.core_binary.read_bytes())[:12] + f'  {self.core_binary}',
             sha256(self.config.read_bytes())[:12] + f'  {self.config}']
+        (units/'xq-proxy-boot.service').unlink()
         for argv in (['xq-proxyctl', 'fingerprint'], ['xq-proxyctl', 'status', '--fingerprint']):
             code, out, err = self.run_entry(None, argv=argv)
             self.assertEqual((code, err), (0, ''))
             self.assertEqual(out.splitlines(), expected)
+
+    def test_unreadable_state_recovery_is_retryable_across_every_off_interruption(self):
+        # Reproduces the Revision A gap: corrupt state.json + transient failure during 1st OFF must keep
+        # recovery credentials on disk so 2nd OFF cleans both DNS_MARK mappings and unmarked own leftovers
+        # while preserving foreign flows, and in-between status/on/prepare never crash or misattribute port 40.
+        for label, setup_corrupt in (
+                ('truncated json', lambda: self.statefile.write_text('{"uid": 999,')),
+                ('dangling symlink', lambda: (self.statefile.unlink(),
+                                              self.statefile.symlink_to(self.state_dir/'missing-target'))),
+                ('symlink to file', lambda: (self.statefile.unlink(),
+                                             (self.state_dir/'other').write_text('not-json'),
+                                             self.statefile.symlink_to(self.state_dir/'other'))),
+                ('directory', lambda: (self.statefile.unlink(), self.statefile.mkdir()))):
+            with self.subTest(kind=label, scenario='nft failure on 1st OFF then retry OFF then clean ON'):
+                self.reset()
+                for old in self.state_dir.glob('state.json.unreadable-*'):
+                    if old.is_dir() and not old.is_symlink():
+                        shutil.rmtree(old)
+                    else:
+                        old.unlink()
+                setup_corrupt()
+                self.kernel.zone_entries = [ZONE_ENTRY.format(mark=DNS_MARK), SOCKETLESS_FROM_ENTRY, FOREIGN_FLOW]
+                self.kernel.tables_error = (1, 'Error: Could not process rule: Operation not permitted')
+                code, out, err = self.run_entry('off')
+                self.assertEqual(code, 1)
+                self.assertTrue(self.statefile.is_file() and not self.statefile.is_symlink())
+                recovered = self.load_state()
+                self.assertEqual((recovered['dns_zone'], recovered['dns_mark'], recovered['phase']),
+                                 (20262, DNS_MARK, 'disabling'))
+                self.kernel.tables_error = None
+                # While recovery is unfinished: status reports incomplete OFF (never RESTARTED or foreign MainPID),
+                # prepare refuses to start core, ON refuses before changing anything, and recovery_hint when guard
+                # is absent recommends only off (never on).
+                self.kernel.guard, self.kernel.table = False, ''
+                self.assertIn('off', self.g['recovery_hint']())
+                self.assertNotIn('sudo xq-proxyctl on', self.g['recovery_hint']())
+                self.kernel.guard, self.kernel.table = True, self.g['guard_text'](self.state)
+                s_code, s_out = self.capture('status')
+                self.assertEqual(s_code, 1, s_out)
+                self.assertNotIn(RESTARTED, s_out)
+                self.assertNotIn(ENTRY_TAKEN, s_out)
+                self.assertIn('xq_proxyoff', s_out)
+                with mock.patch.dict(os.environ, {'INVOCATION_ID': self.kernel.new_start()}), \
+                        self.assertRaisesRegex(RuntimeError, '关闭尚未完成|损坏'):
+                    self.original['prepare']()
+                on_code, _, on_err = self.run_entry('on')
+                self.assertEqual(on_code, 1)
+                self.assertIn('xq_proxyoff', on_err)
+                self.assertNotIn("缺少字段 'uid'", on_err)
+                # 2nd OFF cleans own mapping + unmarked leftover, preserves FOREIGN_FLOW, exits 0 with warning.
+                code2, out2 = self.capture('off')
+                self.assertEqual(code2, 0, out2)
+                self.assertEqual(self.kernel.zone_entries, [FOREIGN_FLOW])
+                self.assertIn(ZONE_AFTER_OFF, out2)
+                self.assertEqual(self.load_state()['phase'], 'off')
+                # Once FOREIGN_FLOW expires, clean ON runs DOH_PROBE and succeeds, even if core UID changed.
+                self.kernel.zone_entries = []
+                self.g['pwd'] = SimpleNamespace(getpwnam=lambda _: SimpleNamespace(pw_uid=1001))
+                self.kernel.listener_uid = 1001
+                code_on, out_on = self.capture('on')
+                self.assertEqual(code_on, 0, out_on)
+                self.assertTrue(self.kernel.handshakes and self.kernel.handshakes[-1].get('doh'))
+        with self.subTest('every step of OFF after set_aside_state refuses mid-way ON and converges on 2nd OFF'):
+            self.reset()
+            self.statefile.write_text('corrupt')
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.capture('off')[0], 0)
+            total = len(self.kernel.calls)
+            for idx in range(total):
+                self.reset()
+                for old in self.state_dir.glob('state.json.unreadable-*'):
+                    if old.is_dir() and not old.is_symlink():
+                        shutil.rmtree(old)
+                    else:
+                        old.unlink()
+                self.statefile.write_text('corrupt')
+                self.kernel.zone_entries = [ZONE_ENTRY.format(mark=DNS_MARK), BLOCK_ONLY_LEFTOVER]
+                seen = []
+                def stop_at(args, data, limit=idx + 1):
+                    seen.append(args)
+                    if len(seen) == limit:
+                        self.kernel.on_call = None
+                        raise RuntimeError(' '.join(args) + ': simulated failure')
+                self.kernel.on_call = stop_at
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.run_entry('off')
+                self.kernel.on_call = None
+                if self.load_state().get('phase') != 'off':
+                    # Mid-recovery ON must refuse without mutating or turning ON; status must return 1.
+                    self.assertEqual(self.capture('status')[0], 1, f'status at step {idx}: {seen[-1]}')
+                    self.assertEqual(self.run_entry('on')[0], 1, f'on at step {idx}: {seen[-1]}')
+                # 2nd OFF must finish cleaning everything, and subsequent clean ON must succeed.
+                self.assertEqual(self.capture('off')[0], 0, f'2nd off at step {idx}: {seen[-1]}')
+                self.assertEqual(self.kernel.zone_entries, [], f'zone at step {idx}: {seen[-1]}')
+                self.assertEqual(self.capture('on')[0], 0, f'clean on after step {idx}: {seen[-1]}')
+
+    def test_systemd_query_failures_and_transitional_states_never_pass_for_clean_off(self):
+        bus_err = (1, 'Failed to connect to bus: Host is down')
+        with self.subTest('OFF: bus error yields unverified OFF, never clean OFF, and refuses clean ON'):
+            self.make_off()
+            self.kernel.core_state_error = bus_err
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('代理状态：OFF，但无法核实是否还有残留', output)
+            self.assertIn('无法查询 xq-proxy.service 状态：Failed to connect to bus: Host is down', output)
+            self.kernel.core_state_error = None
+            run = self.kernel.run
+            calls = []
+            def transient_bus(args, **kw):
+                if tuple(args) == ('/usr/bin/systemctl', *CORE_STATE_SHOW[1:]) and not calls:
+                    calls.append(1)
+                    return SimpleNamespace(returncode=bus_err[0], stdout='', stderr=bus_err[1])
+                return run(args, **kw)
+            self.g['run'] = transient_bus
+            self.assert_clean_on_refused('无法查询 xq-proxy.service 状态：Failed to connect to bus: Host is down')
+            self.g['run'] = run
+        with self.subTest('OFF: bus error alongside confirmed rule residue still reports confirmed residue'):
+            self.reset()
+            self.enabled.unlink()
+            self.kernel.core_state_error = bus_err
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('代理状态：OFF，但存在残留配置', output)
+            self.kernel.core_state_error = None
+        with self.subTest('OFF and ON: transitional ActiveState is residue on OFF and non-healthy on ON'):
+            for state, sub in (('activating', 'auto-restart'), ('deactivating', 'stop-sigterm'), ('reloading', 'reload')):
+                self.make_off()
+                self.kernel.core_active_state = (state, sub)
+                result, output = self.capture('status')
+                self.assertEqual(result, 1, output)
+                self.assertIn('代理状态：OFF，但存在残留配置', output)
+                self.assertIn(f'{state}（{sub}）', output)
+                self.reset()
+                self.kernel.core_active_state = (state, sub)
+                result, output = self.capture('status')
+                self.assertEqual(result, 1, output)
+                self.assertIn('ON，但配置异常', output)
+                self.assertIn(f'{state}（{sub}）', output)
+        with self.subTest('ON: bus error reports inability to verify core state'):
+            self.reset()
+            self.kernel.core_state_error = bus_err
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('ON，但配置异常', output)
+            self.assertIn('无法查询 xq-proxy.service 状态：Failed to connect to bus: Host is down', output)
+
+    def test_boot_reset_unit_diagnostic_warns_on_status_without_blocking_on_off_or_boot_off(self):
+        cases = (
+            ('disabled', {'UnitFileState': 'disabled'}, '未启用开机自启（UnitFileState=disabled）'),
+            ('not-found', {'LoadState': 'not-found'}, '未正常加载（LoadState=not-found）'),
+            ('wrong path', {'FragmentPath': '/run/systemd/system/xq-proxy-boot.service'}, '加载自 /run/systemd/system/'),
+            ('drop-in', {'DropInPaths': '/etc/systemd/system/xq-proxy-boot.service.d/override.conf'}, 'drop-in 覆盖'),
+            ('daemon-reload needed', {'NeedDaemonReload': 'yes'}, 'NeedDaemonReload=yes'),
+        )
+        for label, patch_unit, expected in cases:
+            with self.subTest(label):
+                self.reset()
+                self.kernel.boot_unit.update(patch_unit)
+                # Standalone status (ON) exits 1, keeps headline & DNS probe, emits 开机复位 line without 建议执行 xq_proxyon.
+                result, output = self.capture('status')
+                self.assertEqual(result, 1, output)
+                self.assertIn('代理状态：已开启（公网经代理；私网直连）', output)
+                self.assertIn('配置检查：DNS 入口、接管规则、路由和运行版本正常', output)
+                self.assertIn('默认 DNS 连通性：成功', output)
+                self.assertIn('开机复位：', output)
+                self.assertIn(expected, output)
+                self.assertNotIn('建议执行：xq_proxyon', output)
+                # OFF and boot-off still complete and return 0 without touching or querying the boot unit.
+                self.kernel.calls.clear()
+                off_code, off_out = self.capture('off')
+                self.assertEqual(off_code, 0, off_out)
+                self.assertIn('代理状态：已关闭（恢复原网络）', off_out)
+                self.assertEqual([call for call in self.kernel.calls if 'xq-proxy-boot.service' in call], [])
+                # Standalone status (OFF) exits 1 with clean OFF headline + 开机复位 diagnostic.
+                off_st, off_st_out = self.capture('status')
+                self.assertEqual(off_st, 1, off_st_out)
+                self.assertIn('代理状态：已关闭（恢复原网络）', off_st_out)
+                self.assertIn(expected, off_st_out)
+                # Clean ON still succeeds and returns 0 while printing the boot diagnostic.
+                on_code, on_out = self.capture('on')
+                self.assertEqual(on_code, 0, on_out)
+                self.assertIn(expected, on_out)
+        with self.subTest('systemctl error querying boot unit'):
+            self.reset()
+            self.kernel.boot_show_error = (1, 'Failed to connect to bus')
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('开机复位：无法核实', output)
+
+    def test_unprivileged_fingerprint_and_quick_status_touch_no_root_paths_or_syslog(self):
+        def forbidden(*args, **kwargs):
+            raise AssertionError('unprivileged query touched root-only state or namespace')
+        units = self.root/'units'
+        units.mkdir()
+        for name in ('xq-proxy.service', 'xq-proxy-boot.service'):
+            (units/name).write_text('[Unit]\n')
+        self.kernel.boot_unit['FragmentPath'] = str(units/'xq-proxy-boot.service')
+        shutil.rmtree(self.lock_dir)
+        self.g.update(os=Euid(1000), INSTALLED=str(CONTROLLER), UNIT_DIR=units,
+                      ENABLED=SimpleNamespace(exists=forbidden), load=forbidden,
+                      STATEFILE=SimpleNamespace(exists=forbidden, read_text=forbidden),
+                      NETNS=self.root/'forbidden-netns', PID1=SimpleNamespace(__truediv__=forbidden))
+        self.syslog.records.clear()
+        for argv in (['xq-proxyctl', 'fingerprint'], ['xq-proxyctl', 'status', '--fingerprint']):
+            code, out, err = self.run_entry(None, argv=argv)
+            self.assertEqual((code, err), (0, ''), out)
+            self.assertEqual(len(out.splitlines()), 5)
+        # Healthy ON quick status as ordinary user: exits 0, shows scope disclaimer, touches no root state or lock.
+        code, out, err = self.run_entry(None, argv=['xq-proxyctl', 'status', '--quick'])
+        self.assertEqual((code, err), (0, ''), out)
+        self.assertIn('未核查 nft 防直连规则、conntrack', out)
+        self.assertIn('运行期标记：存在（ON）', out)
+        self.assertFalse(os.path.lexists(self.lock_dir))
+        self.assertEqual(self.syslog.records, [])
+        # Missing core account while ON -> quick status fails closed (exit 1).
+        def no_user(_):
+            raise KeyError('xq-proxy')
+        self.g['pwd'] = SimpleNamespace(getpwnam=no_user)
+        code, out, _ = self.run_entry(None, argv=['xq-proxyctl', 'status', '--quick'])
+        self.assertEqual(code, 1, out)
+        self.assertIn('专用账号 xq-proxy 不存在', out)
+        self.g['pwd'] = SimpleNamespace(getpwnam=lambda _: SimpleNamespace(pw_uid=999))
+        # Missing IPv6 blocking rule while ON -> quick status fails closed (exit 1).
+        saved_rules6 = list(self.kernel.rules6)
+        self.kernel.rules6 = [r for r in self.kernel.rules6 if r.get('priority') != 18402]
+        code, out, _ = self.run_entry(None, argv=['xq-proxyctl', 'status', '--quick'])
+        self.assertEqual(code, 1, out)
+        self.assertIn('IPv6 阻断路由规则缺失或不匹配', out)
+        self.kernel.rules6 = saved_rules6
+        # Missing runtime marker while core/routes are still ON -> quick status fails closed (exit 1).
+        self.runtime.unlink()
+        code, out, err = self.run_entry(None, argv=['xq-proxyctl', 'status', '--quick'])
+        self.assertEqual((code, err), (1, ''), out)
+        # Clean OFF except leftover IPv6 rule -> quick status fails closed (exit 1).
+        self.kernel.clear()
+        self.kernel.rules6.append({'priority': 18402, 'src': 'all', 'iif': 'lo', 'table': '20260'})
+        code, out, _ = self.run_entry(None, argv=['xq-proxyctl', 'status', '--quick'])
+        self.assertEqual(code, 1, out)
+        self.assertIn('策略路由残留', out)
+        # Clean OFF quick status -> exits 0.
+        self.kernel.clear()
+        code, out, err = self.run_entry(None, argv=['xq-proxyctl', 'status', '--quick'])
+        self.assertEqual((code, err), (0, ''), out)
+        self.assertIn('运行期标记：不存在（OFF）', out)
+        self.assertEqual(self.syslog.records, [])
 
     def is_mutation(self, call):
         return call in self.mutations_of([call])

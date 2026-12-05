@@ -2,6 +2,7 @@
 """Upgrade an existing installation of the WSL-wide proxy, in place, to the files in this directory.
 
     sudo python3 -I upgrade.py --check               # read-only: prints the plan, changes nothing
+    sudo python3 -I upgrade.py --list                # read-only: lists upgrade and initial-install backups
     sudo python3 -I upgrade.py --install             # back up, replace, verify; restores on failure
     sudo python3 -I upgrade.py --rollback /var/backups/xq-proxy-before-upgrade-...
 
@@ -97,8 +98,21 @@ CONNTRACK = '/usr/sbin/conntrack'
 BACKUPS = Path('/var/backups')
 BACKUP_PREFIX = 'xq-proxy-before-upgrade-'
 BACKUP_NAME = re.compile(re.escape(BACKUP_PREFIX) + r'\d{8}T\d{6}Z-[0-9a-f]{8}')
+INSTALL_BACKUP_PREFIX = 'xq-proxy-before-install-'
+INSTALL_BACKUP_NAME = re.compile(re.escape(INSTALL_BACKUP_PREFIX) + r'[0-9a-f]{8}')
+INSTALL_MANIFEST = 'installation.json'
 MANIFEST = 'manifest.json'
 FORMAT = 'xq-proxy-upgrade-backup/1'
+MANIFEST_RESULTS = {
+    'installed': '升级完成（可作为 --rollback 候选）',
+    'rolled-back': '已回滚',
+    'backed-up': '升级中断（已换上文件但未记录最终验证结果）',
+    'rolling-back': '回滚中断（需先用 --rollback 补完）',
+    'restored': '当次升级失败并已自动恢复原文件',
+    'not-installed': '当次升级在替换文件前停止',
+    'restore-failed': '当次升级失败且自动恢复未全部完成（需人工核对）',
+    'rollback-failed': '回滚未全部完成（需人工核对）',
+}
 TUN = 'xq-tun'
 TABLE = '20260'
 PRIORITIES = (18400, 18401, 18402)
@@ -153,21 +167,23 @@ RELEASES = {
         '13d565953691edf55f28845e2d86b415f7b9db5cfc37bc9631aa9bfadeb6be5e': '2026-11-27',
         'a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78': '2026-11-28',
         '6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be': '2026-12-04',
+        'a77a5d894e086bff364f2dbdecb58ebec5a6fded1f677ef194e0f70be7b1d882': '2026-12-05',
     },
     SERVICE: {
         'c1d5352ada541ee0eccfbe8381181e83c451b5f3cf44c3788ceb0573ce412a37': '2026-11-14、2026-11-15',
         'bb58a34dfd8f4df94b5624baf4b4ef5ace20f92ff71964f5de992a404a3b97e0': '2026-11-27',
         '0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6': '2026-11-28',
-        'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04',
+        'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04、2026-12-05',
     },
     BOOT: {
         '5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4':
-            '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04',
+            '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04、2026-12-05',
     },
     'proxy.bash': {
         '7497fe2cdac850694e68e4b23867b87223638bf9c46433db33c58f6ba5928799': '2026-11-14、2026-11-15、2026-11-27',
         'b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c': '2026-11-28',
         'd20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305': '2026-12-04',
+        '1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0': '2026-12-05',
     },
 }
 
@@ -1673,6 +1689,10 @@ def load_backup(system, logical):
     found = inspect(system, logical / MANIFEST)
     if found is None:
         raise RuntimeError(f'{logical} 中没有 {MANIFEST}')
+    root_uid = system.root_ids()[0]
+    manifest_problem = metadata_problem(logical / MANIFEST, found.mode, found.uid, found.gid, None, root_uid)
+    if manifest_problem:
+        raise RuntimeError(manifest_problem + '；拒绝')
     try:
         manifest = json.loads(found.data)
     except ValueError:
@@ -1696,13 +1716,21 @@ def load_backup(system, logical):
         if item.get('path') != str(path):
             raise RuntimeError(f'备份清单把 {name} 记在 {item.get("path")}，不是 {path}；拒绝')
         copy = inspect(system, logical / name)
-        if copy is None or digest(copy.data) != item.get('sha256'):
+        expected_sha = item.get('sha256')
+        if not isinstance(expected_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', expected_sha):
+            raise RuntimeError(f'备份清单中 {name} 的 sha256 字段无效')
+        if copy is None or digest(copy.data) != expected_sha:
             raise RuntimeError(f'备份副本 {logical / name} 缺失或与清单的 sha256 不一致')
+        copy_problem = metadata_problem(logical / name, copy.mode, copy.uid, copy.gid, None, root_uid)
+        if copy_problem:
+            raise RuntimeError(copy_problem + '；拒绝')
         try:
             mode, uid, gid = int(item['mode'], 8), item['uid'], item['gid']
             installed = item['installed']['sha256']
         except (KeyError, TypeError, ValueError):
             raise RuntimeError(f'备份清单中 {name} 的记录不完整') from None
+        if not isinstance(installed, str) or not re.fullmatch(r'[0-9a-f]{64}', installed):
+            raise RuntimeError(f'备份清单中 {name} 的 installed.sha256 字段无效')
         user_file = name == 'proxy.bash'
         # Exactly what classify() accepted when this backup was made: no more, no less.
         if (not all(isinstance(value, int) and not isinstance(value, bool) and value >= 0 for value in (uid, gid))
@@ -1770,8 +1798,9 @@ def restore(system, logical, out, interruptions):
             out.say('  - ' + issue)
     if problems or residue:
         newer = {entry.installed for entry in entries if entry.name == 'xq-proxyctl'}
-        with contextlib.suppress(OSError):
-            newer.add(digest((system.source / 'xq-proxyctl').read_bytes()))
+        src_digest = safe_source_digest(system.source / 'xq-proxyctl')
+        if src_digest:
+            newer.add(src_digest)
         guidance(out, '回滚', problems, on=on, residue=residue,
                  then=[f'sudo python3 -I {SCRIPT} --rollback {logical}'], leftovers_off=clears_leftovers(system, newer))
         return 1
@@ -1819,10 +1848,176 @@ def interrupted_rollbacks(system):
             if manifest.get('result') == 'rolling-back']
 
 
+def safe_source_digest(path):
+    """SHA256 of regular file `path` opened without following symlinks or blocking on FIFOs; else None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        hasher = hashlib.sha256()
+        while chunk := os.read(fd, 1 << 20):
+            hasher.update(chunk)
+        return hasher.hexdigest()
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def backup_revision_label(name, sha256_hex, system):
+    known = RELEASES.get(name, {}).get(sha256_hex)
+    if known:
+        return known
+    if safe_source_digest(system.source / name) == sha256_hex:
+        return f'本目录版本 ({sha256_hex[:12]}…)'
+    return f'{sha256_hex[:12]}…'
+
+
+def backup_span(entries, system):
+    """Source -> target revision summary for a verified upgrade backup."""
+    preferred = next((entry for entry in entries if entry.name == 'xq-proxyctl'), entries[0])
+    before = backup_revision_label(preferred.name, digest(preferred.new), system)
+    after = backup_revision_label(preferred.name, preferred.installed, system)
+    return f'{before} → {after}'
+
+
+def inspect_install_backup(system, logical):
+    """Validate a first-install backup directory made by install.py; returns a one-line summary."""
+    if logical.parent != BACKUPS or not INSTALL_BACKUP_NAME.fullmatch(logical.name):
+        raise RuntimeError(f'{logical} 名称不符合首次安装备份格式')
+    fd = open_dir(system, logical)
+    os.close(fd)
+    manifest_found = inspect(system, logical / INSTALL_MANIFEST)
+    if manifest_found is None:
+        raise RuntimeError(f'缺少 {INSTALL_MANIFEST}')
+    problem = metadata_problem(logical / INSTALL_MANIFEST, manifest_found.mode, manifest_found.uid,
+                               manifest_found.gid, None, system.root_ids()[0])
+    if problem:
+        raise RuntimeError(problem)
+    try:
+        record = json.loads(manifest_found.data)
+    except ValueError:
+        raise RuntimeError(f'{INSTALL_MANIFEST} 不是有效的 JSON') from None
+    if not isinstance(record, dict):
+        raise RuntimeError(f'{INSTALL_MANIFEST} 不是 JSON 对象')
+    user = record.get('user')
+    existed = record.get('bashrc_existed')
+    boot_ok = record.get('boot_unit_enabled')
+    rc_ok = record.get('bashrc_updated')
+    hashes = record.get('source_sha256')
+    if (not isinstance(user, str) or not user or not isinstance(existed, bool)
+            or not isinstance(boot_ok, bool) or not isinstance(rc_ok, bool) or not isinstance(hashes, dict)):
+        raise RuntimeError(f'{INSTALL_MANIFEST} 字段不完整或类型异常')
+    bashrc_found = inspect(system, logical / 'bashrc')
+    if bashrc_found is None:
+        raise RuntimeError('缺少 bashrc 备份副本')
+    problem = metadata_problem(logical / 'bashrc', bashrc_found.mode, bashrc_found.uid,
+                               bashrc_found.gid, None, system.root_ids()[0])
+    if problem:
+        raise RuntimeError(problem)
+    if not existed and bashrc_found.data != b'':
+        raise RuntimeError('bashrc_existed 为 false，但 bashrc 副本非空')
+    ctl_hash = hashes.get('xq-proxyctl')
+    rev = (backup_revision_label('xq-proxyctl', ctl_hash, system)
+           if isinstance(ctl_hash, str) and re.fullmatch(r'[0-9a-f]{64}', ctl_hash) else '未知版本')
+    status = '首次安装完成' if (boot_ok and rc_ok) else '首次安装中断（未全部完成）'
+    rc_note = '含原 .bashrc 备份' if existed else '安装前无 .bashrc（空副本）'
+    return f'账号 {user}，安装版本 {rev}，{rc_note}，状态：{status}（仅首次安装记录，不可作为 --rollback 目标）'
+
+
+def list_backups(system, out):
+    """Read-only inventory of /var/backups/xq-proxy-*: separates upgrade backups from initial-install
+    records and reports any corrupt or unknown entry as unverifiable without touching anything."""
+    try:
+        fd = open_dir(system, BACKUPS)
+    except FileNotFoundError:
+        raise RuntimeError(f'缺少 {BACKUPS}') from None
+    try:
+        names = sorted(name for name in os.listdir(fd) if name.startswith('xq-proxy-'))
+    finally:
+        os.close(fd)
+    upgrade_names = [name for name in names if name.startswith(BACKUP_PREFIX)]
+    install_names = [name for name in names if name.startswith(INSTALL_BACKUP_PREFIX)]
+    other_names = [name for name in names if name not in upgrade_names and name not in install_names]
+    bad = 0
+    out.say(f'备份根目录：{BACKUPS}（升级备份 {len(upgrade_names)} 个，首次安装备份 {len(install_names)} 个'
+            + (f'，其他异常条目 {len(other_names)} 个' if other_names else '') + '）')
+    if not names:
+        out.say('未发现任何 xq-proxy 备份目录。')
+        return 0
+    if upgrade_names:
+        out.say('升级备份（供 --rollback 使用）：')
+        parsed_upgrades = []
+        for name in upgrade_names:
+            logical = BACKUPS / name
+            try:
+                manifest, entries = load_backup(system, logical)
+                result = manifest.get('result')
+                if not isinstance(result, str) or result not in MANIFEST_RESULTS:
+                    raise RuntimeError(f'清单记录了未知结果 {result!r}')
+                if not entries:
+                    raise RuntimeError('清单中没有受管文件记录')
+                parsed_upgrades.append((logical, manifest, entries, result))
+            except FAILURES as exc:
+                parsed_upgrades.append((logical, None, None, exc))
+        installed_paths = [loc for loc, _, _, res in parsed_upgrades if res == 'installed']
+        for logical, manifest, entries, result in parsed_upgrades:
+            if manifest is None:
+                bad += 1
+                out.say(f'  {logical}')
+                out.say(f'    结果：无法核验 — {result}')
+                continue
+            raw_created = manifest.get('created')
+            created = raw_created if isinstance(raw_created, str) and raw_created else '?'
+            extra_time = ''
+            rb_done = manifest.get('rolled_back')
+            rb_start = manifest.get('rollback_started')
+            inst_done = manifest.get('installed')
+            if result == 'rolled-back' and isinstance(rb_done, str) and rb_done:
+                extra_time = f'，回滚于 {rb_done}'
+            elif result == 'rolling-back' and isinstance(rb_start, str) and rb_start:
+                extra_time = f'，回滚开始于 {rb_start}'
+            elif result == 'installed' and isinstance(inst_done, str) and inst_done:
+                extra_time = f'，完成于 {inst_done}'
+            files_note = ', '.join(entry.name for entry in entries)
+            result_desc = MANIFEST_RESULTS[result]
+            if result == 'installed' and len(installed_paths) > 1 and logical != installed_paths[-1]:
+                result_desc = '升级完成（多步升级的较早备份；如需回退请按从新到旧顺序先回滚后续备份）'
+            out.say(f'  {logical}')
+            out.say(f'    时间：{created}{extra_time} | 版本：{backup_span(entries, system)} | '
+                    f'文件：{files_note} | 结果：{result} — {result_desc}')
+    if install_names:
+        out.say('首次安装备份（install.py 建立，单列备查，不可作为 --rollback 目标）：')
+        for name in install_names:
+            logical = BACKUPS / name
+            try:
+                summary = inspect_install_backup(system, logical)
+                out.say(f'  {logical}')
+                out.say(f'    {summary}')
+            except FAILURES as exc:
+                bad += 1
+                out.say(f'  {logical}')
+                out.say(f'    结果：无法核验 — {exc}')
+    if other_names:
+        out.say('未知 xq-proxy 条目：')
+        for name in other_names:
+            bad += 1
+            out.say(f'  {BACKUPS / name}')
+            out.say('    结果：无法核验 — 名称既不属于升级备份，也不属于首次安装备份')
+    out.say('说明：最终能否回滚以 --rollback 自身的干净 OFF 检查和已安装文件校验为准；本工具不做自动清理。')
+    return 1 if bad else 0
+
+
 # ---- command line
 
 def run_action(system, args):
     out = Output()
+    if args.list:
+        return list_backups(system, out)
     if args.rollback:
         return rollback(system, args.rollback, out)
     plan = examine(system, system.source, args.user)
@@ -1850,6 +2045,7 @@ def main(argv=None, *, system=None):
                                      epilog=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--check', action='store_true', help='只读检查并打印升级计划，不改动任何东西')
+    action.add_argument('--list', action='store_true', help='只读列出升级备份与首次安装备份及其核验状态')
     action.add_argument('--install', action='store_true', help='在干净的 OFF 下备份、原子替换并验证；失败时自动恢复')
     action.add_argument('--rollback', metavar='备份目录', help='把 --install 留下的备份放回原位（同样只在干净的 OFF 下）')
     parser.add_argument('--user', help='proxy.bash 所属的普通账号；默认取 SUDO_USER')

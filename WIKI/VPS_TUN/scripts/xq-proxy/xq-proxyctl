@@ -161,6 +161,13 @@ NEED_ROOT = ('需要 root 权限：请用 sudo 执行（sudo /usr/local/sbin/xq-
 # The hint after a failure without an ON marker while something of this feature is left.
 INCOMPLETE_OFF = ('上一次关闭没有完成，本功能的残留配置仍在：请执行 xq_proxyoff（sudo xq-proxyctl off）完成清理；'
                   '要开启代理，请在它完成之后再执行 xq_proxyon。')
+UNREADABLE_RECOVERY = '状态记录曾因损坏改名留存，上一次 xq_proxyoff 尚未完成清理'
+CORE_STATES_STOPPED = frozenset({'inactive', 'failed'})
+CORE_STATES_TRANSITIONAL = frozenset({'activating', 'deactivating', 'reloading', 'refreshing', 'maintenance'})
+BOOT_UNIT_PROPERTIES = ('LoadState', 'UnitFileState', 'FragmentPath', 'DropInPaths', 'NeedDaemonReload')
+UNPRIVILEGED_ARGS = (('fingerprint',), ('status', '--fingerprint'), ('status', '--quick'))
+QUICK_SCOPE = ('检查范围：普通用户本机快速查看（仅核对运行期标记、systemd 单元状态、策略路由/路由表与内核有效选路；'
+               '未核查 nft 防直连规则、conntrack、root 状态记录与外网连通性，不能据此宣称完整防护健康）')
 # What a completed OFF adds to its status when nothing of this feature is left, but what status
 # names of the DNS zone (someone else's connections there) keeps the next ON from starting.
 ZONE_AFTER_OFF = ('警告：关闭已完成；上面列出的 DNS conntrack zone 问题不影响现在的网络，'
@@ -375,20 +382,48 @@ def load():
 
 def set_aside_state(exc):
     """OFF over a state.json that cannot be read (exc): renamed beside itself, never deleted, and
-    what OFF needs of it taken from what does not depend on it. The zone, mark and entry are this
+    a durable recovery record persisted in its place before cleanup proceeds so an interrupted OFF
+    can be retried without losing ownership of zone 20262. The zone, mark and entry are this
     feature's constants (every revision since 2026-11-27 records exactly these), the gateway the
     current one. The core UID is left out: a rule at 18401 is this feature's by its shape whatever
     UID it names (owned_rule() without a UID), and without it OFF leaves the loaded guard as it
     is (no block-only form) until it deletes it."""
-    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
-    # Never over an earlier one set aside within the same second.
-    kept = STATEFILE.with_name(f'{STATEFILE.name}.unreadable-{stamp}-{os.urandom(4).hex()}')
-    os.rename(STATEFILE, kept)
-    event(f'{exc}; set aside as {kept}', syslog.LOG_WARNING)
-    print(f'警告：{exc}。已改名为 {kept}，按本功能的固定值和当前网关清理', file=sys.stderr)
-    s = {'dns_zone': DNS_ZONE, 'dns_mark': DNS_MARK, 'dns_port': DNS_PORT}
+    s = {'phase': 'disabling', 'unreadable_recovery': True,
+         'dns_zone': DNS_ZONE, 'dns_mark': DNS_MARK, 'dns_port': DNS_PORT, 'dns_active': False}
     with contextlib.suppress(RuntimeError, OSError, ValueError, KeyError):
         s['host'], s['interface'] = gateway()
+    data = (json.dumps(s, indent=2) + '\n').encode()
+    fd, temp = tempfile.mkstemp(prefix='.' + STATEFILE.name + '-recovery-', dir=STATEFILE.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            os.fchmod(stream.fileno(), 0o600)
+            stream.flush()
+            os.fsync(stream.fileno())
+        stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+        while True:
+            kept = STATEFILE.with_name(f'{STATEFILE.name}.unreadable-{stamp}-{os.urandom(4).hex()}')
+            if not os.path.lexists(kept):
+                break
+        info = os.lstat(STATEFILE)
+        linked = False
+        if stat.S_ISREG(info.st_mode):
+            with contextlib.suppress(OSError):
+                os.link(STATEFILE, kept, follow_symlinks=False)
+                linked = True
+        if not linked:
+            os.rename(STATEFILE, kept)
+        os.replace(temp, STATEFILE)
+    finally:
+        if os.path.lexists(temp):
+            os.unlink(temp)
+    directory = os.open(STATEFILE.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    event(f'{exc}; set aside as {kept}', syslog.LOG_WARNING)
+    print(f'警告：{exc}。已改名为 {kept}，按本功能的固定值和当前网关清理', file=sys.stderr)
     return s
 
 
@@ -1034,9 +1069,14 @@ def dns_entry(s):
     own, foreign = set(), []
     for netid, local, uid, inode in sockets:
         held = holders.get(inode, [])
-        if main and {number for number, _ in held} == {main} and uid is not None and uid == s.get('uid'):
-            own.add((netid, local))
-            continue
+        if main and {number for number, _ in held} == {main} and uid is not None:
+            if uid == s.get('uid'):
+                own.add((netid, local))
+                continue
+            if s.get('uid') is None:
+                # Core UID is unrecorded (e.g. unreadable state set aside): MainPID's socket is not
+                # proven complete, nor falsely accused of being another process's listener.
+                continue
         named = '、'.join(''.join(c if c.isprintable() else '?' for c in name) + f'（pid {number}）'
                          for number, name in held)
         foreign.append(f'{netid} {local} 由' + (f' {named}' if named else '看不到的进程')
@@ -1143,6 +1183,47 @@ def unit_fault():
     if not faults:
         return None
     return '；'.join(faults) + '。请安装本版本的服务单元并执行 systemctl daemon-reload'
+
+
+def core_unit_state():
+    """(ActiveState, SubState) of SERVICE, read-only; raises RuntimeError when systemd cannot answer."""
+    result = run([SYSTEMCTL, 'show', '--property=ActiveState', '--property=SubState', SERVICE], check=False)
+    if result.returncode:
+        raise RuntimeError(f'无法查询 {SERVICE} 状态：' + (result.stderr.strip() or f'exit {result.returncode}'))
+    values = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    active, sub = values.get('ActiveState', '').strip(), values.get('SubState', '').strip()
+    if active != 'active' and active not in CORE_STATES_STOPPED and active not in CORE_STATES_TRANSITIONAL:
+        raise RuntimeError(f'无法解析 {SERVICE} 的 ActiveState：{active!r}')
+    if 'SubState' not in values:
+        raise RuntimeError(f'systemctl show {SERVICE} 缺少 SubState')
+    return active, sub
+
+
+def boot_unit_issues():
+    """Read-only check of whether BOOT_SERVICE will reset the proxy to OFF on the next distribution
+    start, as upgrade.py checks it: ('unknown', [reason]) when systemd cannot answer, ('fault', [...])
+    when misconfigured or disabled, or ('ok', []). Never starts or stops any unit."""
+    result = run([SYSTEMCTL, 'show', *(f'--property={name}' for name in BOOT_UNIT_PROPERTIES),
+                  BOOT_SERVICE], check=False)
+    if result.returncode:
+        return 'unknown', [f'无法查询 {BOOT_SERVICE} 状态：' + (result.stderr.strip() or f'exit {result.returncode}')]
+    values = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    missing = [name for name in BOOT_UNIT_PROPERTIES if name not in values]
+    if missing:
+        return 'unknown', [f'systemctl show {BOOT_SERVICE} 缺少属性：' + ', '.join(missing)]
+    faults = []
+    expected_path = str(UNIT_DIR / BOOT_SERVICE)
+    if values['LoadState'] != 'loaded':
+        faults.append(f'{BOOT_SERVICE} 未正常加载（LoadState={values["LoadState"]}）')
+    elif values['FragmentPath'] != expected_path:
+        faults.append(f'{BOOT_SERVICE} 加载自 {values["FragmentPath"] or "（无）"}，不是 {expected_path}')
+    if values['DropInPaths'].strip():
+        faults.append(f'{BOOT_SERVICE} 存在 drop-in 覆盖（{values["DropInPaths"].strip()}）')
+    if values['UnitFileState'] != 'enabled':
+        faults.append(f'{BOOT_SERVICE} 未启用开机自启（UnitFileState={values["UnitFileState"]}），下次启动不会自动复位为 OFF')
+    if values['NeedDaemonReload'] != 'no':
+        faults.append(f'{BOOT_SERVICE} 单元文件已改动、尚未重新载入（NeedDaemonReload={values["NeedDaemonReload"]}）')
+    return ('fault', faults) if faults else ('ok', [])
 
 
 def entry_faults():
@@ -1698,7 +1779,10 @@ def prepare():
     except OSError as exc:
         raise RuntimeError(f'代理核心配置或二进制不可检查（{exc}）；拒绝启动核心') from None
     try:
-        wanted = config(load())
+        loaded_state = load()
+        if loaded_state.get('unreadable_recovery'):
+            raise RuntimeError(UNREADABLE_RECOVERY)
+        wanted = config(loaded_state)
     except (RuntimeError, KeyError) as exc:
         raise RuntimeError(f'无法按状态记录生成预期的代理核心配置（{type(exc).__name__}: {exc}）；拒绝启动核心') from None
     try:
@@ -1864,9 +1948,12 @@ def core_faults(s, previous_endpoint, moved_from=None):
     does not show to run what is on disk (record_issues()).
     """
     faults = []
-    active = run([SYSTEMCTL, 'is-active', '--quiet', SERVICE], check=False).returncode == 0
-    if not active:
+    active_state, sub_state = core_unit_state()
+    active = active_state == 'active'
+    if active_state in CORE_STATES_STOPPED:
         faults.append('代理核心未运行')
+    elif not active:
+        faults.append(f'代理核心处于过渡状态 {active_state}（{sub_state}）')
     if moved_from is not None:
         faults.append(f'DNS 入口已从 {DNS_LISTEN}:{moved_from} 改为 {DNS_LISTEN}:{DNS_PORT}')
     if previous_endpoint != (s.get('host'), s.get('interface'), s.get('uid')):
@@ -1888,6 +1975,8 @@ def core_faults(s, previous_endpoint, moved_from=None):
 
 def on():
     s = load()
+    if s.get('unreadable_recovery'):
+        raise RuntimeError(UNREADABLE_RECOVERY + '；请先执行 xq_proxyoff 完成关闭，再执行 xq_proxyon')
     was_on = ENABLED.exists()
     previous_endpoint = (s.get('host'), s.get('interface'), s.get('uid'))
     # A clean OFF has no protection to lose, so everything that can refuse this ON,
@@ -2057,7 +2146,12 @@ def on():
         attach_routes(s)
         s['phase'] = 'active'
         save(s)
-    result = status()
+    if status is _DEFAULT_STATUS:
+        outcome = {}
+        status(outcome)
+        result = 1 if outcome['issues'] or not outcome['dns_ok'] else 0
+    else:
+        result = status()
     event('on completed: ' + ('configuration and default DNS healthy' if result == 0 else
                               'health check failed; direct-traffic guard retained') + '; ' + controller_identity(),
           syslog.LOG_INFO if result == 0 else syslog.LOG_WARNING)
@@ -2069,7 +2163,11 @@ def off(*, from_boot=False):
         s = load()
     except UnreadableState as exc:
         s = set_aside_state(exc)
-    core_was_active = run([SYSTEMCTL, 'is-active', '--quiet', SERVICE], check=False).returncode == 0
+    try:
+        core_state_before, _ = core_unit_state()
+        core_was_active = core_state_before not in CORE_STATES_STOPPED
+    except RuntimeError:
+        core_was_active = None
     guard_exists = guard_loaded()
     legacy_dns = current_dns_managed()
     cleanup = ENABLED.exists() or guard_exists or legacy_dns
@@ -2136,21 +2234,24 @@ def off(*, from_boot=False):
     if s:
         s['phase'] = 'off'
         s['dns_active'] = False
+        s.pop('unreadable_recovery', None)
         s.pop('replaced_uids', None)
         s.pop('replaced_uid', None)
         save(s)
     outcome = {}
-    result = status(outcome)
+    status(outcome, check_boot=False)
     # Only what is left of this feature fails an OFF (and the boot unit with it). What in the DNS
     # zone is not its own, or cannot be listed, changes no network and is nothing this OFF left:
     # status names it (exit 1 there) and xq_proxyon refuses over it; this OFF has completed.
+    # Likewise a disabled boot unit is diagnosed without failing current-session OFF cleanup.
     zone_only = bool(outcome['zone']) and not outcome['residue']
     if zone_only:
         print(ZONE_AFTER_OFF)
-        result = 0
+    result = 1 if outcome['residue'] else 0
     # What this OFF itself took away, so that the journal shows whether there was anything to.
+    core_summary = ('stopped' if core_was_active else 'not running' if core_was_active is False else 'stopped (prior state unknown)')
     done = (f'{removed[0]} rules, {removed[1]} routes, guard table ' + ('deleted' if guard_exists else 'absent')
-            + ', core ' + ('stopped' if core_was_active else 'not running'))
+            + f', core {core_summary}')
     event(('boot-off' if from_boot else 'off') + ' completed: ' +
           ('residual configuration detected' if result else
            'owned DNS mappings, routes and guard removed'
@@ -2447,7 +2548,7 @@ def resolver_notes():
     return notes
 
 
-def off_residue(*, core=None, guard=None, s=None, runtime=True, unknown=True):
+def off_residue(*, core=None, core_transition=None, guard=None, s=None, runtime=True, unknown=True, confirmed=None):
     """What a clean OFF must not have of this feature, with counts. status reports it; ON
     keeps its guard-first order over it (all but the runtime marker, with runtime=False, and
     unknown='raise' so a listing failure never passes for residue). Someone else's objects at
@@ -2456,15 +2557,25 @@ def off_residue(*, core=None, guard=None, s=None, runtime=True, unknown=True):
     known to be left."""
     s = load() if s is None else s
     issues = []
-    if core is None:
+    def mark_confirmed(item):
+        issues.append(item)
+        if confirmed is not None:
+            confirmed.append(item)
+    if s.get('unreadable_recovery'):
+        mark_confirmed(UNREADABLE_RECOVERY)
+    if core is None and core_transition is None:
         try:
-            core = run([SYSTEMCTL, 'is-active', '--quiet', SERVICE], check=False).returncode == 0
+            c_state, c_sub = core_unit_state()
         except RuntimeError as exc:
             if unknown == 'raise':
                 raise
             core = False
             if unknown:
-                issues.append(f'无法核实代理核心是否仍在运行：{exc}')
+                issues.append(str(exc))
+        else:
+            core = c_state == 'active'
+            if c_state in CORE_STATES_TRANSITIONAL:
+                core_transition = f'{c_state}（{c_sub}）'
     if guard is None:
         try:
             guard = guard_loaded()
@@ -2474,10 +2585,12 @@ def off_residue(*, core=None, guard=None, s=None, runtime=True, unknown=True):
             guard = False
             if unknown:
                 issues.append(str(exc))
+    if core_transition:
+        mark_confirmed(f'OFF 状态代理核心处于过渡状态 {core_transition}')
     if core or guard or current_dns_managed():
-        issues.append('OFF 状态仍有代理核心、防火墙或 TUN DNS 残留')
+        mark_confirmed('OFF 状态仍有代理核心、防火墙或 TUN DNS 残留')
     if runtime and os.path.lexists(RUNTIME):
-        issues.append(f'OFF 状态仍有运行期标记 {RUNTIME}（新开的 Bash 仍按 ON 清除代理环境变量）')
+        mark_confirmed(f'OFF 状态仍有运行期标记 {RUNTIME}（新开的 Bash 仍按 ON 清除代理环境变量）')
     for family in families():
         try:
             owned = [r for r in rules(family) if owned_rule(r, s, family)]
@@ -2488,7 +2601,7 @@ def off_residue(*, core=None, guard=None, s=None, runtime=True, unknown=True):
                 issues.append(f'无法列出 {family} 策略路由：{exc}')
             owned = []
         if owned:
-            issues.append(f'OFF 状态仍有 {len(owned)} 条 {family} 策略路由残留')
+            mark_confirmed(f'OFF 状态仍有 {len(owned)} 条 {family} 策略路由残留')
         try:
             routes = table_routes(family)
         except (RuntimeError, ValueError) as exc:
@@ -2499,7 +2612,7 @@ def off_residue(*, core=None, guard=None, s=None, runtime=True, unknown=True):
             continue
         owned = [r for r in routes if owned_route(r, family)]
         if owned:
-            issues.append(f'OFF 状态仍有路由表 {TABLE} 的 {len(owned)} 条 {family} 路由残留')
+            mark_confirmed(f'OFF 状态仍有路由表 {TABLE} 的 {len(owned)} 条 {family} 路由残留')
     # Without conntrack none can be listed; a clean OFF does not need it.
     if s.get('dns_zone') == DNS_ZONE and s.get('dns_mark') == DNS_MARK and os.access(CONNTRACK, os.X_OK):
         try:
@@ -2512,7 +2625,7 @@ def off_residue(*, core=None, guard=None, s=None, runtime=True, unknown=True):
                 issues.append(str(exc))
         else:
             if left:
-                issues.append(f'OFF 状态仍有 {left} 条本功能 DNS 映射')
+                mark_confirmed(f'OFF 状态仍有 {left} 条本功能 DNS 映射')
     return issues
 
 
@@ -2589,13 +2702,20 @@ def lan_notes(s):
     return notes
 
 
-def configuration_issues(s, *, core=None, guard=None, condition=None, guard_error=None):
+def configuration_issues(s, *, core=None, core_transition=None, core_error=None,
+                         guard=None, condition=None, guard_error=None):
     """What keeps an ON from being complete and healthy, in this order: an ON that has not
     completed, what keeps the DNS entry from being the core's alone, an entry still to be
     moved, the core, the guard, the runtime marker, then the rest."""
     issues = []
-    if core is None:
-        core = run([SYSTEMCTL, 'is-active', '--quiet', SERVICE], check=False).returncode == 0
+    if core is None and core_transition is None and core_error is None:
+        try:
+            c_state, c_sub = core_unit_state()
+            core = c_state == 'active'
+            if c_state in CORE_STATES_TRANSITIONAL:
+                core_transition = f'{c_state}（{c_sub}）'
+        except RuntimeError as exc:
+            core_error = str(exc)
     if guard is None and condition is None:
         try:
             guard = guard_loaded()
@@ -2607,7 +2727,9 @@ def configuration_issues(s, *, core=None, guard=None, condition=None, guard_erro
             condition = guard_condition(s, exists=guard)
         except RuntimeError as exc:
             condition, guard_error = 'unknown', str(exc)
-    if condition == 'blocking':
+    if s.get('unreadable_recovery'):
+        issues.append(UNREADABLE_RECOVERY + '。请执行 xq_proxyoff 完成关闭')
+    elif condition == 'blocking':
         issues.append(PENDING + BLOCKING + '。' + CONTINUE)
     elif s.get('phase') == 'repairing':
         issues.append(PENDING + '防直连规则曾丢失，这次修复没有完成。' + CONTINUE)
@@ -2616,7 +2738,7 @@ def configuration_issues(s, *, core=None, guard=None, condition=None, guard_erro
         # A start attach has confirmed since is systemd's automatic restart (Restart=), or that
         # ON's own start, confirmed before the ON stopped; neither completes that ON.
         try:
-            restarted = core and start_record()[1] is None
+            restarted = bool(core) and start_record()[1] is None
         except RuntimeError:
             restarted = False
         issues.append(RESTARTED if restarted else PENDING + '代理核心没有启动完成，或还没有附加路由。' + CONTINUE)
@@ -2624,7 +2746,11 @@ def configuration_issues(s, *, core=None, guard=None, condition=None, guard_erro
     issues.extend(entry_faults())
     if entry_moved(s):
         issues.append(entry_move_pending(s))
-    if not core:
+    if core_error:
+        issues.append(core_error)
+    elif core_transition:
+        issues.append(f'代理核心处于过渡状态 {core_transition}，尚未稳定运行')
+    elif not core:
         issues.append('代理核心未运行')
     if condition == 'missing':
         issues.append('防直连规则表缺失')
@@ -2664,17 +2790,18 @@ def configuration_issues(s, *, core=None, guard=None, condition=None, guard_erro
         issues.append('缺少 conntrack，无法安全关闭 DNS 接管')
     # What would keep the next xq_proxyon from using the DNS zone, as it judges it.
     issues.extend(zone_issues(s))
-    try:
-        drifted = json.loads(CONF.read_text()) != config(s)
-        identity = disk_identity()
-    except (OSError, ValueError, KeyError):
-        issues.append('代理核心配置或二进制不可检查')
-    else:
-        if drifted:
-            issues.append('代理核心配置偏离预期')
-        # What the running core loaded, by the record of its start; a stopped core is named above.
-        if core:
-            issues.extend(record_issues(identity))
+    if not s.get('unreadable_recovery'):
+        try:
+            drifted = json.loads(CONF.read_text()) != config(s)
+            identity = disk_identity()
+        except (OSError, ValueError, KeyError):
+            issues.append('代理核心配置或二进制不可检查')
+        else:
+            if drifted:
+                issues.append('代理核心配置偏离预期')
+            # What the running core loaded, by the record of its start; a stopped core is named above.
+            if core:
+                issues.extend(record_issues(identity))
     # The baseline is only ever used to migrate a legacy TUN resolver.
     if current_dns_managed() and not safe_snapshot(s.get('resolver_before')):
         issues.append('原 DNS 恢复备份不可用')
@@ -2721,7 +2848,7 @@ def dns_takeover(s, condition):
             f'新 DNS 不会被改写到 {DNS_LISTEN}:{DNS_PORT}）')
 
 
-def status(outcome=None, local_only=False):
+def status(outcome=None, local_only=False, *, check_boot=True):
     """Exit status 0 for an ON that is complete and healthy (its default DNS answers too) or
     an OFF without residue that an ON could start from; 1 for anything listed, an ON not
     complete included. outcome, a dict when given, is told whether anything listed is this
@@ -2731,7 +2858,14 @@ def status(outcome=None, local_only=False):
     left reads this host alone."""
     s = load()
     enabled = ENABLED.exists()
-    core = run([SYSTEMCTL, 'is-active', '--quiet', SERVICE], check=False).returncode == 0
+    core_transition = core_error = None
+    try:
+        c_state, c_sub = core_unit_state()
+        core = c_state == 'active'
+        if c_state in CORE_STATES_TRANSITIONAL:
+            core_transition = f'{c_state}（{c_sub}）'
+    except RuntimeError as exc:
+        core, core_error = None, str(exc)
     try:
         guard, guard_error = guard_loaded(), None
         condition = guard_condition(s, exists=guard) if enabled else None
@@ -2740,21 +2874,27 @@ def status(outcome=None, local_only=False):
         guard, condition, guard_error = None, ('unknown' if enabled else None), str(exc)
     if enabled:
         # configuration_issues() names what is in the zone among the rest.
-        residue = issues = configuration_issues(s, core=core, guard=guard, condition=condition,
-                                                guard_error=guard_error)
+        residue = issues = configuration_issues(s, core=core, core_transition=core_transition,
+                                                core_error=core_error, guard=guard,
+                                                condition=condition, guard_error=guard_error)
+        confirmed_residue = bool(residue)
         zone = []
     else:
         # This feature's residue, which OFF removes; then what in the DNS zone, someone
-        # else's, would keep a first ON from starting, as the ON itself judges it. A guard that
-        # cannot be listed is not known to be gone: that OFF is not known to be clean.
-        residue = ([guard_error] if guard_error else []) + off_residue(core=core, guard=bool(guard), s=s)
+        # else's, would keep a first ON from starting, as the ON itself judges it. A guard or
+        # core unit whose state cannot be queried is never taken for clean OFF.
+        confirmed = []
+        found = off_residue(core=bool(core), core_transition=core_transition, guard=bool(guard),
+                            s=s, confirmed=confirmed)
+        confirmed_residue = bool(confirmed)
+        residue = ([core_error] if core_error else []) + ([guard_error] if guard_error else []) + found
         zone = zone_issues(s)
         issues = residue + zone
-    if outcome is not None:
-        outcome.update(residue=bool(residue), zone=zone)
+    boot_kind, boot_issues = boot_unit_issues() if check_boot else ('ok', [])
     print('代理状态：' + ('已开启（公网经代理；私网直连）' if enabled and not issues else
           'ON，但配置异常' if enabled else
-          'OFF，但无法核实是否还有残留' if guard_error else
+          'OFF，但存在残留配置' if confirmed_residue else
+          'OFF，但无法核实是否还有残留' if (guard_error or core_error) else
           'OFF，但存在残留配置' if residue else
           'OFF，但开启会被拒绝' if issues else '已关闭（恢复原网络）'))
     try:
@@ -2778,9 +2918,16 @@ def status(outcome=None, local_only=False):
     for issue in issues:
         print('检查异常：' + issue)
     if issues:
-        print('建议执行：' + ('xq_proxyon 重新应用配置，或 xq_proxyoff 恢复普通网络' if enabled else
+        print('建议执行：' + ('xq_proxyoff 完成关闭恢复普通网络' if enabled and s.get('unreadable_recovery') else
+                            'xq_proxyon 重新应用配置，或 xq_proxyoff 恢复普通网络' if enabled else
                             'xq_proxyoff 清理残留配置' if residue else
                             '先处理上面列出的问题（xq_proxyoff 不会删除不属于本功能的连接），再执行 xq_proxyon'))
+    if boot_issues:
+        if boot_kind == 'unknown':
+            print('开机复位：无法核实 — ' + '；'.join(boot_issues))
+        else:
+            print('开机复位：异常 — ' + '；'.join(boot_issues)
+                  + f'（请检查单元并执行 sudo systemctl daemon-reload && sudo systemctl enable {BOOT_SERVICE}）')
     dns_ok = True
     if enabled and not issues and local_only:
         print('默认 DNS 连通性：未探测（--local 只检查本机）')
@@ -2795,7 +2942,12 @@ def status(outcome=None, local_only=False):
             print('配置完整，但默认 DNS 探测失败；请检查上游和服务日志。')
     elif enabled:
         print('默认 DNS 连通性：未探测（先修复配置异常）')
-    return 1 if issues or not dns_ok else 0
+    if outcome is not None:
+        outcome.update(residue=bool(residue), zone=zone, issues=bool(issues), dns_ok=dns_ok, boot=boot_issues)
+    return 1 if issues or not dns_ok or boot_issues else 0
+
+
+_DEFAULT_STATUS = status
 
 
 def root_only(info):
@@ -2883,14 +3035,136 @@ def fingerprint():
     return 0
 
 
+def quick_status():
+    """Unprivileged, read-only local quick view (status --quick): touches no root-only path, no
+    control lock, no /proc/1/ns/net and no syslog, and sends no packet out."""
+    print(QUICK_SCOPE)
+    marker = os.path.lexists(RUNTIME)
+    print('运行期标记：' + ('存在（ON）' if marker else '不存在（OFF）'))
+    problems = []
+    try:
+        shown = run([SYSTEMCTL, 'show', '--property=ActiveState', '--property=SubState',
+                     '--property=MainPID', SERVICE], check=False)
+    except (RuntimeError, OSError) as exc:
+        c_state, c_sub, main_pid = None, '', '0'
+        problems.append(f'无法查询 {SERVICE}：{exc}')
+    else:
+        if shown.returncode:
+            c_state, c_sub, main_pid = None, '', '0'
+            problems.append(f'无法查询 {SERVICE}：' + (shown.stderr.strip() or f'exit {shown.returncode}'))
+        else:
+            vals = dict(line.split('=', 1) for line in shown.stdout.splitlines() if '=' in line)
+            c_state, c_sub, main_pid = vals.get('ActiveState', '').strip(), vals.get('SubState', '').strip(), vals.get('MainPID', '0').strip()
+            if 'SubState' not in vals or 'MainPID' not in vals:
+                problems.append(f'systemctl show {SERVICE} 缺少 SubState 或 MainPID')
+                c_state = None
+            elif c_state != 'active' and c_state not in CORE_STATES_STOPPED and c_state not in CORE_STATES_TRANSITIONAL:
+                problems.append(f'无法解析 {SERVICE} 的 ActiveState：{c_state!r}')
+                c_state = None
+    if c_state is not None:
+        pid_note = f'，MainPID {main_pid}' if c_state == 'active' and main_pid != '0' else ''
+        print(f'代理核心服务：{c_state}（{c_sub}{pid_note}）')
+        if marker and c_state != 'active':
+            problems.append(f'运行期标记为 ON，但 {SERVICE} 状态为 {c_state}（{c_sub}）')
+        elif not marker and c_state not in CORE_STATES_STOPPED:
+            problems.append(f'运行期标记为 OFF，但 {SERVICE} 状态为 {c_state}（{c_sub}）')
+    try:
+        boot_kind, boot_issues = boot_unit_issues()
+    except (RuntimeError, OSError) as exc:
+        boot_kind, boot_issues = 'unknown', [str(exc)]
+    if boot_issues:
+        print('开机复位：' + ('无法核实 — ' if boot_kind == 'unknown' else '异常 — ') + '；'.join(boot_issues))
+        problems.extend(boot_issues)
+    else:
+        print(f'开机复位：已启用（{BOOT_SERVICE}）')
+    tun_ready = False
+    try:
+        tun_res, tun_found, tun_up = tun_link()
+    except (RuntimeError, OSError) as exc:
+        problems.append(f'无法检查 {TUN} 接口：{exc}')
+    else:
+        missing_tun = tun_res.returncode != 0 and ('does not exist' in tun_res.stderr or 'Cannot find device' in tun_res.stderr)
+        if tun_res.returncode != 0 and not missing_tun:
+            problems.append(f'检查 {TUN} 接口失败：' + (tun_res.stderr.strip() or f'exit {tun_res.returncode}'))
+        elif marker and (tun_found != TUN_WANTED or not tun_up):
+            problems.append(f'运行期标记为 ON，但 {TUN} 未就绪（地址 {tun_found}，UP={tun_up}）')
+        elif marker:
+            tun_ready = True
+            if issue := tun_ipv6_issue():
+                problems.append(issue)
+        elif not missing_tun and (tun_found or tun_up):
+            problems.append(f'运行期标记为 OFF，但 {TUN} 接口仍存在')
+    try:
+        core_uid = pwd.getpwnam(USER).pw_uid
+    except KeyError:
+        core_uid = None
+        if marker:
+            problems.append(f'专用账号 {USER} 不存在')
+    routing = []
+    if marker:
+        routing = route_issues({'uid': core_uid})
+        problems.extend(routing)
+    else:
+        s_off = {'uid': core_uid} if core_uid is not None else {}
+        for family in families():
+            try:
+                owned = [r for r in rules(family) if owned_rule(r, s_off, family)]
+            except (RuntimeError, ValueError) as exc:
+                problems.append(f'无法列出 {family} 策略路由：{exc}')
+                owned = []
+            if owned:
+                problems.append(f'运行期标记为 OFF，但仍有 {len(owned)} 条 {family} 策略路由残留')
+            try:
+                t_routes = table_routes(family)
+            except (RuntimeError, ValueError) as exc:
+                problems.append(f'无法列出路由表 {TABLE} 的 {family} 路由：{exc}')
+                continue
+            owned = [r for r in t_routes if owned_route(r, family)]
+            if owned:
+                problems.append(f'运行期标记为 OFF，但仍有路由表 {TABLE} 的 {len(owned)} 条 {family} 路由残留')
+    try:
+        host, interface = gateway()
+    except (RuntimeError, OSError, ValueError, KeyError) as exc:
+        problems.append(f'无法读取物理默认网关：{exc}')
+    else:
+        print(f'Windows 宿主机 IP（WSL 网关）：{host}（{interface}）')
+        if marker:
+            if not routing and tun_ready:
+                problems.extend(path_issues({'uid': core_uid, 'host': host, 'interface': interface}))
+        else:
+            uid = PATH_UID if core_uid != PATH_UID else PATH_UID - 1
+            checks = [(PATH_PROBE, uid, (), (interface, 'main'), f'OFF 态 UID {uid} 到公网 {PATH_PROBE}')]
+            if in_lan(host):
+                checks += [(host, uid, ('ipproto', proto, 'dport', '53'), (interface, 'main'),
+                            f'OFF 态 UID {uid} 到 {host} 的 {proto.upper()} 53')
+                           for proto in ('udp', 'tcp')]
+            for dst, who, sel, want, label in checks:
+                found, failure = route_get(dst, who, *sel)
+                if failure:
+                    problems.append(f'内核选路无法核实：{label}（{failure}）')
+                elif found != want:
+                    problems.append(f'内核选路不符：{label}，实际走 {found[0]}（表 {found[1]}），应走 {want[0]}（表 {want[1]}）')
+    if problems:
+        for item in problems:
+            print('快速检查异常：' + item)
+        print('提示：如需完整核对防直连规则、conntrack 与状态记录，请执行 xq_proxystatus --local')
+        return 1
+    print('有效选路：与运行期标记一致（完整本机核对请用 xq_proxystatus --local）')
+    return 0
+
+
 def main():
-    # Before anything is read: the state and the lock are root's alone.
+    argv = tuple(sys.argv[1:])
+    if argv in (('fingerprint',), ('status', '--fingerprint')):
+        return fingerprint()
+    if argv == ('status', '--quick'):
+        return quick_status()
+    # Before anything else is read: the state and the lock are root's alone.
     if os.geteuid() != 0:
         raise NeedRoot(NEED_ROOT)
-    argv = tuple(sys.argv[1:])
-    if argv not in (('on',), ('off',), ('status',), ('status', '--local'), ('status', '--fingerprint'),
-                    ('fingerprint',), ('prepare',), ('attach',), ('boot-off',)):
-        raise RuntimeError('Usage: xq-proxyctl on|off|status [--local|--fingerprint]|fingerprint')
+    if argv not in (('on',), ('off',), ('status',), ('status', '--local'),
+                    ('prepare',), ('attach',), ('boot-off',)):
+        raise RuntimeError('Usage: xq-proxyctl on|off|status [--local|--quick|--fingerprint]|fingerprint')
     # Before anything is read or changed: the namespace and the system this controller manages.
     fault = host_fault()
     if fault:
@@ -2902,8 +3176,6 @@ def main():
     if argv == ('attach',):
         attach()
         return
-    if argv in (('fingerprint',), ('status', '--fingerprint')):
-        return fingerprint()
     with locked():
         if argv == ('boot-off',):
             return boot_off()
@@ -2926,6 +3198,12 @@ def recovery_hint():
         return None
     if guard:
         return '未自动回退直连。恢复原网络请执行 sudo xq-proxyctl off。'
+    unreadable = False
+    with contextlib.suppress(Exception):
+        unreadable = bool(load().get('unreadable_recovery'))
+    if unreadable:
+        return ('防直连规则表缺失：DNS 和绑定物理网卡的程序可能正在直连。'
+                '损坏状态恢复尚未完成，请执行 sudo xq-proxyctl off 完成关闭恢复原网络。')
     return ('防直连规则表缺失：DNS 和绑定物理网卡的程序可能正在直连。'
             '请执行 sudo xq-proxyctl on 重建，或执行 sudo xq-proxyctl off 恢复原网络。')
 
@@ -2948,11 +3226,14 @@ if __name__ == '__main__':
             # A field of the state record the code reads is not there: say so, not just its name.
             exc = RuntimeError(f'状态记录 {STATEFILE} 缺少字段 {exc}（可能损坏或来自很旧的版本）；'
                                '请执行 xq_proxyoff 清理后再执行 xq_proxyon')
-        event('controller failed: ' + str(exc), syslog.LOG_ERR)
+        unprivileged = tuple(sys.argv[1:]) in UNPRIVILEGED_ARGS
+        if not unprivileged:
+            event('controller failed: ' + str(exc), syslog.LOG_ERR)
         print('xq-proxy: ' + str(exc), file=sys.stderr)
         # One that waited out another controller's hold changed nothing, and what is on record
-        # is the other's to change: no hint is read from it.
-        hint = None if isinstance(exc, LockBusy) else recovery_hint()
+        # is the other's to change: no hint is read from it. Unprivileged queries touch neither
+        # syslog nor root's state directory.
+        hint = None if unprivileged or isinstance(exc, LockBusy) else recovery_hint()
         if hint:
             print(hint, file=sys.stderr)
         sys.exit(1)

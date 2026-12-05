@@ -634,17 +634,19 @@ class ReleaseAndSourceTests(Rehearsal):
                             '73c988924fb669fa28512e2b0153d7e996c5a3708105dbc4311ae8ace282e1f3': '2026-11-15',
                             '13d565953691edf55f28845e2d86b415f7b9db5cfc37bc9631aa9bfadeb6be5e': '2026-11-27',
                             'a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78': '2026-11-28',
-                            '6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be': '2026-12-04'},
+                            '6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be': '2026-12-04',
+                            'a77a5d894e086bff364f2dbdecb58ebec5a6fded1f677ef194e0f70be7b1d882': '2026-12-05'},
             SERVICE: {'c1d5352ada541ee0eccfbe8381181e83c451b5f3cf44c3788ceb0573ce412a37': '2026-11-14、2026-11-15',
                       'bb58a34dfd8f4df94b5624baf4b4ef5ace20f92ff71964f5de992a404a3b97e0': '2026-11-27',
                       '0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6': '2026-11-28',
-                      'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04'},
+                      'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04、2026-12-05'},
             BOOT: {'5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4':
-                   '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04'},
+                   '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04、2026-12-05'},
             'proxy.bash': {'7497fe2cdac850694e68e4b23867b87223638bf9c46433db33c58f6ba5928799':
                            '2026-11-14、2026-11-15、2026-11-27',
                            'b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c': '2026-11-28',
-                           'd20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305': '2026-12-04'},
+                           'd20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305': '2026-12-04',
+                           '1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0': '2026-12-05'},
         }
         self.assertEqual(sorted(PUBLISHED), sorted(U.NAMES))
         for name, revisions in known.items():
@@ -819,6 +821,7 @@ class CheckTests(Rehearsal):
     def test_check_refuses_while_on_and_says_how_to_get_to_off(self):
         box = self.box()
         box.host.switch_on()
+        box.system.events.clear()
         before = box.snapshot()
         code, out = box.main('--check')
         self.assert_unchanged(box, before, code, out)
@@ -2584,7 +2587,7 @@ class HostTests(unittest.TestCase):
 class CommandLineTests(Rehearsal):
     @unittest.skipIf(os.geteuid() == 0, 'needs an ordinary account')
     def test_ordinary_account_without_root_option_gets_a_clear_message(self):
-        for action in (['--check'], ['--install'], ['--rollback', '/var/backups/x']):
+        for action in (['--check'], ['--list'], ['--install'], ['--rollback', '/var/backups/x']):
             result = subprocess.run([sys.executable, '-I', '-B', str(UPGRADE), *action], capture_output=True,
                                     text=True, timeout=60, env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
             self.assertEqual(result.returncode, 1, result.stderr)
@@ -2629,10 +2632,109 @@ class CommandLineTests(Rehearsal):
         self.assertEqual(os.listdir(root), [], '--check wrote nothing')
 
     def test_exactly_one_action_is_required(self):
-        for argv in ([], ['--check', '--install']):
+        for argv in ([], ['--check', '--install'], ['--list', '--check']):
             with self.subTest(argv), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     U.main(argv, system=self.box().system)
+
+    def test_list_classifies_upgrade_and_first_install_backups_read_only(self):
+        box = self.box(sources=NEW_ALL)
+        # 1. Create a first-install backup directory as install.py writes it.
+        inst_dir = U.BACKUPS / 'xq-proxy-before-install-79bcbd0c'
+        box.path(inst_dir).mkdir(mode=0o700)
+        box.path(inst_dir).chmod(0o700)
+        box.put(inst_dir / 'bashrc', b'# original bashrc\n', 0o600)
+        inst_record = {
+            'user': 'chris', 'home': USER.pw_dir, 'bashrc_existed': True, 'bashrc_mode': 0o644,
+            'created_files': [str(U.CONTROLLER)], 'created_directories': [], 'created_user': True,
+            'boot_unit_enabled': True, 'bashrc_updated': True,
+            'source_sha256': {name: sha(data) for name, data in LAYOUTS['2026-11-14'].items()},
+        }
+        box.put(inst_dir / 'installation.json', (json.dumps(inst_record) + '\n').encode(), 0o600)
+        # 2. Perform an upgrade, roll it back, then perform another upgrade so we have rolled-back + installed.
+        self.install(box)
+        (first_b,) = [p for p in box.backups() if p.name.startswith(U.BACKUP_PREFIX)]
+        self.assertEqual(box.main('--rollback', f'/var/backups/{first_b.name}')[0], 0)
+        self.install(box)
+        _, second_b = [p for p in box.backups() if p.name.startswith(U.BACKUP_PREFIX)]
+        # --list works even while proxy is ON, without --user, and with no runner on a bare System(root)
+        box.host.switch_on()
+        box.system.events.clear()
+        before = box.snapshot()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            code = U.main(['--list', '--root', str(box.root)], system=box.system)
+        out = buf.getvalue()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(box.snapshot(), before)
+        self.assertEqual(box.system.events, [])
+        # Also verify bare System(root, source) with no command runner at all (mocking pwd.getpwnam, root_ids & owner).
+        bare_system = U.System(box.root, source=box.source)
+        bare_buf = io.StringIO()
+        with mock.patch.object(U.pwd, 'getpwnam', side_effect=lambda n: box.system.account(n)), \
+                mock.patch.object(bare_system, 'root_ids', return_value=(0, 0)), \
+                mock.patch.object(bare_system, 'owner', side_effect=box.system.owner), \
+                mock.patch.object(U.subprocess, 'run', side_effect=AssertionError('command executed')), \
+                contextlib.redirect_stdout(bare_buf), contextlib.redirect_stderr(bare_buf):
+            bare_code = U.main(['--list', '--root', str(box.root)], system=bare_system)
+        self.assertEqual(bare_code, 0, bare_buf.getvalue())
+        self.assertIn(first_b.name, out)
+        self.assertIn('rolled-back', out)
+        self.assertIn(second_b.name, out)
+        self.assertIn('installed', out)
+        self.assertIn('2026-11-14', out)
+        self.assertIn('文件：', out)
+        self.assertIn('xq-proxy-before-install-79bcbd0c', out)
+        self.assertIn('不可作为', out)
+        # Symlink in system.source is never followed by backup_revision_label.
+        secret_target = box.tmp / 'outside-secret'
+        secret_target.write_bytes(b'secret\n')
+        orig_ctl = box.source / 'xq-proxyctl'
+        saved_ctl_bytes = orig_ctl.read_bytes()
+        orig_ctl.unlink()
+        orig_ctl.symlink_to(secret_target)
+        self.assertNotIn('本目录版本', U.backup_revision_label('xq-proxyctl', sha(b'secret\n'), box.system))
+        orig_ctl.unlink()
+        orig_ctl.write_bytes(saved_ctl_bytes)
+        # Corrupted manifest/copy, malformed JSON field types, untrusted permissions, or unknown xq-proxy-* entry
+        # all report 无法核验 on that exact entry and exit 1 without throwing TypeError.
+        type_b = U.BACKUPS / 'xq-proxy-before-upgrade-20261205T000001Z-bad0cafe'
+        box.path(type_b).mkdir(mode=0o700)
+        box.path(type_b).chmod(0o700)
+        bad_manifest = json.loads(box.path(U.BACKUPS / second_b.name / 'manifest.json').read_text())
+        for item in bad_manifest['files']:
+            box.put(type_b / item['name'], box.path(U.BACKUPS / second_b.name / item['name']).read_bytes(), 0o600)
+        # World-writable manifest.json (0666) is rejected as untrusted before any other bad backup exists.
+        box.put(type_b / 'manifest.json', (json.dumps(bad_manifest) + '\n').encode(), 0o666)
+        box.path(type_b / 'manifest.json').chmod(0o666)
+        c_perm, o_perm = box.main('--list')
+        self.assertEqual(c_perm, 1, o_perm)
+        self.assertIn('可被 root 以外的用户写入', o_perm)
+        # Malformed field types (list/None in result & installed.sha256)
+        for bad_patch in ({'result': ['installed']},
+                          {'files': [dict(bad_manifest['files'][0], installed={'sha256': []})]},
+                          {'files': [dict(bad_manifest['files'][0], installed={'sha256': None})]}):
+            patched = copy.deepcopy(bad_manifest)
+            patched.update(bad_patch)
+            box.put(type_b / 'manifest.json', (json.dumps(patched) + '\n').encode(), 0o600)
+            c_type, o_type = box.main('--list')
+            self.assertEqual(c_type, 1, o_type)
+            self.assertIn(f'{type_b}\n    结果：无法核验', o_type)
+        shutil.rmtree(box.path(type_b))
+        bad_b = U.BACKUPS / 'xq-proxy-before-upgrade-20261205T000000Z-deadbeef'
+        box.path(bad_b).mkdir(mode=0o700)
+        box.path(bad_b).chmod(0o700)
+        box.put(bad_b / 'manifest.json', b'{bad', 0o600)
+        box.put(U.BACKUPS / 'xq-proxy-stray', b'x', 0o600)
+        code_bad, out_bad = box.main('--list')
+        self.assertEqual(code_bad, 1, out_bad)
+        self.assertIn(f'{bad_b}\n    结果：无法核验', out_bad)
+        self.assertIn('xq-proxy-stray', out_bad)
+        # Missing /var/backups reports a clean Chinese error without raw traceback.
+        shutil.rmtree(box.path(U.BACKUPS))
+        c_nobk, o_nobk = box.main('--list')
+        self.assertEqual(c_nobk, 1, o_nobk)
+        self.assertIn('缺少 /var/backups', o_nobk)
 
 
 # ---- real tools in a fresh network namespace

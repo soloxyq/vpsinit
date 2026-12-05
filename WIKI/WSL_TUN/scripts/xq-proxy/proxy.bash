@@ -45,11 +45,24 @@ xq_proxyoff() {
 }
 
 xq_proxystatus() {
-  if (( $# )); then
-    printf '用法：xq_proxystatus（不带参数）\n' >&2
-    return 2
-  fi
-  sudo /usr/local/sbin/xq-proxyctl status
+  case "$#" in
+    0) sudo /usr/local/sbin/xq-proxyctl status ;;
+    1)
+      case "$1" in
+        --local) sudo /usr/local/sbin/xq-proxyctl status --local ;;
+        --quick) /usr/local/sbin/xq-proxyctl status --quick ;;
+        --fingerprint) /usr/local/sbin/xq-proxyctl fingerprint ;;
+        *)
+          printf '用法：xq_proxystatus [--local|--quick|--fingerprint]\n' >&2
+          return 2
+          ;;
+      esac
+      ;;
+    *)
+      printf '用法：xq_proxystatus [--local|--quick|--fingerprint]\n' >&2
+      return 2
+      ;;
+  esac
 }
 
 # Discard legacy per-process proxy URLs after reloading a shell while TUN mode is ON.

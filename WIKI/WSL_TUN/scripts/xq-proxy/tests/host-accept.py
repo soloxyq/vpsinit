@@ -4,10 +4,10 @@
     python3 -I -B tests/host-accept.py [--expect on|off] [--timeout 8]
 
 What ON and OFF have to look like is in ../README.md (检查, 路由, 防直连规则) and in sections 8
-and 9 of ../../WSL-从零复现指南.md. This script needs no root and changes nothing: the kernel is
-only asked (ip route get/show, ip rule show, ip link show), ping and the probes are ordinary
-sockets of the calling user, and no file is written. Every command is run by absolute path with
-a fixed environment and a timeout, as the controller's run() does.
+and 9 of ../../WSL-从零复现指南.md. This script needs no root and changes nothing: the kernel and
+systemd are only asked (ip route get/show, ip rule show, ip link show, systemctl show), ping and
+the probes are ordinary sockets of the calling user, and no file is written. Every command is run
+by absolute path with a fixed environment and a timeout, as the controller's run() does.
 
 Each result is one line: PASS, FAIL or UNVERIFIED. UNVERIFIED means the check could not be
 carried out (a tool missing, output that could not be parsed, no answer where no answer proves
@@ -36,6 +36,12 @@ import urllib.request
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'}
 IP = '/usr/sbin/ip'
 PING = '/usr/bin/ping'
+SYSTEMCTL = '/usr/bin/systemctl'
+BOOT_SERVICE = 'xq-proxy-boot.service'
+BOOT_UNIT_PATH = '/etc/systemd/system/xq-proxy-boot.service'
+BOOT_PROPS = ('LoadState', 'UnitFileState', 'FragmentPath', 'DropInPaths', 'NeedDaemonReload')
+IPV6_UNREACHABLE_RE = re.compile(
+    r'^RTNETLINK answers: (Network is unreachable|No route to host|Address family not supported(?: by protocol)?)$')
 RUNTIME = Path('/run/xq-proxy-enabled')     # the controller's runtime ON marker
 TUN = 'xq-tun'
 TUN_IP = '172.30.255.1'
@@ -390,13 +396,20 @@ def check_kernel_path(ctx):
 
 def check_ipv6(ctx):
     label = f'IPv6 公网路由 UID {NOBODY} → {PUBLIC_V6}'
-    entry, error = route_get(PUBLIC_V6, NOBODY, family=6)
-    if entry is None:
-        yield PASS, label, f'不可达：{error}'
-    elif str(entry.get('type', '1')) in ('6', '7', '8', 'blackhole', 'unreachable', 'prohibit'):
-        yield PASS, label, describe_route(entry)
+    try:
+        entry, error = route_get(PUBLIC_V6, NOBODY, family=6)
+    except Unverified as ex:
+        yield UNVERIFIED, label, str(ex)
     else:
-        yield FAIL, label, f'可路由：{describe_route(entry)}'
+        if entry is None:
+            if IPV6_UNREACHABLE_RE.match(error):
+                yield PASS, label, f'不可达：{error}'
+            else:
+                yield UNVERIFIED, label, f'路由查询无法核实：{error}'
+        elif str(entry.get('type', '1')) in ('6', '7', '8', 'blackhole', 'unreachable', 'prohibit'):
+            yield PASS, label, describe_route(entry)
+        else:
+            yield FAIL, label, f'可路由：{describe_route(entry)}'
     label = f'IPv6 公网 TCP [{PUBLIC_V6}]:443'
     try:
         _, error, _ = tcp_connect(socket.AF_INET6, (PUBLIC_V6, 443), ctx.timeout)
@@ -591,13 +604,41 @@ def check_off_direct(ctx):
     yield (PASS if status == 200 else FAIL), label, f'HTTP {status} {body.decode("utf-8", "replace").strip()[:60]}'
 
 
+def check_boot_unit(ctx):
+    label = f'开机复位单元 {BOOT_SERVICE}'
+    r = command([SYSTEMCTL, 'show', BOOT_SERVICE, '--property=' + ','.join(BOOT_PROPS)])
+    if r.returncode:
+        yield UNVERIFIED, label, f'systemctl show 失败：{r.stderr.strip() or f"exit {r.returncode}"}'
+        return
+    values = dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line)
+    missing = [key for key in BOOT_PROPS if key not in values]
+    if missing:
+        yield UNVERIFIED, label, '缺少属性：' + ', '.join(missing)
+        return
+    faults = []
+    if values['LoadState'] != 'loaded':
+        faults.append(f'LoadState={values["LoadState"]}')
+    elif values['FragmentPath'] != BOOT_UNIT_PATH:
+        faults.append(f'FragmentPath={values["FragmentPath"] or "（无）"}')
+    if values['DropInPaths'].strip():
+        faults.append(f'存在覆盖 {values["DropInPaths"].strip()}')
+    if values['UnitFileState'] != 'enabled':
+        faults.append(f'UnitFileState={values["UnitFileState"]}（未启用开机复位）')
+    if values['NeedDaemonReload'] != 'no':
+        faults.append(f'NeedDaemonReload={values["NeedDaemonReload"]}')
+    if faults:
+        yield FAIL, label, '；'.join(faults)
+    else:
+        yield PASS, label, f'loaded / enabled（{BOOT_UNIT_PATH}）'
+
+
 # (label for a line of its own when the check cannot be carried out, the check)
 ON_CHECKS = (('内核路由', check_kernel_path), ('IPv6 公网阻断', check_ipv6), ('系统解析', check_resolver),
              ('DNS 接管', check_dns_takeover), ('防直连', check_anti_leak),
              ('公网 ICMP', check_icmp_public), ('私网直连', check_private_ping), ('HTTPS', check_https),
-             ('UDP', check_udp), ('部署指纹', check_fingerprint))
+             ('UDP', check_udp), ('开机复位', check_boot_unit), ('部署指纹', check_fingerprint))
 OFF_CHECKS = (('OFF 残留', check_off_residue), ('OFF 路由', check_off_route), ('系统解析', check_resolver),
-              ('OFF 直连 HTTPS', check_off_direct), ('部署指纹', check_fingerprint))
+              ('OFF 直连 HTTPS', check_off_direct), ('开机复位', check_boot_unit), ('部署指纹', check_fingerprint))
 
 
 def exit_code(counts):

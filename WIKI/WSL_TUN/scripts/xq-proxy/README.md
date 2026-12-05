@@ -2,14 +2,18 @@
 
 本目录是 [WSL 从零复现指南](../../WSL-从零复现指南.md) 使用的全部程序副本，对应 WSL 中的 `xq-proxy.service`，作用于当前 WSL 网络命名空间中的全部普通程序。它与 VPS 方案中的用户级 `xq-user-proxy`、独立命名空间 `xq-tun` 不同，不能混用服务或控制器。
 
-本目录当前为 **2026-12-04 修订（修订 A）**（下表首四行，已在 `workpcchris` 完成离线/隔离测试、原地升级、回滚演练、再升级、`host-accept.py` 与 ON 态冷启动 `boot-off` 复位验收，见 [部署记录](../../WSL-全流量代理部署记录.md) 与 [从零复现指南](../../WSL-从零复现指南.md) 第 9、12 节）。它替换的 2026-11-28 修订曾于 2026-11-29 00:33 由用户在自己的终端从干净的 OFF 用 `upgrade.py` 部署到原机器（America/Los_Angeles 时间），00:33–00:46 完成验收，见“升级已有安装”和 [部署记录](../../WSL-全流量代理部署记录.md) 的“2026-11-29 部署与验收”；更早的 2026-11-27 修订在原机器上从 2026-11-28 02:18:37 运行到 2026-11-29 00:33（被替换的文件在备份 `/var/backups/xq-proxy-before-upgrade-20261129T083305Z-75ff7da9/` 中），2026-11-14 版本运行至 2026-11-28 02:18:37，2026-11-15 修订从未部署：
+本目录当前为 **2026-12-05 修订（修订 B）**（下表首四行，在 2026-12-04 修订 A 基础上补齐损坏状态跨中断可重入恢复、systemd 状态精确查询与过渡态识别、下次开机复位单元独立自检、普通用户免密码 `--fingerprint`/`--quick` 查询与 `upgrade.py --list` 备份清点）。2026-12-04 修订 A 已在 `workpcchris` 完成离线/隔离测试、原地升级、回滚演练、再升级、`host-accept.py` 与 ON 态冷启动 `boot-off` 复位验收，见 [部署记录](../../WSL-全流量代理部署记录.md) 与 [从零复现指南](../../WSL-从零复现指南.md) 第 9、12 节。更早的 2026-11-28 修订曾于 2026-11-29 00:33 由用户在自己的终端从干净的 OFF 用 `upgrade.py` 部署到原机器（America/Los_Angeles 时间），00:33–00:46 完成验收；2026-11-27 修订在原机器上从 2026-11-28 02:18:37 运行到 2026-11-29 00:33（备份 `/var/backups/xq-proxy-before-upgrade-20261129T083305Z-75ff7da9/`），2026-11-14 版本运行至 2026-11-28 02:18:37，2026-11-15 修订从未部署：
 
 | 版本 | 文件 | SHA256 | 状态 |
 | --- | --- | --- | --- |
-| 2026-12-04 修订（本目录） | `xq-proxyctl` | `6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be` | 修订 A：公网 ICMP 拒绝、干净 ON 前 DoH 路径预检、内核实际选路与部署文件检查、区分“没有”与“无法核实”、`prepare` 校验配置内容、消除多次 UID 变更孤儿规则、`state.json` 损坏留存清理、`status --local`/`--fingerprint` |
-| 2026-12-04 修订（本目录） | `xq-proxy.service` | `a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb` | `Restart=always`、`RestartSteps=5`、`RestartMaxDelaySec=60`、`StartLimitIntervalSec=0`（保留 `ConditionPathExists`） |
-| 2026-12-04 修订（本目录） | `proxy.bash` | `d20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305` | `xq_proxyon` 返回码以控制器为准、优先查询 `icanhazip.com`、清理 `ftp_proxy`/`FTP_PROXY` |
-| 2026-12-04 修订（本目录） | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变 |
+| 2026-12-05 修订（本目录） | `xq-proxyctl` | `a77a5d894e086bff364f2dbdecb58ebec5a6fded1f677ef194e0f70be7b1d882` | 修订 B：损坏 `state.json` 恢复凭据跨中断持久化、`systemctl show` 校验 `ActiveState`/`SubState`（杜绝查询异常误报干净 OFF）、`xq-proxy-boot.service` 启用状态独立诊断、普通用户免 `sudo` 执行 `fingerprint`/`status --quick` |
+| 2026-12-05 修订（本目录） | `xq-proxy.service` | 与 2026-12-04 相同 | 不变 |
+| 2026-12-05 修订（本目录） | `proxy.bash` | `1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0` | `xq_proxystatus` 支持 `--local`（`sudo`）、`--quick`（免密码）与 `--fingerprint`（免密码） |
+| 2026-12-05 修订（本目录） | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变 |
+| 2026-12-04 修订（修订 A） | `xq-proxyctl` | `6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be` | 修订 A：公网 ICMP 拒绝、干净 ON 前 DoH 路径预检、内核实际选路与部署文件检查、区分“没有”与“无法核实”、`prepare` 校验配置内容、消除多次 UID 变更孤儿规则、`state.json` 损坏留存清理、`status --local`/`--fingerprint` |
+| 2026-12-04 修订（修订 A） | `xq-proxy.service` | `a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb` | `Restart=always`、`RestartSteps=5`、`RestartMaxDelaySec=60`、`StartLimitIntervalSec=0`（保留 `ConditionPathExists`） |
+| 2026-12-04 修订（修订 A） | `proxy.bash` | `d20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305` | `xq_proxyon` 返回码以控制器为准、优先查询 `icanhazip.com`、清理 `ftp_proxy`/`FTP_PROXY` |
+| 2026-12-04 修订（修订 A） | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变 |
 | 2026-11-28 修订 | `xq-proxyctl` | `a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78` | 原机器 2026-11-29 00:33 起运行，验收通过 |
 | 2026-11-28 修订 | `xq-proxy.service` | `0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6` | 原机器 2026-11-29 00:33 起运行；比 2026-11-27 多 `ExecStartPre=+/usr/local/sbin/xq-proxyctl prepare` |
 | 2026-11-28 修订 | `proxy.bash` | `b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c` | 原机器 2026-11-29 00:33 起运行；2026-11-14 以来第一次改动 |
@@ -80,7 +84,7 @@
 | 文件 | 作用 | 安装位置 |
 | --- | --- | --- |
 | [install.py](install.py) | 首次安装器；`--check` 为只读前置检查，检查和安装都需 `sudo`；安装后保持 OFF；发现已有部署的任何痕迹即拒绝。见“首次安装器” | 不安装，在本目录原地运行 |
-| [upgrade.py](upgrade.py) | 已有安装的原地升级：`--check` 只读；`--install` 在干净的 OFF 下备份并原子替换四个受管文件，失败自动恢复；`--rollback` 放回备份。见“升级已有安装” | 不安装，在本目录原地运行；备份在 `/var/backups/xq-proxy-before-upgrade-<UTC>-<8 位十六进制>/` |
+| [upgrade.py](upgrade.py) | 已有安装的原地升级：`--check` 只读检查计划；`--list` 只读盘点升级备份与首次安装备份；`--install` 在干净的 OFF 下备份并原子替换四个受管文件，失败自动恢复；`--rollback` 放回备份。见“升级已有安装” | 不安装，在本目录原地运行；备份在 `/var/backups/xq-proxy-before-upgrade-<UTC>-<8 位十六进制>/` |
 | [download-core.py](download-core.py) | 通过指定 Karing 代理下载 sing-box `1.14.4` amd64 包，校验 SHA256 与包信息；不安装 | 下载到 `~/.cache/xq-proxy-deploy/` |
 | [xq-proxyctl](xq-proxyctl) | root 控制器：`on`、`off`、`status`，以及只供 systemd 调用的 `prepare`、`attach`、`boot-off` | `/usr/local/sbin/xq-proxyctl`，0755 root:root |
 | [xq-proxy.service](xq-proxy.service) | 以 `xq-proxy` 用户运行 sing-box，只给 `CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE`；启动前由 `prepare` 记下这次启动，启动后由 `attach` 核对记录、附加路由并等待 DNS 入口 `127.0.0.1:40` | `/etc/systemd/system/`，不单独开机启动 |
@@ -117,15 +121,15 @@ sudo /usr/local/sbin/xq-proxyctl off
 
 | 命令 | 0 | 1 |
 | --- | --- | --- |
-| `status` | ON 且配置完整、默认 DNS 探测成功；或 OFF 且没有本功能残留、zone `20262` 中也没有会让 ON 拒绝的连接 | 其他一切：配置异常、开启尚未完成、残留、zone 中别人的连接、DNS 探测失败、控制器出错 |
-| `on` | 之后的 `status` 为 0 | 被拒绝、出错，或之后的 `status` 为 1 |
-| `off`、`boot-off` | 之后的 `status` 为 0；本功能已清理干净、只剩 zone 中别人的连接（或 zone 无法列出）时也是 0，并打印警告行 | 出错，或仍有本功能的残留；`boot-off` 在系统已运行时拒绝 |
+| `status` | ON 且配置完整、默认 DNS 探测成功（`--local` 省略该探测），且 `xq-proxy-boot.service` 已启用；或 OFF 且没有本功能残留、zone `20262` 中也没有会让 ON 拒绝的连接，且 `xq-proxy-boot.service` 已启用 | 其他一切：配置异常、开启尚未完成、残留、systemd 查询失败、下次开机复位单元未启用/异常、zone 中别人的连接、DNS 探测失败、控制器出错 |
+| `on` | 之后的 `status` 配置完整且默认 DNS 探测成功（`xq-proxy-boot.service` 告警只打印诊断，不阻断当次开启） | 被拒绝、出错，或配置/DNS 探测失败 |
+| `off`、`boot-off` | 本功能已清理干净（只剩 zone 中别人的连接或无法列出时也是 0，并打印警告行；不查询或停止 `xq-proxy-boot.service`） | 出错，或仍有本功能的残留；`boot-off` 在系统已运行时拒绝 |
 
-`xq_proxyon` 和 `xq_proxyoff` 只有在控制器返回 0 时才清理旧代理变量并查询出口 IP，控制器失败时返回 1。`xq_proxyon` 打印 `公网出口 IP：…`，查询失败时返回 1。本修订的 `xq_proxyoff` 打印 `直连出口 IP：…`，OFF 成功后总是返回 0：两个查询站点都不可达时只在 stderr 打印 `直连出口 IP：获取失败，代理已关闭；原网络可能不通，或这两个查询站点直连不可达。`（2026-11-14 版的 `proxy.bash` 这时打印 `公网出口 IP：获取失败…` 并返回 1）。`xq_proxystatus` 原样返回 `status` 的退出码；本修订起带参数时只打印 `用法：xq_proxystatus（不带参数）` 并返回 2（以前忽略参数）。三个函数带参数时都返回 2，不调用控制器。`status` 也取控制锁，另一个 `on`/`off` 正在执行时最多等 60 秒。
+`xq_proxyon` 和 `xq_proxyoff` 只有在控制器返回 0 时才清理旧代理变量并查询出口 IP，控制器失败时返回 1。`xq_proxyon` 打印 `公网出口 IP：…`（2026-12-04 修订 A 起，两个公网查询站点暂时无应答只打印提示，返回码以控制器为准）。`xq_proxyoff` 打印 `直连出口 IP：…`，OFF 成功后总是返回 0：两个查询站点都不可达时只在 stderr 打印 `直连出口 IP：获取失败，代理已关闭；原网络可能不通，或这两个查询站点直连不可达。`（2026-11-14 版的 `proxy.bash` 这时打印 `公网出口 IP：获取失败…` 并返回 1）。`xq_proxystatus` 支持无参完整检查、`--local`（`sudo` 本机完整核对，不发外网 DNS 探测包）、`--quick`（普通用户免密码快速核对运行期标记、systemd 单元、策略路由/路由表与内核选路，首行明确声明未核查 `nft`、`conntrack` 与 root 状态记录）及 `--fingerprint`（普通用户免密码查看 5 个受管/核心文件的 12 位 SHA256 指纹）；传入其他参数时打印 `用法：xq_proxystatus [--local|--quick|--fingerprint]` 并返回 2。`xq_proxyon`、`xq_proxyoff` 带参数时返回 2，不调用控制器。需要 root 的 `status`/`status --local` 取控制锁，另一个 `on`/`off` 正在执行时最多等 60 秒。
 
 `proxy.bash` 由 `.bashrc` 载入：替换之后，只有新开的 Bash 终端或执行过 `source ~/.bashrc` 的终端才用新函数，之前打开的终端仍是旧版 `xq_proxy*` 函数。
 
-普通用户直接运行控制器时，在读取任何东西之前只打印一行并返回 1，不读状态目录、不写 journal：
+普通用户直接运行需要 root 的控制器子命令（如 `on`、`off`、`status`、`status --local`）时，在读取任何东西之前只打印一行并返回 1，不读状态目录、不写 journal（`fingerprint`、`status --fingerprint` 与 `status --quick` 允许普通用户只读执行，同样不碰状态目录、控制锁与 journal）：
 
 ```text
 $ /usr/local/sbin/xq-proxyctl status
@@ -461,7 +465,7 @@ OFF（包括启动时的 `boot-off`）：
 警告：关闭已完成；上面列出的 DNS conntrack zone 问题不影响现在的网络，但下一次 xq_proxyon 会因此拒绝启用
 ```
 
-journal 完成事件为 `off completed: owned DNS mappings, routes and guard removed (<规则/路由/表/核心摘要>); controller 6b45c3c2b2e1`（2026-11-28 修订为不带括号摘要的 `controller a744affb0ad6`，2026-11-27 修订为 `controller 13d565953691`）；有残留时为 `off completed: residual configuration detected (…); controller …`，只剩 zone 问题时为 `off completed: owned DNS mappings, routes and guard removed, but the DNS conntrack zone keeps the next ON from starting (…); controller …`，这两种记为 WARNING。`boot-off` 的事件以 `boot-off completed:` 开头，其余相同。ON 和 OFF 的完成事件末尾的 `controller` 后面是控制器文件 sha256 的前 12 位（当前 2026-12-04 修订 A 为 `6b45c3c2b2e1`，2026-11-28 修订为 `a744affb0ad6`，2026-11-27 修订为 `13d565953691`），用来区分新旧版本写下的记录；2026-11-14、2026-11-15 版本的事件不带这一段。2026-11-28 原机器的 journal 中，升级前旧控制器 02:18:16 的 `off completed` 不带这一段，此后 2026-11-27 修订的 `on completed`、`off completed` 和 `boot-off completed` 都以 `controller 13d565953691` 结尾。
+journal 完成事件为 `off completed: owned DNS mappings, routes and guard removed (<规则/路由/表/核心摘要>); controller a77a5d894e08`（2026-12-04 修订 A 为 `controller 6b45c3c2b2e1`，2026-11-28 修订为不带括号摘要的 `controller a744affb0ad6`，2026-11-27 修订为 `controller 13d565953691`）；有残留时为 `off completed: residual configuration detected (…); controller …`，只剩 zone 问题时为 `off completed: owned DNS mappings, routes and guard removed, but the DNS conntrack zone keeps the next ON from starting (…); controller …`，这两种记为 WARNING。`boot-off` 的事件以 `boot-off completed:` 开头，其余相同。ON 和 OFF 的完成事件末尾的 `controller` 后面是控制器文件 sha256 的前 12 位（当前 2026-12-05 修订 B 为 `a77a5d894e08`，2026-12-04 修订 A 为 `6b45c3c2b2e1`，2026-11-28 修订为 `a744affb0ad6`，2026-11-27 修订为 `13d565953691`），用来区分新旧版本写下的记录；2026-11-14、2026-11-15 版本的事件不带这一段。2026-11-28 原机器的 journal 中，升级前旧控制器 02:18:16 的 `off completed` 不带这一段，此后 2026-11-27 修订的 `on completed`、`off completed` 和 `boot-off completed` 都以 `controller 13d565953691` 结尾。
 
 OFF 不再停止 `xq-proxy-boot.service`（2026-11-14、2026-11-15 版本的 OFF 会停止它）。2026-11-28 原机器上两种行为都看到了：升级前旧控制器的 OFF 在 02:18:15 停止了它；发行版重启时它由启动过程重新运行，2026-11-27 修订 03:20:03 的 OFF 之后它仍为 `active`。被停止的启动复位单元会在之后有人启动 `multi-user.target`（`systemctl isolate multi-user.target`、`systemctl default` 等）时被 systemd 再次启动，那时代理若已开启，它的 `boot-off` 会把代理关掉；有人重启这个单元也是一样。现在 `boot-off` 只在 systemd 仍处于启动过程（`SystemState` 为 `initializing` 或 `starting`）时复位（原机器 2026-11-28 03:18:47 发行版启动时照常复位，单元为 `active (exited)`）：
 
@@ -670,6 +674,7 @@ sudo python3 -I install.py            # 同样的检查，通过后安装，保�
 
 ```bash
 sudo python3 -I upgrade.py --check      # 只读：打印计划，不改动任何东西
+sudo python3 -I upgrade.py --list       # 只读：列出升级备份与首次安装备份及其核验状态
 sudo python3 -I upgrade.py --install    # 干净的 OFF 下备份、替换、验证；失败自动恢复
 sudo python3 -I upgrade.py --rollback /var/backups/xq-proxy-before-upgrade-<UTC>-<8 位十六进制>
 ```
@@ -706,7 +711,7 @@ sudo python3 -I upgrade.py --rollback /var/backups/xq-proxy-before-upgrade-<UTC>
 1. `xq_proxyon`：应返回 0 并显示公网出口 IP。
 2. `xq_proxystatus`：应返回 0，已开启，没有“检查异常”行，默认 DNS 探测成功。
 3. `systemctl show -p MainPID --value xq-proxy.service` 记下核心 PID，再执行一次 `xq_proxyon`，PID 应不变。
-4. 保持 ON（不要先 `xq_proxyoff`），在 Windows PowerShell 执行 `wsl --terminate <发行版名>` 完整重启发行版（或 `wsl --shutdown` 冷启动 WSL 虚拟机），重新进入后先不要 ON：`xq_proxystatus` 应为 OFF，`sudo journalctl -b -t xq-proxyctl --no-pager` 中应有一条 `boot-off completed: … controller <新控制器 sha256 的前 12 位>`（2026-12-04 修订为 `controller 6b45c3c2b2e1`，2026-11-28 修订为 `controller a744affb0ad6`）。
+4. 保持 ON（不要先 `xq_proxyoff`），在 Windows PowerShell 执行 `wsl --terminate <发行版名>` 完整重启发行版（或 `wsl --shutdown` 冷启动 WSL 虚拟机），重新进入后先不要 ON：`xq_proxystatus` 应为 OFF，`sudo journalctl -b -t xq-proxyctl --no-pager` 中应有一条 `boot-off completed: … controller <新控制器 sha256 的前 12 位>`（2026-12-05 修订 B 为 `controller a77a5d894e08`，2026-12-04 修订 A 为 `controller 6b45c3c2b2e1`，2026-11-28 修订为 `controller a744affb0ad6`）。
 5. `xq_proxyon`，然后 `xq_proxystatus`：应返回 0，已开启，默认 DNS 探测成功。
 6. `xq_proxyoff`，然后 `xq_proxystatus`：已关闭，没有残留。
 
@@ -754,13 +759,13 @@ xq_proxyon                                            # 改动网络：新控制
 
 以下命令在本目录运行。只有带 `sudo` 的两条以 root 运行；所有网络对象只建在新建的一次性网络命名空间中，不改动宿主网络，在宿主的网络命名空间中运行会被拒绝。
 
-| 套件 | 命令 | 结果（2026-12-04 修订） |
+| 套件 | 命令 | 结果（2026-12-05 修订 B） |
 | --- | --- | --- |
-| 控制器离线回归 | `python3 -I -B test_dns_reliability.py` | 176 项 OK（含全调用失败与生效后中断收敛测试；70 个单点变异体 100% 杀死） |
-| 升级工具离线演练 | `python3 -I -B tests/test_upgrade.py` | 81 项 OK |
+| 控制器离线回归 | `python3 -I -B test_dns_reliability.py` | 180 项 OK（含损坏 `state.json` 全步中断恢复、systemd 查询错误/过渡态、启动复位诊断与免密码快速查询） |
+| 升级工具离线演练 | `python3 -I -B tests/test_upgrade.py` | 82 项 OK（含 `--list` 备份清点、畸形字段类型与非信任权限校验） |
 | 安装器写入演练 | `python3 -I -B tests/test_install.py` | 27 项 OK |
-| `proxy.bash` 离线测试 | `python3 -I -B tests/test_proxy_bash.py` | 8 项 OK |
-| 宿主验收脚本离线测试 | `python3 -I -B tests/test_host_accept.py` | 44 项 OK（新增） |
+| `proxy.bash` 离线测试 | `python3 -I -B tests/test_proxy_bash.py` | 8 项 OK（含 `--local`、`--quick`、`--fingerprint` 分发校验） |
+| 宿主验收脚本离线测试 | `python3 -I -B tests/test_host_accept.py` | 46 项 OK（含 IPv6 选路精确匹配与 `xq-proxy-boot.service` 启用核对） |
 | 包级与路由，rootless | `unshare --user --map-root-user --net python3 -I -B tests/netns-check.py` | 39 条 PASS，1 条 SKIPPED（`exercise` 需要两个真实 UID），退出码 0 |
 | 包级与路由，root | `sudo unshare --net python3 -I -B tests/netns-check.py` | 44 条 PASS（全部组），0 条 SKIPPED，退出码 0 |
 | 升级工具对真实内核，rootless | `unshare --user --map-root-user --net python3 -I -B tests/test_upgrade.py --netns` | 6 项 OK，其中 1 项跳过（与 `/proc/1/ns/net` 的比较需要 root） |

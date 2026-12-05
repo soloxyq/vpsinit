@@ -2,7 +2,7 @@
 
 本目录是 [WSL 从零复现指南](../../WSL-从零复现指南.md) 使用的全部程序副本，对应 WSL 中的 `xq-proxy.service`，作用于当前 WSL 网络命名空间中的全部普通程序。它与 VPS 方案中的用户级 `xq-user-proxy`、独立命名空间 `xq-tun` 不同，不能混用服务或控制器。
 
-本目录是 **2026-11-28 修订**：已在仓库中实现并通过测试（见“测试”），2026-11-29 00:33 由用户在自己的终端、从干净的 OFF 用 `upgrade.py` 部署到原机器（America/Los_Angeles 时间），00:33–00:46 完成验收，见“升级已有安装”和 [部署记录](../../WSL-全流量代理部署记录.md) 的“2026-11-29 部署与验收”。它替换的 2026-11-27 修订在原机器上从 2026-11-28 02:18:37 运行到 2026-11-29 00:33（2026-11-28 用 `upgrade.py` 部署，当天 03:23 完成验收，见部署记录的“2026-11-28 部署与验收”），被替换的文件在备份 `/var/backups/xq-proxy-before-upgrade-20261129T083305Z-75ff7da9/` 中。原机器在 2026-11-27 修订之前运行 2026-11-14 20:01 部署的本地 DNS 接管版本，已被替换；2026-11-15 修订从未部署，已被 2026-11-27 修订取代：
+本目录当前为 **2026-12-04 修订（修订 A）**（下表首四行，已在 `workpcchris` 完成离线/隔离测试、原地升级、回滚演练、再升级、`host-accept.py` 与 ON 态冷启动 `boot-off` 复位验收，见 [部署记录](../../WSL-全流量代理部署记录.md) 与 [从零复现指南](../../WSL-从零复现指南.md) 第 9、12 节）。它替换的 2026-11-28 修订曾于 2026-11-29 00:33 由用户在自己的终端从干净的 OFF 用 `upgrade.py` 部署到原机器（America/Los_Angeles 时间），00:33–00:46 完成验收，见“升级已有安装”和 [部署记录](../../WSL-全流量代理部署记录.md) 的“2026-11-29 部署与验收”；更早的 2026-11-27 修订在原机器上从 2026-11-28 02:18:37 运行到 2026-11-29 00:33（被替换的文件在备份 `/var/backups/xq-proxy-before-upgrade-20261129T083305Z-75ff7da9/` 中），2026-11-14 版本运行至 2026-11-28 02:18:37，2026-11-15 修订从未部署：
 
 | 版本 | 文件 | SHA256 | 状态 |
 | --- | --- | --- | --- |
@@ -442,7 +442,7 @@ xq-proxy: Karing 172.21.32.1:4066 SOCKS5 握手失败：ConnectionRefusedError: 
 7. 启动核心前先 `systemctl reset-failed`，以免此前的失败触到启动次数上限。没有 ON 标记时总是启动核心；已是 ON 时只在需要时重启：核心未运行；DNS 入口迁移；上游、网卡或代理用户变化；TUN 不存在、未启用或地址不符；入口 40 的 TCP/UDP 监听不完整；运行中的核心没有这次启动的已确认记录，或记录的配置、核心二进制摘要与磁盘上的不符（2026-11-27 修订按状态文件中的运行版本摘要判断）。重启时先把阶段记为 `starting`，再像干净路径那样删除旧记录、重启并核对记录。否则就地附加 TUN 路由、记下阶段 `active`，保持同一核心进程（2026-11-28 原机器上 2026-11-27 修订的重复 ON 即如此：MainPID 不变，journal 只有 `on completed`，没有 `attach completed`）。防直连规则、策略规则、路由和 resolver 的问题都在不重启核心的情况下修好：重启会断开全部经代理的连接，却修不好它们。
 8. 输出状态并探测默认 DNS；配置不完整或探测失败时返回 1，防直连规则保留。
 
-这条路径上的失败不会撤除已有的保护；需要普通网络时明确执行 OFF。ON 完成后 journal 记 `on completed: configuration and default DNS healthy; controller a744affb0ad6`（2026-11-27 修订为 `controller 13d565953691`），检查失败时为 `on completed: health check failed; direct-traffic guard retained; controller …`（WARNING）。
+这条路径上的失败不会撤除已有的保护；需要普通网络时明确执行 OFF。ON 完成后 journal 记 `on completed: configuration and default DNS healthy; controller 6b45c3c2b2e1`（2026-11-28 修订为 `controller a744affb0ad6`，2026-11-27 修订为 `controller 13d565953691`），检查失败时为 `on completed: health check failed; direct-traffic guard retained; controller …`（WARNING）。
 
 OFF（包括启动时的 `boot-off`）：
 
@@ -461,7 +461,7 @@ OFF（包括启动时的 `boot-off`）：
 警告：关闭已完成；上面列出的 DNS conntrack zone 问题不影响现在的网络，但下一次 xq_proxyon 会因此拒绝启用
 ```
 
-journal 完成事件为 `off completed: owned DNS mappings, routes and guard removed; controller a744affb0ad6`（2026-11-27 修订为 `controller 13d565953691`）；有残留时为 `off completed: residual configuration detected; controller …`，只剩 zone 问题时为 `off completed: owned DNS mappings, routes and guard removed, but the DNS conntrack zone keeps the next ON from starting; controller …`，这两种记为 WARNING。`boot-off` 的事件以 `boot-off completed:` 开头，其余相同。ON 和 OFF 的完成事件末尾的 `controller` 后面是控制器文件 sha256 的前 12 位（本修订为 `a744affb0ad6`，2026-11-27 修订为 `13d565953691`），用来区分新旧版本写下的记录；2026-11-14、2026-11-15 版本的事件不带这一段。2026-11-28 原机器的 journal 中，升级前旧控制器 02:18:16 的 `off completed` 不带这一段，此后 2026-11-27 修订的 `on completed`、`off completed` 和 `boot-off completed` 都以 `controller 13d565953691` 结尾。
+journal 完成事件为 `off completed: owned DNS mappings, routes and guard removed (<规则/路由/表/核心摘要>); controller 6b45c3c2b2e1`（2026-11-28 修订为不带括号摘要的 `controller a744affb0ad6`，2026-11-27 修订为 `controller 13d565953691`）；有残留时为 `off completed: residual configuration detected (…); controller …`，只剩 zone 问题时为 `off completed: owned DNS mappings, routes and guard removed, but the DNS conntrack zone keeps the next ON from starting (…); controller …`，这两种记为 WARNING。`boot-off` 的事件以 `boot-off completed:` 开头，其余相同。ON 和 OFF 的完成事件末尾的 `controller` 后面是控制器文件 sha256 的前 12 位（当前 2026-12-04 修订 A 为 `6b45c3c2b2e1`，2026-11-28 修订为 `a744affb0ad6`，2026-11-27 修订为 `13d565953691`），用来区分新旧版本写下的记录；2026-11-14、2026-11-15 版本的事件不带这一段。2026-11-28 原机器的 journal 中，升级前旧控制器 02:18:16 的 `off completed` 不带这一段，此后 2026-11-27 修订的 `on completed`、`off completed` 和 `boot-off completed` 都以 `controller 13d565953691` 结尾。
 
 OFF 不再停止 `xq-proxy-boot.service`（2026-11-14、2026-11-15 版本的 OFF 会停止它）。2026-11-28 原机器上两种行为都看到了：升级前旧控制器的 OFF 在 02:18:15 停止了它；发行版重启时它由启动过程重新运行，2026-11-27 修订 03:20:03 的 OFF 之后它仍为 `active`。被停止的启动复位单元会在之后有人启动 `multi-user.target`（`systemctl isolate multi-user.target`、`systemctl default` 等）时被 systemd 再次启动，那时代理若已开启，它的 `boot-off` 会把代理关掉；有人重启这个单元也是一样。现在 `boot-off` 只在 systemd 仍处于启动过程（`SystemState` 为 `initializing` 或 `starting`）时复位（原机器 2026-11-28 03:18:47 发行版启动时照常复位，单元为 `active (exited)`）：
 

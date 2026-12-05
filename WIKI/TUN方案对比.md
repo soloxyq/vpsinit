@@ -247,3 +247,16 @@ B 批，等下次重建镜像时一起做（都要在真实容器里跑 `docker-
 - **落地的跨方案借鉴**：核心配置补上 `{"network": ["icmp"], "action": "reject"}`（来自 Docker、VPS）；干净 ON 前经 Karing 执行 `DOH_PROBE` 全链路验证（SOCKS5 握手读满 → CONNECT `1.1.1.1:443` 完整应答 → `cloudflare-dns.com` TLS 校验 → DoH 查询与非截断应答校验，来自 Docker、VPS）；`status` 增加 `ip -N -j -4 route get` 实际选路核查与自顶向下的部署文件非符号链接/root 独占检查（来自 Docker、VPS）；`guard_loaded()` 改用 `nft -j list tables`、`rules()` 错误不吞空、`run()` 转换超时异常（来自 `upgrade.py`、Docker）；修复式 ON 先校验配置再写入、`prepare()` 单次读取校验 `config(load())`（来自 VPS）；`replaced_uids` 集合消除多次核心 UID 重建的 `18401` 孤儿规则、干净 ON 预检同名 `xq-tun`（来自 VPS）；`xq-proxy.service` 改为 `Restart=always` 加指数退避 `2s → 60s`（来自 Docker）；`state.json` 损坏改名留存并清理；`proxy.bash` 修正 `xq_proxyon` 返回码、优先查 `icanhazip.com` 并补清 `ftp_proxy`（来自 VPS）；新增 `status --local`、`status --fingerprint`（来自 Docker）与普通用户只读验收脚本 `tests/host-accept.py`（含绑定物理网卡的 TCP + UDP 防直连探测）。
 - **验证数据**：离线 5 套件（控制器 176、升级器 81、安装器 27、`proxy.bash` 8、`host-accept` 44）全绿；控制器全调用失败与生效后中断收敛测试通过；新逻辑 70 个单点变异体 100% 杀死；隔离命名空间 `netns-check.py` rootless 39 PASS / 1 SKIPPED、root 44 PASS / 0 SKIPPED，`test_upgrade.py --netns` 6 OK；独立对抗审查发现的 1 条 blocker、6 条 should-fix、5 条 nit 全部修复。
 - **本机部署与实测**：`upgrade.py --check` → `--install` → OFF 态 `host-accept.py`（12 PASS） → `--rollback` 真实宿主回滚演练 → 再次 `--install` → 交互式 `xq_proxyon`（重复开启 MainPID 不变） → `systemctl kill -s KILL` 自动自愈恢复 → `xq_proxyoff` 后确认不自启 → 再次 `xq_proxyon` → ON 态 `host-accept.py` **21 PASS / 0 FAIL / 0 UNVERIFIED**（`203.0.113.1` 公网假 ping 已消除）；17:58 用户在 ON 状态下 `wsl --shutdown` 冷启动，新版 `boot-off`（`controller 6b45c3c2b2e1`）复位为 OFF，再 ON 健康。WSL 迁移清单中除归入“可选（修订 B）”的三项（真实 sing-box 隔离测试、定时只读检查、删除历史迁移代码）外已全部闭环。
+
+### 2026-12-04 18:36（UTC+08:00）· 修订 A 部署后的优化复核
+
+本机安装的四个文件与 `c5b1623` 逐字节一致，WSL 清单的 27 项通过，VPS 下七个指定副本均与 WSL 一致。本机观察到核心处于 `active`（MainPID 880，本次启动后 `NRestarts=0`），复位单元为 `loaded/enabled`，本次复位 `Result=success`。UID 1000 的内核选路查询显示，公网经 `xq-tun` 表 20260，Windows 网关的 TCP 4066 经 `eth0`，同一网关的 UDP 53 经 `xq-tun`。这些选路查询不发包。
+
+| 优先处理的条目 | 证据与范围 | 建议和验收条件 |
+| --- | --- | --- |
+| 损坏的状态文件在关闭中途出错后无法安全重试 | 模拟内核从 ON 开始，已有一条本功能的 DNS 连接。损坏状态文件后模拟一次 nft 查询失败，第一次 OFF 返回 1；第二次 OFF 返回 0，模拟 DNS zone 中仍有 1 条连接；随后 ON 返回 1，提示 zone 20262 已被占用。控制器在 `xq-proxyctl:386` 先移走状态文件，恢复所需的归属信息到 `:2101` 才保存。 | 让恢复凭据跨中断留存。重试 OFF 后要清掉本功能的连接，保留外来连接。仅有本功能残留时还要断言下一次干净 ON 成功。 |
+| systemd 查询错误可能被算成干净 OFF | 在模拟内核的干净 OFF 中，让 `systemctl is-active` 返回查询错误，其余查询正常，`status` 返回 0 并打印“已关闭（恢复原网络）”。见 `xq-proxyctl:2461`、`:2734`。 | 读取并校验 `ActiveState`，分别报告已停、运行中、过渡状态和无法查询。查询失败时不能为干净 OFF 背书。升级器 `upgrade.py:711` 已检查命令退出码与属性是否齐全。 |
+| 启动复位单元失去开机启用状态时，日常自检缺少提示 | 本机此刻确实启用，且已实测冷启动复位。读代码发现宿主验收对启动单元只核对文件摘要，升级器另查 `UnitFileState`、`LoadState` 和 `FragmentPath`（`tests/host-accept.py:361`、`upgrade.py:722`）。未在宿主禁用单元。 | 在本机检查中单列下一次开机的复位能力。模拟单元文件完好但未启用，应提示开机风险，保留当次网络状态和服务状态。 |
+| 宿主验收的 IPv6 选路可能误报通过 | 读代码：`tests/host-accept.py:235` 把 route get 的非零退出统一返回为无路由结果，`:394` 直接记 PASS。因此连 netlink 权限出错也会被这一项记为已阻断；后面的 TCP 探测有独立结果。 | 仅在有明确不可达证据时记 PASS；工具/权限异常记 UNVERIFIED。用模拟命令结果分别覆盖，不动宿主 IPv6。 |
+
+复现使用 WSL 已有的 `test_dns_reliability.py` 中的 `ControllerTests` 和 `FakeKernel`。上表前两项是离线实测，后两项的异常场景是代码核对。没有在宿主制造故障。发布文档仍有旧版预期：从零指南第 9 节仍要求核对 `a744affb0ad6`，第 12 节的编号步骤先 OFF 后重启；修订 A 实际应从 ON 重启，核对 `6b45c3c2b2e1`。修订 A 本次冷启动后、手动 ON 前的直连 DNS 和 HTTPS 仍缺当次记录，可留到下一次正常重启补测。

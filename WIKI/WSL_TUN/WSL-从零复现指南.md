@@ -29,7 +29,7 @@ git -c "http.proxy=$XQ_BOOTSTRAP_PROXY" clone https://github.com/soloxyq/vpsinit
 
 从其他机器复制时，复制在 Linux 中得到的完整克隆；Windows 版 Git 可能把换行改为 CRLF，导致校验失败。
 
-`WSL_TUN` 中的控制器是本地 DNS 接管版本的 **2026-11-28 修订**（`xq-proxyctl` sha256 `a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78`，其余文件见 `SHA256SUMS`），见 [配套脚本说明](scripts/xq-proxy/README.md)。与本指南操作有关的变化：TUN 只接管 WSL 自己的网络命名空间发出的流量，Docker 等其他网络命名空间不被接管（容器自己设置代理）；ON 时私网地址直连，从 Windows 经 WSL IP 能访问 WSL 内的服务（第 8 节）；DNS 仍全部接管，另由发往 53 端口的策略路由兜底；核心单元新增 `ExecStartPre=+/usr/local/sbin/xq-proxyctl prepare`，要启动核心的开启只在 `attach` 确认了 systemd 这次启动的核心之后才算完成；控制器和安装器在宿主以外的网络命名空间中拒绝执行（第 7、10 节）；`xq_proxyoff` 关闭成功后总是返回 0，`xq_proxystatus` 拒绝参数（第 8 节）。它保留 2026-11-27 修订的改动：DNS 入口是普通用户不能绑定的特权端口 `127.0.0.1:40`（2026-11-14 版本为 `127.0.0.1:1053`；核心单元带 `CAP_NET_BIND_SERVICE`，并要求 `net.ipv4.ip_unprivileged_port_start` 大于 40）；表 `20260` 从 ON 到 OFF 常驻 IPv4 黑洞路由；安装器的检查更严（第 7 节）；状态退出码和提示更明确（第 8、10 节）；启动复位只在系统启动过程中执行，完成事件带控制器标识（第 9 节）；已有安装用 `upgrade.py` 升级（第 12 节）；也保留从未部署的 2026-11-15 修订的两处改动（“从干净的 OFF 开启时先预检、后改网络”“只有迁移旧版 TUN resolver 时才依赖原 DNS 备份”）。这份修订通过了离线回归测试和两种隔离网络命名空间测试（第 7 节），2026-11-29 00:33 由用户按第 12 节从 2026-11-27 修订部署到原机器，00:33–00:46 完成第 12 节的验收；这次重启是虚拟机冷启动，重启之后没有做第 9 节的 OFF 联网检查和第二终端检查（见第 9 节和第 12 节末尾）。此前原机器在 2026-11-28 02:18 按第 12 节从 2026-11-14 版本升级到 2026-11-27 修订，第 12 节的验收和第 9 节的检查都已完成（重启时 WSL 虚拟机没有重启；第二终端检查由 Claude 在新的交互式 bash 中复现，不是用户新开终端做的）。首次安装器 `install.py` 和第 1–11 节的整套流程还没有在全新的 WSL 上执行过。新 WSL 按第 1–11 节安装的就是这份修订，第 8、9 节的验收不能省略；已经运行本方案的机器按第 12 节升级。
+`WSL_TUN` 中的控制器是本地 DNS 接管版本的 **2026-12-04 修订（修订 A）**（`xq-proxyctl` sha256 `6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be`，`xq-proxy.service` `a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb`，`proxy.bash` `d20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305`，`xq-proxy-boot.service` 不变，其余文件见 `SHA256SUMS`），见 [配套脚本说明](scripts/xq-proxy/README.md)。它在 2026-11-28 修订的基础上新增：核心配置显式拒绝公网 ICMP（消除 gVisor 假 ping 通）；干净 OFF 开启前经 Karing 执行全链路 DoH 预检（`DOH_PROBE`）并校验同名 `xq-tun`；`status` 增加内核实际选路核查（`ip route get`）、部署文件权限/符号链接巡检、`--local` 与 `--fingerprint` 选项，并在 `nft` 查询失败时明确区分“无法核实”与“缺失”；`prepare` 单次读入并校验核心配置内容，修复式 ON 先校验再落盘，`state.json` 损坏时改名留存并清理，消除多次核心 UID 变更后的 `18401` 孤儿规则；`xq-proxy.service` 改为 `Restart=always` 加指数退避（2s→60s，保留 `ConditionPathExists`）；`proxy.bash` 的 `xq_proxyon` 返回码以控制器为准、出口查询优先 `icanhazip.com` 并补清 `ftp_proxy`/`FTP_PROXY`；新增普通用户只读宿主验收脚本 `tests/host-accept.py`。它完整保留 2026-11-28 修订的改动（TUN 只接管 WSL 自己的网络命名空间，Docker 等转发流量不接管；ON 时私网地址直连、Windows 经 WSL IP 可访问 WSL 服务；策略规则 18388/18389 兜底 DNS；`prepare`/`attach` 核心启动记录与宿主命名空间检查；`xq_proxyoff` 关闭成功后返回 0、`xq_proxystatus` 拒绝未知参数）、2026-11-27 修订的改动（特权 DNS 入口 `127.0.0.1:40`、常驻 IPv4 黑洞路由、`boot-off` 启动门槛与控制器标识、`upgrade.py` 原地升级）以及 2026-11-15 修订的两处改动（干净 OFF 先预检后改网络、仅迁移旧版 TUN resolver 时依赖原 DNS 备份）。2026-12-04 修订 A 通过了全部离线套件、70 个单点变异体（100% 杀死）和隔离网络命名空间测试（第 7 节），并在本机完成了原地升级、回滚演练、再升级、`host-accept.py`（OFF 12 PASS / ON 21 PASS）以及 ON 状态下 `wsl --shutdown` 冷启动 `boot-off` 复位（冷启动后首次 ON 前的 OFF 直连联网与第二终端检查留待下一次计划中的 Windows 侧重启补录，见第 9、12 节）。历史记录：原机器此前于 2026-11-28 02:18 按第 12 节从 2026-11-14 版本升级到 2026-11-27 修订，于 2026-11-29 00:33 升级到 2026-11-28 修订（`a744affb0ad6…`）。新 WSL 按第 1–11 节安装的就是当前修订，第 8、9 节的验收不能省略；已经运行本方案的机器按第 12 节升级。
 
 不要改用 `WIKI-WSL-replay-2026-11-13.tar.gz` 迁移包或其他旧副本：旧控制器 ON 时改写 `/etc/resolv.conf`，WSL 重建该文件后，DNS 会被它自己的防直连规则拒绝。
 
@@ -218,19 +218,20 @@ ARM64 不能安装这个 amd64 包；本指南尚未在 ARM64 上验收，需另
 
 ## 7. 安装配套控制器与 shell 函数
 
-先运行四组无需 root、无需网络的离线回归测试：
+先运行五组无需 root、无需网络的离线回归测试：
 
 ```bash
 cd "$XQ_WSL_TUN/scripts/xq-proxy"
-python3 -B test_dns_reliability.py
-python3 -B tests/test_install.py
-python3 -B tests/test_upgrade.py
-python3 -B tests/test_proxy_bash.py
+python3 -I -B test_dns_reliability.py
+python3 -I -B tests/test_install.py
+python3 -I -B tests/test_upgrade.py
+python3 -I -B tests/test_proxy_bash.py
+python3 -I -B tests/test_host_accept.py
 ```
 
-它们只使用临时目录和模拟命令层，每组最后都应显示 `OK`。`test_dns_reliability.py` 测控制器；`tests/test_install.py` 演练安装器的文件写入，包括同一账号的进程在家目录里换入符号链接的竞态；`tests/test_upgrade.py` 演练第 12 节的 `upgrade.py`；`tests/test_proxy_bash.py`（本修订新增）测 `proxy.bash` 的函数和退出码。2026-11-28 对本修订的结果分别为 159、23、76、8 项全部通过。
+它们只使用临时目录和模拟命令层，每组最后都应显示 `OK`。`test_dns_reliability.py` 测控制器；`tests/test_install.py` 演练安装器的文件写入，包括同一账号的进程在家目录里换入符号链接的竞态；`tests/test_upgrade.py` 演练第 12 节的 `upgrade.py`；`tests/test_proxy_bash.py` 测 `proxy.bash` 的函数和退出码；`tests/test_host_accept.py`（2026-12-04 修订 A 新增）测只读宿主验收脚本。2026-12-04 修订 A 的结果分别为 176、27、81、8、44 项全部通过（2026-11-28 修订历史记录为前四组 159、23、76、8 项通过）。
 
-建议再运行隔离网络命名空间测试。它在新建的、只有 `lo` 的临时网络命名空间中用 `scripts/xq-proxy` 里的控制器安装真实的 nftables 规则和路由，检查当前内核能否完成 DNS 接管（入口 `127.0.0.1:40`、只认核心的应答）、DNS 映射清理、核心连接的收尾、黑洞路由和故障时防直连，以及私网直连、Windows 发起的连接的回包、Docker 式网桥（不经 TUN）、IPv6 私网和源路由包的拒绝；systemd、核心和 Karing 由替身代替。它拒绝在宿主网络命名空间中运行，开头打印所测控制器和测试自身的 sha256（控制器应为本修订的 `a744affb…`，测试自身见 `SHA256SUMS`），不改宿主的路由、resolver 或服务。它只建 veth 对、网桥和 TUN 三种设备，建第一个设备之前先确认这三种驱动已内建或已加载，并打印一行 `links: …`（例如 `links: veth (built in), bridge (loaded), tun (loaded)`）；有一种既没有内建也没有加载时拒绝运行（`Refusing to create links whose driver is neither built in nor loaded: …`），因为第一次使用时自动加载的模块可能在宿主建出自己的设备。2026-11-27 修订的测试用 dummy 设备，首次运行可能因此在宿主留下未启用、无地址的 `dummy0`；本修订的测试不会。有两种形态：
+建议再运行隔离网络命名空间测试。它在新建的、只有 `lo` 的临时网络命名空间中用 `scripts/xq-proxy` 里的控制器安装真实的 nftables 规则和路由，检查当前内核能否完成 DNS 接管（入口 `127.0.0.1:40`、只认核心的应答）、DNS 映射清理、核心连接的收尾、黑洞路由和故障时防直连，以及私网直连、Windows 发起的连接的回包、Docker 式网桥（不经 TUN）、IPv6 私网和源路由包的拒绝；systemd、核心和 Karing 由替身代替。它拒绝在宿主网络命名空间中运行，开头打印所测控制器和测试自身的 sha256（控制器应为当前 2026-12-04 修订的 `6b45c3c2…`，2026-11-28 修订为 `a744affb…`，测试自身见 `SHA256SUMS`），不改宿主的路由、resolver 或服务。它只建 veth 对、网桥和 TUN 三种设备，建第一个设备之前先确认这三种驱动已内建或已加载，并打印一行 `links: …`（例如 `links: veth (built in), bridge (loaded), tun (loaded)`）；有一种既没有内建也没有加载时拒绝运行（`Refusing to create links whose driver is neither built in nor loaded: …`），因为第一次使用时自动加载的模块可能在宿主建出自己的设备。2026-11-27 修订的测试用 dummy 设备，首次运行可能因此在宿主留下未启用、无地址的 `dummy0`；后续修订的测试不会。有两种形态：
 
 ```bash
 cd "$XQ_WSL_TUN/scripts/xq-proxy"
@@ -238,7 +239,7 @@ unshare --user --map-root-user --net python3 -I -B tests/netns-check.py
 sudo unshare --net python3 -I -B tests/netns-check.py
 ```
 
-无 root 形态（`unshare --user …` 一行）不需要 sudo，但需要系统允许普通用户建立用户命名空间；其中只映射了 uid 0 一个 UID，需要核心和应用同时是不同真实 UID 的那组 DNS 检查（`exercise`）会跳过，并输出一行 `SKIPPED (rootless, uid 0 is the only UID): …`。root 形态（`sudo unshare --net …` 一行）运行全部组。每项检查通过时输出一行 `PASS:`；任何一项失败都会报错退出。桥接的 IPv4 不经过 inet forward 钩子时（`br_netfilter` 没有加载，或 `net.bridge.bridge-nf-call-iptables` 不是 1），`docker_bridge` 组跳过其中一项对照，输出 `SKIPPED: bridged IPv4 does not pass the inet forward hook here (…)`。2026-11-28 对本修订：root 形态 41 行 PASS、没有 SKIPPED；无 root 形态 36 行 PASS、1 行 SKIPPED（`exercise`）；都退出 0。失败时不要继续安装，先确认内核以及 `nft`、`conntrack` 是否可用。
+无 root 形态（`unshare --user …` 一行）不需要 sudo，但需要系统允许普通用户建立用户命名空间；其中只映射了 uid 0 一个 UID，需要核心和应用同时是不同真实 UID 的那组 DNS 检查（`exercise`）会跳过，并输出一行 `SKIPPED (rootless, uid 0 is the only UID): …`。root 形态（`sudo unshare --net …` 一行）运行全部组。每项检查通过时输出一行 `PASS:`；任何一项失败都会报错退出。桥接的 IPv4 不经过 inet forward 钩子时（`br_netfilter` 没有加载，或 `net.bridge.bridge-nf-call-iptables` 不是 1），`docker_bridge` 组跳过其中一项对照，输出 `SKIPPED: bridged IPv4 does not pass the inet forward hook here (…)`。2026-12-04 修订 A：root 形态 44 行 PASS、0 行 SKIPPED；无 root 形态 39 行 PASS、1 行 SKIPPED（`exercise`）；都退出 0（2026-11-28 修订历史记录：root 41 PASS、无 root 36 PASS / 1 SKIPPED）。失败时不要继续安装，先确认内核以及 `nft`、`conntrack` 是否可用。
 
 再从目标用户的终端运行只读前置检查：
 
@@ -303,6 +304,7 @@ curl --disable -4 --connect-timeout 5 --max-time 15 https://icanhazip.com
 | `已开启（公网经代理；私网直连）`，但末尾为 `配置完整，但默认 DNS 探测失败…` | 规则和路由完整，经 Karing 的 DoH 探测失败 | 1 |
 | `ON，但配置异常` | ON 有故障，或开启尚未完成（`检查异常：开启尚未完成…`，或 `检查异常：上一次 xq_proxyon 没有完成；核心随后已启动并附加路由…`） | 1 |
 | `已关闭（恢复原网络）` | 干净的 OFF，可以从这里开启 | 0 |
+| `OFF，但无法核实是否还有残留` | `nft` 无法列出规则表，不能确认防直连规则是否已清理 | 1 |
 | `OFF，但存在残留配置` | 本功能的核心、防直连规则表、策略规则、路由、DNS 映射或运行期标记仍在（规则、路由和映射带计数），或无法列出 | 1 |
 | `OFF，但开启会被拒绝` | 本功能没有残留，但 conntrack zone `20262` 中有不属于本功能的连接 | 1 |
 
@@ -342,7 +344,7 @@ DNS 接管：应用 IPv4 TCP/UDP 53 → 127.0.0.1:40 → 代理 DoH；WSL 继续
 
 再执行一次 `xq_proxyon`，并在前后各运行一次 `systemctl show -p MainPID --value xq-proxy.service`：核心健康时重复 ON 只重新装回规则和路由，不重启核心，两次的 PID 应相同。
 
-ON 时，WSL 中核心以外所有 UID 发往任何 IPv4 地址 53 端口的 TCP/UDP DNS 都在网络层改送本地 `127.0.0.1:40`，再经 Karing 向 Cloudflare DoH 查询，发往私网 resolver 的也一样：策略规则 18388/18389 让本机发往 53 端口的流量查表 `20260`，排在私网直连的规则之前；防直连规则按查询原来的路由判断，只放行路由进 TUN（发往本机地址的经 `lo`）的查询。控制器不改写 `/etc/resolv.conf`。只接管 53 端口：mDNS、LLMNR、NetBIOS，以及发往局域网或 Windows 一侧 resolver 的 DoT/DoH 都直连；Docker 等其他网络命名空间的 DNS 不经代理（见第 10 节）。40 是特权端口，普通用户不能绑定，核心靠单元给的 `CAP_NET_BIND_SERVICE` 绑定（root 或带这项能力的进程仍可在核心停止的间隙监听并收到查询，见脚本说明的“已知限制”）；防直连规则只接受核心自己的 socket 从这个端口发出的应答，其他程序即使监听它，应答也会在 raw 链被丢弃；核心不在时，内核对改送的查询直接回 TCP RST 或 ICMP 错误，查询立即失败，不会回落到原 DNS。只存在于 Windows hosts 文件或内网 DNS 的名称在 ON 时不能解析。直接发往 systemd-resolved stub `127.0.0.53` 的查询同样被接管，得不到 resolved 本地合成的名称（如 `_gateway`、本机主机名，返回 NXDOMAIN；`resolvectl query` 经 D-Bus 询问 resolved，不受影响）；glibc 按 `hosts: files dns` 先查 `/etc/hosts`，主机名照常解析，实际影响小。`xq_proxyon` 只有在控制器报告配置完整且默认 DNS 探测成功时，才查询并显示公网出口；否则返回 1（出口查询本身失败时也返回 1）。
+ON 时，WSL 中核心以外所有 UID 发往任何 IPv4 地址 53 端口的 TCP/UDP DNS 都在网络层改送本地 `127.0.0.1:40`，再经 Karing 向 Cloudflare DoH 查询，发往私网 resolver 的也一样：策略规则 18388/18389 让本机发往 53 端口的流量查表 `20260`，排在私网直连的规则之前；防直连规则按查询原来的路由判断，只放行路由进 TUN（发往本机地址的经 `lo`）的查询。控制器不改写 `/etc/resolv.conf`。只接管 53 端口：mDNS、LLMNR、NetBIOS，以及发往局域网或 Windows 一侧 resolver 的 DoT/DoH 都直连；Docker 等其他网络命名空间的 DNS 不经代理（见第 10 节）。40 是特权端口，普通用户不能绑定，核心靠单元给的 `CAP_NET_BIND_SERVICE` 绑定（root 或带这项能力的进程仍可在核心停止的间隙监听并收到查询，见脚本说明的“已知限制”）；防直连规则只接受核心自己的 socket 从这个端口发出的应答，其他程序即使监听它，应答也会在 raw 链被丢弃；核心不在时，内核对改送的查询直接回 TCP RST 或 ICMP 错误，查询立即失败，不会回落到原 DNS。只存在于 Windows hosts 文件或内网 DNS 的名称在 ON 时不能解析。直接发往 systemd-resolved stub `127.0.0.53` 的查询同样被接管，得不到 resolved 本地合成的名称（如 `_gateway`、本机主机名，返回 NXDOMAIN；`resolvectl query` 经 D-Bus 询问 resolved，不受影响）；glibc 按 `hosts: files dns` 先查 `/etc/hosts`，主机名照常解析，实际影响小。`xq_proxyon` 只有在控制器报告配置完整且默认 DNS 探测成功时，才清理旧代理环境变量并查询公网出口（2026-12-04 修订 A 起返回码以控制器为准，两个第三方出口查询站点都暂时无应答时在 stderr 提示并仍返回 0；2026-11-28 修订时出口查询失败返回 1）。
 
 下面的检查需要管理员读取规则，但不会切换网络：
 
@@ -435,7 +437,7 @@ getent ahostsv4 ip.sb
 curl --disable -4 --connect-timeout 5 --max-time 15 https://icanhazip.com
 ```
 
-预期 TUN 核心停止；本功能的 DNS 接管规则、DNS 连接映射和 DNS zone 中本功能留下的其他连接、自有策略规则、表 `20260` 中的自有路由（TUN 路由、黑洞和 IPv6 unreachable）以及 guard 被移除，每一类删除后控制器都重新列出核对；保留优先级或表 `20260` 中不属于本功能的规则和路由原样保留。`/etc/resolv.conf` 没有被改动，查询直接回到 WSL/Windows DNS，普通网络可用。`xq_proxyoff` 关闭成功后最后打印 `直连出口 IP：…`；两个查询站点都不可达时改在 stderr 打印 `直连出口 IP：获取失败，代理已关闭；原网络可能不通，或这两个查询站点直连不可达。`，仍返回 0（2026-11-27 修订的函数这时返回 1）。状态显示 `代理状态：已关闭（恢复原网络）` 并返回 0，不再显示 DNS 行，也不做 DNS 探测；`sudo journalctl -t xq-proxyctl -n 5 --no-pager` 中有 `off completed: owned DNS mappings, routes and guard removed; controller a744affb0ad6`（末尾是控制器 sha256 的前 12 位，见第 9 节）。`ip link show xq-tun` 此时应报设备不存在，这是期望结果；`sudo nft list table inet xq_proxy` 应报表不存在，`ss -H -l -n -t -u sport = :40` 应无输出，`ip -4 rule show` 中没有 18388–18395 和 18400–18402，`ip -6 rule show` 中没有 18388–18392 和 18402，`ip -4 route show table 20260` 不再列出路由，核心的启动记录 `/run/xq-proxyctl/core.json` 已删除。
+预期 TUN 核心停止；本功能的 DNS 接管规则、DNS 连接映射和 DNS zone 中本功能留下的其他连接、自有策略规则、表 `20260` 中的自有路由（TUN 路由、黑洞和 IPv6 unreachable）以及 guard 被移除，每一类删除后控制器都重新列出核对；保留优先级或表 `20260` 中不属于本功能的规则和路由原样保留。`/etc/resolv.conf` 没有被改动，查询直接回到 WSL/Windows DNS，普通网络可用。`xq_proxyoff` 关闭成功后最后打印 `直连出口 IP：…`；两个查询站点都不可达时改在 stderr 打印 `直连出口 IP：获取失败，代理已关闭；原网络可能不通，或这两个查询站点直连不可达。`，仍返回 0（2026-11-27 修订的函数这时返回 1）。状态显示 `代理状态：已关闭（恢复原网络）` 并返回 0，不再显示 DNS 行，也不做 DNS 探测；`sudo journalctl -t xq-proxyctl -n 5 --no-pager` 中有 `off completed: owned DNS mappings, routes and guard removed (…); controller 6b45c3c2b2e1`（末尾是控制器 sha256 的前 12 位，2026-11-28 修订为 `a744affb0ad6`，见第 9 节）。`ip link show xq-tun` 此时应报设备不存在，这是期望结果；`sudo nft list table inet xq_proxy` 应报表不存在，`ss -H -l -n -t -u sport = :40` 应无输出，`ip -4 rule show` 中没有 18388–18395 和 18400–18402，`ip -6 rule show` 中没有 18388–18392 和 18402，`ip -4 route show table 20260` 不再列出路由，核心的启动记录 `/run/xq-proxyctl/core.json` 已删除。
 
 如果 conntrack zone `20262` 中有不属于本功能的连接，OFF 照常完成，控制器返回 0，但状态显示 `OFF，但开启会被拒绝`，并在最后打印 `警告：关闭已完成；上面列出的 DNS conntrack zone 问题不影响现在的网络，但下一次 xq_proxyon 会因此拒绝启用`；处理办法见第 10 节。
 
@@ -467,7 +469,7 @@ sudo journalctl -b -t xq-proxyctl --no-pager
 sha256sum /usr/local/sbin/xq-proxyctl
 ```
 
-预期默认 OFF（`代理状态：已关闭（恢复原网络）`，返回 0）且普通联网可用；本次启动的 `xq-proxyctl` 日志包含 `boot-off completed: owned DNS mappings, routes and guard removed; controller a744affb0ad6`。ON、OFF 和 boot-off 的完成事件都以 `controller <控制器 sha256 的前 12 位>` 结尾，用来确认记录来自哪一版控制器：这里应等于上面 `sha256sum` 输出的前 12 位，本修订为 `a744affb0ad6`（2026-11-27 修订为 `13d565953691`）。
+预期默认 OFF（`代理状态：已关闭（恢复原网络）`，返回 0）且普通联网可用；本次启动的 `xq-proxyctl` 日志包含 `boot-off completed: owned DNS mappings, routes and guard removed (…); controller 6b45c3c2b2e1`。ON、OFF 和 boot-off 的完成事件都以 `controller <控制器 sha256 的前 12 位>` 结尾，用来确认记录来自哪一版控制器：这里应等于上面 `sha256sum` 输出的前 12 位，当前 2026-12-04 修订 A 为 `6b45c3c2b2e1`（2026-11-28 修订为 `a744affb0ad6`，2026-11-27 修订为 `13d565953691`）。
 
 `wsl --terminate` 只停止发行版，不一定重启 WSL 虚拟机，没有别的发行版在运行时也可能如此。前后两次 `boot_id` 相同就说明虚拟机没有重启（2026-11-27 修订的第 7 节隔离测试可能留下的 `dummy0` 也还在）：ON 时的防直连规则表、策略路由、表 `20260` 的黑洞路由和 DNS 映射在发行版停止期间一直留在内核里，由这次启动的启动复位删除；`journalctl -b` 列出的是虚拟机这次启动以来的全部记录，还有 terminate 之前的 ON、OFF 和更早的 `boot-off completed`，只认带上述控制器后缀、时间在这次重新打开之后的那一条。`boot_id` 变了就说明虚拟机也重启了：内核里没有残留，启动复位只删除磁盘上的 ON 标记，`-b` 也只有这次启动的记录。两种情形的预期结果相同；要让虚拟机一起重启，可改用 `wsl --shutdown`（会同时停止全部发行版）。
 
@@ -481,7 +483,8 @@ sha256sum /usr/local/sbin/xq-proxyctl
 - 2026-11-28 升级到 2026-11-27 修订后，按本节完成验收（即那次 `upgrade.py` 打印的第 5 步）。ON 后在 PowerShell 列出发行版，只有 Ubuntu 在运行；`wsl --terminate Ubuntu` 前后 `boot_id` 相同、`dummy0` 仍在，即虚拟机没有重启；由此推断 ON 时的规则和路由在发行版停止期间留在了内核里（停止期间无法列出）。03:18:47 启动复位记录 `boot-off completed: owned DNS mappings, routes and guard removed; controller 13d565953691`，`xq-proxy-boot.service` 为 `active (exited)`、`Result=success`（启动门槛放行）；重新进入后 `xq_proxystatus` 为 OFF、返回 0，`getent`、`curl` 和 `sha256sum` 符合预期；`-b` 另外列出了 2026-11-27 19:58:40 旧控制器写的、不带后缀的 `boot-off completed`。这是 2026-11-27 修订的 `boot-off` 第一次在宿主上运行，按上面的推断走的是内核里有 ON 残留的那条路径（完成日志不论有没有残留都是同一句）。随后 ON（03:19:53）、OFF（03:20:03），`systemctl is-active xq-proxy-boot.service` 仍为 `active`：新版 OFF 确实不再停止这个单元。
 - 第二终端检查不是用户做的：用户重启后再次 ON（03:20:14）之后，由 Claude（Claude Code 会话）在 03:23 新开交互式 bash（`bash -ic`，像新终端一样加载 `~/.bashrc` 和 `proxy.bash`）复现：`xq_proxy*` 函数已加载，没有 `*_proxy` 环境变量，`getent ahostsv4 ip.sb` 解析成功；之后只读的 `xq-proxyctl status` 仍为 ON、健康、返回 0，核心 PID 不变。这不等于从 Windows 新开一个 WSL 终端。
 - 冷启动：2026-11-28 16:26:32 和 16:27:09 原机器（2026-11-27 修订）的虚拟机冷启动了两次。第一次启动时 ON 标记仍在（内核里没有残留，只有磁盘上的 ON 标记，是更简单的一种），两次 `boot-off` 都正常完成；16:28:21 用户再次 ON，之后状态健康、返回 0。冷启动之后 `eth0` 按退避发出的路由器请求在 2026-11-27 修订下计入 `output` 链最后一条 `reject`（不是泄漏），本修订的第 19 条放行它们（第 8 节）。见[部署记录](WSL-全流量代理部署记录.md)的“2026-11-28 下午：冷启动观察与 Gemini 审查”。
-- 2026-11-29 升级到本修订后（那次 `upgrade.py` 打印的第 6 步）：从干净的 OFF 再次 ON 之后，在 ON 状态下重启；这次是虚拟机冷启动（`uptime -s` 为 00:44:42，`dummy0` 不在了）。本次启动的日志只有 00:44:37 的 `boot-off completed: owned DNS mappings, routes and guard removed; controller a744affb0ad6`（刚启动时日志的时间可能比 `uptime -s` 早几秒）和随后的 OFF 状态输出，重新进入后 `xq_proxystatus` 为 OFF：ON 标记仍在时的冷启动在本修订的控制器下也观察到了。之后 ON（00:45:52 完成）健康，冷启动之后 `eth0` 的 1 个路由器请求由第 19 条放行，最后一条 `reject` 为 0（第 8 节）。`boot_id` 没有记下（内核启动时间说明虚拟机重启了），本节的 OFF 联网检查（`getent`、直连的 `curl`）和第二终端检查没有做；重启之前 OFF 的直连出口查询成功。见[部署记录](WSL-全流量代理部署记录.md)的“2026-11-29 部署与验收”。
+- 2026-11-29 升级到 2026-11-28 修订后（那次 `upgrade.py` 打印的第 6 步）：从干净的 OFF 再次 ON 之后，在 ON 状态下重启；这次是虚拟机冷启动（`uptime -s` 为 00:44:42，`dummy0` 不在了）。本次启动的日志只有 00:44:37 的 `boot-off completed: owned DNS mappings, routes and guard removed; controller a744affb0ad6`（刚启动时日志的时间可能比 `uptime -s` 早几秒）和随后的 OFF 状态输出，重新进入后 `xq_proxystatus` 为 OFF：ON 标记仍在时的冷启动在 2026-11-28 修订的控制器下也观察到了。之后 ON（00:45:52 完成）健康，冷启动之后 `eth0` 的 1 个路由器请求由第 19 条放行，最后一条 `reject` 为 0（第 8 节）。`boot_id` 没有记下（内核启动时间说明虚拟机重启了），本节的 OFF 联网检查（`getent`、直连的 `curl`）和第二终端检查没有做；重启之前 OFF 的直连出口查询成功。见[部署记录](WSL-全流量代理部署记录.md)的“2026-11-29 部署与验收”。
+- 2026-12-04 升级到 2026-12-04 修订 A 后：保持健康 ON 状态在 Windows 侧执行 `wsl --shutdown` 冷启动（`boot_id` 由 `9bbe54eb…` 变为 `55dd5061…`），17:58:36 新版 `boot-off` 完成（`boot-off completed: owned DNS mappings, routes and guard removed (0 rules, 0 routes, guard table absent, core not running); controller 6b45c3c2b2e1`；冷启动时内核本来为空，计数为 0 属预期）；进入后 `xq_proxystatus` 显示 `已关闭（恢复原网络）`，随后 `xq_proxyon` 与 `tests/host-accept.py --expect on` 21 项全 PASS。本次冷启动后、手动 ON 之前的 OFF 直连 DNS/HTTPS 与第二终端检查未当次记录，留待下一次计划中的 Windows 侧重启一并补录。
 - `/etc/resolv.conf`：ON 期间 WSL 实际重建过三次链接（2026-11-27 16:22:59、20:41:19 和 2026-11-28 02:17:57，都在 2026-11-14 控制器下，都仍指向 `/mnt/wsl/resolv.conf`），第一次之后 16:23:40 的状态检查仍然健康；发行版启动时也会重建（2026-11-28 03:18:57）。
 
 ## 10. 故障定位与恢复
@@ -538,12 +541,12 @@ sudo /usr/local/sbin/xq-proxyctl off
 
 本节只适用于已经按本方案安装过、要换成本修订的 WSL（原机器 2026-11-28 从 2026-11-14 控制器升级到 2026-11-27 修订、2026-11-29 再升级到本修订，经过见本节末尾），新机器按第 1–11 节操作。不要在这样的机器上再次运行 `install.py`：它只做首次安装，发现已有控制器、单元、`proxy.bash`、运行期标记或控制锁就拒绝（`Fresh installation only; existing files must be reviewed manually: …`）。`upgrade.py` 只管理下面四个已安装文件，原地替换其中有变化的；`xq-proxy` 账号、`.bashrc` 加载段和状态文件保持不变：
 
-| 源文件 | 安装位置 | 本修订 |
+| 源文件 | 安装位置 | 当前 2026-12-04 修订（修订 A） |
 | --- | --- | --- |
-| `xq-proxyctl` | `/usr/local/sbin/xq-proxyctl`（0755 root:root） | `a744affb…`，替换 |
-| `xq-proxy.service` | `/etc/systemd/system/xq-proxy.service`（0644 root:root） | `0014f835…`，新增 `ExecStartPre=+/usr/local/sbin/xq-proxyctl prepare`（`CAP_NET_BIND_SERVICE` 是 2026-11-27 修订加的） |
+| `xq-proxyctl` | `/usr/local/sbin/xq-proxyctl`（0755 root:root） | `6b45c3c2…`，替换（2026-11-28 修订为 `a744affb…`） |
+| `xq-proxy.service` | `/etc/systemd/system/xq-proxy.service`（0644 root:root） | `a8eeb9fe…`，改为 `Restart=always` 加指数退避 `2s→60s`（2026-11-28 修订为 `0014f835…`） |
 | `xq-proxy-boot.service` | `/etc/systemd/system/xq-proxy-boot.service`（0644 root:root） | `5c71563b…`，2026-11-14 以来没有变 |
-| `proxy.bash` | `~/.config/xq/proxy.bash`（0644，归目标账号） | `b581cc3e…`，2026-11-14 以来第一次改动（`xq_proxyoff`、`xq_proxystatus` 的退出码） |
+| `proxy.bash` | `~/.config/xq/proxy.bash`（0644，归目标账号） | `d20218c9…`，`xq_proxyon` 返回码以控制器为准、优先 `icanhazip.com`、补清 `ftp_proxy`（2026-11-28 修订为 `b581cc3e…`） |
 
 已安装的每个文件必须与本目录版本相同，或是 `upgrade.py` 中登记的发布版（`RELEASES`）；其他内容视为本地修改，拒绝覆盖，并给出 `diff -u` 核对命令。源文件（包括不被安装、但其检查会用在新版本上的 `install.py`）必须与 `WSL_TUN/SHA256SUMS` 一致。
 
@@ -574,16 +577,17 @@ sudo python3 -I "$XQ_WSL_TUN/scripts/xq-proxy/upgrade.py" --install
 
 `--install` 只在干净的 OFF 下执行：先把要替换的文件和 `state.json` 备份到新建的 `/var/backups/xq-proxy-before-upgrade-<UTC 时间>-<随机>/`（0700，`manifest.json` 记录路径、sha256、权限、属主和发布版本，`upgrade.log` 保存全部输出），再逐个原子替换，单元有变化时 `systemd-analyze verify` 后 `daemon-reload`（只改了权限、属主时只 `daemon-reload`），最后核对回读的哈希、`NeedDaemonReload=no`、systemd 加载的核心单元带三项能力并以 root 执行 `prepare` 和 `attach`（`已核对：systemd 加载的 xq-proxy.service 给代理核心所需的能力，并以 root 执行 prepare 和 attach`；不符时报 `systemd 加载的 xq-proxy.service 不能按新版控制器的要求启动代理核心：…` 并按备份恢复），以及新控制器的 `status` 返回 0、仍是干净的 OFF。任何一步失败（包括 Ctrl-C、关闭终端和 SIGTERM）都按备份自动恢复；进程被杀或机器停止而没记下结果时，再运行一次 `--install` 会补做验证。它从不启停服务，也不执行 on/off。成功时输出 `升级完成：代理保持 OFF，网络和服务没有改动。`，随后以 `下一步请在自己的终端执行（开启后 WSL 发往公网的流量经过 TUN，私网地址直连；依赖本机网络的会话会受影响）：` 开头打印下面的验收步骤和回滚命令；升级事件记在 `xq-proxy-upgrade` 标签下。
 
-然后按它打印的步骤验收（改动网络）：
+然后按它打印的步骤与第 9 节标准顺序验收（改动网络）：
 
 1. 新开一个 Bash 终端，或在本终端执行 `source ~/.bashrc`：`proxy.bash` 已更新，之前打开的终端（包括执行升级的这个）里仍是旧版 `xq_proxy*` 函数，下面几步要用新版。`xq_proxystatus x; echo $?` 打印 `用法：xq_proxystatus（不带参数）` 并输出 2，就说明已是新函数（这一步不调用控制器）。
 2. `xq_proxyon`：应返回 0 并显示公网出口 IP。
-3. `xq_proxystatus`：应返回 0，`代理状态：已开启（公网经代理；私网直连）`，没有 `检查异常：` 行，DNS 行为 `127.0.0.1:40`，默认 DNS 探测成功。
+3. `xq_proxystatus`：应返回 0，`代理状态：已开启（公网经代理；私网直连）`，没有 `检查异常：` 行，DNS 行为 `127.0.0.1:40`，默认 DNS 探测成功；另可运行普通用户只读验收 `python3 -I -B "$XQ_WSL_TUN/scripts/xq-proxy/tests/host-accept.py" --expect on`。
 4. `systemctl show -p MainPID --value xq-proxy.service` 记下核心 PID；再执行一次 `xq_proxyon`，PID 应不变。
-5. `xq_proxyoff`，然后 `xq_proxystatus`：应为已关闭，没有残留；新版 `xq_proxyoff` 最后打印 `直连出口 IP：…`，返回 0。
-6. 在 Windows PowerShell 执行 `wsl --terminate <发行版名>`，完整重启发行版；重新进入后先不要 ON：`xq_proxystatus` 应为 OFF，`sudo journalctl -b -t xq-proxyctl --no-pager` 中应有 `boot-off completed: … controller a744affb0ad6`。WSL 虚拟机没有重启时，`-b` 也会列出升级前旧版控制器写的 `boot-off completed`，它们不带这个前缀，不算数。
+5. **保持 ON（不要先 `xq_proxyoff`）**，按第 9 节记下 `cat /proc/sys/kernel/random/boot_id` 并在 Windows PowerShell 查看 `wsl --list --verbose`，然后执行 `wsl --terminate <发行版名>`（或 `wsl --shutdown` 冷启动虚拟机）完整重启；重新进入后先不要 ON：核对新的 `boot_id`、`xq_proxystatus` 应为 OFF、执行第 9 节的 OFF 态 DNS（`getent ahostsv4 ip.sb`）与直连 HTTPS（`curl --disable -4 --connect-timeout 5 --max-time 15 https://icanhazip.com`）检查，并确认 `sudo journalctl -b -t xq-proxyctl --no-pager` 中有 `boot-off completed: … controller 6b45c3c2b2e1`（WSL 虚拟机未重启时，`-b` 也会列出旧版控制器写下的 `boot-off completed`，只认带新版控制器前缀且时间在本次启动之后的那一条）。
+6. `xq_proxyon`，然后 `xq_proxystatus`（返回 0 且默认 DNS 探测成功），并在**第二个终端**执行 `xq_proxystatus` 与 `getent ahostsv4 ip.sb` 确认新会话不关闭代理且解析正常。
+7. `xq_proxyoff`，然后 `xq_proxystatus`：应为已关闭、没有残留；`xq_proxyoff` 最后打印 `直连出口 IP：…` 并返回 0（可运行 `python3 -I -B "$XQ_WSL_TUN/scripts/xq-proxy/tests/host-accept.py" --expect off` 复核）。
 
-`proxy.bash` 没有变化的升级不打印第 1 步，其余各步依次为第 1–5 步（2026-11-27 修订那次升级就是这样）。第一次 ON 之前，可以再人工核对 systemd 加载的核心单元（`--install` 已经核对过）：
+`proxy.bash` 没有变化的升级不打印第 1 步，其余各步顺延（2026-11-27 修订那次升级就是这样）。第一次 ON 之前，可以再人工核对 systemd 加载的核心单元（`--install` 已经核对过）：
 
 ```bash
 systemctl show xq-proxy.service --property=ExecStartPreEx,ExecStartPostEx,NeedDaemonReload
@@ -591,7 +595,7 @@ systemctl show xq-proxy.service --property=ExecStartPreEx,ExecStartPostEx,NeedDa
 
 应有 `ExecStartPreEx={ path=/usr/local/sbin/xq-proxyctl ; argv[]=/usr/local/sbin/xq-proxyctl prepare ; flags=privileged ; … }`、`ExecStartPostEx={ path=/usr/local/sbin/xq-proxyctl ; argv[]=/usr/local/sbin/xq-proxyctl attach ; flags=privileged ; … }` 和 `NeedDaemonReload=no` 三行（顺序可能不同，`…` 是运行信息）。
 
-重启那一步（上面的第 6 步）建议按第 9 节的顺序做：OFF 那一步通过后先 `xq_proxyon`（这是一次干净的 ON，核心 PID 会变，属正常），`xq_proxystatus` 返回 0 后，照第 9 节记下 `boot_id`、看过 `wsl --list --verbose`，再停止发行版。按上面的顺序从 OFF 直接重启时，启动复位没有东西可复位，日志却是同一句 `boot-off completed: owned DNS mappings, routes and guard removed; …`：只能证明新版 `boot-off` 运行了、启动门槛放行了，不能证明它能把 ON 复位为 OFF。重新进入后除了这一步的两项，再做第 9 节的 OFF 联网检查，然后 ON，做第二终端检查；另按第 8 节核对 DNS 接管（端口 40、四条链、黑洞路由、策略规则）、私网直连、从 Windows 经 WSL IP 访问 WSL 内的服务和 OFF 后的恢复。
+第 5 步必须保持 ON 再重启：从 OFF 直接重启时，启动复位没有东西可复位，日志却同样记 `boot-off completed: owned DNS mappings, routes and guard removed (0 rules, 0 routes…)`，只能证明新版 `boot-off` 运行并过了启动门槛，不能证明它能把 ON 复位为 OFF（`wsl --shutdown` 冷启动时内核本来为空、计数同样为 0，复位以重启前最后一条为 `on completed`、重启后为 OFF 为证）。另按第 8 节核对 DNS 接管（端口 40、四条链、黑洞路由、策略规则）、私网直连、从 Windows 经 WSL IP 访问 WSL 内的服务和 OFF 后的恢复。
 
 从 2026-11-14 或 2026-11-15 版本升级时，升级前的 OFF 由旧控制器执行：它会停止 `xq-proxy-boot.service`，完成日志也不带控制器后缀（从 2026-11-27 修订升级时，旧 OFF 已不停止这个单元，它保持 `active`）。所以升级后到重启那一步之前，`systemctl is-active xq-proxy-boot.service` 显示 `inactive` 是正常的：单元仍然启用，下次启动照常运行。在那之前不要手动启动或重启它，也不要执行 `systemctl isolate multi-user.target` 或 `systemctl default`，否则新版 `boot-off` 会因系统已在运行而拒绝，单元变为失败（见第 9 节）。新版 OFF 不再停止这个单元，这一点重启之后才看得到：ON、OFF，再执行 `systemctl is-active xq-proxy-boot.service`，应仍为 `active`。
 
@@ -615,4 +619,6 @@ sudo unshare --net python3 -I -B tests/test_upgrade.py --netns
 
 2026-11-27 在原机器上只读运行过两项检查：`upgrade.py --check` 计划替换控制器（2026-11-14 发布版 `6bf4c30a…` → 新版）和 `xq-proxy.service`（`c1d5352a…` → `bb58a34d…`），`xq-proxy-boot.service` 和 `proxy.bash` 不变，需要 `daemon-reload`，当时因代理为 ON、`SHA256SUMS` 尚未更新而拒绝；`install.py --check` 因已有部署而拒绝。两者都符合预期。2026-11-28 原机器按本节从 2026-11-14 版本升级到 2026-11-27 修订并通过验收（那次 `proxy.bash` 没有变化，`upgrade.py` 打印的是第 1–5 步，下面的步骤号按那次的编号），经过见 [部署记录](WSL-全流量代理部署记录.md) 的“2026-11-28 部署与验收”：02:18 由 2026-11-14 控制器 OFF 后，`--check` 通过（zone `20262` 中没有连接，不用等待）；02:18:37 `--install` 替换控制器和 `xq-proxy.service`，备份在 `/var/backups/xq-proxy-before-upgrade-20261128T101837Z-84966252`；第 1–4 步在 02:18–03:17 通过（重复 ON 后核心 PID 不变，新版 OFF 干净）；第 5 步按上面建议的顺序先 ON 再停止发行版，03:18:47 记录 `boot-off completed: …; controller 13d565953691`，重新进入后为 OFF、返回 0；第 9 节的检查也已完成（这次虚拟机没有随发行版重启，第二终端检查由 Claude 复现，见第 9 节）。
 
-2026-11-29 原机器按本节从 2026-11-27 修订升级到本修订并通过验收（这次 `proxy.bash` 有变化，`upgrade.py` 打印的是上面的第 1–6 步），由用户在自己的终端执行，经过见 [部署记录](WSL-全流量代理部署记录.md) 的“2026-11-29 部署与验收”，按原机器写出的命令、预期输出和失败时的处理见同一记录的“2026-11-28 修订（2026-11-29 部署到本机）”：约 00:32:54 由 2026-11-27 控制器 OFF 后为干净的 OFF，`--check` 通过（计划替换控制器、`xq-proxy.service` 和 `proxy.bash`，启动复位单元不变，需要 `daemon-reload`）；00:33:05 `--install` 的输出与记录的预测逐行一致，备份在 `/var/backups/xq-proxy-before-upgrade-20261129T083305Z-75ff7da9`；`source ~/.bashrc` 之后 00:33:17 第一次 ON 健康；00:40–00:46 重复 ON 后核心 PID 不变，新版 `xq_proxyoff` 返回 0、OFF 干净，重启那一步先 ON 再重启（`boot_id` 没有记下），这次虚拟机冷启动，00:44:37 记录 `boot-off completed: …; controller a744affb0ad6`，重新进入后为 OFF。另按第 8 节核对了私网直连（`ping` Windows 宿主，`output` 链第 11 条计数增加）和从 Windows 经 WSL IP 访问 WSL 内的服务（`curl.exe` 得到 200）。重启之后没有做第 9 节的 OFF 联网检查和第二终端检查（见第 9 节）；`--rollback` 没有执行。
+2026-11-29 原机器按本节从 2026-11-27 修订升级到 2026-11-28 修订并通过验收（那次 `proxy.bash` 有变化，`upgrade.py` 打印的是旧版编号第 1–6 步），由用户在自己的终端执行，经过见 [部署记录](WSL-全流量代理部署记录.md) 的“2026-11-29 部署与验收”，按原机器写出的命令、预期输出和失败时的处理见同一记录的“2026-11-28 修订（2026-11-29 部署到本机）”：约 00:32:54 由 2026-11-27 控制器 OFF 后为干净的 OFF，`--check` 通过（计划替换控制器、`xq-proxy.service` 和 `proxy.bash`，启动复位单元不变，需要 `daemon-reload`）；00:33:05 `--install` 的输出与记录的预测逐行一致，备份在 `/var/backups/xq-proxy-before-upgrade-20261129T083305Z-75ff7da9`；`source ~/.bashrc` 之后 00:33:17 第一次 ON 健康；00:40–00:46 重复 ON 后核心 PID 不变，新版 `xq_proxyoff` 返回 0、OFF 干净，重启那一步先 ON 再重启（`boot_id` 没有记下），这次虚拟机冷启动，00:44:37 记录 `boot-off completed: …; controller a744affb0ad6`，重新进入后为 OFF。另按第 8 节核对了私网直连（`ping` Windows 宿主，`output` 链第 11 条计数增加）和从 Windows 经 WSL IP 访问 WSL 内的服务（`curl.exe` 得到 200）。重启之后没有做第 9 节的 OFF 联网检查和第二终端检查（见第 9 节）；`--rollback` 没有执行。
+
+2026-12-04 本机（`workpcchris`）按本节从 2026-11-28 修订升级到 2026-12-04 修订 A 并通过验收：干净 OFF 后 `--check` 通过、`--install` 备份至 `/var/backups/xq-proxy-before-upgrade-20261204T093745Z-85d9f3f5`，OFF 态 `tests/host-accept.py --expect off` 12 PASS；随后实机演练 `--rollback` 回退至 2026-11-28 修订成功，再执行 `--install` 升级至修订 A（备份 `/var/backups/xq-proxy-before-upgrade-20261204T093747Z-768bdda7`）；`xq_proxyon`（通过 `DOH_PROBE`）、重复 ON 保持核心 PID 不变、`systemctl kill -s KILL xq-proxy.service` 自动自愈恢复（`NRestarts=1`）、`xq_proxyoff` 后不自启、再 `xq_proxyon` 后 `tests/host-accept.py --expect on` 21 PASS / 0 FAIL / 0 UNVERIFIED（公网 `203.0.113.1` 假 ping 已消除）；17:58 在 ON 状态下 `wsl --shutdown` 冷启动，新版 `boot-off`（`controller 6b45c3c2b2e1`）复位为 OFF，再 `xq_proxyon` 恢复健康。冷启动后首次 ON 前的 OFF 直连联网与第二终端检查留待下一次计划中的 Windows 侧重启补录。

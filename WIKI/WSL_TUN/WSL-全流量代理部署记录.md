@@ -16,6 +16,8 @@
 
 2026-12-04：在另一台全新安装的 Ubuntu 24.04 WSL2 机器（2026-12-03 由 `install.py` 首次安装 2026-11-28 修订，2026-12-04 完成冷启动 `boot-off` 验收）上完成跨方案第三轮对拍与 **2026-12-04 修订（修订 A）**（`xq-proxyctl` `6b45c3c2b2e1…`、`xq-proxy.service` `a8eeb9fecf95…`、`proxy.bash` `d20218c94525…`）：补齐核心公网 ICMP 拒绝规则（消除 gVisor 栈对不存在公网地址的假 ping 回应）、干净 ON 前经 Karing 验证真实 DoH/TLS 路径、`status` 查询内核实际选路与部署文件权限、区分“不存在”与“命令报错/超时”、`prepare` 校验配置内容与修复式 ON 先校验后写入、消除多次核心 UID 变更的孤儿规则窗口、核心退避自愈（`Restart=always`）、`state.json` 损坏时改名留存并清理、`status --local`/`--fingerprint`、`upgrade.py --rollback` 信号保护，以及新增只读宿主验收脚本 `tests/host-accept.py`。当天通过离线 5 套件、70 个单点变异体（100% 杀死）、隔离命名空间 rootless/root 测试与独立审查后，用 `upgrade.py --install` 部署到该机，并完成 `--rollback` 回滚演练、再升级、核心 `SIGKILL` 自愈和 `host-accept.py` 全项验收，见“2026-12-04 修订（修订 A）与验收”。
 
+2026-12-05：在同一台 WSL2 机器（`workpcchris`）上基于部署后复核实现并部署 **2026-12-05 修订（修订 B）**（`xq-proxyctl` `a77a5d894e08…`、`proxy.bash` `1a42807ada7f…`，两个 systemd 单元不变）：使损坏 `state.json` 的 OFF 恢复凭据跨中断持久化重入、`core_unit_state()` 改用 `systemctl show` 校验 `ActiveState`/`SubState` 杜绝查询出错误判干净 OFF、`status` 与 `host-accept.py` 独立核对 `xq-proxy-boot.service` 启用状态、收紧 `host-accept.py` IPv6 不可达判据、开放普通用户免密码执行 `--fingerprint`/`--quick` 快速核查，并新增 `upgrade.py --list` 只读备份盘点。通过离线 5 套件、20 个单点变异体（100% 杀死）、隔离命名空间 rootless/root 测试及两轮独立审查后，用 `upgrade.py --install` 原地部署并通过 OFF（13 PASS）与 ON（22 PASS）全项只读验收，见“2026-12-05 修订（修订 B）与验收”。
+
 另一台全新 WSL 请执行 [从零复现指南](../WSL_TUN/WSL-从零复现指南.md)，安装文件见 [WSL_TUN/scripts/xq-proxy](../WSL_TUN/scripts/xq-proxy/README.md)。本页的 IP、UID、PID、备份名和 ON/OFF 是不同测试时点的记录，不是新机器的固定配置或实时状态。
 
 ## 当前效果
@@ -154,6 +156,33 @@ ON 期间本表被清空后（现在运行的 2026-11-28 修订）：
 2026-11-14 版本（2026-11-15 修订相同）没有常驻黑洞：同样情况下，绑定物理网卡的程序在核心存活期间就可以直连，核心停止后 TUN 和表 `20260` 的 IPv4 默认路由一起消失，IPv4 流量直连出站；`attach` 同样因找不到本表而报错；`xq_proxyon` 通过只读检查后才装回防直连规则，再做握手等步骤。这些现象于 2026-11-15 在无特权的一次性网络命名空间中用真实内核确认（用的是 2026-11-15 修订的控制器；systemd、核心和 Karing 为替身，自动重启一项只确认了 `attach` 拒绝附加路由），没有在本机宿主上清空过规则集。
 
 记录这些是为了说明保证到哪里为止，不代表清空规则集是安全操作：ON 期间不要执行这些操作。
+
+## 2026-12-05 修订（修订 B）与验收
+
+**状态：2026-12-05 20:44（+08:00）在 `workpcchris`（Ubuntu 24.04，WSL2）上用 `upgrade.py --install` 从 2026-12-04 修订 A 原地升级，完成 OFF（13 PASS）与 ON（22 PASS）全项验收，保持健康 ON。**
+
+| 受管文件 | 2026-12-04 修订（修订 A） | 2026-12-05 修订（修订 B） |
+| --- | --- | --- |
+| `xq-proxyctl` → `/usr/local/sbin/xq-proxyctl` | `6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be` | `a77a5d894e086bff364f2dbdecb58ebec5a6fded1f677ef194e0f70be7b1d882` |
+| `xq-proxy.service` | `a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb` | 不变 |
+| `xq-proxy-boot.service` | `5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4` | 不变 |
+| `proxy.bash` → `~/.config/xq/proxy.bash` | `d20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305` | `1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0` |
+
+主要变更：
+1. **损坏 `state.json` 跨中断可重入恢复**：`set_aside_state()` 在改名留存损坏文件（普通文件用 `os.link` 零空窗，目录/符号链接走 `os.rename`）的同时原子写入并 `fsync` 持久恢复凭据（`phase='disabling'`、`unreadable_recovery=True`、`dns_zone=20262`、`dns_mark=0x02000000`），使首次 OFF 在任意步骤中断后第二次 OFF 仍能完整清理自有映射与无标记残留、保留外来连接，中途 `on()`/`prepare()`/`recovery_hint()` 均失败关闭。
+2. **systemd 状态精确查询与下次开机复位独立诊断**：`core_unit_state()` 改用 `systemctl show --property=ActiveState --property=SubState xq-proxy.service`，D-Bus/查询失败时 `status` 报 `OFF，但无法核实是否还有残留`（返回 `1`）并拒绝干净 ON，过渡态计入残留/未稳定；`boot_unit_issues()` 与 `host-accept.py` `check_boot_unit` 独立核对 `xq-proxy-boot.service` 的加载路径、启用状态与 drop-in，异常时单独提示且使独立 `status` 返回 `1`，不阻断当次 `on`/`off`/`boot-off`（`off` 不额外查询启动复位单元）。
+3. **IPv6 选路证据收紧**：`host-accept.py` 的 `check_ipv6` 仅对明确的内核不可达应答记 `PASS`，权限/语法/工具错误记 `UNVERIFIED` 且继续执行真实 IPv6 TCP 连接探测。
+4. **普通用户免密码日常查询与只读备份清点**：`xq-proxyctl fingerprint`、`status --fingerprint` 与 `status --quick` 允许普通用户免密码运行（不碰 root 状态目录、控制锁、`/proc/1/ns/net` 与 journal，`--quick` 首行声明未核查 `nft`/`conntrack` 的边界并同时校验运行期标记、单元状态、专用账号、策略路由/路由表与内核选路）；`proxy.bash` `xq_proxystatus` 支持 `--local`、`--quick`、`--fingerprint`；`upgrade.py` 新增只读 `--list`（校验清单与副本权限属主、字段类型且防符号链接跟随，单列首次安装备份）。
+
+测试、变异验证与本机部署实录（2026-12-05）：
+- **离线与隔离验证**：控制器 180 项、升级器 82 项、安装器 27 项、`proxy.bash` 8 项、`host-accept.py` 46 项全部 OK；针对修订 B 新逻辑的 20 个单点变异体 **20/20（100%）杀死**；`netns-check.py` rootless 39 PASS / 1 SKIPPED、root 44 PASS / 0 SKIPPED，`test_upgrade.py --netns` rootless/root 各 6 项 OK；两轮独立设计/代码走读发现项全部修复。
+- **本机升级与验收（20:44:34–20:44:48 +08:00）**：
+  1. 升级前 `upgrade.py --list` 返回 0（2 个升级备份、1 个首次安装备份）；执行 `xq_proxyoff` 进入干净 OFF（输出 `直连出口 IP：<直连出口 IP>`，日志 `off completed: … (17 rules, 2 routes, guard table deleted, core stopped); controller 6b45c3c2b2e1`）。
+  2. `upgrade.py --check` 通过（计划替换 `xq-proxyctl` 与 `proxy.bash`，两个单元不变、无需 `daemon-reload`）；20:44:37 `--install` 备份至 `/var/backups/xq-proxy-before-upgrade-20261205T124437Z-e666ee68` 并原子替换、回读与能力核对通过。
+  3. 升级后 OFF 态运行 `tests/host-accept.py --expect off`：**PASS 13，FAIL 0，UNVERIFIED 0（退出码 0）**（含新增 `开机复位单元 xq-proxy-boot.service — loaded / enabled` 与 4 项新版指纹）。
+  4. 新交互式 `bash -ic` 验证：`xq_proxystatus --bad-arg` 返回 `2`；执行 `sudo -k` 清空凭据缓存后，普通用户免密码 `xq_proxystatus --fingerprint`（`a77a5d894e08`）与 `xq_proxystatus --quick`（OFF 态）均返回 `0`。
+  5. 新版首次 `xq_proxyon` 返回 `0`（输出 `公网出口 IP：<代理出口 IP>`，日志 `on completed: configuration and default DNS healthy; controller a77a5d894e08`）；重复 `xq_proxyon` 核心 MainPID 保持 `342078` 不变；`sudo -k` 后免密码 `xq_proxystatus --quick`（ON 态）与 `--fingerprint`、带 `sudo` 的 `--local` 与完整 `xq_proxystatus` 全部返回 `0`。
+  6. ON 态运行 `tests/host-accept.py --expect on`：**PASS 22，FAIL 0，UNVERIFIED 0（退出码 0）**；第二新交互式终端 `xq_proxystatus --quick && getent ahostsv4 ip.sb` 解析正常；升级后 `upgrade.py --list` 准确列出全部 3 个升级备份（对较早的 `768bdda7` 自动给出从新到旧回退顺序提示）与 1 个首次安装备份，退出码 `0`。本次两个 systemd 单元未变且上一版已验证冷启动 `boot-off`，未单独重复重启 WSL（留待下一次正常重启一并核对 `controller a77a5d894e08` 的 `boot-off` 与重启后首次 ON 前的直连记录）。
 
 ## 2026-12-04 修订（修订 A）与验收
 

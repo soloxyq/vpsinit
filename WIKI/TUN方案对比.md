@@ -261,9 +261,9 @@ B 批，等下次重建镜像时一起做（都要在真实容器里跑 `docker-
 
 复现使用 WSL 已有的 `test_dns_reliability.py` 中的 `ControllerTests` 和 `FakeKernel`。上表前两项是离线实测，后两项的异常场景是代码核对。没有在宿主制造故障。发布文档仍有旧版预期：从零指南第 9 节仍要求核对 `a744affb0ad6`，第 12 节的编号步骤先 OFF 后重启；修订 A 实际应从 ON 重启，核对 `6b45c3c2b2e1`。修订 A 本次冷启动后、手动 ON 前的直连 DNS 和 HTTPS 仍缺当次记录，可留到下一次正常重启补测。
 
-### 2026-12-05 · 修订 B 实现与离线/隔离验证
+### 2026-12-05 · 修订 B 实现、离线/隔离验证与本机部署验收
 
-按上节复核结论与日常查询改进在仓库实现 **2026-12-05 修订 B**（控制器 `a77a5d894e08…`、`proxy.bash` `1a42807ada7f…`，两个 systemd 单元不变）：
+按上节复核结论与日常查询改进在仓库实现并部署 **2026-12-05 修订 B**（控制器 `a77a5d894e08…`、`proxy.bash` `1a42807ada7f…`，两个 systemd 单元不变）：
 
 - **修复上表全部四项可靠性缺口**：
   1. `set_aside_state()` 在改名留存损坏 `state.json`（普通文件优先 `os.link` 零空窗，目录/符号链接走 `os.rename`）的同时原子写入并 `fsync` 持久恢复记录（`phase='disabling'`、`unreadable_recovery=True`、`dns_zone=20262`、`dns_mark=0x02000000`），使首次 OFF 在任意步骤中断后第二次 OFF 仍能完整清理自有映射与无标记残留、保留外来连接，且中途 `on`/`prepare` 失败关闭、恢复完成自动清除标志。
@@ -273,3 +273,4 @@ B 批，等下次重建镜像时一起做（都要在真实容器里跑 `docker-
 - **日常查询与备份盘点**：
   - 允许普通用户免密码运行 `xq-proxyctl fingerprint`、`status --fingerprint` 与 `status --quick`（不碰 root 状态目录、控制锁、`/proc/1/ns/net` 与 journal，`--quick` 首行明确声明未核查 `nft`/`conntrack` 的范围边界，同时核对运行期标记、单元状态、策略路由/路由表与有效选路）；`proxy.bash` 的 `xq_proxystatus` 支持 `--local`（`sudo`）、`--quick`（免密码）、`--fingerprint`（免密码）。
   - `upgrade.py` 新增只读 `--list`，区分升级备份（`xq-proxy-before-upgrade-*`，走 `load_backup()` 与 `metadata_problem()` 完整校验）与首次安装备份（`xq-proxy-before-install-*`，明确标注不可作为 `--rollback` 目标），损坏/畸形/未知条目统一报 `无法核验` 并返回 1。
+- **验证与本机部署验收**：离线 5 套件（180 + 82 + 27 + 8 + 46）全绿，20 个单点变异体 100% 杀死，`netns-check.py` rootless 39 PASS / root 44 PASS，`test_upgrade.py --netns` 6 OK；本机用 `upgrade.py --install` 原地升级（备份 `/var/backups/xq-proxy-before-upgrade-20261205T124437Z-e666ee68`）后，OFF 态 `host-accept.py --expect off` **13 PASS**、新终端免密码 `--fingerprint`/`--quick` 返回 0、首次与重复 `xq_proxyon`（MainPID `342078` 不变）、ON 态 `host-accept.py --expect on` **22 PASS / 0 FAIL / 0 UNVERIFIED** 及升级后 `upgrade.py --list` 全部通过。

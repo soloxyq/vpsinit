@@ -29,6 +29,7 @@ from pathlib import Path
 import pwd
 import re
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -79,12 +80,20 @@ CORE = '/usr/local/lib/xq-user-proxy/bin/sing-box'
 # Which way the owner's public traffic goes is asked for this address, the resolver of the
 # core's own queries. Nothing is sent to it.
 PROBE = '1.1.1.1'
+# The core's DNS server (sing-box.json): DoH at PROBE:443 under this name, reached through the
+# upstream. A fresh on() opens a TLS session to it the same way before it changes anything.
+DOH_NAME = 'cloudflare-dns.com'
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C'}
 
 
 def run(args, *, check=True, data=None, timeout=30):
-    result = subprocess.run(args, env=ENV, input=data, text=True,
-                            capture_output=True, timeout=timeout, close_fds=True)
+    try:
+        result = subprocess.run(args, env=ENV, input=data, text=True,
+                                capture_output=True, timeout=timeout, close_fds=True)
+    except subprocess.TimeoutExpired:
+        # An ordinary failure, never a traceback. A timeout during the checks is reported by status as
+        # its anomaly; one in the lines status prints before them ends it with the error on stderr.
+        raise RuntimeError(' '.join(args) + f': 超过 {timeout} 秒没有结束') from None
     if check and result.returncode:
         raise RuntimeError(' '.join(args) + ': ' + result.stderr.strip())
     return result
@@ -741,26 +750,62 @@ def check_core():
         raise RuntimeError(f'sing-box check 不接受 {CONFIG}（{result.stderr.strip()}）；拒绝开启，尚未改动网络（仍是直连）')
 
 
-def check_upstream():
-    """The upstream answers as a SOCKS5 proxy without authentication; whether it can forward is not asked.
+def receive(link, size):
+    """Up to `size` bytes from `link`, however they are split; fewer only when the peer closes."""
+    data = b''
+    while len(data) < size:
+        part = link.recv(size - len(data))
+        if not part:
+            break
+        data += part
+    return data
 
-    Root's own connections are never taken over, so this is the way the core
-    would reach it.
+
+def check_upstream():
+    """The upstream answers as a SOCKS5 proxy without authentication and carries the core's DNS.
+
+    An upstream that still answers while its node cannot forward would
+    otherwise be found out with the owner already blocked. The last step is
+    what the core does for every name: a TLS session to DOH_NAME at PROBE:443
+    through the upstream, its certificate verified. Root's own connections are
+    never taken over, so this is the way the core would reach it. Connecting
+    waits at most 4 seconds, and everything together about 8.
     """
     refusal = '；拒绝开启，尚未改动网络（仍是直连）'
-    answer = b''
+    target = f'{PROBE}:443'
+    failed, hint = f'上游 SOCKS5 {HOST}:{PORT} 握手失败', ''
+    deadline = time.monotonic() + 8
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError('8 秒内没有完成')
+        return left
     try:
         with socket.create_connection((HOST, PORT), timeout=4) as link:
+            link.settimeout(remaining())
             link.sendall(b'\x05\x01\x00')
-            while len(answer) < 2:
-                part = link.recv(2 - len(answer))
-                if not part:
-                    break
-                answer += part
+            answer = receive(link, 2)
+            if answer != b'\x05\x00':
+                raise RuntimeError(f'上游 {HOST}:{PORT} 没有按无认证的 SOCKS5 应答（收到 {answer.hex() or "空"}）' + refusal)
+            failed, hint = f'上游 {HOST}:{PORT} 没有转发到 {target}', '，节点可能不可用'
+            link.settimeout(remaining())
+            link.sendall(b'\x05\x01\x00\x01' + socket.inet_aton(PROBE) + (443).to_bytes(2, 'big'))
+            answer = receive(link, 4)
+            if answer[:2] != b'\x05\x00' or len(answer) < 4 or answer[3] not in (1, 3, 4):
+                code = (f'SOCKS5 应答码 {answer[1]}' if answer[:1] == b'\x05' and len(answer) > 1 and answer[1]
+                        else f'收到 {answer.hex() or "空"}')
+                raise RuntimeError(f'{failed}（{code}）{hint}{refusal}')
+            # The address the upstream bound for us follows, then its port; what they are does not matter.
+            size = {1: 4, 4: 16}.get(answer[3]) or (receive(link, 1) or b'\0')[0]
+            if len(receive(link, size + 2)) != size + 2:
+                raise RuntimeError(f'{failed}（应答不完整）{hint}{refusal}')
+            failed = f'经上游 {HOST}:{PORT} 到 {DOH_NAME}（{target}）的 TLS 握手失败'
+            link.settimeout(remaining())
+            with ssl.create_default_context().wrap_socket(link, server_hostname=DOH_NAME):
+                pass
     except OSError as error:
-        raise RuntimeError(f'上游 SOCKS5 {HOST}:{PORT} 握手失败（{error.strerror or error}）' + refusal) from None
-    if answer != b'\x05\x00':
-        raise RuntimeError(f'上游 {HOST}:{PORT} 没有按无认证的 SOCKS5 应答（收到 {answer.hex() or "空"}）' + refusal)
+        raise RuntimeError(f'{failed}（{error.strerror or error}）{hint}{refusal}') from None
 
 
 def install_routes():
@@ -775,9 +820,10 @@ def install_routes():
 
 
 def disk_identity():
-    """What a core started now would load, and where it would take its DNS entry."""
+    """What a core started now would load and run, and where it would take its DNS entry."""
     return {'config': hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
             'settings': hashlib.sha256(SETTINGS.read_bytes()).hexdigest(),
+            'core': hashlib.sha256(Path(CORE).read_bytes()).hexdigest(),
             'upstream': f'{HOST}:{PORT}', 'dns_port': DNS_PORT}
 
 
@@ -804,7 +850,13 @@ def core_fault():
         return '没有这次核心启动所加载配置的记录（核心不是由当前版本的服务单元启动的），无法确认它运行的是磁盘上的配置'
     if not record.get('loaded'):
         return '核心的这次启动没有完成确认（服务单元的启动后步骤未成功），无法确认它运行的是磁盘上的配置'
-    if any(record.get(key) != value for key, value in disk_identity().items()):
+    disk = disk_identity()
+    if 'core' not in record:
+        del disk['core']    # recorded by a controller from before 2026-12-06, which noted no binary
+    changed = [key for key, value in disk.items() if record.get(key) != value]
+    if changed == ['core']:
+        return f'{CORE} 在核心启动之后被替换，运行中的仍是替换前的程序'
+    if changed:
         return (f'核心启动时加载的是上游 {record.get("upstream")}、DNS 入口端口 {record.get("dns_port")} 的配置；'
                 '磁盘上的配置此后已被修改，新配置尚未加载')
     return None
@@ -848,7 +900,8 @@ def attach():
         record = core_record()
     except ValueError:
         record = None
-    if record is None or {key: record.get(key) for key in disk_identity()} != disk_identity():
+    disk = disk_identity()
+    if record is None or {key: record.get(key) for key in disk} != disk:
         raise RuntimeError('核心启动期间配置被修改，无法确认它加载的内容；保留 guard，请重新执行 xq_proxyon')
     attach_routes()
     atomic(CORE_RECORD, json.dumps(dict(record, loaded=True), ensure_ascii=False, indent=2) + '\n')
@@ -1242,9 +1295,20 @@ def off():
     print(f'用户代理已关闭：{USER} 的宿主会话恢复原网络。')
 
 
-def status():
+def fingerprint():
+    """The first 12 hex digits of this controller's SHA-256: which version answers."""
+    try:
+        with open(__file__, 'rb') as source:
+            return hashlib.sha256(source.read()).hexdigest()[:12]
+    except OSError as error:
+        return f'无法读取（{error.strerror or error}）'
+
+
+def status(quick=False):
+    """Report the switch and its checks; quick leaves out the lines that only describe the behaviour."""
     enabled = ENABLED.exists()
     print(f'作用范围：宿主网络中 {USER}（UID {UID}）的所有会话及程序')
+    print(f'控制器：{__file__}（sha256 {fingerprint()}）')
     try:
         loaded = core_record() if core_active() else None
     except (RuntimeError, OSError, ValueError):
@@ -1287,7 +1351,12 @@ def status():
         print('残留检查：未发现本功能的核心、guard 或策略路由' + ('。' if unchecked else '，也没有 DNS 映射。'))
         for item in unchecked:
             print('未核验：' + item)
+        if quick:
+            print(f'当前 OFF：{USER} 的流量和 DNS 走宿主原路径，不经本代理。')
+            return 0
         print(f'当前 OFF：{USER} 的流量和 DNS 走宿主原路径，不经本代理；以下各行说明开启后的行为。')
+    if quick:
+        return 0
     print('局域网：私网、链路本地、多播/广播按宿主路由直连（包括局域网 DNS）。')
     print('IPv4 直连范围：' + ', '.join(LAN_V4))
     print('IPv6 直连范围：' + ', '.join(LAN_V6))
@@ -1313,8 +1382,11 @@ def main(argv):
     load_settings()
     if os.environ.get('SUDO_UID', '0') not in ('0', str(UID)):
         raise RuntimeError(f'此入口仅授权给 {USER}；root 仅用于管理维护')
+    quick = argv == ['status', '--quick']
+    if quick:
+        argv = ['status']
     if len(argv) != 1 or argv[0] not in ('on', 'off', 'status', 'check', 'prepare', 'attach'):
-        raise RuntimeError('用法：xq-user-proxyctl {on|off|status|check}（prepare、attach 只由服务单元调用）')
+        raise RuntimeError('用法：xq-user-proxyctl {on|off|status [--quick]|check}（prepare、attach 只由服务单元调用）')
     here = os.stat('/proc/self/ns/net')
     if argv[0] in ('prepare', 'attach'):
         # The core service intentionally lacks CAP_SYS_PTRACE. Comparing its
@@ -1325,6 +1397,8 @@ def main(argv):
         host_identity = [host.st_dev, host.st_ino]
     if [here.st_dev, here.st_ino] != host_identity:
         raise RuntimeError('请从宿主 shell 管理用户代理，不要在独立网络命名空间中操作')
+    if quick:
+        return status(quick=True)
     return globals()[argv[0]]() or 0
 
 

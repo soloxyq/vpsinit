@@ -274,3 +274,9 @@ B 批，等下次重建镜像时一起做（都要在真实容器里跑 `docker-
   - 允许普通用户免密码运行 `xq-proxyctl fingerprint`、`status --fingerprint` 与 `status --quick`（不碰 root 状态目录、控制锁、`/proc/1/ns/net` 与 journal，`--quick` 首行明确声明未核查 `nft`/`conntrack` 的范围边界，同时核对运行期标记、单元状态、策略路由/路由表与有效选路）；`proxy.bash` 的 `xq_proxystatus` 支持 `--local`（`sudo`）、`--quick`（免密码）、`--fingerprint`（免密码）。
   - `upgrade.py` 新增只读 `--list`，区分升级备份（`xq-proxy-before-upgrade-*`，走 `load_backup()` 与 `metadata_problem()` 完整校验）与首次安装备份（`xq-proxy-before-install-*`，明确标注不可作为 `--rollback` 目标），损坏/畸形/未知条目统一报 `无法核验` 并返回 1。
 - **验证与本机部署验收**：离线 5 套件（180 + 82 + 27 + 8 + 46）全绿，20 个单点变异体 100% 杀死，`netns-check.py` rootless 39 PASS / root 44 PASS，`test_upgrade.py --netns` 6 OK；本机用 `upgrade.py --install` 原地升级（备份 `/var/backups/xq-proxy-before-upgrade-20261205T124437Z-e666ee68`）后，OFF 态 `host-accept.py --expect off` **13 PASS**、新终端免密码 `--fingerprint`/`--quick` 返回 0、首次与重复 `xq_proxyon`（MainPID `342078` 不变）、ON 态 `host-accept.py --expect on` **22 PASS / 0 FAIL / 0 UNVERIFIED** 及升级后 `upgrade.py --list` 全部通过。
+
+### 2026-12-06 · VPS 迁移清单第 2、3 条与部分小修（已部署到 Mico-system）
+
+在 `VPS_TUN/scripts/xq-user-tun` 实现迁移清单第 2 条（从关闭状态开启前经上游 `CONNECT 1.1.1.1:443` 并完成 `cloudflare-dns.com` 的 TLS 握手，按 ATYP 读完应答，约 8 秒总期限）、第 3 条（`Restart=always`，附单元文本离线测试），以及第 5 条中的三项：`run()` 超时转为普通失败、核心启动记录加二进制摘要、`xq_proxyon` 出口查询失败返回 3（并加 `icanhazip.com` 备选）。另加 `status --quick` 与状态里的控制器指纹。nft 规则文本、策略规则和路由都没有变。第 1 条（`uidrange` 第二层）与第 4 条（核心专用 UID）按单人 VPS 的取舍暂不做：Mico-system 的 `nftables.service` 未启用，本机 stub DNS 在 nft 表丢失时也兜不住，而第 1 条要改规则文本并重做三身份验收。验证见 [VPS 验证记录](VPS_TUN/VPS-用户级TUN一键部署-验证记录.md#2026-12-06-开启前的转发探测核心二进制记录与快速状态)。同日以 root 通过 `netns-check.py`（三身份）和 `core-check.py`（真实 sing-box，12 项），随后不停核心、不重载规则地替换了控制器、服务单元和本机实际加载的 `xq-tun.bash`（控制器 `19b926ee9178`，核心 PID 不变），见 [归档说明](VPS_TUN/scripts/xq-user-proxy/README.md#2026-12-06-部署-2026-12-06-修订控制器服务单元与-xq-tunbash)。
+
+同日 Docker TUN 修了两处边界：`status.py` 的 SOCKS5 握手应答循环读满，`entrypoint.sh` 以改名方式写 `/run/docker-tun.loaded`（离线 5 套件通过，未部署到容器）。

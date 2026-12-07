@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>TUN 改动文件清单</title>
-<meta name="description" content="Mico-system 上用户级 TUN 方案放进系统的文件、改过的旧文件、运行时文件和特意没动的设置，按 2026-11-14/15 的逐项核对整理，并补记 11-15 至 11-25 的控制器替换和 11-23 的一次真实 systemd 重启。">
+<meta name="description" content="Mico-system 上用户级 TUN 方案放进系统的文件、改过的旧文件、运行时文件和特意没动的设置，按 2026-11-14/15 的逐项核对整理，并补记 11-15 至 12-06 的各次更新和 11-23 的一次真实 systemd 重启。">
 <style>
 /* Same transit-map tokens as index.html, plus status colours for files:
    blue = added by this solution, amber = existing file changed,
@@ -221,7 +221,7 @@ footer code { font-family: var(--mono); font-size: .92em; }
       <a href="index.html">流量链路</a>
       <a href="files.html" aria-current="page">动了哪些文件</a>
     </nav>
-    <p class="eyebrow">Mico-system · 用户级 TUN · 2026-11-14 逐项核对 · 2026-11-15 更新 · 11-25 补记</p>
+    <p class="eyebrow">Mico-system · 用户级 TUN · 2026-11-14 逐项核对 · 2026-11-15 更新 · 12-06 补记</p>
     <h1>动了哪些文件</h1>
     <p class="lede">系统原有的设置文件一个没改。新文件都放在名字带 xq 的独立位置；被改过的旧文件只有两个，都在你的家目录。</p>
     <ul class="legend" aria-label="标记含义">
@@ -263,7 +263,7 @@ footer code { font-family: var(--mono); font-size: .92em; }
           <ul class="tree">
             <li><span class="dir">systemd/system/</span>
               <ul>
-                <li><div class="row"><span class="nm">xq-user-proxy.service</span><span class="b new">新增</span><span class="md">用户级</span></div><span class="ds">核心的服务定义；不开机自启（11-15 换成便携包版本）</span></li>
+                <li><div class="row"><span class="nm">xq-user-proxy.service</span><span class="b new">新增</span><span class="md">用户级</span></div><span class="ds">核心的服务定义；不开机自启（11-15 换便携包版，12-06 改 Restart=always）</span></li>
                 <li><div class="row"><span class="nm">xq-tun-netns.service</span><span class="b new">新增</span><span class="md">房间</span></div><span class="ds">建房间和守卫；未设开机自启</span></li>
                 <li><div class="row"><span class="nm">xq-tun.service</span><span class="b new">新增</span><span class="md">房间</span></div><span class="ds">房间的核心；未设开机自启</span></li>
               </ul>
@@ -318,7 +318,7 @@ footer code { font-family: var(--mono); font-size: .92em; }
             </li>
             <li><span class="dir">share/xq-tun/</span>
               <ul>
-                <li><div class="row"><span class="nm">xq-tun.bash</span><span class="b new">新增</span><span class="md">共用</span></div><span class="ds">终端快捷函数 xq_proxyon 等</span></li>
+                <li><div class="row"><span class="nm">xq-tun.bash</span><span class="b new">新增</span><span class="md">共用</span></div><span class="ds">终端快捷函数 xq_proxyon 等（12-06 增 --quick 与出口备选站）</span></li>
                 <li><div class="row"><span class="nm">shell.rc</span><span class="b new">新增</span><span class="md">房间</span></div><span class="ds">xq_tun shell 的启动脚本</span></li>
                 <li><div class="row"><span class="nm">configure-shell.py</span><span class="b new">新增</span><span class="md">共用</span></div><span class="ds">往 ~/.bashrc 写加载块</span></li>
               </ul>
@@ -366,7 +366,7 @@ footer code { font-family: var(--mono); font-size: .92em; }
             </li>
             <li><span class="dir">backups/</span>
               <ul>
-                <li><div class="row"><span class="nm">xq-*/（11 个目录）</span><span class="b bak">备份</span></div><span class="ds">每次安装、更新前的快照，见下方时间线</span></li>
+                <li><div class="row"><span class="nm">xq-*/（12 个目录）</span><span class="b bak">备份</span></div><span class="ds">每次安装、更新前的快照，见下方时间线</span></li>
                 <li><div class="row"><span class="nm">xq-user-proxyctl-before-*（9 个文件）</span><span class="b bak">备份</span><span class="md">用户级</span></div><span class="ds">11-15 晚上起每次单独替换控制器前的旧控制器（7 个），以及 11-15 重载规则前后的规则表（2 个 .nft-*.txt），见下方时间线</span></li>
               </ul>
             </li>
@@ -374,7 +374,7 @@ footer code { font-family: var(--mono); font-size: .92em; }
         </section>
 
       </div>
-      <figcaption>「用户级」指 <code>xq_proxyon</code>，「房间」指 <code>xq_tun run</code>。当前用户级控制器为 <code>77813af</code>，服务定义仍沿用便携包版本；11-15 升级之后控制器的每次替换和备份见下方时间线。房间模式和共用的文件没有被这些用户级更新改动。</figcaption>
+      <figcaption>「用户级」指 <code>xq_proxyon</code>，「房间」指 <code>xq_tun run</code>。当前用户级控制器、服务定义和共用的 <code>xq-tun.bash</code> 为 2026-12-06 修订（控制器指纹 <code>19b926ee9178</code>）；11-15 升级之后的每次替换和备份见下方时间线。房间模式自己的控制器与服务没有被这些用户级更新改动。</figcaption>
     </figure>
   </section>
 
@@ -547,6 +547,15 @@ footer code { font-family: var(--mono); font-size: .92em; }
                 <p class="bk">备份 xq-user-proxyctl-before-77813af-20261125-020734</p></div></li>
           </ol>
         </section>
+        <section class="day" aria-labelledby="day-1206">
+          <h3 id="day-1206">12-06 晚上</h3>
+          <ol class="tl">
+            <li><time>18:51</time><span class="rail" aria-hidden="true"></span>
+              <div class="ev"><b>部署 12-06 修订（控制器 <code class="inline">19b926ee9178</code>、服务单元与 <code class="inline">xq-tun.bash</code>）</b>
+                <ul class="chips"><li>xq-user-proxyctl</li><li>xq-user-proxy.service</li><li>xq-tun.bash</li><li>不停服</li><li>开启前 TLS 探测</li><li>Restart=always</li><li>--quick</li></ul>
+                <p class="bk">备份 xq-user-tun-before-20261206-20261206-185148</p></div></li>
+          </ol>
+        </section>
       </div>
       <figcaption>服务器时间（America/Los_Angeles）。蓝色是系统里本方案自己的文件，橙色是你家目录里的文件。系统备份都在 <code>/var/backups/</code>，每一步的“改了哪些”是比对备份里各版本的哈希得出的。</figcaption>
     </figure>
@@ -585,9 +594,9 @@ footer code { font-family: var(--mono); font-size: .92em; }
   <!-- 7. check it yourself -->
   <section class="chapter" aria-labelledby="c-check">
     <h2 id="c-check">自己核对</h2>
-<pre class="cmd"><span class="c"># 装进系统的控制器是不是 77813af 的那一份（两行哈希应相同）</span>
+<pre class="cmd"><span class="c"># 装进系统的控制器是不是仓库当前那一份（两行哈希应相同，前 12 位为 19b926ee9178）</span>
 sha256sum &lt; /usr/local/sbin/xq-user-proxyctl
-git -C ~/WIKI/vpsinit show 77813af:WIKI/VPS_TUN/scripts/xq-user-tun/xq-user-proxyctl | sha256sum
+sha256sum &lt; ~/WIKI/vpsinit/WIKI/VPS_TUN/scripts/xq-user-tun/xq-user-proxyctl
 <span class="c"># 服务定义</span>
 systemctl cat xq-user-proxy.service
 <span class="c"># 内核里的设置（ON 时才有）</span>
@@ -597,7 +606,7 @@ ip rule show | grep 18410; ip route show table 20261
 sudo ls -l /run/xq-user-proxy</pre>
   </section>
 
-  <footer>主体依据 2026-11-14 在本机的逐项核对，以及 2026-11-15 升级后的文件记录；时间线补记 2026-11-15 升级之后至 11-25 的控制器替换和备份（已比对 <code>/var/backups</code> 中各备份的哈希），以及 11-23 的一次真实 systemd 重启。时间为服务器时间（America/Los_Angeles）。</footer>
+  <footer>主体依据 2026-11-14 在本机的逐项核对，以及 2026-11-15 升级后的文件记录；时间线补记 2026-11-15 升级之后至 12-06 的各次替换和备份（已比对 <code>/var/backups</code> 中各备份的哈希），以及 11-23 的一次真实 systemd 重启。时间为服务器时间（America/Los_Angeles）。</footer>
 </main>
 </body>
 </html>

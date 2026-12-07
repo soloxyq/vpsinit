@@ -395,6 +395,8 @@ def sandbox(ctl, base, core):
     scope.update(STATE=base / 'state', STATEFILE=base / 'state/state.json', ENABLED=base / 'state/enabled',
                  CORE_RECORD=base / 'state/core.json', CONFIG=base / 'etc/sing-box.json',
                  SETTINGS=base / 'etc/settings.json', RESOLV=base / 'etc/resolv.conf')
+    # The start record notes the digest of the binary the unit runs: the one under test.
+    scope.update(CORE=str(core))
     config = json.loads((BASE / 'sing-box.template.json').read_text())
     config['outbounds'][0].update(server=UPSTREAM[0], server_port=UPSTREAM[1])
     write_config(scope, config, UPSTREAM)

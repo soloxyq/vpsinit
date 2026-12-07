@@ -18,7 +18,10 @@ ExecStartPre=/usr/local/lib/xq-user-proxy/bin/sing-box check -c /etc/xq-user-pro
 ExecStartPre=/usr/local/sbin/xq-user-proxyctl prepare
 ExecStart=/usr/local/lib/xq-user-proxy/bin/sing-box run -c /etc/xq-user-proxy/sing-box.json
 ExecStartPost=/usr/local/sbin/xq-user-proxyctl attach
-Restart=on-failure
+# always: a core that exits on its own is started again, even with status 0 or after SIGTERM.
+# systemctl stop (xq_proxyoff) never restarts it, ConditionPathExists stops it once the switch is
+# OFF, prepare refuses while it is not fully on, and StartLimitBurst ends a crash loop.
+Restart=always
 RestartSec=2
 TimeoutStartSec=30
 TimeoutStopSec=15

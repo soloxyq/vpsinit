@@ -2,7 +2,7 @@
 
 **新 VPS 请使用 [便携一键部署指南](../../VPS-用户级TUN一键部署.md)。** 本目录保留 Mico-system 的历史部署及安装器，不用于在其他机器首次安装。
 
-**2026-11-15：Mico-system 已从本目录的冻结版本原地升级为[便携安装包](../xq-user-tun/README.md)的版本。** 升级后运行的控制器、服务单元和核心配置来自 `scripts/xq-user-tun/`（提交 `51eb45c`）。其中控制器此后又替换过几次，现在运行的是 `77813af` 的控制器（见[下文](#2026-11-25-部署-77813af-的控制器)；`e0d3d24` 之后的两版改了安装和开启前的 NSS 检查（接受 `myhostname`，按 glibc 的读法读 `hosts` 行），以及防直连规则丢失之后修复式开启的顺序（先装回只阻断的规则，再核对配置、做 NSS 检查）和几处报告的措辞，并让 `check` 和 `xq_proxystatus` 在开关 ON 期间也做 NSS 检查，生成的规则不变）；服务单元仍与 `51eb45c` 中的文件一致。本目录的 `xq-user-proxyctl`、`xq-user-proxy.service`、`sing-box.json`、`verify.py` 等是升级前版本的记录，不再是本机现状，也不再维护。升级过程和结果见[下文](#2026-11-15-原地升级为便携包版本)；日常命令没有变化。
+**2026-11-15：Mico-system 已从本目录的冻结版本原地升级为[便携安装包](../xq-user-tun/README.md)的版本。** 升级后运行的控制器、服务单元和核心配置来自 `scripts/xq-user-tun/`（提交 `51eb45c`）。其中控制器此后又替换过几次，2026-11-25 起运行 `77813af` 的控制器（见[下文](#2026-11-25-部署-77813af-的控制器)；`e0d3d24` 之后的两版改了安装和开启前的 NSS 检查（接受 `myhostname`，按 glibc 的读法读 `hosts` 行），以及防直连规则丢失之后修复式开启的顺序（先装回只阻断的规则，再核对配置、做 NSS 检查）和几处报告的措辞，并让 `check` 和 `xq_proxystatus` 在开关 ON 期间也做 NSS 检查，生成的规则不变）；2026-12-06 起控制器、服务单元和 `xq-tun.bash` 换成 2026-12-06 修订（见[下文](#2026-12-06-部署-2026-12-06-修订控制器服务单元与-xq-tunbash)）。本目录的 `xq-user-proxyctl`、`xq-user-proxy.service`、`sing-box.json`、`verify.py` 等是升级前版本的记录，不再是本机现状，也不再维护。升级过程和结果见[下文](#2026-11-15-原地升级为便携包版本)；日常命令没有变化。
 
 冻结版本有下列已确认的缺陷，升级后不再存在：
 
@@ -184,11 +184,40 @@
 
 回退：同上一节。备份文件名里的提交是替换它的那一版，放回之前先用 `sha256sum` 核对备份是上面的 `541771c`；规则没有变，不需要重载。
 
+## 2026-12-06 部署 2026-12-06 修订（控制器、服务单元与 xq-tun.bash）
+
+18:51:48（服务器时间）以 root 原地替换三个文件：每个文件先装到目标目录里的临时文件名、`cmp` 核对后再改名；随后 `systemctl daemon-reload`。没有重启核心，没有重载 nft 规则，没有执行 ON/OFF。
+
+| 文件 | 替换前 SHA256 | 替换后 SHA256 |
+| --- | --- | --- |
+| `/usr/local/sbin/xq-user-proxyctl` | `222128f72d0ceb29328e175c0dd8bc61a9c1211e755bd6c14e7850ec453f41b1`（`77813af`） | `19b926ee9178f8825417f40ad37d984573619921af3108ad3b99ba4deebd8b90` |
+| `/etc/systemd/system/xq-user-proxy.service` | `e3ac3e6c30a686525fa87dbce4dab7880564085f17f0ee6b2c05552bb4915392`（`51eb45c`） | `e2680aa0a3e04efa85c422d529ddd94b2c7a5ec76de3d7f49559cd18b7d7b84b` |
+| `/usr/local/share/xq-tun/xq-tun.bash` | `a67136b46dd4a962c37354e075ba0b3bde72beabd1da42b20c286c4900205fad`（2026-11-14 起未变） | `2e52275178b3a73e859638360bc2e6009fa7cd18da5292f8d51861c4a7bd1096` |
+
+备份在 `/var/backups/xq-user-tun-before-20261206-20261206-185148/`（目录名里的日期重复了一次），含三个原文件、它们的 `SHA256SUMS` 和替换前的 `MainPID`/`NRestarts`。本机 `~/.bashrc` 加载的是 `xq-tun.bash`，便携包的 `/usr/local/share/xq-user-proxy/xq-user-proxy.bash` 在本机不存在，所以把 `xq-user-proxy.bash` 的两处改动同步进了 `xq-tun.bash`：`xq_proxyon` 先查 `icanhazip.com` 再查 `api.ipify.org`、都失败返回 3；`xq_proxystatus` 接受 `--quick`（在独立 `xq_tun` 环境中仍只接受无参数，`--quick` 返回 2）。
+
+替换之前：同一版控制器以 root 在独立网络命名空间里通过 `netns-check.py`（三个真实身份，全部 PASS）和 `core-check.py --core /usr/local/lib/xq-user-proxy/bin/sing-box`（真实 sing-box 1.14.4，12 项全部 PASS）；再从仓库路径对运行中的系统执行新控制器的 `check` 和 `status --quick`，均返回 0。运行中核心的 `core.json` 是旧控制器写下的、没有二进制摘要，新控制器按兼容规则认可它，没有要求重启。
+
+替换之后：`Restart=always`、`NeedDaemonReload=no`；核心 `MainPID` 仍是 `2573772`，`NRestarts=0`（核心自 2026-11-23 17:29 起一直在运行）。新开的交互式 bash 中 `xq_proxystatus --quick` 返回 0，第二行为 `控制器：/usr/local/sbin/xq-user-proxyctl（sha256 19b926ee9178）`；`xq_proxystatus --bad` 返回 2；完整 `xq_proxystatus` 和 `sudo xq-user-proxyctl check` 返回 0；重复执行 `xq_proxyon` 返回 0、打印 `公网出口 IP：<代理出口 IP>`，核心 PID 和 `NRestarts` 不变；xuqian 默认 DNS 解析和 HTTPS 正常。
+
+回退（规则没有变，不需要重载；不必重启核心）：
+
+```bash
+B=/var/backups/xq-user-tun-before-20261206-20261206-185148
+(cd "$B" && sha256sum -c SHA256SUMS)
+sudo install -o root -g root -m 0755 "$B/xq-user-proxyctl" /usr/local/sbin/.xq-user-proxyctl.old && sudo mv -f /usr/local/sbin/.xq-user-proxyctl.old /usr/local/sbin/xq-user-proxyctl
+sudo install -o root -g root -m 0644 "$B/xq-user-proxy.service" /etc/systemd/system/.xq-user-proxy.service.old && sudo mv -f /etc/systemd/system/.xq-user-proxy.service.old /etc/systemd/system/xq-user-proxy.service
+sudo install -o root -g root -m 0644 "$B/xq-tun.bash" /usr/local/share/xq-tun/.xq-tun.bash.old && sudo mv -f /usr/local/share/xq-tun/.xq-tun.bash.old /usr/local/share/xq-tun/xq-tun.bash
+sudo systemctl daemon-reload && source ~/.bashrc
+```
+
+回退后，新控制器启动过的核心留下的 `core.json` 带 `core` 一项，旧控制器只比较它认识的键，仍会认可。
+
 ## 日常操作
 
 ```bash
 source ~/.bashrc        # 已有终端刷新快捷函数；新登录终端自动加载
-xq_proxystatus          # 查询用户级代理状态
+xq_proxystatus          # 查询用户级代理状态（--quick 省略末尾的行为说明）
 xq_proxyon              # 开启/恢复全部宿主会话的用户代理
 xq_proxyoff             # 完整关闭用户代理，恢复原网络
 ```

@@ -170,3 +170,20 @@ glibc 的读法有四个依据：
 验证：`tests/test_lifecycle.py` 增加到 134 项，新增的 13 项里有 11 项在修改之前的控制器上失败，另外 2 项是对照（已经开启时不探测上游；缺一条路由时先报缺的那一条）；把这几处逐一改坏，共 30 种，每一种都至少让一项新测试失败。`tests/test_portable.py` 16 项，新增的 1 项核对 `dist/` 里的部署包就是由当前文件打的。两套规则与 `77813af` 生成的逐字节相同。用便携包的模板生成的配置通过了真实 sing-box 1.14.4 的 `check`；`ip route get` 带 `uid`、`from` 和 `mark` 的输出格式取自真实的 iproute2 5.15（内核 5.4）；`netns-check.py` 早已用只带 `mark` 的同一条命令核对选路。
 
 没有做的：`core-check.py` 相应改了两处（放行核心自己的 `check`，用替身代替握手），改后没有运行过；没有以 root 重做三身份验收；没有部署到 Mico-system，那里仍是 `77813af` 的控制器。
+
+## 2026-12-06 开启前的转发探测、核心二进制记录与快速状态
+
+按 [TUN 方案对比](../TUN方案对比.md) 中 VPS 迁移清单的第 2、3 条和第 5 条的三项小修移植，nft 规则文本不变，策略规则和路由也不变：
+
+- 从关闭状态开启时，`check_upstream` 在握手之后经上游请求连接 `1.1.1.1:443`（`CONNECT`，按协议先读 VER、REP、ATYP，再按 ATYP 读完绑定地址和端口），然后以 `cloudflare-dns.com` 完成校验证书的 TLS 握手，与核心 DoH 的路径相同。建立连接最多 4 秒，整个探测共用约 8 秒的期限。任何一步不通过都在写任何状态之前拒绝，网络保持直连。修复式开启仍不探测上游。
+- 核心启动记录（`core.json`）增加 sing-box 二进制的 SHA256；换了二进制时 `check`、`status` 报告“在核心启动之后被替换”，`xq_proxyon` 重启核心。旧控制器写下的、没有这一项的记录照常认可，原地替换控制器不会因此重启核心。
+- 服务单元由 `Restart=on-failure` 改为 `Restart=always`，保留 `RestartSec=2`、`StartLimitBurst=5`/60 秒和 `ConditionPathExists`。
+- `run()` 把 `subprocess.TimeoutExpired` 转为 `RuntimeError`，检查阶段超时由 `status` 报告为一项异常、不打回溯；`status` 开头几行所用的命令超时时，由 `main()` 打印 `xq-user-proxy: …超过 N 秒没有结束` 并返回 1（同样没有回溯）。
+- `status --quick`（`xq_proxystatus --quick`）省略末尾说明开启后行为的各行，退出码与完整 `status` 相同；每次 `status` 的第二行给出控制器路径和 SHA256 前 12 位。
+- `xq_proxyon` 的出口查询先用 `icanhazip.com`、再用 `api.ipify.org`（每个最多 8 秒），控制器开启成功而出口查询都失败时返回 3。
+
+验证：`tests/test_lifecycle.py` 增加到 144 项，新增 10 项：上游握手成功但不转发（应答码 1、4、握手后关闭、请求无应答、应答截断、域名应答截断）时拒绝且不改动；TLS 失败时拒绝且不改动，成功后用的名称是 `cloudflare-dns.com`；绑定地址为域名或 IPv6 的应答能读完；整个探测共用一个期限；换了二进制时报告并重启核心；旧记录照常认可；状态第二行的控制器指纹；`--quick` 的退出码和省略范围；服务单元文本；命令超时转为普通失败。`tests/test_portable.py` 16 项通过（含重新生成的 `dist/` 部署包）。`xq-user-proxy.bash` 用替身 `sudo`、`curl` 核对了返回码：第一个站点成功 0、只有第二个成功 0、都失败 3、`xq_proxystatus` 参数错误 2、`--quick` 透传。`core-check.py` 改了一处（把 `CORE` 指向被测的 sing-box，使启动记录的二进制摘要可计算），改后没有运行过。2026-12-06 在 Mico-system 上以普通用户、不改动网络地单独调用新的 `check_upstream`：对现有上游 `192.168.5.34:4066` 通过（含证书校验，0.54 秒），对没有服务的 `4067` 立即报 `Connection refused`。
+
+root 验收（2026-12-06，Mico-system，Ubuntu 22.04）：`sudo unshare --net python3 -I tests/netns-check.py` 三个真实身份全部 PASS；`sudo unshare --net python3 -I tests/core-check.py --core /usr/local/lib/xq-user-proxy/bin/sing-box`（真实 sing-box 1.14.4）12 项全部 PASS，包括改过的 `CORE` 指向。随后不停核心部署到 Mico-system，经过见[归档说明](scripts/xq-user-proxy/README.md#2026-12-06-部署-2026-12-06-修订控制器服务单元与-xq-tunbash)。2026-11-30 那一节“没有做的”三项（`core-check.py` 未运行、未做三身份验收、未部署）也由这次一并完成。
+
+仍没有做的：在第二台新 VPS 上用安装器完整安装；`Restart=always` 在真实 systemd 下的自动重启（本次部署没有杀核心验证）。

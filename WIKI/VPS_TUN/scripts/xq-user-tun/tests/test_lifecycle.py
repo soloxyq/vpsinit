@@ -15,6 +15,7 @@ only the controller before 2026-11-15 used are then answered as well.
 """
 import contextlib
 import errno
+import hashlib
 import io
 import json
 import os
@@ -86,6 +87,10 @@ START_LIMIT_HIT = (f'Job for {SERVICE} failed because start of the service was a
 # What main() turns into "exit 1"; anything else is a bug in the controller.
 REFUSALS = (RuntimeError, OSError, ValueError, KeyError)
 LEGACY_PORT = str(1000 + 53)
+# The SOCKS5 request for the core's DoH server, and the upstream's success answer (bound to 0.0.0.0:0).
+CONNECT = b'\x05\x01\x00\x01' + socket.inet_aton(PROBE) + (443).to_bytes(2, 'big')
+CONNECTED = b'\x05\x00\x00\x01' + bytes(6)
+CORE_PATH = '/usr/local/lib/xq-user-proxy/bin/sing-box'
 
 
 def numeric(route):
@@ -281,8 +286,9 @@ class FakeSockets:
         self.options = []                      # (kind, level, option, value) set before a bind
         self.connections = []                  # (address, timeout) of every connection asked for
         self.sent = b''                        # what the upstream has been sent on them
-        self.answer = [b'\x05\x00']            # what it sends back, read by read; an exception is raised
+        self.answer = [b'\x05\x00', CONNECTED]  # what it sends back, read by read; an exception is raised
         self.connect_error = None
+        self.timeouts = []                     # what the controller set on the connection, in order
 
     def socket(self, family, kind):
         return FakeSocket(self, family, kind)
@@ -297,6 +303,25 @@ class FakeSockets:
         raise AssertionError(f'offline test attempted socket.{attribute}')
 
 
+class FakeTLS:
+    """ssl as the controller gets it: records the name of every session asked for; `error` fails the handshake."""
+
+    def __init__(self):
+        self.names, self.error = [], None
+
+    def create_default_context(self):
+        return self
+
+    def wrap_socket(self, link, server_hostname):
+        self.names.append(server_hostname)
+        if self.error:
+            raise self.error
+        return link
+
+    def __getattr__(self, attribute):
+        raise AssertionError(f'offline test attempted ssl.{attribute}')
+
+
 class FakeLink:
     """A connection to the upstream."""
 
@@ -308,6 +333,9 @@ class FakeLink:
 
     def __exit__(self, *exc):
         return False
+
+    def settimeout(self, seconds):
+        self.owner.timeouts.append(seconds)
 
     def sendall(self, data):
         self.owner.sent += data
@@ -739,8 +767,9 @@ class Offline(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.box = Box(temp.name)
         for directory in ('/run', '/etc/xq-user-proxy', '/usr/sbin', '/proc/sys/kernel/random',
-                          '/proc/sys/net/ipv4'):
+                          '/proc/sys/net/ipv4', os.path.dirname(CORE_PATH)):
             os.makedirs(self.box.inside(directory))
+        self.write(CORE_PATH, 'sing-box 1.12\n', 0o755)       # only its digest is read
         self.write('/proc/sys/kernel/random/boot_id', '6b1f0c9e-0000-4000-8000-000000000001\n')
         self.write('/proc/sys/net/ipv4/ip_unprivileged_port_start', '1024\n')
         self.write('/etc/nsswitch.conf', 'hosts:          files mdns4_minimal [NOTFOUND=return] dns\n')
@@ -755,7 +784,7 @@ class Offline(unittest.TestCase):
             proxy_ip=UPSTREAM[0], proxy_port=UPSTREAM[1])) + '\n', 0o600)
         self.injector = Injector()
         BoxPath.step = self.injector.step
-        self.sockets, self.sleeps = FakeSockets(), []
+        self.sockets, self.tls, self.sleeps = FakeSockets(), FakeTLS(), []
         self.kernel = FakeKernel(self.box, self.injector)
         g = self.g = {'__name__': 'offline_controller', '__file__': str(BASE / 'xq-user-proxyctl')}
         exec(CODE, g)
@@ -788,8 +817,8 @@ class Offline(unittest.TestCase):
             self.kernel.clock += seconds
 
         g.update(Path=lambda value: BoxPath(self.box.inside(value)), os=BoxOS(self.box),
-                 socket=self.sockets, subprocess=NoHostAccess('subprocess'),
-                 time=SimpleNamespace(time=lambda: 1763200000.0, sleep=sleep),
+                 socket=self.sockets, ssl=self.tls, subprocess=NoHostAccess('subprocess'),
+                 time=SimpleNamespace(time=lambda: 1763200000.0, sleep=sleep, monotonic=lambda: self.kernel.clock),
                  pwd=SimpleNamespace(getpwnam=account), trusted=trusted,
                  run=self.kernel.run, atomic=atomic)
         self.kernel.prepare, self.kernel.attach, self.kernel.marker = g['prepare'], g['attach'], g['ENABLED']
@@ -1498,15 +1527,59 @@ class BeforeTheFirstChangeTests(Offline):
                 self.assert_refused_unchanged('on', f'{UPSTREAM[0]}:{UPSTREAM[1]}', said, '尚未改动网络（仍是直连）')
                 self.assertEqual(self.state_files(), {})
                 # With the upstream put right the same on() goes through.
-                self.sockets.connect_error, self.sockets.answer = None, [b'\x05\x00']
+                self.sockets.connect_error, self.sockets.answer = None, [b'\x05\x00', CONNECTED]
                 self.call('on')
                 self.call('check')
 
     def test_the_greeting_offers_no_authentication_and_may_be_answered_in_pieces(self):
-        self.sockets.answer = [b'\x05', b'\x00']
+        self.sockets.answer = [b'\x05', b'\x00', CONNECTED[:3], CONNECTED[3:5], CONNECTED[5:]]
         self.healthy_on()
         self.assertEqual(self.sockets.connections, [(UPSTREAM, 4)])
-        self.assertEqual(self.sockets.sent, b'\x05\x01\x00')
+        self.assertEqual(self.sockets.sent, b'\x05\x01\x00' + CONNECT)
+
+    # An upstream that greets but whose node cannot forward: the core's DNS would fail with the owner blocked.
+    NOT_FORWARDING = {
+        'general failure': ([b'\x05\x00', b'\x05\x01\x00\x01' + bytes(6)], 'SOCKS5 应答码 1'),
+        'host unreachable': ([b'\x05\x00', b'\x05\x04\x00\x01' + bytes(6)], 'SOCKS5 应答码 4'),
+        'closes after the greeting': ([b'\x05\x00'], '收到 空'),
+        'no answer to the request': ([b'\x05\x00', TimeoutError('timed out')], 'timed out'),
+        'a cut answer': ([b'\x05\x00', CONNECTED[:6]], '应答不完整'),
+        'a cut name in the answer': ([b'\x05\x00', b'\x05\x00\x00\x03\x09ab'], '应答不完整'),
+    }
+
+    def test_an_upstream_that_does_not_forward_stops_a_fresh_on_before_any_change(self):
+        for cause, (answer, said) in self.NOT_FORWARDING.items():
+            with self.subTest(upstream=cause):
+                self.build()
+                self.sockets.answer = answer
+                self.assert_refused_unchanged('on', f'{PROBE}:443', said, '节点可能不可用', '尚未改动网络（仍是直连）')
+                self.assertEqual(self.state_files(), {})
+                self.assertEqual(self.tls.names, [])
+
+    def test_a_tls_session_to_the_cores_dns_server_must_succeed_first(self):
+        self.tls.error = OSError('[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed')
+        self.assert_refused_unchanged('on', 'cloudflare-dns.com', 'CERTIFICATE_VERIFY_FAILED', '尚未改动网络（仍是直连）')
+        self.assertEqual(self.state_files(), {})
+        self.tls.error = None
+        self.healthy_on()
+        self.assertEqual(self.tls.names, ['cloudflare-dns.com', 'cloudflare-dns.com'])
+
+    def test_the_whole_probe_shares_one_deadline(self):
+        self.healthy_on()
+        self.assertEqual(self.sockets.timeouts, [8, 8, 8])
+        self.build()
+        clock = iter([0, 0, 3, 9])                 # the deadline is taken, then each step asks what is left
+        self.g['time'].monotonic = lambda: next(clock)
+        self.assert_refused_unchanged('on', 'TLS 握手失败', '8 秒内没有完成', '尚未改动网络（仍是直连）')
+        self.assertEqual(self.sockets.timeouts, [8, 5])
+        self.assertEqual(self.tls.names, [])
+
+    def test_an_answer_bound_to_a_name_or_an_ipv6_address_is_read_whole(self):
+        for bound in (b'\x03\x09localhost' + bytes(2), b'\x04' + bytes(18)):
+            with self.subTest(bound=bound[:1]):
+                self.build()
+                self.sockets.answer = [b'\x05\x00', b'\x05\x00\x00' + bound]
+                self.healthy_on()
 
     def test_a_configuration_the_core_rejects_stops_a_fresh_on_before_any_change(self):
         self.kernel.core_complaint = 'decode config: outbounds[0].server_prt: json: unknown field "server_prt"'
@@ -1663,6 +1736,37 @@ class PathTests(Offline):
 
 class StatusTests(Offline):
     """A3 and A5: status tells a clean OFF from residue, and names a flushed guard."""
+
+    def quick_status(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = self.g['status'](quick=True)
+        return code, output.getvalue()
+
+    def test_status_names_the_controller_that_answers(self):
+        digest = hashlib.sha256((BASE / 'xq-user-proxyctl').read_bytes()).hexdigest()[:12]
+        for report in (self.status, self.quick_status):
+            self.assertIn(f'（sha256 {digest}）', report()[1])
+
+    def test_quick_status_keeps_the_verdict_and_leaves_out_the_description(self):
+        for switch in ('off', 'on', 'on, core stopped'):
+            with self.subTest(switch=switch):
+                self.build()
+                if switch != 'off':
+                    self.healthy_on()
+                if switch == 'on, core stopped':
+                    self.kernel.take_down()
+                code, text = self.status()
+                quick_code, quick = self.quick_status()
+                self.assertEqual(quick_code, code, quick)
+                self.assertIn('开关：' + ('OFF' if switch == 'off' else 'ON'), quick)
+                self.assertNotIn('局域网：', quick)
+                if code == 0:
+                    self.assertIn('局域网：', text)
+                    # Everything up to its last line is what the full report says first.
+                    self.assertTrue(text.startswith(quick.rsplit('\n', 2)[0] + '\n'), quick)
+                else:
+                    self.assertEqual(quick, text, 'a failed check ends both reports at the anomaly')
 
     def test_normal_boot_is_clean(self):
         code, text = self.status()
@@ -2584,6 +2688,33 @@ class LoadedConfigurationTests(Offline):
         self.call('on')
         self.assertEqual(self.restarts(calls), [])
 
+    def test_a_replaced_core_binary_is_named_and_on_restarts_the_core(self):
+        self.healthy_on()
+        self.write(CORE_PATH, 'sing-box 1.13\n', 0o755)
+        code, text = self.status()
+        self.assertEqual(code, 1, text)
+        self.assertIn(f'{CORE_PATH} 在核心启动之后被替换，运行中的仍是替换前的程序', text)
+        self.assertIn('请执行 xq_proxyon 重新加载', text)
+        calls = len(self.kernel.calls)
+        self.call('on')
+        self.assertEqual(self.restarts(calls), ['stop', 'start'])
+        self.assertEqual(self.record()['core'], hashlib.sha256(b'sing-box 1.13\n').hexdigest())
+        self.assertEqual(self.status()[0], 0)
+
+    def test_a_core_recorded_by_an_earlier_controller_is_kept_after_an_in_place_update(self):
+        """Records written before 2026-12-06 note no binary; replacing the controller alone restarts nothing."""
+        self.healthy_on()
+        path = pathlib.Path(self.box.inside('/run/xq-user-proxy/core.json'))
+        record = json.loads(path.read_text())
+        del record['core']
+        path.write_text(json.dumps(record))
+        self.assertEqual(self.status()[0], 0)
+        calls = len(self.kernel.calls)
+        self.call('on')
+        self.assertEqual(self.restarts(calls), [])
+        self.write(CORE_PATH, 'sing-box 1.13\n', 0o755)    # unknown for such a record: not claimed either way
+        self.assertEqual(self.status()[0], 0)
+
     def test_guard_is_never_absent_while_on_reloads_the_core(self):
         self.healthy_on()
         self.edit_upstream(UPSTREAM[1] + 1)
@@ -3385,6 +3516,33 @@ class FailureInjectionTests(Offline):
             self.injector.when(lambda step: step == ('systemctl', 'stop', SERVICE), 'crash')
             self.assertIsInstance(self.attempt('off'), Crash)
         self.survive(interrupted, 'off')
+
+
+class UnitTextTests(unittest.TestCase):
+    def test_the_core_is_restarted_whenever_it_exits_but_not_after_off_and_not_without_end(self):
+        lines = (BASE / 'xq-user-proxy.service').read_text().splitlines()
+        for setting in ('Restart=always', 'RestartSec=2', 'StartLimitIntervalSec=60', 'StartLimitBurst=5',
+                        'ConditionPathExists=/run/xq-user-proxy/enabled',
+                        'ExecStartPre=/usr/local/sbin/xq-user-proxyctl prepare',
+                        'ExecStartPost=/usr/local/sbin/xq-user-proxyctl attach'):
+            self.assertIn(setting, lines)
+        self.assertEqual([line for line in lines if line.startswith('Restart=')], ['Restart=always'])
+        self.assertNotIn('[Install]', lines, 'a boot never starts the core')
+
+
+class CommandTimeoutTests(unittest.TestCase):
+    def test_a_command_that_does_not_finish_is_an_ordinary_failure(self):
+        """A timeout is an ordinary failure: status reports one during its checks as the anomaly, never a traceback."""
+        import subprocess
+        g = {'__name__': 'offline_controller', '__file__': str(BASE / 'xq-user-proxyctl')}
+        exec(CODE, g)
+
+        def hang(args, **kwargs):
+            raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+        g['subprocess'] = SimpleNamespace(run=hang, TimeoutExpired=subprocess.TimeoutExpired)
+        with self.assertRaises(RuntimeError) as caught:
+            g['run'](['/usr/sbin/nft', 'list', 'tables'], timeout=3)
+        self.assertEqual(str(caught.exception), '/usr/sbin/nft list tables: 超过 3 秒没有结束')
 
 
 if __name__ == '__main__':

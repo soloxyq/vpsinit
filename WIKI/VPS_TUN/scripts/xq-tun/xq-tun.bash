@@ -41,15 +41,18 @@ xq_proxyon() {
   fi
   if /usr/bin/sudo /usr/local/sbin/xq-user-proxyctl on; then
     _xq_tun_clear_proxy_env
-    local public_ip
-    if public_ip=$(/usr/bin/curl --disable -4 --fail --silent --show-error \
-      --proxy '' --noproxy '*' --connect-timeout 4 --max-time 12 https://api.ipify.org); then
-      printf '公网出口 IP：%s\n' "$public_ip"
-    else
-      printf '公网出口查询失败；用户级防直连规则仍保持开启。\n' >&2
-      return 1
-    fi
-    return 0
+    local public_ip site
+    # Some networks reset api.ipify.org; either answer is the exit address.
+    for site in https://icanhazip.com https://api.ipify.org; do
+      if public_ip=$(/usr/bin/curl --disable -4 --fail --silent --show-error \
+        --proxy '' --noproxy '*' --connect-timeout 4 --max-time 8 "$site"); then
+        printf '公网出口 IP：%s\n' "$public_ip"
+        return 0
+      fi
+    done
+    # 3, not 1: the switch is on and checked; only the lookup of the exit failed.
+    printf '用户级代理已开启，但公网出口查询失败；防直连规则保持开启，可用 xq_proxystatus 核对。\n' >&2
+    return 3
   fi
   return 1
 }
@@ -73,11 +76,18 @@ xq_proxyoff() {
 
 xq_proxystatus() {
   _xq_proxy_require_owner || return 1
-  if (( $# != 0 )); then return 2; fi
+  if (( $# > 1 )) || { (( $# == 1 )) && [[ $1 != --quick ]]; }; then
+    printf '用法：xq_proxystatus [--quick]（--quick 省略开启后行为的说明）\n' >&2
+    return 2
+  fi
   if _xq_tun_in_namespace; then
+    if (( $# != 0 )); then
+      printf '独立 xq_tun 环境的状态没有 --quick；请直接执行 xq_proxystatus。\n' >&2
+      return 2
+    fi
     /usr/local/bin/xq_tun status
   else
-    /usr/bin/sudo /usr/local/sbin/xq-user-proxyctl status
+    /usr/bin/sudo /usr/local/sbin/xq-user-proxyctl status "$@"
   fi
 }
 

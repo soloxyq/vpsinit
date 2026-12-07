@@ -348,6 +348,7 @@ bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate
 | A 批（从 WSL、VPS 借鉴）：sshd 原地监管（配置写坏或 sshd 退出不再结束容器）、配置白名单、「SSH 服务」检查、部署文件不经符号链接、核心二进制摘要 | 离线测试全部通过：策略 20 个、诊断 19 个、入口 24 个；入口测试在 3 倍 CPU 负载下连跑 5 遍无失败；新逻辑逐处改坏 38 种，每一种都有测试失败；两个独立审查者的 4 条发现和另一次复核的 2 条已修正。在本容器里以普通用户只读运行新诊断，全部通过 | 2026-12-03 |
 | A 批用 `upgrade.sh` 部署到现有容器：`--check` 和正式升级各跑一遍 `docker-cycle.sh`（含新增的 sshd 阶段：配置写坏后重载，核心和入口不受影响，修好后 SSH 自动恢复），都通过；备份 `my-vscode-sandbox-20261203T115510Z`。升级后四个文件与仓库相同，`docker-tun-status` 13 项及 `--udp` 全部 `[PASS]`，加载记录含核心二进制摘要 | 宿主机运行通过，其余在容器里以普通用户只读核对 | 2026-12-03 |
 | 「换上游」命令、宿主机上的 `--fingerprint` 比对、`upgrade.sh` 的自动放回和 `--rollback`、新版 `install.sh`、`HEALTHCHECK` 报 `unhealthy`、回滚命令 | **没有在宿主机上运行过** | — |
+| 两处边界修正（2026-12-06 全量审查后）：`status.py` 的 SOCKS5 握手应答分段到达时循环读满 2 字节（原来单次 `recv(2)` 可能误报失败）；`entrypoint.sh` 先写 `/run/docker-tun.loaded.new` 再改名，`HEALTHCHECK` 并发读取不会读到截断的空记录 | 离线测试全部通过：策略 20、诊断 20（新增分段应答 1 项）、入口 24、安装 13、升级 40；`bash -n` 通过。**尚未用 `upgrade.sh` 部署到现有容器**，容器内 `--fingerprint` 的 `status.py`、`entrypoint.sh` 会与仓库不同，直到下次升级 | 2026-12-06，仓库 |
 
 以后再改入口时，在宿主机通过 `bash upgrade.sh --check` 之前，不要替换正在使用的容器。
 

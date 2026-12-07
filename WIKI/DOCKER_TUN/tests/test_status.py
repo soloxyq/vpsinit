@@ -280,6 +280,14 @@ class ProbeTests(unittest.TestCase):
                         with self.assertRaises(RuntimeError):
                             status.socks_status('192.0.2.1', '1080', 1)
 
+    def test_socks_greeting_split_across_reads(self):
+        ours = mock.MagicMock()
+        ours.__enter__.return_value = ours
+        ours.recv.side_effect = [b'\5', b'\0']
+        with mock.patch.object(socket, 'create_connection', return_value=ours):
+            status.socks_status('192.0.2.1', '1080', 1)
+        self.assertEqual([call.args for call in ours.recv.call_args_list], [(2,), (1,)])
+
 
 if __name__ == '__main__':
     unittest.main()

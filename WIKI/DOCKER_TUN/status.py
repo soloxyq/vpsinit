@@ -201,7 +201,12 @@ def dns_path(server, tun, direct):
 def socks_status(upstream, port, timeout):
     with socket.create_connection((upstream, int(port)), timeout=timeout) as client:
         client.sendall(b'\x05\x01\x00')
-        reply = client.recv(2)
+        reply = b''
+        while len(reply) < 2:  # the two bytes may arrive in separate segments
+            chunk = client.recv(2 - len(reply))
+            if not chunk:
+                break
+            reply += chunk
     if reply != b'\x05\x00':
         raise RuntimeError(f'{upstream}:{port} 没有接受无认证 SOCKS5（应答 {reply.hex() or "为空"}）')
     return f'{upstream}:{port} 接受无认证 SOCKS5'

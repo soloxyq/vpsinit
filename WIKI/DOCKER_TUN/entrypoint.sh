@@ -73,7 +73,9 @@ start_core() {
     "$core" check -c "$config" || return
     digest=$(sha256sum < "$config") || return
     binary=$(sha256sum < "$core") || return
-    printf '%s\n%s\n' "${digest%% *}" "${binary%% *}" > "$loaded" || return
+    # Replaced by rename so that a concurrent HEALTHCHECK never reads a truncated record.
+    printf '%s\n%s\n' "${digest%% *}" "${binary%% *}" > "$loaded.new" || return
+    mv -f -- "$loaded.new" "$loaded" || return
     "${confine[@]}" "$core" run -c "$config" &
     proxy_pid=$!
     python3 -I "$libdir/policy.py" wait "$tun" "$tun_address" "$proxy_pid" || return

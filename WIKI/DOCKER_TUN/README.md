@@ -10,6 +10,15 @@ sing-box 退出、被杀、起不来，或者配置写坏（JSON 读不出来、
 
 `docker-tun-status` 从容器的 sing-box 配置读取接口与上游地址，逐项报告 TUN 标志与地址、整套策略规则和拒绝路由、出站过滤（以 root 运行时核对两条链；普通用户读不了 iptables 规则，这一项为 `[WARN]`）、IPv6、核心进程（入口记录的那个进程是否还在、是否以 `docker-tun-core` 运行、权限是否只有上面两项；没在运行时说明原因和下次启动时间）、核心加载的配置和二进制是否就是磁盘上的、部署文件和配置目录是否只有 root 能改写（符号链接一律算异常）、22 端口是否由 root 监听（读内核的套接字表，不连接）、公网与直连选路（区分被拒和直连）、SOCKS5 上游转发（直连上游，依次做握手、`CONNECT` 到核心的 DoH 服务器、按配置的名称做 TLS、发一个 DoH 查询，失败时指出是哪一步）、默认 DNS 的实际路由与应答，以及禁用显式代理的 HTTPS 探测。上游故障时可继续从局域网 SSH 登录执行诊断。
 
+## 按场景选择
+
+以下命令均在 **Docker 宿主机**执行（容器已在运行且 `docker ps` 显示 `healthy` 时无需额外操作）：
+
+- **新机器首次部署**：进入 `WIKI/DOCKER_TUN` 目录运行 `bash install.sh`，按提示输入无认证 SOCKS5 地址和端口（见[一键配置](#一键配置)）。
+- **本机已有 `ubuntu22-dev-env-tun:checked` 镜像，用它新建容器**：运行 `~/docwork.sh`（仓库副本见 [`docwork.sh`](docwork.sh)）。它执行的是 `docker run`，只有 `my-vscode-sandbox` 这个容器名空闲时才能用；同名容器已存在（无论运行还是停止）时不要运行它，改按下述场景处理。
+- **现有容器已停止，或日常重启**：已停止时运行 `docker start my-vscode-sandbox`；日常重启运行 `docker restart my-vscode-sandbox`（见[已创建容器的重启](#已创建容器的重启)）。
+- **保留现有容器里的软件和配置并重建镜像、替换容器**：进入 `WIKI/DOCKER_TUN` 目录，先运行 `bash rebuild.sh --check`，通过后再运行 `bash rebuild.sh`（见[重建镜像](#重建镜像)；若不改镜像和直连网段、只把本目录四个脚本原地更新进现有容器写层，可运行 `bash upgrade.sh --check` 与 `bash upgrade.sh`，见[原地升级](#原地升级)）。
+
 ## 在其他机器上首次部署
 
 以下命令适用于已安装 Docker Engine 的 Linux x86_64 宿主机。新机可以从官方 Ubuntu 22.04 镜像开始，首次启动时创建容器和家目录数据卷。原开发机已有同名容器时，请看下方「迁移已有开发容器」。
@@ -142,7 +151,7 @@ docker start my-vscode-sandbox
 
 ### 已创建容器的重启
 
-容器保留了 `/dev/net/tun`、`NET_ADMIN`、IPv6 设置和 `always` 重启策略时，只需要在 Docker 宿主机执行：
+容器保留了 `/dev/net/tun`、`NET_ADMIN`、IPv6 设置和 `always` 重启策略时，在 Docker 宿主机上：容器已停止时执行 `docker start my-vscode-sandbox` 启动；日常重启执行：
 
 ```bash
 docker restart my-vscode-sandbox
@@ -374,10 +383,11 @@ bash tests/docker-cycle.sh ubuntu22-dev-env-tun:candidate
 | B 批（2026-12-09）：容器的 OUTPUT 与 FORWARD 专用过滤链、核心专用 UID/GID 990、sshd 早退诊断与 HTTPS 下载约束 | B 批离线验证：策略 42、诊断 48、入口 35、安装 16、升级 43、重建 87，共 271 项通过。84 种变异中 83 种被测试检出；余下 1 种在链已检查存在后以 setdefault 读取同一列表，与原实现等价。第一轮 23 条发现，21 条确认修复，1 条驳回，1 条记录在重建准备说明。第二轮复核后修正了同名接口预留、多行规则解析、设备权限及准备步骤；共享网桥上的主动探测改为规则缺失与恢复的审计对照。| 2026-12-09 |
 | B 批宿主预检与重建 | 宿主在容器内准备了 `iptables-legacy` 和 UID/GID 990。`rebuild.sh --check` 构建临时镜像 `f3d9b12e848c`，正式重建构建镜像 `1cd53ebeadbe`。两次隔离测试均输出 `PASS`：核心以专用身份运行；分别移除 OUTPUT、FORWARD 跳转可检出，重启可恢复；sshd 配置写坏早退时直接记 `sshd rejects its configuration` 且跨重试保持关闭、修复后恢复；核心退出时公网连接被拒，局域网选路和 SSH 保留；TCP/UDP 53 接管及 8443 对照通过。新容器内的普通用户强绑 `eth0` 包级丢弃实测见下一行；卸下过滤链的反例对照与 root `SO_BINDTODEVICE` 的 TCP 超时仍待独占测试网络验证。 | 2026-12-09，宿主机 |
 | B 批正式交接与新容器验收 | 新容器通过默认 `docker-tun-status`，接过名字 `my-vscode-sandbox`，`:checked` 指向 `1cd53ebeadbe`。旧容器 `my-vscode-sandbox-20261209T030813Z` 停止并保留。按脚本清单范围，03:08:18 至 03:09:39 UTC 未列出家目录以外的改动。宿主日志在 `~/docker-tun-backup/`，时间戳分别为 `20261209T030630Z` 和 `20261209T030813Z`。交接后在新容器内只读复核：5 项 `--fingerprint` 与仓库一致，4 个运行文件属主 `root:root`（`0755`、`0644`）；核心 `PID 79` 以 `docker-tun-core`（`Uid`、`Gid` 四项均为 `990`，`Groups` 为空，`NoNewPrivs=1`，五组能力均为 `0x3000`）运行；`sudo docker-tun-status --local` 12 项全部 `[PASS]`（含「出站过滤」），普通用户运行 `--local`、默认及 `--udp` 均返回 0（除「出站过滤」因读表权限为 `[WARN]` 外其余 11 / 14 / 15 项全部 `[PASS]`，DoH `POST` 0.80–1.08 秒，STUN UDP 出口与 HTTPS 出口相同）；普通用户对保留公网地址 `203.0.113.9:9` 强绑 `eth0` 执行 `IP_UNICAST_IF`、`IP_PKTINFO`（两次 UDP 发送均立即返回 `EPERM`）及 `ping -c 1 -W 1 -I eth0 203.0.113.9`（100% 丢包），`ip -4 neigh show to 203.0.113.9 dev eth0` 为空（对比 2026-12-03 无过滤链时发出 ARP 并留下 `FAILED`），`sudo iptables-legacy-save -t filter -c` 记下 `[3:150] -A docker-tun-egress -j DROP`（`33 + 33 + 84 = 150` 字节）。 | 2026-12-09，宿主机及容器只读复核 |
+| B 批交接后宿主机复验 | `docker ps` 显示 `my-vscode-sandbox` 为 `healthy`。宿主机执行 `docker exec my-vscode-sandbox docker-tun-status --udp`，16 项全部 `[PASS]`。公网与默认 DNS 经 `sing-tun0`，私网与 SOCKS5 上游 `192.168.5.34:4066` 经 `eth0`。OUTPUT、FORWARD 过滤规则核对通过，DoH 有应答，HTTPS 返回 200，STUN 测得的 UDP 出口与 HTTPS 出口一致。 | 2026-12-09，宿主机 |
 
 以后再改入口时，在宿主机通过 `bash upgrade.sh --check` 之前，不要替换正在使用的容器。
 
-已有容器的重建使用 [`rebuild.sh`](rebuild.sh)。本机的 [`docwork.sh`](docwork.sh) 用于从 `ubuntu22-dev-env-tun:checked` 新建容器，沿用 `16798:22` 和宿主家目录挂载。该标签自 2026-12-09 正式交接起指向含 B 批的 `1cd53ebeadbe`。
+已有容器要保留内部软件与配置重建时使用 [`rebuild.sh`](rebuild.sh)（先 `--check` 再正式运行）；现有容器已停止或需日常重启时直接 `docker start` / `docker restart my-vscode-sandbox`。本机的 `~/docwork.sh`（仓库副本 [`docwork.sh`](docwork.sh)）执行的是 `docker run`，仅在已有 `ubuntu22-dev-env-tun:checked` 镜像且 `my-vscode-sandbox` 名字空闲时用于新建容器（沿用 `16798:22` 和宿主家目录挂载；容器已存在且 `healthy` 时无需运行）。`:checked` 标签自 2026-12-09 正式交接起指向含 B 批的 `1cd53ebeadbe`。
 
 ### 已知限制
 

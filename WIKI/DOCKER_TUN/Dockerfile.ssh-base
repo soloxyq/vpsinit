@@ -1,9 +1,14 @@
 FROM ubuntu:22.04
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      bash ca-certificates curl iproute2 openssh-client openssh-server python3 \
+      bash ca-certificates curl iproute2 iptables openssh-client openssh-server python3 \
  && rm -rf /var/lib/apt/lists/* \
  && rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub \
+ && update-alternatives --set iptables /usr/sbin/iptables-legacy \
+ && update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy \
+ && groupadd --system --gid 990 docker-tun-core \
+ && useradd --system --uid 990 --gid 990 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin \
+      docker-tun-core \
  && useradd --create-home --shell /bin/bash dev \
  && printf '%s\n' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' \
       'PermitRootLogin no' > /etc/ssh/sshd_config.d/10-docker-tun.conf

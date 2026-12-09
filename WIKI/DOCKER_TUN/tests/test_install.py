@@ -32,7 +32,9 @@ if tool == 'curl':
 verb, _, name = os.environ.get('SIGNAL_AT', '').partition(' ')
 if args[0] == verb:
     os.kill(os.getppid(), getattr(signal, 'SIG' + name))
-if args[:2] == ['container', 'ls']:
+if args[0] == 'info':
+    print(os.environ.get('FAKE_SECURITY_OPTIONS', 'name=seccomp,profile=builtin'))
+elif args[:2] == ['container', 'ls']:
     print(os.environ.get('EXISTING', ''))
 elif args[0] == 'build' and '--iidfile' in args:
     Path(args[args.index('--iidfile') + 1]).write_text('sha256:' + 'b' * 64)
@@ -90,7 +92,11 @@ class InstallTests(unittest.TestCase):
         bash_env = self.root / 'bash-env'
         bash_env.write_text(
             'test() { if [[ $# == 2 && $1 == -c && $2 == /dev/net/tun ]]; then '
-            'return 0; fi; builtin test "$@"; }\n'
+            'return 0; fi; if [[ $* == "-e /proc/net/ip_tables_names" ]]; then '
+            '[[ -z ${FAKE_NO_IP_TABLES-} ]]; return; fi; builtin test "$@"; }\n'
+            'stat() { if [[ $* == "-Lc %u %g %a /dev/net/tun" ]]; then '
+            'echo "${FAKE_TUN_UID:-0} ${FAKE_TUN_GID:-0} ${FAKE_TUN_MODE:-666}"; '
+            'else command stat "$@"; fi; }\n'
             'uname() { if [[ $* == -sm ]]; then echo "Linux x86_64"; else command uname "$@"; fi; }\n'
         )
         (self.source / 'prepare-core.sh').write_text(
@@ -139,11 +145,48 @@ class InstallTests(unittest.TestCase):
         self.assertNotEqual(self.run_install('--check', EXISTING='old-id').returncode, 0)
         self.assertNotEqual(self.run_install('--check', FAIL_PROXY='1').returncode, 0)
 
+    def test_host_that_the_scheme_cannot_run_on_is_refused_before_anything(self):
+        for env, said in (({'FAKE_NO_IP_TABLES': '1'}, 'sudo modprobe ip_tables'),
+                          ({'FAKE_TUN_MODE': '600'}, 'UID 990'),
+                          ({'FAKE_TUN_MODE': '660'}, 'UID 990'),
+                          ({'FAKE_TUN_MODE': '664'}, 'UID 990'), ({'FAKE_TUN_MODE': '662'}, 'UID 990')):
+            for args in ((), ('--check',)):
+                with self.subTest(env=env, args=args):
+                    (self.root / 'calls').unlink(missing_ok=True)
+                    result = self.run_install(*args, **env)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(said, result.stderr)
+                    verbs = [cmd[0] for cmd in self.calls('docker')]
+                    self.assertEqual(verbs, [] if 'FAKE_NO_IP_TABLES' in env else ['info'])
+                    self.assertEqual(self.calls('curl'), [])
+        self.assertEqual(self.run_install('--check', FAKE_TUN_MODE='667').returncode, 0)
+
+    def test_device_permissions_use_the_cores_owner_or_group_before_other(self):
+        for owner, group, mode, expected in (
+                ('990', '0',   '600', 0),
+                ('0',   '990', '660', 0),
+                ('990', '990', '466', 1),
+                ('0',   '990', '606', 1)):
+            with self.subTest(owner=owner, group=group, mode=mode):
+                result = self.run_install('--check', FAKE_TUN_UID=owner, FAKE_TUN_GID=group,
+                                          FAKE_TUN_MODE=mode)
+                self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_remapped_device_requires_an_in_container_check(self):
+        for option in ('name=rootless', 'name=userns'):
+            with self.subTest(option=option):
+                result = self.run_install('--check', FAKE_SECURITY_OPTIONS=option, FAKE_TUN_MODE='600')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('设备权限需在容器启动后验证', result.stderr)
+
     def test_core_that_never_becomes_ready_removes_the_container(self):
         result = self.run_install(FAIL_LOCAL='1')
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn('上面是容器里的诊断', result.stderr)
         docker = self.calls('docker')
         self.assertEqual([cmd for cmd in docker if cmd[0] == 'rm'], [['rm', '-f', CID]])
+        # The local status, 30 times and once more to show what it says.
+        self.assertEqual(docker.count(['exec', CID, 'docker-tun-status', '--local']), 31)
         self.assertNotIn(['exec', CID, 'docker-tun-status'], docker)
         self.assertNotIn('update', [cmd[0] for cmd in docker])
 

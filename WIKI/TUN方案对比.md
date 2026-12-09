@@ -1,6 +1,6 @@
 # 三套 TUN 方案对比
 
-整理日期：2026-11-30，2026-12-03 第二轮：按现行代码重新通读三套（WSL 为 2026-11-28 修订 `54c83b0`），每套由一个代理提改进，再由另一个代理逐条反驳；2026-12-07 第三轮：审查 2026-12-03 以来 codex 的 9 个提交（`c88f87f..456b1a4`），再为 Docker 提借鉴、逐条反驳，结果是 Docker 的 C 批和两份迁移清单里的新条目（见文末「2026-12-07 审查记录」）。对象是 [Docker TUN](DOCKER_TUN/README.md)、[WSL 全流量代理](WSL_TUN/README.md) 和 [VPS 用户级 TUN](VPS_TUN/README.md)（便携包 `scripts/xq-user-tun`）。历史方案 `VPS_TUN/scripts/xq-tun`、`xq-user-proxy` 只作参考。结论来自通读三套代码、测试和文档；第二轮时只有 Docker 方案在本机运行。2026-12-03 起 WSL 方案也已安装在一台 WSL 机器上（见文末“WSL 机器上的印证记录”），VPS 方案没有在这里执行过。
+整理日期：2026-11-30，2026-12-03 第二轮：按现行代码重新通读三套（WSL 为 2026-11-28 修订 `54c83b0`），每套由一个代理提改进，再由另一个代理逐条反驳；2026-12-07 第三轮：审查 2026-12-03 以来 codex 的 9 个提交（`c88f87f..456b1a4`），再为 Docker 提借鉴、逐条反驳，结果是 Docker 的 C 批和两份迁移清单里的新条目（见文末「2026-12-07 审查记录」）；2026-12-09：Docker 的 B 批（`iptables-legacy` 出站与转发过滤链、核心专用 UID 990）与 `rebuild.sh` 在本机完成重建部署并验收。对象是 [Docker TUN](DOCKER_TUN/README.md)、[WSL 全流量代理](WSL_TUN/README.md) 和 [VPS 用户级 TUN](VPS_TUN/README.md)（便携包 `scripts/xq-user-tun`）。历史方案 `VPS_TUN/scripts/xq-tun`、`xq-user-proxy` 只作参考。结论来自通读三套代码、测试和文档；第二轮时只有 Docker 方案在本机运行。2026-12-03 起 WSL 方案也已安装在一台 WSL 机器上（见文末“WSL 机器上的印证记录”），VPS 方案没有在这里执行过。
 
 ## 选哪一套
 
@@ -15,7 +15,7 @@
 | 接管谁 | 容器内所有用户 | 发行版主网络命名空间内除核心专用账号外的所有用户；容器和其他命名空间不经 TUN。WSL 虚拟机里的其他发行版共用这个命名空间，也会被接管（未验证）；与核心 UID 号相同的进程按核心对待 | 宿主上一个 UID 的全部会话 |
 | 怎样选流量 | `ip rule` 110，无选择器，查表 `2022` | `ip rule` 18402，`iif lo`（本机发出的流量），查表 `20260`；端口 53 先由 18388/18389 处理 | nft 按 socket UID 和目标用户连接的 ct mark 打 fwmark（内核代发的 RST、ICMP 跟随所属连接），规则 18410 查表 `20261` |
 | 核心怎样不绕回自己 | 按目的地址：私网段（100–104）查主表；上游在直连段之外时再加上游 `/32`（99），本机上游在直连段内，没有 99 | 按身份：核心 UID（18401）查主表 | 核心是 root，本来就不被选中 |
-| 防直连 | 路由一层：表内 `unreachable` 常驻。绑定网卡的 socket 走内核的同链路回退，只靠网桥上没人应答 ARP 挡住（2026-12-03 实测） | 两层：表内黑洞常驻，加 nft `output` 默认丢弃 | nft 守卫丢弃；表内黑洞要靠 nft 打标才走得到 |
+| 防直连 | 两层（2026-12-09 B 批起）：表内 `unreachable` 常驻，加 `iptables-legacy` 的 `OUTPUT`（`docker-tun-egress`）与 `FORWARD`（`docker-tun-forward`）默认丢弃（实测强绑 `eth0` 的 UDP 立即返回 `EPERM`、不发 ARP）。此前只靠路由一层与网桥无人代答 ARP（2026-12-03 实测） | 两层：表内黑洞常驻，加 nft `output` 默认丢弃 | nft 守卫丢弃；表内黑洞要靠 nft 打标才走得到 |
 | nft 规则集被清空 | 不受影响，没有用 nft | 未绑定网卡的公网连接，核心在时仍进 TUN，核心停后止于黑洞；发往非本地解析器的 53 端口经 18388/18389 仍进 TUN 或黑洞；发往 WSL 本地 resolver 的 DNS 直连；绑定网卡的程序可直达同网段主机；核心 UID 可直达任意地址 | 目标用户的新连接和 DNS 直连，直到执行 `xq_proxyon` 重建；`xq_proxystatus` 只能发现，没有定时检查 |
 | 局域网 | 私网段直连 | 私网段直连（2026-11-28 起，此前全部交给 Karing），端口 53 除外 | 私网段直连 |
 | 从外面连进来 | 局域网和宿主可以；公网客户端不通：入站包在反向路径校验处被丢弃（`rp_filter=1`，选路查询已证实），放宽后回复也会进 TUN | localhost 转发可用；Windows 发起的访问 2026-11-29 实测可用；直连段以外的对端，回包进 TUN | 系统 sshd 不受影响（推断，未实测）；目标用户自己的服务，公网客户端不通，局域网可以 |
@@ -25,9 +25,9 @@
 | 核心退出 | 一律原地重启，间隔从 2 秒加倍到 30 秒，会话不断；期间公网被拒。只按进程是否存在判断，卡住的核心不会被重启（C 批起完整诊断会提示）。sshd 退出或配置写坏同样不结束容器（2026-12-03 起） | 任何退出都由 systemd 重启（`Restart=always`，2 秒起退避到 60 秒，不限次数，修订 A 起）；关闭先删标记，不会再起；期间公网被拒。开启失败后自动重启的核心会挂上路由，但不算开启完成，`status` 返回 1 | `Restart=always`，间隔 2 秒，60 秒内 5 次后停住（2026-12-06 起）；每次重启都要通过 `prepare` 和 `attach` |
 | 开关和状态 | 没有开关，停容器就是关；`HEALTHCHECK` 每 60 秒做一次本机检查（只报告），另有核心加载记录；C 批（2026-12-07 部署）加核心状态记录 `/run/docker-tun.state`（只供诊断读） | ON/OFF 控制器、状态文件、锁 | ON/OFF 控制器、状态文件、锁 |
 | 重启之后 | 自动开启 | 默认 OFF | 默认 OFF |
-| 已部署机器的升级 | `upgrade.sh` 原地换文件，失败自动放回；`rebuild.sh` 重建镜像并换容器，新容器验收不过自动换回（2026-12-07，还没在宿主机运行过） | `upgrade.py`，失败自动恢复，可续作 | 没有工具，手工替换 |
-| 真实内核测试 | `docker-cycle.sh`，完整容器；不覆盖绑定网卡的绕行；C 批新增的断言（含 ICMP 对照）2026-12-07 在宿主机跑通 | `netns-check.py`（替身核心和 Karing），`tests/test_upgrade.py --netns`（真实 ip、nft、conntrack） | `netns-check.py` 加 `core-check.py`，三个真实身份、真实核心；2026-12-06 以 root 对当前控制器（`19b926ee9178`）重跑，三身份全部通过，`core-check.py` 12 项通过 |
-| 代码规模 | 约 1950 行（不含测试，C 批与第三轮复核后） | 控制器约 3200 行，另有安装、升级工具 | 控制器约 1400 行，另有安装器 |
+| 已部署机器的升级 | `upgrade.sh` 原地换文件，失败自动放回；`rebuild.sh` 重建镜像并换容器，新容器验收不过自动换回（2026-12-09 已在宿主机完成预检与正式重建；中断与 `--rollback` 仍为离线验证） | `upgrade.py`，失败自动恢复，可续作 | 没有工具，手工替换 |
+| 真实内核测试 | `docker-cycle.sh`，完整容器；C 批（2026-12-07）与 B 批（2026-12-09，含 UID 990、`OUTPUT`/`FORWARD` 跳转缺失诊断与恢复）均已在宿主机跑通；新容器内已实测普通用户强绑 `eth0` 的包级 `DROP` 与 `EPERM`，卸链反例与 TCP 超时留待独占测试网络 | `netns-check.py`（替身核心和 Karing），`tests/test_upgrade.py --netns`（真实 ip、nft、conntrack） | `netns-check.py` 加 `core-check.py`，三个真实身份、真实核心；2026-12-06 以 root 对当前控制器（`19b926ee9178`）重跑，三身份全部通过，`core-check.py` 12 项通过 |
+| 代码规模 | 容器内约 1770 行，另有宿主安装、升级、重建脚本约 1760 行（不含测试，B 批后） | 控制器约 3200 行，另有安装、升级工具 | 控制器约 1400 行，另有安装器 |
 
 ## 各自的长处
 
@@ -36,7 +36,7 @@
 - **VPS**：对核心加载的配置留有记录，改了文件没重启会如实报告；每一步都注入“失败”和“生效后中断”，再证明重复关闭能清理干净；真实核心的测试带反例对照；`xq_proxystatus` 逐个说明默认 DNS 的实际路径。
 
 第二轮（2026-12-03）的整体判断：三套都已是各自用途下合适的设计，没有找到保证不变而明显更简单的方案。
-- **Docker**：路由层设计是三套里最好的。剩下的缺口在路由层之下（绑定网卡、核心以 uid 0 运行），加路由规则补不了。
+- **Docker**：路由层设计是三套里最好的。当时剩下的缺口在路由层之下（绑定网卡、核心以 uid 0 运行），加路由规则补不了（2026-12-09 B 批已补上，见下）。
 - **WSL**：复杂度来自四个事实：解析器是本地地址，只能靠 nft 改写；绑定网卡的程序能绕过路由，必须有 nft；虚拟机的命名空间由所有发行版共享；默认关闭，需要状态和清理。Docker 四样都没有，所以不能照搬它的简单。
 - **VPS**：配置、归属记录、故障注入是三套里最严的。唯一的结构性缺口是一张 nft 表同时承担选流量、防直连和 DNS。
 
@@ -48,7 +48,7 @@
 | --- | --- | --- |
 | 核对整套规则和防直连路由，而不只看选路。此前删掉防直连路由或多出一条规则，状态仍是全部通过 | VPS、WSL | [policy.py](DOCKER_TUN/policy.py) `audit`，`docker-tun-status` |
 | 核心退出后原地重启，每次启动前先补回保护；核心起不来、配置写坏也能 SSH 登录修，只有保护本身装不上才停容器。此前核心一崩溃，容器和全部会话一起结束 | VPS、WSL | [entrypoint.sh](DOCKER_TUN/entrypoint.sh) |
-| 核心只留 `NET_ADMIN`、`NET_RAW`，加 `no_new_privs`（WSL 还用专用账号，见待办） | VPS、WSL | entrypoint.sh |
+| 核心只留 `NET_ADMIN`、`NET_RAW`，加 `no_new_privs`（2026-12-09 B 批起改用专用账号 `docker-tun-core`，UID/GID 990） | VPS、WSL | entrypoint.sh |
 | 检查配置的含义：拒绝 `auto_route`、不经代理的 DNS、缺少 53 端口接管 | VPS | [config.py](DOCKER_TUN/config.py) |
 | 记录核心加载的配置，改了没重启就报异常；`--fingerprint` 核对版本 | VPS、WSL | entrypoint.sh、[status.py](DOCKER_TUN/status.py) |
 | 上游握手探测、普通 UDP 的 STUN 探测、不经代理的 DNS 给出警告、运行中复查 IPv6 | WSL、VPS | status.py |
@@ -81,6 +81,14 @@
 | 主机密钥和 `/run/sshd` 归入 sshd 的监管：补建默认密钥报错记录去重后仍由 `sshd -t` 判断现有密钥是否够用，不会挡住已预置有效密钥的只读环境 | A 批“服务原地监管”的原则 | entrypoint.sh |
 | 重启策略不是 `always` 时提醒并给出恢复命令；不接受 `.partial` 备份作 `--rollback`；显式 `--check` 在四个部署文件已相同时仍运行隔离循环测试 | WSL 检查开机复位单元，`upgrade.py` 只放回完整备份 | upgrade.sh |
 
+第四轮（2026-12-09，B 批与镜像重建工具）。2026-12-09 在宿主机完成准备、`rebuild.sh --check` 与正式重建交接（`:checked` 指向 `1cd53ebeadbe`），新容器内 root 读表、`--udp` 转发与普通用户强绑 `eth0` 包级 `DROP` 实测全部通过：
+
+| 学到的 | 来自 | 落在哪里 |
+| --- | --- | --- |
+| `iptables-legacy` 第二层过滤：`OUTPUT` 首条跳 `docker-tun-egress`（只放行 `lo`、TUN、直连段与上游 `/32`，其余 `DROP`，堵住强绑网卡的同链路回退），`FORWARD` 首条跳 `docker-tun-forward`（全部 `DROP`）；装不上只报告、不挡核心启动；root 诊断核对两条链 | WSL、VPS 的 nft 守卫 | policy.py、status.py「出站过滤」 |
+| 核心改用专用账号 `docker-tun-core`（UID、GID 990，无附加组），关掉入口的空转管道描述符；`config.py` 拒绝写日志文件与缓存文件；安装前与失败诊断核对 `/dev/net/tun` 对 990 的读写位 | WSL 的核心专用账号 | entrypoint.sh、config.py、status.py、install.sh |
+| 一条命令从运行中容器快照重建镜像、隔离测试并先验收再交接替换容器，失败或中断自动换回，支持 `--rollback` | WSL `upgrade.py` 的状态可恢复升级与回滚 | [rebuild.sh](DOCKER_TUN/rebuild.sh) |
+
 ### VPS
 
 - 从关闭状态开启时，先用 `sing-box check` 核对配置、与上游做 SOCKS5 握手，不通过就拒绝，网络保持直连（来自 WSL）。
@@ -98,7 +106,7 @@
 
 ## 有意不搬
 
-- **按 UID 选流量、DNS 改写、ON/OFF 控制器** 不进 Docker：容器里没有第二类用户要排除；第二层出站过滤要做，但用 `iptables-legacy` 而不是 nft（见 Docker 待办）；按 UID 选流量会带来“内核代发的包没有 UID”这一整类问题，Docker 的无选择器规则天然没有。把 DNS 改写到 `127.0.0.1:40` 还有一个问题：Docker 给容器设了 `net.ipv4.ip_unprivileged_port_start=0`，普通用户也能绑定 40（2026-11-30 以 uid 1007 实测 TCP、UDP 都成功），核心停着时谁都能占住它来应答 DNS。
+- **按 UID 选流量、DNS 改写、ON/OFF 控制器** 不进 Docker：容器里没有第二类用户要排除；第二层出站过滤用 `iptables-legacy` 而不是 nft（B 批，见 Docker 待办）；按 UID 选流量会带来“内核代发的包没有 UID”这一整类问题，Docker 的无选择器规则天然没有。把 DNS 改写到 `127.0.0.1:40` 还有一个问题：Docker 给容器设了 `net.ipv4.ip_unprivileged_port_start=0`，普通用户也能绑定 40（2026-11-30 以 uid 1007 实测 TCP、UDP 都成功），核心停着时谁都能占住它来应答 DNS。
 - **上游握手失败就拒绝启动** 不进 Docker：容器已经在跑，上游坏了更要能登录进去修。
 - **无选择器的终结规则、开机自动开启** 不进 VPS：会接管 root 和其他账号；默认 OFF 是远程机器最后的退路。
 - **没有归属记录就拒绝清理（VPS 的做法）** 不进 WSL：WSL 的内核状态可能比发行版活得久，`boot-off` 必须能在没有记录时清理。
@@ -121,13 +129,22 @@
 
 ### Docker：需要在宿主机执行
 
-现有容器已在 2026-11-30 用 `upgrade.sh` 升级并通过验收，见 [README 的验收记录](DOCKER_TUN/README.md#验收记录)。同一天又压平重建镜像并换上了新容器。`--rollback`、自动放回、新版 `install.sh`、「换上游」命令、宿主机上的 `--fingerprint` 比对和 `rebuild.sh` 没有在真实 Docker 上跑过。
+现有容器已在 2026-11-30 用 `upgrade.sh` 升级并通过验收，见 [README 的验收记录](DOCKER_TUN/README.md#验收记录)。同一天又压平重建镜像并换上了新容器。`--rollback`、自动放回、新版 `install.sh`、「换上游」命令、宿主机上的 `--fingerprint` 比对及 `rebuild.sh --rollback` 仍待实机演练。
 
 A 批（见上）已在 2026-12-03 用 `upgrade.sh` 部署并通过验收。`config.py` 的两项防呆和 `status.py` 那条关于 `docker cp` 属主的注释已随 A 批改正。
 
-C 批（2026-12-07，见上）和 2026-12-06 的两处边界修正已在 2026-12-07 用 `upgrade.sh` 部署并通过验收：`--check`（11:54–11:55 UTC）和正式升级（14:01–14:02 UTC）各在隔离容器里跑一遍新的 `docker-cycle.sh`，都通过；ICMP 对照（去掉拒绝规则的核心会伪造回显，原先只有 WSL 上的实测）在 Docker 里同样成立。升级后容器里的 `docker-tun-status` 全部 `[PASS]`，包括「核心进程」和「SOCKS5 上游转发」（复核见下方审查记录）。A 批以来的文件都只在容器写层，下次重建镜像时固化（见下面的 B 批）；在那之前用 `docwork.sh` 或 `:checked` 新建的容器会退回 A 批之前的入口、诊断和 `config.py`，要再用 `upgrade.sh` 装上。重建现在用 `rebuild.sh`（2026-12-07）：在宿主机上以现有容器为基底构建、隔离测试，再按原设置建新容器替换，新容器通过 `docker-tun-status` 才接过名字和重启策略，否则旧容器重新启动。只做了离线验证：用假 `docker` 演练的 87 个测试全部通过（含每一次调用失败、收到信号、`kill -9`、断电之后的结局），逐处改坏 289 种都有测试失败，经七轮独立审查，确认的问题除两处外都已修正（两处都写进了 README：终端里两路输出偶尔先后错开；交接中途被打断后，自设的 `unless-stopped`、`on-failure` 重启策略按 `always` 恢复）；还没在宿主机运行过，用法见 [README 的「重建镜像」](DOCKER_TUN/README.md#重建镜像)。
+C 批（2026-12-07，见上）和 2026-12-06 的两处边界修正已在 2026-12-07 用 `upgrade.sh` 部署并通过验收：`--check`（11:54–11:55 UTC）和正式升级（14:01–14:02 UTC）各在隔离容器里跑一遍新的 `docker-cycle.sh`，都通过；ICMP 对照（去掉拒绝规则的核心会伪造回显，原先只有 WSL 上的实测）在 Docker 里同样成立。升级后容器里的 `docker-tun-status` 全部 `[PASS]`，包括「核心进程」和「SOCKS5 上游转发」（复核见下方审查记录）。两次原地升级写入容器写层，2026-12-09 重建后这些文件随 B 批进入 `:checked` 镜像。重建现在用 `rebuild.sh`（2026-12-07）：在宿主机上以现有容器为基底构建、隔离测试，再按原设置建新容器替换，新容器通过 `docker-tun-status` 才接过名字和重启策略，否则旧容器重新启动。12 月 7 日的离线验证：用假 `docker` 演练的 87 个测试全部通过（含每一次调用失败、收到信号、`kill -9`、断电之后的结局），逐处改坏 289 种都有测试失败，经七轮独立审查，确认的问题除两处外都已修正（两处都写进了 README：终端里两路输出偶尔先后错开；交接中途被打断后，自设的 `unless-stopped`、`on-failure` 重启策略按 `always` 恢复）；常规重建及预检已在宿主机通过，中断与换回场景仍为离线验证。用法见 [README 的「重建镜像」](DOCKER_TUN/README.md#重建镜像)。
 
-B 批，等下次重建镜像时一起做（都要在真实容器里跑 `docker-cycle.sh` 验证，`upgrade.sh` 带不进去）：
+B 批于 2026-12-09 在本机完成正式重建。预检和正式重建各运行一次隔离测试，均通过；新容器通过默认诊断后完成交接，`:checked` 指向 `1cd53ebeadbe`。`iptables` 和账号要先装进现有容器，再用 `rebuild.sh` 重建：它以现有容器为基底，并核对软件包和账号与容器一致。`upgrade.sh` 带不进去，它的隔离测试用的是旧镜像，`docker-cycle.sh` 一开始就拒绝并说明缘由。宿主还要满足两项：`/dev/net/tun` 允许容器内的 UID/GID 990 读写，宿主内核已提供 `ip_tables`。`install.sh` 新装时在构建前预检，本地无映射 Docker 按属主、属组及模式计算权限位；使用用户映射时由容器启动验证设备访问。`docker-cycle.sh` 缺 `ip_tables` 时一开始就拒绝。本次隔离测试验证了 UID/GID 990、过滤链缺失与恢复、核心退出后的公网拒绝及局域网选路。步骤见 [README 的「重建镜像」](DOCKER_TUN/README.md#重建镜像)。与下面原计划的对应：
+
+- 第 1 项照计划做。`policy.py prepare` 每次在核心启动前用 `iptables-legacy-restore --noflush -w 5` 一次装好 `OUTPUT` → `docker-tun-egress`（放行 `lo`、TUN、`DIRECT_CIDRS` 和直连网段外的上游 `/32`，其余 DROP）和 `FORWARD` → `docker-tun-forward`（全部 DROP，即第 3 项），再用 `iptables-legacy-save` 核对；已经完好时不写。跳转总在第一条，别人的规则原样留在后面。装链的函数捕获所有异常（`iptables` 缺失、没有权限、出错、超过 20 秒、装上后核对不对，或者别的任何异常），只在日志里报告，`prepare` 的退出码不变；`iptables-legacy-restore` 报错时也再核对一次，因为它可能已经提交（计数器回填失败、提交后才超时被杀），日志里引出它报错的那一行。`docker-tun-status` 新增「出站过滤」（`policy.py egress`），以 root 运行时核对，普通用户读不了规则，为 `[WARN]`；它不是 `[PASS]` 时，「DNS 应答」不再提示“问题在核心”。`docker-cycle.sh` 在临时容器中分别移除两条链的跳转，检查诊断能定位缺失项，并核对核心恢复后两条链的结构；新容器内已实测普通用户对 `203.0.113.9` 强绑 `eth0` 的 UDP（立即返回 `EPERM`）与 `ping -I eth0` 不建邻居项且精确命中 `docker-tun-egress` 的 `DROP` 计数（`[3:150]`），卸下过滤链的反例对照与 root `SO_BINDTODEVICE` 的 TCP 超时留给独占网络环境验收。启动前只预留空闲接口名；已有同名的 TUN/TAP 或其他网卡均不加入例外。运行中按接口和路由核对。解析器按 save 的记录边界区分裸名字和已知扩展的多行字符串；有歧义的多行参数报告解析失败。宿主内核没有 `ip_tables` 时，日志和「出站过滤」都说明要在宿主 `modprobe ip_tables` 再重启容器。
+- 第 2 项照计划做。入口改为 `setpriv --reuid=990 --regid=990 --clear-groups --inh-caps=-all,+net_admin,+net_raw --ambient-caps=-all,+net_admin,+net_raw --bounding-set=-all,+net_admin,+net_raw --no-new-privs`。「核心进程」核对 `Uid`、`Gid` 四项都是 990、没有附加组，`CapPrm`、`CapBnd` 不超出这两项。`docker-cycle.sh` 按数字断言 UID、GID，五组能力都恰好是 `0x3000`；核心的 fd 0 以核心账号的文件系统身份（`setfsuid`、`setfsgid` 为 990）去读，同时核对核心可转储（`/proc/PID/fd` 属 990），这样一次性测试容器不必加 `SYS_PTRACE`，能力与正式容器相同，诊断里若有要靠 `SYS_PTRACE` 才读得到的东西，测试会先暴露出来。镜像缺账号或 `iptables` 时，Dockerfile 的检查和 `docker-cycle.sh` 都先拒绝。换了 UID 带出的几处一并处理：核心的命令行关掉入口的空转管道（bash 不给 `{var}` 打开的描述符设 close-on-exec，否则核心持有 root 入口的一个读写管道）；容器里的 `/dev/net/tun` 权限位不允许 UID/GID 990 读写时，核心起不来，「核心进程」在失败的一步是 TUN 时指出设备的权限；`config.py` 拒绝写日志文件（`log.output`）和启用缓存文件（`experimental.cache_file`）的配置，UID 990 在 root 的目录里建不了文件，而 `sing-box check` 不会发现。`NET_RAW` 暂留：等 B 批的镜像就位后可以用 `upgrade.sh` 单独去掉（要改的都是它装进容器的文件，或从检出目录运行的测试），再用完整的 `docker-tun-status` 验证转发。去掉的理由：核心留着 `NET_RAW` 就能用 `AF_PACKET` 直接发帧，绕过两层而不被发现；去掉之后只剩会被诊断发现的改路由、改 iptables。要改的不止入口的 `confine` 和注释，还有 `test_entrypoint.py` 期望的 `setpriv` 参数、`docker-cycle.sh` 的 `CAPABILITIES`（改为 `1 << 12`）和说明、`status.py` 的 `[PASS]` 文字和注释、README 里核心有这两项能力的说法；要让健康检查也发现它被加回，再把 `status.py` 的 `CORE_CAPABILITIES` 收窄，并同步 `test_status.py` 里 `process()` 的默认值。`config.py` 还要拒绝 `type` 为 `dhcp`、`mdns` 的 DNS 服务器和 `tls_spoof`（DNS 的 `tls.spoof`），它们要用 `NET_RAW`（绑网卡、原始套接字），而且本来就绕过 SOCKS5。
+- 第 3 项评估后改了做法，不用 `--sysctl net.ipv4.ip_forward=0`：`rebuild.sh` 只许新容器的镜像、名字和重启策略与旧容器不同，加 sysctl 就得手工替换；容器里的 `/proc/sys` 只读，入口也改不了。改为第 1 项里的 `FORWARD` 丢弃链：什么都转发不出去，由同一项检查核对。测试核对 FORWARD 的首条跳转和专用链的 DROP 规则。与关掉转发的区别只在 ICMP：TTL 用尽、需要分片、重定向这几种回应是内核在转发钩子之前发的，仍会回给直连网段内把路由指向本容器的对端，无害。`rp_filter` 为 1，只有反向路由经 `eth0` 的来源（网桥上的容器、宿主、经宿主的局域网）够得着这个入口。
+- 三项低优先级改动也已完成。sshd 启动后不到 10 秒就退出时，入口先跑 `sshd -t`：配置写坏了就直接记 `sshd rejects its configuration`，与随后重试的说法相同，只记一次；否则仍是端口或地址的提示。`docker-cycle.sh` 让写坏的配置保留 13 秒（至少经过一次重试），断言 SSH 仍关着、诊断失败，再修好。`prepare-core.sh` 的 curl 加了 `--disable --proto '=https' --proto-redir '=https'`。
+- 动手前先按上游源码核对了设计依赖的说法，每条由一个代理查证、另一个代理反驳：iptables 1.8.7（`--noflush` 下声明已有的链会清空、缺的会创建，按内容 `-D`、`-I 1`，整表在 `COMMIT` 一次提交，任一行失败什么都不提交，`-w 5` 的写法，`save` 的输出格式；Ubuntu 22.04 的包提供三个 legacy 命令，维护脚本只改 alternatives），Linux 5.4（含 Ubuntu 5.4.0-150 的补丁：强绑网卡的查表失败后按同链路处理，`OUTPUT` 丢弃让 UDP 得到 `EPERM`、不建邻居项，TCP 的 SYN 被丢后一直重传；新命名空间里第一次 `save` 就建出空的 filter 表），util-linux 2.37.2 的 `setpriv` 与能力计算，sing-box 1.14.4 和 sing-tun 以 UID 990 运行这份配置。被推翻或修正的只有细节，都已改进代码和文档：内置链行带实时计数（解析只看链名）；只有 `SO_BINDTODEVICE` 的 TCP 会挂起（约 127 秒），普通用户只能用 `IP_UNICAST_IF`、`IP_PKTINFO`，TCP 不认它们；关转发与 `FORWARD` 丢弃在 ICMP 上不同；Ubuntu 22.04 的 `iptables` 默认指向 nft，在容器里用它会让宿主加载 `nf_tables`，准备一步和 SSH 基础镜像因此把它改指 legacy；`/dev/net/tun` 须允许容器内 UID、GID 990 读写。
+- 离线验证：策略 42、诊断 48、入口 35、安装 16、升级 43、重建 87，共 271 项通过。84 种变异中 83 种被测试检出；余下 1 种在链已检查存在后以 setdefault 读取同一列表，与原实现等价。第一轮 23 条发现，21 条确认修复，1 条驳回，1 条记录在重建准备说明。第二轮复核后修正了同名接口预留、多行规则解析、设备权限及准备步骤；共享网桥上的主动探测改为规则缺失与恢复的审计对照；新容器内已完成普通用户强绑 `eth0` 的包级 `DROP`（`[3:150]`、`EPERM`、零邻居项）与 UID 990 全链路转发实测，卸链反例与 TCP 超时仍待独占测试网络。两次宿主日志及回滚目标见 [Docker TUN 验收记录](DOCKER_TUN/README.md#验收记录)。
+
+以下是 2026-12-07 定下的原计划，保留作记录。B 批，等下次重建镜像时一起做（都要在真实容器里跑 `docker-cycle.sh` 验证，`upgrade.sh` 带不进去）：
 
 1. **第二层出站过滤**（来自 WSL、VPS 的 nft 守卫）：在容器里加一条 `iptables-legacy` 出站链，放行 `lo`、TUN、直连网段和上游 `/32`，其余丢弃。它确定性地堵住“绑定网卡走同链路回退”这条路；现在只靠网桥上没人应答 ARP，换成 macvlan 或 ipvlan 网络，或者宿主机开了 proxy ARP，就会真的泄漏。
    - 宿主机已加载所需模块（`ip_tables`、`iptable_filter`），镜像缺 `iptables` 包。可以先在运行中的容器里 `apt-get install iptables`（经 TUN 下载），再用 `rebuild.sh` 重建镜像（它核对软件包清单，快照之后再装的会让它停下重来）；Dockerfile 的检查加上 `test -x /usr/sbin/iptables-legacy`。
@@ -135,7 +152,7 @@ B 批，等下次重建镜像时一起做（都要在真实容器里跑 `docker-
    - 不要加匹配 IP 选项的 u32 规则：它要宿主机再加载 `xt_u32`，而源路由包本来就会被宿主机丢掉。
    - 用 DROP 不用 REJECT（免得再加载模块），代价是绑定网卡的 TCP 连接会等到超时，要写进文档。容器里的 root 仍能清掉这条链，和路由层一样，健康检查以 root 运行时会报告。
    - 2026-12-07 定下（采纳反驳代理的修改）：链装不上时只报告（日志、`docker-tun-status` 和 `HEALTHCHECK` 失败），核心照常启动，不按“配置不可用”停掉核心。理由：链缺了，强绑网卡的路一样开着，核心停了也堵不上它；而修复要在容器里 `apt-get install iptables`，经 TUN 下载，核心不启动就装不了。在 macvlan、ipvlan 或宿主开了 proxy ARP 的网络里再回来重看。
-   - 装链的函数要捕获所有异常（只捕获列举的几种时，`TypeError` 之类会让 `prepare` 失败、容器停掉）；`docker-cycle.sh` 等链恢复的时限要长于 30 秒的重启间隔，并加正向对照：有链时强绑网卡的 UDP 发送得到 `EPERM`、不留邻居条目，没有链时留下 `INCOMPLETE` 或 `FAILED` 的条目。
+   - 装链的函数要捕获所有异常（只捕获列举的几种时，`TypeError` 之类会让 `prepare` 失败、容器停掉）；`docker-cycle.sh` 等链恢复的时限要长于 30 秒的重启间隔，并区分链完好、缺失与恢复三种状态。包级对照须在独占网络中进行。
 2. **核心改用专用 UID**（来自 WSL）：现在核心是 uid 0，能改写属于 root 的 `policy.py`、入口和 `/etc/passwd`，收窄能力挡不住。镜像里建系统账号，固定 UID 号；`setpriv --reuid/--regid/--clear-groups`，`net_admin`、`net_raw` 同时放进 inheritable 和 ambient；`docker-cycle.sh` 按数字断言核心的 UID。可以同时试去掉 `NET_RAW`。
    - 2026-12-07 补充：账号 `docker-tun-core`，UID 990。收益比原来写的大：uid 0 的核心能改写 `HEALTHCHECK` 每 60 秒以 root 运行的 `docker-tun-status`，进而以完整 root 改写绑定挂载进来的宿主家目录。
    - `docker-cycle.sh` 找核心进程已改为看 `/proc/PID/cmdline`（C 批）：没有 `CAP_SYS_PTRACE` 的 root 读不了别的 UID 进程的 `exe` 链接。2026-12-07 新加的 fd 0 断言（核心的标准输入就是 `0600` 快照）也要读这种链接，换 UID 时要给测试容器加 `--cap-add SYS_PTRACE`，或改用别的办法核对。
@@ -143,11 +160,15 @@ B 批，等下次重建镜像时一起做（都要在真实容器里跑 `docker-
    - 去掉 `NET_RAW` 后核心能否照常转发 TCP、UDP 和 DNS，只能在替换容器后用完整的 `docker-tun-status` 验证。
 3. （2026-12-07 新想法，没有评估）下次替换容器时加 `--sysctl net.ipv4.ip_forward=0`：容器的命名空间从宿主继承了 `ip_forward=1`，同一网桥上的其他容器或宿主若把路由指向本容器，可以借它进代理。这不是泄漏，只是多开了一个入口。
 
-以下两项优先级低，随下次发新版顺手做：
+以下两项优先级低，随下次发新版顺手做（2026-12-08 已随 B 批做了，见上）：
 
 - 入口的一句日志不准：sshd 启动后不到 10 秒就因配置写坏而退出时（例如刚启动就改错配置并重载），日志说的是“端口被占或地址绑不上？”。下一次重试时 `sshd -t` 会报出真正的原因，所以只误导几秒。2026-12-03 和 2026-12-07 的宿主机测试日志里都能看到这一行（12-07 的 `--check` 和正式升级各一次）。另外，`docker-cycle.sh` 在入口重试之前就修好了写坏的配置，所以真实 sshd 的拒绝分支（`sshd rejects its configuration`）从没在宿主机跑过。修这句日志时，可以让写坏的配置保留一次重试（等 12 秒以上，断言 SSH 仍然关着），顺便在真实容器里把这条分支跑一遍。
 
 - `prepare-core.sh` 的 curl 加 `--disable --proto '=https' --proto-redir '=https'`。只影响新机器首次下载；归档的 SHA-256 已固定，收益小。
+
+2026-12-08 核对 B 批时顺带发现，与 B 批无关，下次改 `config.py` 时做：
+
+- `config.py` 不拒绝 TUN 入站的 `iproute2_table_index`。`auto_route` 关着时核心默认挑一个没有规则引用的随机表，`route_address`、`route_address_set` 的前缀加进去也无害；可一旦显式写成 `2022`，核心启动时会把这些前缀加进策略表 `2022`、关闭时删掉，挂接后的核对会因为多出的路由失败。`config.py` 和 `sing-box check` 都接受这个写法（已实测）。拒绝这个键即可：`auto_route` 已被拒绝，它没有别的用处。
 
 评估过、不用做的：
 

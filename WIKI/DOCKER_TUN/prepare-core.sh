@@ -14,8 +14,10 @@ stage=$(mktemp -d "$base_dir/.core.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 archive=${1:-"$stage/$asset.tar.gz"}
 if (( $# == 0 )); then
-    curl --fail --location --retry 3 --connect-timeout 15 --max-time 180 \
-        --output "$archive" "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/$asset.tar.gz"
+    # No ~/.curlrc, and HTTPS alone, redirects included (the archive is checked below all the same).
+    curl --disable --proto '=https' --proto-redir '=https' --fail --location --retry 3 --connect-timeout 15 \
+        --max-time 180 --output "$archive" \
+        "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/$asset.tar.gz"
 fi
 
 printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check -

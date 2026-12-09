@@ -185,6 +185,14 @@ def runtime_settings(settings):
         raise ValueError("the SOCKS5 outbound must be the only outbound")
     if settings.get("endpoints"):       # WireGuard or Tailscale: they connect by themselves
         raise ValueError("endpoints are not part of this deployment")
+    # The core runs as UID 990 (docker-tun-core): a file that it would make where only root may write stops it at
+    # start, which sing-box check cannot see, as it starts nothing. It logs to stderr, which docker logs reads:
+    # sing-box takes "stderr" and "stdout" for the console, any other output for a file ("/dev/stderr" too).
+    if (settings.get("log") or {}).get("output") not in (None, "", "stderr", "stdout"):
+        raise ValueError("log.output: the core runs as UID 990 and cannot make a log file; log to stderr, "
+                         "which docker logs keeps")
+    if ((settings.get("experimental") or {}).get("cache_file") or {}).get("enabled"):
+        raise ValueError("experimental.cache_file: the core runs as UID 990, which cannot write it where root may")
     for rule in rules:
         if rule.get("outbound", proxy["tag"]) != proxy["tag"]:
             raise ValueError(f"route rule {rule} must not name another outbound")

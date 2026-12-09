@@ -54,13 +54,32 @@ def mapped(address, family=1):
     return 0x0020, struct.pack('!BBHI', 0, family, 0, number)
 
 
-def process(root, pid, argv, start=START, state='S', bounding='0000000000003000', no_new_privs='1'):
+def process(root, pid, argv, start=START, state='S', bounding='0000000000003000', no_new_privs='1',
+            uid='990\t990\t990\t990', gid='990\t990\t990\t990', groups='', permitted='0000000000003000',
+            others='0000000000003000'):
     """A process as /proc shows it: stat with its start time (field 22), cmdline and status."""
     base = root / str(pid)
     base.mkdir(parents=True, exist_ok=True)
     (base / 'stat').write_text(f'{pid} (sing box) {state} ' + ' '.join(['0'] * 18 + [start] + ['0'] * 30) + '\n')
     (base / 'cmdline').write_bytes(b'\0'.join(map(str.encode, argv)) + b'\0')
-    (base / 'status').write_text(f'Name:\tsing-box\nNoNewPrivs:\t{no_new_privs}\nCapBnd:\t{bounding}\n')
+    # As the kernel writes it: tabs, and a blank after each group (none here). others: the inheritable, effective
+    # and ambient sets, which say nothing the permitted set does not bound.
+    (base / 'status').write_text(f'Name:\tsing-box\nUid:\t{uid}\nGid:\t{gid}\nGroups:\t{groups}\n'
+                                 f'NoNewPrivs:\t{no_new_privs}\nCapInh:\t{others}\nCapPrm:\t{permitted}\n'
+                                 f'CapEff:\t{others}\nCapBnd:\t{bounding}\nCapAmb:\t{others}\n')
+
+
+class FakeDevice:
+    """/dev/net/tun as stat shows it: a character device of this mode, owner and group."""
+
+    def __init__(self, mode, owner, group):
+        self.info = types.SimpleNamespace(st_mode=0o020000 | mode, st_uid=owner, st_gid=group)
+
+    def stat(self):
+        return self.info
+
+    def __str__(self):
+        return '/dev/net/tun'
 
 
 def doh_answer(query, rcode=0, answers=1, status_line=b'200 OK', records=None):
@@ -105,6 +124,7 @@ class StatusTests(unittest.TestCase):
         self.routes = {'8.8.8.8': (TUN, '2022'), '192.168.5.34': ('eth0', None), '192.168.1.1': ('eth0', None)}
         self.link = {'flags': ['UP'], 'addr_info': [{'local': '172.31.255.1', 'prefixlen': 30}]}
         self.audit = None
+        self.egress = None
         self.servers = ['8.8.8.8']
         self.files = 'all owned by root'
         self.network = []
@@ -112,14 +132,18 @@ class StatusTests(unittest.TestCase):
         process(self.proc, 4242, [str(self.core), 'run', '-c', 'stdin'])
         self.state = self.root / 'state'
         self.state.write_text(f'ready 4242 {START}\n')
+        self.tun_device = self.root / 'tun'       # as on a host with udev's rule: everybody may open it
+        self.tun_device.touch()
+        self.tun_device.chmod(0o666)
         for target, name, value in (
                 (status, 'output', self.output), (status, 'LOADED', self.loaded), (status, 'CORE', self.core),
-                (status, 'STATE', self.state), (status, 'PROC', self.proc),
+                (status, 'STATE', self.state), (status, 'PROC', self.proc), (status, 'TUN_DEVICE', self.tun_device),
                 (status, 'SOCKETS', (self.tcp, self.tcp6)),
                 (status, 'IF_INET6', self.if_inet6), (status, 'nameservers', lambda: self.servers),
                 (status, 'dns_answer', self.probe('dns')), (status, 'https_status', self.probe('https')),
                 (status, 'upstream_status', self.probe('forward')), (status, 'udp_status', self.probe('udp')),
                 (status, 'files_status', self.owners),
+                (status.os, 'geteuid', lambda: 0),            # as the HEALTHCHECK and docker exec run it
                 (status.shutil, 'which', lambda tool: tool)):
             patch = mock.patch.object(target, name, value)
             patch.start()
@@ -156,6 +180,10 @@ class StatusTests(unittest.TestCase):
             return f'{TUN} 172.31.255.1/30 192.168.5.34 4066'
         if args == ['direct-cidrs']:
             return '192.168.0.0/16 10.0.0.0/8'
+        if args == ['egress', TUN, '192.168.5.34']:
+            if self.egress:
+                raise RuntimeError(self.egress)
+            return 'filtered'
         self.assertEqual(args, ['audit', TUN, '192.168.5.34'])
         if self.audit:
             raise RuntimeError(self.audit)
@@ -174,7 +202,8 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(self.network, ['forward', 'dns', 'https'])
         self.assertNotIn('[FAIL]', text)
         self.assertNotIn('[WARN]', text)
-        self.assertIn('[PASS] 核心进程：PID 4242 在运行', text)
+        self.assertIn('[PASS] 核心进程：PID 4242 在运行，以 docker-tun-core（UID 990）运行', text)
+        self.assertIn('[PASS] 出站过滤：filtered', text)
 
     def test_local_sends_nothing(self):
         code, text = self.run_main('--local', '--udp')
@@ -208,6 +237,8 @@ class StatusTests(unittest.TestCase):
             'core gone': lambda: process(self.proc, 4242, [str(self.core), 'run'], start='778'),
             'core with more privilege': lambda: process(self.proc, 4242, [str(self.core), 'run'],
                                                         bounding='000001ffffffffff'),
+            'core as root': lambda: process(self.proc, 4242, [str(self.core), 'run'], uid='0\t0\t0\t0'),
+            'egress filter': lambda: setattr(self, 'egress', 'OUTPUT does not jump to docker-tun-egress first'),
             'public route refused': lambda: self.routes.update(
                 {'8.8.8.8': RuntimeError('RTNETLINK answers: No route to host'), '1.1.1.1': (TUN, '2022')})
             or setattr(self, 'servers', ['1.1.1.1']),
@@ -239,6 +270,7 @@ class StatusTests(unittest.TestCase):
                 (f'down {now + 20} 3 check -', '核心没有运行：sing-box check 没有通过（配置不被接受，或者核心二进制缺失、损坏）；连续第 3 次，约 20 秒后再启动'),
                 (f'down {now - 5} 1 exited 0', '核心没有运行：运行中退出（状态 0）；连续第 1 次，马上再启动'),
                 (f'down {now + 2} 2 config -', '与网络冲突'),
+                (f'down {now + 2} 2 tun -', '没有建好 TUN，或者在那之前就退出了；连续第 2 次'),
                 ('starting', '核心正在启动'),
                 ('ready 4242 778', '已经退出'),
                 ('ready 4243 777', '已经退出'),
@@ -269,6 +301,41 @@ class StatusTests(unittest.TestCase):
                     status.core_status()
         process(self.proc, 4242, [str(self.core), 'run'], bounding='0000000000001000')     # only NET_ADMIN
         self.assertIn('在运行', status.core_status())
+        for name, fields, said in (
+                ('root', {'uid': '0\t0\t0\t0', 'gid': '0\t0\t0\t0'}, 'Uid=0 0 0 0，Gid=0 0 0 0，附加组=无'),
+                ('root kept as the saved UID', {'uid': '990\t990\t0\t990'}, 'Uid=990 990 0 990'),
+                ('root as the file system UID', {'uid': '990\t990\t990\t0'}, 'Uid=990 990 990 0'),
+                ('the group of root', {'gid': '990\t0\t990\t990'}, 'Gid=990 0 990 990'),
+                ('a supplementary group', {'groups': '0 '}, '附加组=0'),
+                ('another account', {'uid': '991\t991\t991\t991'}, 'Uid=991 991 991 991')):
+            with self.subTest(credentials=name):
+                process(self.proc, 4242, [str(self.core), 'run'], **fields)
+                expected = f'不是以 docker-tun-core（UID、GID 990）运行.*{said}'
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    status.core_status()
+        # Capabilities it holds, not only those it could get back.
+        process(self.proc, 4242, [str(self.core), 'run'], permitted='0000000000203000')
+        with self.assertRaisesRegex(RuntimeError, 'CapPrm=0000000000203000'):
+            status.core_status()
+
+    def test_a_tun_device_that_the_core_may_not_open_is_named(self):
+        for mode, owner, group, said in (
+                (0o600, 0, 0, '：/dev/net/tun 是 crw-------（属主 0、属组 0），核心以 UID 990 打不开它'),
+                # Only the bits that apply to UID 990 count: the owner's, else the group's, else the others'.
+                (0o660, 0, 0, '是 crw-rw----'), (0o646, 0, 990, '是 crw-r--rw-'), (0o066, 990, 0, '是 c---rw-rw-'),
+                (0o664, 0, 0, '是 crw-rw-r--'), (0o662, 0, 0, '是 crw-rw--w-'),     # both bits, read and write
+                (0o666, 0, 0, '在那之前就退出了；'), (0o660, 0, 990, '在那之前就退出了；'),
+                (0o600, 990, 0, '在那之前就退出了；')):
+            with self.subTest(mode=oct(mode), owner=owner, group=group), \
+                    mock.patch.object(status, 'TUN_DEVICE', FakeDevice(mode, owner, group)):
+                self.state.write_text(f'down {int(time.time()) + 4} 1 tun -\n')
+                with self.assertRaisesRegex(RuntimeError, said):
+                    status.core_status()
+                # Another step says nothing of it.
+                self.state.write_text(f'down {int(time.time()) + 4} 1 check -\n')
+                with self.assertRaises(RuntimeError) as caught:
+                    status.core_status()
+                self.assertNotIn('打不开', str(caught.exception))
 
     def test_record_of_a_core_that_is_down_is_not_held_against_it(self):
         self.state.write_text(f'down {int(time.time()) + 8} 1 exited 1\n')
@@ -316,7 +383,7 @@ class StatusTests(unittest.TestCase):
 
     def test_what_the_kernel_does_with_public_traffic_is_named(self):
         for answer, said in (
-                (RuntimeError('RTNETLINK answers: No route to host'), '8.8.8.8 被拒（内核：No route to host）：表 2022 没有 TUN 路由，没绑定网卡的连接不会直连（强绑网卡的例外见 README 已知限制）'),
+                (RuntimeError('RTNETLINK answers: No route to host'), '8.8.8.8 被拒（内核：No route to host）：表 2022 没有 TUN 路由，没绑定网卡的连接不会直连（强绑网卡的见「出站过滤」）'),
                 (RuntimeError('RTNETLINK answers: Network is unreachable'), '8.8.8.8 没有任何路由（内核：Network is unreachable），不会直连'),
                 (RuntimeError('ip 超过 3s'), '无法核实 8.8.8.8 的去向：ip 超过 3s'),
                 (('eth0', None), '8.8.8.8 dev eth0 table main：没绑定网卡的公网连接会从 eth0 直连，不经 sing-tun0'),
@@ -373,6 +440,9 @@ class StatusTests(unittest.TestCase):
             'upstream greeting only': ({'forward': status.Notice('只验证了握手')}, False),
             'tun down': ({'link': {'flags': []}}, False),
             'policy broken': ({'audit': 'missing rule 110'}, False),
+            # The filter could be what drops the queries on the TUN, and not seen is not confirmed.
+            'egress filter broken': ({'egress': 'chain docker-tun-egress holds [-j DROP]'}, False),
+            'egress filter not seen': ({'non-root': True}, False),
             'core down': ({'state': 'down 1 1 exited 1\n'}, False),
             # A WARN is no confirmation: an older entrypoint records neither, and the core may be anything.
             'core not recorded': ({'remove': 'state'}, False),
@@ -407,6 +477,11 @@ class StatusTests(unittest.TestCase):
                         code, text = self.run_main()
                 else:
                     self.audit = change.get('audit')
+                    self.egress = change.get('egress')
+                    if change.get('non-root'):
+                        patch = mock.patch.object(status.os, 'geteuid', lambda: 1007)
+                        patch.start()
+                        self.addCleanup(patch.stop)
                     forward = change.get('forward', 'probed')
                     probe = self.fails('forward', forward) if isinstance(forward, Exception) else lambda *a: forward
                     with mock.patch.object(status, 'upstream_status', probe), \
@@ -420,10 +495,30 @@ class StatusTests(unittest.TestCase):
         self.routes.update({'8.8.8.8': ('eth0', None), '1.1.1.1': (TUN, '2022')})
         self.servers = ['1.1.1.1']
         with mock.patch.object(status, 'read_settings', return_value=(TUN, '172.31.255.1/30', '8.8.8.8', '1080')), \
-                mock.patch.object(status, 'policy_status', return_value='intact'):
+                mock.patch.object(status, 'policy_status', return_value='intact'), \
+                mock.patch.object(status, 'egress_status', return_value='filtered'):
             code, text = self.run_main('--local')
         self.assertEqual(code, 0, text)
         self.assertIn('公网路由：1.1.1.1 dev', text)
+
+    def test_egress_filter_is_read_by_root_alone(self):
+        code, text = self.run_main('--local')
+        self.assertEqual(code, 0, text)
+        self.assertIn('[PASS] 出站过滤：filtered\n', text)
+        self.egress = 'missing chain docker-tun-egress'
+        code, text = self.run_main('--local')
+        self.assertEqual(code, 1, text)
+        self.assertIn('[FAIL] 出站过滤：missing chain docker-tun-egress\n', text)
+        # Another user cannot read the rules (iptables needs CAP_NET_ADMIN): no helper, a notice, and exit 0.
+        with mock.patch.object(status.os, 'geteuid', lambda: 1007), \
+                mock.patch.object(status, 'helper', side_effect=AssertionError('run as another user')) as helper:
+            self.assertIsInstance(status.egress_status(TUN, '192.168.5.34'), status.Notice)
+        helper.assert_not_called()
+        self.egress = None
+        with mock.patch.object(status.os, 'geteuid', lambda: 1007):
+            code, text = self.run_main('--local')
+        self.assertEqual(code, 0, text)
+        self.assertIn('[WARN] 出站过滤：只有 root 读得出 iptables 规则', text)
 
     def test_unusable_configuration_is_exit_2(self):
         with mock.patch.object(status, 'read_settings', side_effect=RuntimeError('bad')):

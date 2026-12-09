@@ -6,6 +6,7 @@ import hashlib
 import ipaddress
 import json
 import math
+import os
 from pathlib import Path
 import re
 import secrets
@@ -26,8 +27,10 @@ LOADED = Path('/run/docker-tun.loaded')
 STATE = Path('/run/docker-tun.state')     # the entrypoint's line on the last start of the core
 PROC = Path('/proc')
 CORE = Path('/usr/local/bin/sing-box')
-# What the entrypoint's setpriv leaves the core: CAP_NET_ADMIN and CAP_NET_RAW.
+# What the entrypoint's setpriv leaves the core: an account of its own, CAP_NET_ADMIN and CAP_NET_RAW.
+CORE_ACCOUNT, CORE_ID = 'docker-tun-core', 990
 CORE_CAPABILITIES = 1 << 12 | 1 << 13
+TUN_DEVICE = Path('/dev/net/tun')       # its mode is that of the host's node: the core must open it as UID 990
 # Why a start of the core failed, by the step the entrypoint recorded.
 STEPS = {
     'config': '配置读不出，或者与网络冲突（如 TUN 子网被占用、上游没有路由）',
@@ -157,12 +160,29 @@ def policy_status(tun, upstream):
     return helper('policy.py', 'audit', tun, upstream)
 
 
+def egress_status(tun, upstream):
+    """The second layer, which drops what a socket bound to an interface would send past the TUN."""
+    if os.geteuid():
+        return Notice('只有 root 读得出 iptables 规则，以 root 运行才核对（HEALTHCHECK 和 docker exec 默认就是 root）')
+    return helper('policy.py', 'egress', tun, upstream)
+
+
 def digest(path):
     hashed = hashlib.sha256()
     with path.open('rb') as file:
         for chunk in iter(lambda: file.read(1 << 20), b''):
             hashed.update(chunk)
     return hashed.hexdigest()
+
+
+def core_may_open(info):
+    """Whether the core's account (UID and GID 990, no other group) may read and write a file of this owner and
+    mode: the owner's bits decide for the owner, the group's for the group, the others' for the rest."""
+    if info.st_uid == CORE_ID:
+        return info.st_mode & 0o600 == 0o600
+    if info.st_gid == CORE_ID:
+        return info.st_mode & 0o060 == 0o060
+    return info.st_mode & 0o006 == 0o006
 
 
 def core_status():
@@ -178,6 +198,13 @@ def core_status():
     if len(words) == 5 and words[0] == 'down' and words[1].isdigit():
         _, next_start, failures, step, code = words
         reason = STEPS.get(step, step) + (f'（状态 {code}）' if step == 'exited' and code != '-' else '')
+        try:
+            device = TUN_DEVICE.stat()
+        except OSError:
+            device = None
+        if step == 'tun' and device and not core_may_open(device):
+            reason += (f'：{TUN_DEVICE} 是 {stat.filemode(device.st_mode)}（属主 {device.st_uid}、属组 '
+                       f'{device.st_gid}），核心以 UID {CORE_ID} 打不开它，请检查该设备在容器内的属主、属组与读写权限')
         wait = int(next_start) - int(time.time())
         when = f'约 {wait} 秒后再启动' if wait > 0 else '马上再启动'
         raise RuntimeError(f'核心没有运行：{reason}；连续第 {failures} 次，{when}（间隔从 2 秒加倍到 30 秒，'
@@ -200,10 +227,16 @@ def core_process(pid, start):
         raise RuntimeError(f'入口记录的核心（PID {pid}）刚退出，入口约 1 秒内发现，再按间隔重启它')
     if argv[:2] != [str(CORE).encode(), b'run']:
         raise RuntimeError(f'PID {pid} 已经不是 {CORE} run')
-    bounding, no_new_privs = fields['CapBnd'].strip(), fields['NoNewPrivs'].strip()
-    if int(bounding, 16) & ~CORE_CAPABILITIES or no_new_privs != '1':
-        raise RuntimeError(f'核心（PID {pid}）的权限超出预期：CapBnd={bounding}，NoNewPrivs={no_new_privs}')
-    return f'PID {pid} 在运行，只保留 NET_ADMIN、NET_RAW，带 no_new_privs'
+    ids = [fields[key].split() for key in ('Uid', 'Gid', 'Groups')]
+    if ids != [[str(CORE_ID)] * 4, [str(CORE_ID)] * 4, []]:
+        raise RuntimeError(f'核心（PID {pid}）不是以 {CORE_ACCOUNT}（UID、GID {CORE_ID}）运行：'
+                           f'Uid={" ".join(ids[0])}，Gid={" ".join(ids[1])}，附加组={" ".join(ids[2]) or "无"}')
+    caps = {key: fields[key].strip() for key in ('CapPrm', 'CapBnd')}
+    no_new_privs = fields['NoNewPrivs'].strip()
+    if any(int(value, 16) & ~CORE_CAPABILITIES for value in caps.values()) or no_new_privs != '1':
+        raise RuntimeError(f'核心（PID {pid}）的权限超出预期：CapPrm={caps["CapPrm"]}，CapBnd={caps["CapBnd"]}，'
+                           f'NoNewPrivs={no_new_privs}')
+    return f'PID {pid} 在运行，以 {CORE_ACCOUNT}（UID {CORE_ID}）运行，只有 NET_ADMIN、NET_RAW，带 no_new_privs'
 
 
 def loaded_status(config, running=None):
@@ -240,7 +273,7 @@ def unrouted(target, error):
     """What the kernel's refusal to choose a route for target means for a socket bound to no device."""
     if 'No route to host' in str(error):
         return (f'{target} 被拒（内核：No route to host）：表 2022 没有 TUN 路由，没绑定网卡的连接不会直连'
-                '（强绑网卡的例外见 README 已知限制）')
+                '（强绑网卡的见「出站过滤」）')
     if 'Network is unreachable' in str(error):
         return f'{target} 没有任何路由（内核：Network is unreachable），不会直连'
     return f'无法核实 {target} 的去向：{error}'
@@ -671,6 +704,7 @@ def main():
 
     tun_up = check('TUN 接口', tun_status, tun, address)
     intact = check('策略规则与防直连路由', policy_status, tun, upstream)
+    filtered = check('出站过滤', egress_status, tun, upstream)
     check('IPv6', ipv6_status)
     running = check('核心进程', core_status)
     loaded = check('核心配置', loaded_status, args.config, running)
@@ -697,7 +731,7 @@ def main():
         path = check('默认 DNS 路径', dns_path, server, tun, direct)
         if not args.local:
             # Every one a PASS: a WARN (None) on the core or what it loaded is no more certain than a FAIL.
-            hint = STUCK_CORE if forwarded and path and tun_up and intact and running and loaded else ''
+            hint = STUCK_CORE if forwarded and path and tun_up and intact and filtered and running and loaded else ''
             check(f'DNS 应答 {server}', answer_status, server, args.timeout, hint)
     if not args.local:
         check('HTTPS', https_status, args.https_url, args.timeout)

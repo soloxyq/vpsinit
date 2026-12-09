@@ -16,8 +16,13 @@ restart_delay=2     # seconds before a failed core starts again; doubles up to r
 restart_max=30
 stable_after=60     # seconds of uptime that reset the delay
 sshd_retry=10       # seconds between attempts to start sshd while SSH is down
-# Root without the rest of Docker's default capabilities, as in the unit of the VPS scheme.
-confine=(setpriv --inh-caps=-all --ambient-caps=-all --bounding-set=-all,+net_admin,+net_raw --no-new-privs --)
+# The core runs as docker-tun-core (UID and GID 990, made in the image), so that it cannot change what root runs:
+# this script, policy.py, the HEALTHCHECK's docker-tun-status. It keeps NET_ADMIN and NET_RAW alone, carried past
+# exec as ambient capabilities, with no supplementary group and no way to gain more.
+core_id=990
+confine=(setpriv --reuid="$core_id" --regid="$core_id" --clear-groups
+         --inh-caps=-all,+net_admin,+net_raw --ambient-caps=-all,+net_admin,+net_raw
+         --bounding-set=-all,+net_admin,+net_raw --no-new-privs --)
 proxy_pid=
 sshd_pid=
 sshd_next=0         # SECONDS from which sshd may be started again
@@ -99,7 +104,8 @@ start_core() {
     mv -f -- "$loaded.new" "$loaded" || return
     # On stdin, so that a SIGHUP cannot make the core read a file again: such a reload makes the TUN
     # anew, without the route that attach puts in table 2022. With stdin it fails and changes nothing.
-    "${confine[@]}" "$core" run -c stdin < "$running" &
+    # Without the descriptor that the loop below waits on: nothing of root's is the core's to write to.
+    "${confine[@]}" "$core" run -c stdin < "$running" {idle}<&- &
     proxy_pid=$!
     step=tun
     python3 -I "$libdir/policy.py" wait "$tun" "$tun_address" "$proxy_pid" || return
@@ -166,12 +172,18 @@ start_sshd() {
 }
 
 sshd_down() {
-    local status=0 said
+    local status=0 said error
     if [[ -n $sshd_pid ]]; then
         wait "$sshd_pid" || status=$?
         sshd_pid=
         if (( SECONDS - sshd_started < sshd_retry && SECONDS >= sshd_started )); then
-            said="sshd exited right after it started (status $status): is port 22 taken, or an address it cannot bind? Trying again every ${sshd_retry}s"
+            # A configuration broken and reloaded, or a port or address it cannot bind: sshd -t tells which, in
+            # the words of start_sshd, which then has nothing new to log.
+            if error=$("$sshd" -t 2>&1); then
+                said="sshd exited right after it started (status $status): is port 22 taken, or an address it cannot bind? Trying again every ${sshd_retry}s"
+            else
+                said="sshd rejects its configuration; SSH stays closed until it is repaired: ${error:-no message}"
+            fi
         else
             said="sshd exited (status $status); starting it again"
         fi
@@ -204,6 +216,10 @@ trap 'exit 143' TERM
 
 ensure_policy || log 'The configuration is not usable; SSH opens for its repair.'
 
+# What the loop below waits on, between its looks: nothing is ever written here. Opened before the
+# first core, which is started without it.
+exec {idle}<> <(:)
+
 # SSH follows the first attempt to start the core, whatever came of it: the policy above already
 # refuses public traffic, and SSH from the LAN is the way in to repair a core that will not start.
 try_core
@@ -213,7 +229,6 @@ start_sshd
 # refuses public traffic. Only a policy that cannot be ensured, or a signal, ends the container.
 # No "wait -n": bash 5.1 loses the exit of a job that a signal killed before the call, while
 # "wait PID" still returns its status. And no process per poll: a script that cannot fork ends.
-exec {idle}<> <(:)                              # nothing is ever written here
 delay=$restart_delay
 while :; do
     look_after_sshd

@@ -5,7 +5,7 @@ usage() {
     cat <<'EOF'
 用法：bash install.sh [--check] [--pubkey 客户端公钥.pub] [--ssh-port 16798] [--archive 官方归档]
 在 Linux x86_64 Docker 宿主机首次部署。运行时输入无认证 SOCKS5 节点 IPv4 和端口。
---check 只做构建之前的检查（配置、Docker、TUN 设备、同名容器、上游 HTTPS），不改动宿主机。
+--check 只做构建之前的检查（配置、TUN 设备、ip_tables、Docker、同名容器、上游 HTTPS），不改动宿主机。
 默认创建 my-vscode-sandbox，使用 docker-tun-home 保存 /home/dev。
 EOF
 }
@@ -71,7 +71,28 @@ trap 'cleanup 143' TERM
 python3 -I "$src/config.py" "$src/sing-box.json" --set-proxy "$proxy_ip" "$proxy_port" > "$stage/sing-box.json"
 [[ $(uname -sm) == 'Linux x86_64' ]] || die '当前安装包适用于 Linux x86_64'
 test -c /dev/net/tun || die '宿主机缺少 /dev/net/tun 字符设备'
-docker info >/dev/null || die '请先安装并启动 Docker，确认当前用户可访问 Docker daemon'
+# The egress filter (iptables-legacy in the container) needs ip_tables in the host's kernel, which a container
+# cannot load. Docker loads it where it uses iptables-legacy.
+test -e /proc/net/ip_tables_names ||
+    die '宿主内核没有加载 ip_tables：先执行 sudo modprobe ip_tables，并写进 /etc/modules-load.d/ 让开机自动加载'
+security=$(docker info --format '{{range .SecurityOptions}}{{println .}}{{end}}') ||
+    die '请先安装并启动 Docker，确认当前用户可访问 Docker daemon'
+if [[ $security == *name=rootless* || $security == *name=userns* ]]; then
+    printf '%s\n' 'Docker 使用用户命名空间；宿主 UID/GID 与容器可能不同，设备权限需在容器启动后验证。' >&2
+else
+    # Rootful Docker recreates the node with the host UID, GID and mode.
+    node=$(stat -Lc '%u %g %a' /dev/net/tun)
+    read -r owner group mode <<< "$node"
+    if [[ $owner == 990 ]]; then
+        required=0600
+    elif [[ $group == 990 ]]; then
+        required=0060
+    else
+        required=0006
+    fi
+    (( (8#$mode & required) == required )) ||
+        die "宿主 /dev/net/tun（$owner:$group，模式 $mode）的权限位不允许 UID 990、GID 990 读写"
+fi
 existing=$(docker container ls -aq --filter "name=^/$name$")
 [[ -z $existing ]] || die "容器 $name 已存在；首次部署已退出"
 if [[ -z $pubkey && -z $check_only && -t 0 ]]; then
@@ -124,7 +145,10 @@ for ((attempt=0; attempt<30; attempt++)); do
     fi
     sleep 1
 done
-(( attempt < 30 )) || die '等待 TUN 和 SSH 就绪超时'
+if (( attempt == 30 )); then
+    docker exec "$created" docker-tun-status --local >&2 || true
+    die '等待 TUN 和 SSH 就绪超时：上面是容器里的诊断'
+fi
 docker exec "$created" docker-tun-status
 if [[ -n $pubkey ]]; then
     printf '%s\n' "${keys[0]}" | docker exec -i --user dev "$created" sh -eu -c '

@@ -20,11 +20,13 @@ docker run --rm -i --pull=never --network bridge --init --restart=no --no-health
     --device=/dev/net/tun --cap-add=NET_ADMIN --dns 8.8.8.8 \
     --sysctl net.ipv6.conf.all.disable_ipv6=1 --sysctl net.ipv6.conf.default.disable_ipv6=1 \
     "${mounts[@]}" --entrypoint /usr/bin/python3 "$1" -I -u - <<'PY'
+import ctypes
 import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import signal
@@ -41,6 +43,27 @@ RUNNING = Path('/run/docker-tun.json')
 STATE = Path('/run/docker-tun.state')
 UNREACHABLE = {errno.ENETUNREACH, errno.EHOSTUNREACH}
 NOBODY = 65534
+CORE_ID = 990                   # docker-tun-core, the core's own UID and GID
+EGRESS = 'docker-tun-egress'    # the chain that OUTPUT jumps to first
+NO_FORWARD = 'docker-tun-forward'   # the chain that FORWARD jumps to first
+CAPABILITIES = 1 << 12 | 1 << 13
+LIBC = ctypes.CDLL(None, use_errno=True)
+# What this revision needs of the image itself, which upgrade.sh cannot bring.
+try:
+    account = pwd.getpwnam('docker-tun-core')
+except KeyError:
+    account = None
+lacking = [what for what, missing in (
+    ('iptables（/usr/sbin/iptables-legacy-restore）', not Path('/usr/sbin/iptables-legacy-restore').exists()),
+    ('UID、GID 为 990 的账号 docker-tun-core', not account or (account.pw_uid, account.pw_gid) != (CORE_ID, CORE_ID)))
+    if missing]
+if lacking:
+    raise SystemExit('docker-cycle: 镜像里没有' + '和'.join(lacking) + '。这一版要求镜像自带它们，upgrade.sh 带不进去：'
+                     '请按 README「重建镜像」先在现有容器里准备好，再用 rebuild.sh 重建')
+# What it needs of the host: a container sees the host's kernel, and cannot load modules into it.
+if not Path('/proc/net/ip_tables_names').exists():
+    raise SystemExit('docker-cycle: 宿主内核没有加载 ip_tables，出站过滤装不上：先在宿主执行 sudo modprobe ip_tables，'
+                     '并写进 /etc/modules-load.d/ 让开机自动加载')
 # Copies, so that root owns them as it does in an image. One of the first revision (919b9d9) lacks some of them.
 for name, target, mode in (('entrypoint.sh', '/usr/local/sbin/docker-tun-entrypoint', 0o755),
                            ('status.py', '/usr/local/bin/docker-tun-status', 0o755),
@@ -74,7 +97,11 @@ def route_device(destination):
 
 
 def status():
-    return subprocess.run(STATUS, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    """The exit status of docker-tun-status --local; what it printed stays in said_last, for a failed assertion."""
+    global said_last
+    result = subprocess.run(STATUS, capture_output=True, text=True)
+    said_last = result.stdout + result.stderr
+    return result.returncode
 
 
 def said(label):
@@ -83,6 +110,13 @@ def said(label):
     found = [line for line in lines if re.match(rf'\[\w+\] {label}：', line)]
     assert len(found) == 1, lines
     return found[0]
+
+
+def expect(label, verdict):
+    """The line of one check, which must begin with verdict: shown when it does not."""
+    line = said(label)
+    assert line.startswith(verdict), line
+    return line
 
 
 def state():
@@ -100,15 +134,20 @@ def ifindex():
     return int(Path('/sys/class/net', tun, 'ifindex').read_text())
 
 
+def checksum(data):
+    """The Internet checksum (RFC 1071) of data of even length."""
+    total = sum(struct.unpack(f'!{len(data) // 2}H', data))
+    total = (total >> 16) + (total & 0xffff)
+    total += total >> 16
+    return ~total & 0xffff
+
+
 def echo_answered(address, seconds=1):
     """Whether an ICMP echo to address comes back with its payload. SOCKS5 cannot carry ICMP: an answer
     from a public address through the TUN is the core's own, and would show an outage as online."""
     payload = os.urandom(16)
     packet = struct.pack('!BBHHH', 8, 0, 0, os.getpid() & 0xffff, 1) + payload
-    total = sum(struct.unpack(f'!{len(packet) // 2}H', packet))
-    total = (total >> 16) + (total & 0xffff)
-    total += total >> 16
-    packet = packet[:2] + struct.pack('!H', ~total & 0xffff) + packet[4:]
+    packet = packet[:2] + struct.pack('!H', checksum(packet)) + packet[4:]
     with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP) as raw:
         raw.connect((address, 0))           # only what comes from that address
         try:
@@ -188,6 +227,21 @@ def forwarding():
     return (route_device(public) == tun and route_device(upstream) == uplink and route_device(lan) == lan_dev)
 
 
+def as_core(function, *args):
+    """function(*args) with the core's file-system IDs, which is how a process of its own account sees it: root
+    without CAP_SYS_PTRACE (and this container has none, like the real one) may not read the descriptors of another
+    user's process, and its own account may only while the core is dumpable. Per thread; this test has one."""
+    LIBC.setfsgid(CORE_ID)
+    LIBC.setfsuid(CORE_ID)
+    try:
+        # Each call returns the IDs it found: the second one shows whether the first took effect.
+        assert (LIBC.setfsgid(CORE_ID), LIBC.setfsuid(CORE_ID)) == (CORE_ID, CORE_ID)
+        return function(*args)
+    finally:
+        LIBC.setfsuid(0)
+        LIBC.setfsgid(0)
+
+
 def core_pid():
     """By its command line: a root without CAP_SYS_PTRACE cannot read the exe link of another user's process."""
     pids = []
@@ -222,31 +276,37 @@ def fail_core(controller):
 
 uplink, lan_dev = route_device(upstream), route_device(lan)
 first = start()
-assert status() == 0
+assert status() == 0, said_last
 core = core_pid()
-credentials = dict(line.split(':', 1) for line in Path(f'/proc/{core}/status').read_text().splitlines())
-assert int(credentials['CapBnd'], 16) == 1 << 12 | 1 << 13 and int(credentials['NoNewPrivs']) == 1, credentials
+credentials = {key: value.split() for key, value in
+               (line.split(':', 1) for line in Path(f'/proc/{core}/status').read_text().splitlines())}
+# An account of its own, by number, with NET_ADMIN and NET_RAW alone, kept past exec as ambient capabilities.
+assert credentials['Uid'] == credentials['Gid'] == [str(CORE_ID)] * 4 and credentials['Groups'] == [], credentials
+assert [int(credentials[key][0], 16) for key in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')] == \
+    [CAPABILITIES] * 5 and credentials['NoNewPrivs'] == ['1'], credentials
 # What the core was started with, for docker-tun-status to compare: the configuration and the binary. The
 # core reads the copy that config.py accepted, on stdin.
 record = Path('/run/docker-tun.loaded').read_text().split()
 assert record == [hashlib.sha256(path.read_bytes()).hexdigest() for path in (CONFIG, CORE)], record
 assert RUNNING.read_bytes() == CONFIG.read_bytes() and RUNNING.stat().st_mode & 0o777 == 0o600
 assert Path(f'/proc/{core}/cmdline').read_bytes().split(b'\0')[1:4] == [b'run', b'-c', b'stdin']
-# Its stdin is that copy itself, not the file it was made from (here the two hold the same bytes). Root
-# may read the descriptor of a root core whose capabilities it holds; under a UID of its own the core
-# would need this test to have CAP_SYS_PTRACE.
-stdin, running = os.stat(f'/proc/{core}/fd/0'), RUNNING.stat()
+# Its stdin is that copy itself, not the file it was made from (here the two hold the same bytes). Read as the
+# core's own account, which may while the core is dumpable, as setpriv leaves it (/proc/PID/fd is root's if not).
+assert Path(f'/proc/{core}/fd').stat().st_uid == CORE_ID
+stdin, running = as_core(os.stat, f'/proc/{core}/fd/0'), RUNNING.stat()
 assert (stdin.st_dev, stdin.st_ino) == (running.st_dev, running.st_ino), os.readlink(f'/proc/{core}/fd/0')
 assert state() == ['ready', str(core), start_time(core)], state()
-assert said('核心进程').startswith('[PASS]')
+expect('核心进程', '[PASS]')
 # A public echo gets no answer: the core rejects ICMP rather than answer it itself.
 assert route_device(public) == tun and not echo_answered(public)
+expect('出站过滤', '[PASS]')
 # A SIGHUP cannot make the core read its configuration again, which would make the TUN anew without
 # the route in table 2022: it logs that stdin cannot be read twice, and goes on as it was.
 index = ifindex()
 os.kill(core, signal.SIGHUP)
 time.sleep(2)
-assert core_pid() == core and ifindex() == index and forwarding() and status() == 0
+code = status()
+assert (core_pid(), ifindex(), forwarding(), code) == (core, index, True, 0), said_last
 
 # A configuration that sshd rejects, as after an edit with a typo and a reload: SSH closes, the core
 # and the entrypoint stay, status fails, and SSH opens again once the file is repaired.
@@ -254,10 +314,16 @@ typo = Path('/etc/ssh/sshd_config.d/zz-docker-cycle.conf')
 typo.write_text('PasswordAuthentification no\n')
 os.kill(int(Path('/run/sshd.pid').read_text()), signal.SIGHUP)
 until(lambda: not banner(), 10, 'sshd to go', first)
-assert first.poll() is None and forwarding() and core_pid() == core and status() == 1
+code = status()
+assert (first.poll(), forwarding(), core_pid(), code) == (None, True, core, 1), said_last
+# Through at least one retry of the entrypoint (every 10 s): sshd -t rejects the file there, and SSH stays closed.
+time.sleep(13)
+assert first.poll() is None and not banner(), (first.returncode, banner())
+expect('SSH 服务', '[FAIL]')
 typo.unlink()
 until(banner, 30, 'sshd after the repair', first)
-assert forwarding() and status() == 0
+code = status()
+assert (forwarding(), code) == (True, 0), said_last
 
 # Outage: public refused for root and others, TCP and UDP; LAN, upstream and SSH unaffected.
 fail_core(first)
@@ -265,9 +331,14 @@ assert blocked()
 assert route_device(lan) == lan_dev and route_device(upstream) == uplink and banner()
 table = ip_json('route', 'show', 'table', '2022')
 assert len(table) == 1 and str(table[0].get('type')) == '7' and table[0]['dst'] == 'default', table
-assert status() == 1
+assert status() == 1, said_last
 assert re.search(r'^\[FAIL\] 公网路由：\S+ 被拒（内核：No route to host）', said('公网路由'))
-assert said('核心进程').startswith('[FAIL]') and '退出' in said('核心进程')
+assert '退出' in expect('核心进程', '[FAIL]')
+# Only inspect the filter in these controls; no traffic to the shared bridge is needed.
+for hook, chain in (('OUTPUT', EGRESS), ('FORWARD', NO_FORWARD)):
+    subprocess.run(['/usr/sbin/iptables-legacy', '-D', hook, '-j', chain], check=True)
+    problem = expect('出站过滤', '[FAIL]')
+    assert f'{hook} does not jump to {chain} first' in problem, problem
 # Controls: without the terminal rule, or without the guard, the same lookup would go out directly.
 ip('rule', 'del', 'priority', '110')
 assert route_device(public) == uplink
@@ -278,11 +349,15 @@ ip('route', 'del', 'unreachable', 'default', 'table', '2022', 'metric', '32767')
 assert route_device(public) == uplink
 assert f'会从 {uplink} 直连' in said('公网路由')
 
-# In-place recovery puts the guard back and keeps the same entrypoint.
+# In-place recovery puts the guard back and keeps the same entrypoint: within the longest pause between two starts
+# (30 s), and the egress filter with it.
 os.kill(first.pid, signal.SIGCONT)
-until(forwarding, 30, 'recovery', first)
+until(forwarding, 45, 'recovery', first)
 until(lambda: state()[:2] == ['ready', str(core_pid())], 5, 'the state of the new core', first)
-assert first.poll() is None and core_pid() != core and status() == 0
+code = status()
+assert first.poll() is None and core_pid() != core and code == 0, (first.poll(), core, said_last)
+# The restart put the egress filter back with the rest of the policy.
+expect('出站过滤', '[PASS]')
 
 # A core that cannot start: SSH stays, public stays refused, and it recovers by itself.
 fail_core(first)
@@ -294,7 +369,7 @@ until(lambda: state()[:1] == ['down'] and state()[3:] == ['check', '-'], 10, 'th
 until(lambda: 'sing-box check 没有通过' in said('核心进程'), 10, 'the failed step in the status', first)
 CORE.with_suffix('.off').rename(CORE)
 until(lambda: forwarding() and state()[:1] == ['ready'], 60, 'recovery after a failed start', first)
-assert status() == 0
+assert status() == 0, said_last
 
 stop(first)
 good = CONFIG.read_text()
@@ -305,7 +380,7 @@ with_dns['dns']['rules'] = [{'domain': ['dns.cycle.test'], 'action': 'predefined
                             *(with_dns['dns'].get('rules') or [])]
 CONFIG.write_text(json.dumps(with_dns))
 second = start()
-assert status() == 0
+assert status() == 0, said_last
 assert dns_hijacked(public, socket.SOCK_DGRAM), 'UDP 53 on the TUN was not hijacked by the core'
 assert dns_hijacked(public, socket.SOCK_STREAM), 'TCP 53 on the TUN was not hijacked by the core'
 # And nothing else: a hijack that names no port takes ordinary traffic too (measured on 8443).
@@ -346,10 +421,12 @@ for broken in (good[:-3], json.dumps(taken)):
     assert blocked() and route_device(lan) == lan_dev and status() != 0
     CONFIG.write_text(good)
     until(lambda: forwarding() and state()[:1] == ['ready'], 60, 'recovery after a repaired configuration', controller)
-    assert status() == 0
+    assert status() == 0, said_last
     stop(controller)
 print('PASS: fail-closed outage with controls, in-place recovery, SSH through a core that cannot start and '
-      'through a broken configuration, sshd configuration repaired in place, restart in the same namespace, '
-      'configuration on stdin (0600) and a SIGHUP that changes nothing, UDP and TCP 53 hijacked on the TUN and 8443 not, '
-      'public ICMP unanswered with its control, the state of the core and the wording of refused and direct routes')
+      'through a broken configuration, sshd configuration refused through a retry and repaired in place, restart in '
+      'the same namespace, the core as UID 990 with NET_ADMIN and NET_RAW alone, configuration on stdin (0600) and a '
+      'SIGHUP that changes nothing, missing OUTPUT and FORWARD jumps diagnosed separately, '
+      'the filter put back on restart, UDP and TCP 53 hijacked on the TUN and 8443 not, public ICMP unanswered with its '
+      'control, the state of the core and the wording of refused and direct routes')
 PY

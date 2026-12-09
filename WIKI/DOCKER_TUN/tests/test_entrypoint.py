@@ -74,6 +74,8 @@ echo "core $1" >> "$LOG"
 if [[ $1 == check ]]; then echo "$3" > "$ROOT/core.checked"; [[ ! -e $ROOT/check-fails ]]; exit; fi
 [[ ! -e $ROOT/core-fails ]] || exit 7
 [[ $3 != stdin ]] || sha256sum > "$ROOT/core.stdin"
+fds=(/proc/$$/fd/*)
+echo "${fds[*]##*/}" >> "$ROOT/core.fds"
 echo $$ > "$ROOT/core.pid.new" && mv "$ROOT/core.pid.new" "$ROOT/core.pid"
 exec /bin/sleep 90
 '''
@@ -86,6 +88,8 @@ if [[ $1 == -t ]]; then
 fi
 [[ $1 == -D ]] || exit 0
 [[ ! -e $ROOT/sshd-nobind ]] || { /bin/sleep 0.3; echo 'Cannot bind any address.' >&2; exit 255; }
+# A configuration broken while it runs, and reloaded: the new sshd cannot read it and exits.
+[[ ! -e $ROOT/sshd-breaks ]] || { /bin/sleep 0.3; mv "$ROOT/sshd-breaks" "$ROOT/sshd-bad"; exit 255; }
 trap 'exit 3' USR1
 trap 'exit 0' TERM
 echo $$ > "$ROOT/sshd.pid.new" && mv "$ROOT/sshd.pid.new" "$ROOT/sshd.pid"
@@ -147,7 +151,7 @@ class EntrypointTests(unittest.TestCase):
         self.doCleanups()
         self.setUp()
 
-    def start(self, stable_after=60, also=(), **env):
+    def start(self, stable_after=60, also=(), sshd_retry=1, **env):
         text = ENTRY.read_text()
         # Every real path and privilege of the script, each as often as it occurs.
         for pattern, value, count in (*also,
@@ -161,7 +165,7 @@ class EntrypointTests(unittest.TestCase):
                 (r'(?m)^sshd=\S+', f'sshd={self.root}/sshd', 1),
                 (r'(?m)^poll=1\b', 'poll=0.05', 1),
                 (r'(?m)^stable_after=60\b', f'stable_after={stable_after}', 1),
-                (r'(?m)^sshd_retry=10\b', 'sshd_retry=1', 1),
+                (r'(?m)^sshd_retry=10\b', f'sshd_retry={sshd_retry}', 1),
                 (r'\$EUID == 0', '0 == 0', 1),
                 (r'/dev/net/tun \]\]', '/dev/null ]]', 1),
                 (r'/proc/sys/net/ipv6/conf/\$scope/disable_ipv6', f'{self.root}/ipv6', 1),
@@ -273,10 +277,22 @@ class EntrypointTests(unittest.TestCase):
         self.start()
         self.ready()
         self.assertEqual((self.root / "confined").read_text().splitlines(), [
-            'setpriv --inh-caps=-all --ambient-caps=-all --bounding-set=-all,+net_admin,+net_raw --no-new-privs'])
+            'setpriv --reuid=990 --regid=990 --clear-groups --inh-caps=-all,+net_admin,+net_raw '
+            '--ambient-caps=-all,+net_admin,+net_raw --bounding-set=-all,+net_admin,+net_raw --no-new-privs'])
         self.assertEqual((self.root / 'loaded').read_text().split(),
                          [hashlib.sha256((self.root / name).read_bytes()).hexdigest()
                           for name in ('sing-box.json', 'sing-box')])
+
+    def test_core_holds_no_descriptor_of_the_entrypoint(self):
+        # The first core starts before the loop, the next ones in it: each with the same descriptors, none of
+        # them one that the entrypoint waits on.
+        self.start()
+        self.ready()
+        os.kill(self.pid('core'), signal.SIGKILL)
+        self.ready(times=2)
+        first, second = (self.root / 'core.fds').read_text().splitlines()
+        self.assertEqual(first, second)
+        self.assertEqual(set(first.split()), {'0', '1', '2', '3', '255'})     # 3: the listing; 255: the script
 
     def test_killed_core_restarts_in_place_and_sessions_stay(self):
         self.start()
@@ -499,6 +515,25 @@ class EntrypointTests(unittest.TestCase):
         os.kill(self.process.pid, signal.SIGTERM)
         _, errors = self.finish()
         self.assertEqual(errors.count('sshd exited right after it started (status 255)'), 1, errors)
+        self.assertEqual(errors.count('SSH is open again'), 1, errors)
+
+    def test_sshd_that_exits_at_once_on_a_broken_configuration_says_so(self):
+        # sshd -t passed, and the configuration is broken right after: the exit comes early, as with a port that
+        # is taken, but sshd -t now tells the real reason, and that is all the log says, once.
+        (self.root / 'sshd-breaks').write_text('PasswordAuthentification')
+        self.start(sshd_retry=3)                        # well inside one retry, whatever the second it starts in
+        self.until(lambda: (self.root / 'sshd-bad').exists() and self.steps().count('sshd -t') >= 3, 'two refusals')
+        self.assertFalse((self.root / 'sshd.pid').exists())
+        self.assertIsNone(self.process.poll())
+        (self.root / 'sshd-bad').unlink()
+        self.ssh()
+        time.sleep(3.5)                                 # sshd stays up for sshd_retry: then it is said to be open
+        os.kill(self.process.pid, signal.SIGTERM)
+        _, errors = self.finish()
+        self.assertNotIn('right after it started', errors)
+        self.assertEqual(errors.count('sshd rejects its configuration; SSH stays closed until it is repaired: '
+                                      'line 1: Bad configuration option: PasswordAuthentification'), 1, errors)
+        self.assertEqual(errors.count('sshd'), 2, errors)       # and then only that it is open again
         self.assertEqual(errors.count('SSH is open again'), 1, errors)
 
     def test_sshd_is_looked_after_while_the_core_waits(self):

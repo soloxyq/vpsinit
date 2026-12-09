@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """IPv4 policy for the Docker TUN entrypoint. Only prepare and attach write routes; audit reads.
 
-prepare exits with UNUSABLE when the policy is in force but the configuration cannot be used with it.
+prepare exits with UNUSABLE when the policy is in force but the configuration cannot be used with it. It also puts
+in the egress filter, a second layer under the routes; one that cannot be put in is only reported (on stderr, and
+by "egress", which docker-tun-status runs), never a reason to keep the core down.
 """
 
 import ipaddress
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -20,6 +23,15 @@ TUN_METRIC = 10
 IP = "/usr/sbin/ip"
 LEGACY = {(100, "192.168.5.0/24"), (101, "172.17.0.0/16"), (104, "224.0.0.0/4")}
 UNUSABLE = 3
+# The egress filter, in the filter table of iptables-legacy. The host's kernel must have ip_tables loaded (Docker
+# that uses iptables-legacy loads it; install.sh checks), and iptable_filter then loads on demand. Only what those
+# two hold is used (addresses, interfaces, RETURN, DROP): any other match or target would have the host's kernel
+# load a module of its own at the container's request.
+SAVE = "/usr/sbin/iptables-legacy-save"
+RESTORE = "/usr/sbin/iptables-legacy-restore"
+EGRESS = "docker-tun-egress"        # jumped to first from OUTPUT: what may leave other than through the TUN
+NO_FORWARD = "docker-tun-forward"   # jumped to first from FORWARD: nothing is forwarded (ip_forward is 1 here)
+IPTABLES_TIMEOUT = 20
 
 
 class Unusable(ValueError):
@@ -191,6 +203,193 @@ def snapshot():
             inspect_ip("-N", "-4", "route", "show", "table", "all"))
 
 
+def egress_rules(tun, upstream, direct_cidrs):
+    """The egress chain, in order, as (destination, out-interface, target).
+
+    A socket bound to an interface skips the TUN route that does not lead out of it, meets the unreachable
+    default, and the kernel then takes the destination to be on that link: it asks for it by ARP, and sends there
+    whoever answers. The chain lets out what the routes let out directly (loopback, the TUN, the destinations that
+    keep the main table: the same exceptions as the rules) and drops the rest. DROP and not REJECT, which would
+    need a module of its own: a TCP connection that is bound past the TUN waits until it times out.
+    """
+    exceptions = sorted(desired_rules(upstream, direct_cidrs).items())
+    return [(None, "lo", "RETURN"), *([(None, tun, "RETURN")] if tun else []),
+            *((ipaddress.IPv4Network(dest), None, "RETURN") for priority, (dest, _) in exceptions if priority != 110),
+            (None, None, "DROP")]
+
+
+def let_out(tun, *, preparing=False):
+    """Reserve a free name before starting the core. When auditing a running core, also accept its routed TUN."""
+    if tun is None:
+        return None
+    for link in inspect_ip("-d", "link", "show"):
+        if link["ifname"] != tun:
+            continue
+        # check_tun refuses *every* existing interface during prepare, including a persistent TUN or TAP.
+        if preparing or link.get("linkinfo", {}).get("info_kind") != "tun" or link.get("link_type") != "none":
+            return None
+        routes = inspect_ip("-N", "-4", "route", "show", "table", "all")
+        return tun if any(str(r.get("table")) == TABLE and is_tun_route(r, tun) for r in routes) else None
+    return tun
+
+
+def rule_text(rule):
+    dest, interface, target = rule
+    return " ".join([*(["-d", str(dest)] if dest else []), *(["-o", interface] if interface else []), "-j", target])
+
+
+def plain_entry(words):
+    """(destination, out-interface, target) of a rule of iptables-save that names nothing else; None otherwise."""
+    options = dict(zip(words[::2], words[1::2]))
+    if len(options) * 2 != len(words) or set(options) - {"-d", "-o", "-j"} or "-j" not in options:
+        return None
+    try:     # iptables keeps an address with its mask applied: one with host bits is no rule of this filter
+        dest = ipaddress.IPv4Network(options["-d"]) if "-d" in options else None
+    except ValueError:
+        return None
+    return dest, options.get("-o"), options["-j"]
+
+
+# In save output chain/interface names are bare. Only the options printed using xtables_save_string()
+# may consume quoted text across an LF. For other extensions an ambiguous quote ends the audit.
+SAVE_WORD = re.compile(
+    r'-(?:A|i|o|j|g|m) [^ \n]+'
+    r'|--(?:comment|helper|log-prefix|ulog-prefix|nflog-prefix|nfacct-name|path) +"(?:[^"\\]|\\.)*"(?= |\n|\Z)'
+    r'|"(?:[^"\\\n]|\\[^\n])*"(?= |\n|\Z)|[^ "\n][^ \n]*', re.S)
+
+
+def save_records(text):
+    """Yield complete records. A quoted extension string can contain literal LF, even before a colon or '*filter'."""
+    pos = 0
+    while pos < len(text):
+        start = pos
+        if text.startswith("-A ", pos):
+            while pos < len(text) and text[pos] != "\n":
+                if text[pos] == " ":
+                    pos += 1
+                    continue
+                word = SAVE_WORD.match(text, pos)
+                if word is None:
+                    raise ValueError("cannot read quoted argument in iptables-legacy-save rule")
+                pos = word.end()
+        else:
+            end = text.find("\n", pos)
+            pos = len(text) if end < 0 else end
+        yield text[start:pos]
+        pos += 1
+
+
+def filter_chains(text):
+    """The rules of every chain of the filter table in iptables-save's output, in order: {chain: [words]}.
+
+    Split as save writes it, at newlines and single blanks. It prints chain and interface names bare, whatever they
+    hold: any other way of splitting takes a quote, a \\x1f or a no-break space in one for a separator, and reads a
+    chain named like one of this filter's as that chain. Only the strings of extensions are quoted, and a rule with
+    one is no rule of this filter however it is split.
+    """
+    chains, table, seen = {}, None, False
+    for line in save_records(text):
+        if line.startswith("*"):
+            table = line[1:]
+            seen = seen or table == "filter"
+        elif table != "filter":
+            continue
+        elif line.startswith(":"):
+            fields = line[1:].split(" ")
+            if len(fields) != 3 or fields[0] in chains:
+                raise ValueError(f"iptables-legacy-save printed a chain that cannot be read: {line!r}")
+            chains[fields[0]] = []
+        elif line.startswith("-A "):
+            words = line.split(" ")
+            if words[1] not in chains:
+                raise ValueError(f"iptables-legacy-save printed a rule of a chain it did not name: {line!r}")
+            chains[words[1]].append(words[2:])
+    if not seen:
+        raise ValueError("iptables-legacy-save printed no filter table")
+    return chains
+
+
+def egress_audit(chains, tun, upstream, direct_cidrs):
+    """Why a socket bound to an interface could send public IPv4 past the TUN, or this namespace forward; empty
+    while the filter is intact. Each chain must hold exactly its rules and be the first thing its hook does."""
+    problems = []
+    for hook, chain, wanted in (("OUTPUT", EGRESS, egress_rules(tun, upstream, direct_cidrs)),
+                                ("FORWARD", NO_FORWARD, [(None, None, "DROP")])):
+        first = chains.get(hook, [])[:1]
+        if [plain_entry(words) for words in first] != [(None, None, chain)]:
+            problems.append(f"{hook} does not jump to {chain} first" + (f" but to -A {hook} {' '.join(first[0])}"
+                                                                        if first else ""))
+        if chain not in chains:
+            problems.append(f"missing chain {chain}")
+            continue
+        present = [plain_entry(words) for words in chains[chain]]
+        if present != wanted:
+            texts = [rule_text(rule) if rule else " ".join(words) for rule, words in zip(present, chains[chain])]
+            problems.append(f"chain {chain} holds [{'; '.join(texts)}], expected [{'; '.join(map(rule_text, wanted))}]")
+    return problems
+
+
+def iptables(argv, data=None):
+    """Run iptables-legacy-save or -restore; what it said when it failed, with the line of the input it names."""
+    name = os.path.basename(argv[0])
+    try:
+        result = subprocess.run(argv, input=data, capture_output=True, text=True, timeout=IPTABLES_TIMEOUT)
+    except FileNotFoundError:
+        raise RuntimeError(f"there is no {argv[0]}: the image lacks the package iptables") from None
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{name} took more than {IPTABLES_TIMEOUT}s") from None
+    if result.returncode:
+        said = " ".join((result.stderr or result.stdout).split())
+        if "do you need to insmod?" in said:    # libiptc's words for a kernel without ip_tables
+            said += ("; the host's kernel has no ip_tables loaded, and a container cannot load it: on the host, "
+                     "modprobe ip_tables and list it in /etc/modules-load.d/, then restart the container")
+        # restore names only the number: "line 5 failed", or "Error occurred at line: 5" for a bad argument.
+        number = re.search(r"\bline:? ([0-9]+)", said)
+        lines = (data or "").splitlines()
+        if number and 0 < int(number[1]) <= len(lines):
+            said += f" ({lines[int(number[1]) - 1]})"
+        raise RuntimeError(f"{name} failed with status {result.returncode}: {said or 'no message'}")
+    return result.stdout
+
+
+def egress_script(chains, tun, upstream, direct_cidrs):
+    """iptables-legacy-restore --noflush input that makes the filter whole in one commit, whatever it holds now.
+
+    Naming a chain that exists empties it, and one that does not creates it; the jumps that are there go, and
+    one goes in first. Rules of others are left as they are: after the jump they can drop more, never let more out.
+    """
+    lines = ["*filter", f":{EGRESS} - [0:0]", f":{NO_FORWARD} - [0:0]"]
+    for hook, chain in (("OUTPUT", EGRESS), ("FORWARD", NO_FORWARD)):
+        jumps = sum(plain_entry(words) == (None, None, chain) for words in chains.get(hook, []))
+        lines += [f"-D {hook} -j {chain}"] * jumps + [f"-I {hook} 1 -j {chain}"]
+    lines += [f"-A {EGRESS} {rule_text(rule)}" for rule in egress_rules(tun, upstream, direct_cidrs)]
+    lines += [f"-A {NO_FORWARD} -j DROP", "COMMIT", ""]
+    return "\n".join(lines)
+
+
+def guard_egress(tun, upstream):
+    """Put the egress filter in, or say why it is not; never raises. The routes stand alone without it: a core
+    kept down would not close what it closes, and the repair (installing iptables) goes through the core."""
+    try:
+        tun = let_out(tun, preparing=True)
+        chains = filter_chains(iptables([SAVE, "-t", "filter"]))
+        if not egress_audit(chains, tun, upstream, DIRECT_CIDRS):
+            return
+        try:
+            iptables([RESTORE, "--noflush", "-w", "5"], egress_script(chains, tun, upstream, DIRECT_CIDRS))
+            failed = None
+        except RuntimeError as exc:
+            failed = exc    # it may have committed all the same (killed late, or the counters refused): look
+        problems = egress_audit(filter_chains(iptables([SAVE, "-t", "filter"])), tun, upstream, DIRECT_CIDRS)
+        if problems:
+            raise ValueError(f"{failed}; " * bool(failed) + "not intact after it was put in: " + "; ".join(problems))
+        if failed:
+            print(f"docker-tun: {failed}; the egress filter is in place all the same", file=sys.stderr)
+    except Exception as exc:    # whatever it is: TypeError as much as OSError
+        print(f"docker-tun: the egress filter is not in place ({exc}); the core starts all the same, and "
+              "docker-tun-status reports it", file=sys.stderr)
+
+
 def ready(links, tun, address):
     for link in links:
         if link["ifname"] == tun:
@@ -212,6 +411,7 @@ def ensure(tun, upstream):
     problems = audit(*snapshot(), tun, upstream, DIRECT_CIDRS, forwarding=False)
     if problems:
         raise ValueError("Policy is not intact: " + "; ".join(problems))
+    guard_egress(tun, upstream)
 
 
 def uplink(tun, address, upstream):
@@ -266,6 +466,16 @@ def main(args):
         if problems:
             raise ValueError("; ".join(problems))
         print(f"{len(desired_rules(upstream, DIRECT_CIDRS))} rules, table {TABLE} default dev {tun} over unreachable")
+    elif action == "egress":
+        upstream, = params
+        allowed = let_out(tun)
+        problems = egress_audit(filter_chains(iptables([SAVE, "-t", "filter"])), allowed, upstream, DIRECT_CIDRS)
+        if problems:
+            raise ValueError("; ".join(problems))
+        rules = egress_rules(allowed, upstream, DIRECT_CIDRS)[:-1]
+        print(f"OUTPUT first to {EGRESS}: {', '.join(interface or str(dest) for dest, interface, _ in rules)} "
+              f"return, the rest drops; FORWARD first to {NO_FORWARD}: everything drops"
+              + ("" if allowed else f" ({tun} is not the routed TUN, not let out)"))
     else:
         raise ValueError(f"Unknown operation {action}")
 
@@ -276,5 +486,5 @@ if __name__ == "__main__":
     except Unusable as exc:
         print(f"docker-tun: {exc}", file=sys.stderr)
         sys.exit(UNUSABLE)
-    except (KeyError, ValueError, OSError, subprocess.SubprocessError) as exc:
+    except (KeyError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         sys.exit(f"docker-tun: {exc}")

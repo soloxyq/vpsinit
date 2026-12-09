@@ -18,6 +18,7 @@ import copy
 import errno
 import fcntl
 import hashlib
+import importlib.util
 import io
 import ipaddress
 import json
@@ -280,6 +281,17 @@ ZONE_KEEPS_ON = ('owned DNS mappings, routes and guard removed, but the DNS conn
                  + OFF_DONE + '; ')
 LOCK_BUSY = '另一个 xq-proxyctl 正在执行：等待 60 秒后仍未拿到控制锁 {}；请等它结束后重试'
 CONTROLLER_ID = 'controller ' + hashlib.sha256(CONTROLLER.read_bytes()).hexdigest()[:12]
+
+
+DELETE_DNS_NAT = ('nft', 'delete', 'chain', 'inet', 'xq_proxy', 'dns_nat_output')
+
+
+def upgrade_module():
+    """upgrade.py of this directory (whatever controller the tests run), for its own view of a clean OFF."""
+    spec = importlib.util.spec_from_file_location('upgrade_under_test', Path(__file__).with_name('upgrade.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def given(call):
@@ -1117,6 +1129,20 @@ class FakeKernel:
             if not self.guard:
                 code, stderr = 1, 'Error: No such file or directory'
             self.guard, self.table = False, ''
+        elif a == ('nft','delete','chain','inet','xq_proxy','dns_nat_output'):
+            # As nft 1.0.9 on kernel 6.18: a base chain goes with its rules; an absent one is an error.
+            if not self.guard or 'dns_nat_output' not in chains(self.table):
+                code, stderr = 1, 'Error: Could not process rule: No such file or directory'
+            else:
+                kept, skipping = [], False
+                for line in self.table.splitlines(True):
+                    if line.strip().startswith('chain dns_nat_output {'):
+                        skipping = True
+                    if not skipping:
+                        kept.append(line)
+                    elif line.strip() == '}':
+                        skipping = False
+                self.table = ''.join(kept)
         elif a == ('nft','-j','list','ruleset'):
             stdout = self.ruleset()
         elif a == (self.conntrack,'-L','-f','ipv4','--zone','20262'):
@@ -6437,6 +6463,288 @@ class ControllerTests(unittest.TestCase):
             code, out, err = self.run_entry(None, argv=argv)
             self.assertEqual((code, err), (0, ''))
             self.assertEqual(out.splitlines(), expected)
+
+    # ---- 2026-12-09 (revision C, item 13): OFF over a record set aside stops the DNS rewrite first
+    def zone_mapping(self, sport):
+        """A UDP query to WSL's resolver translated to the entry, as conntrack lists it (zone and DNS mark)."""
+        return ZONE_ENTRY.format(mark=DNS_MARK).replace('sport=40000', f'sport={sport}').replace(
+            'dport=40000', f'dport={sport}')
+
+    def dns_keeps_coming(self):
+        """Applications whose DNS keeps going out: one new query per conntrack delete round, which
+        becomes a mapping exactly while the loaded guard has its rewrite chain (dns_nat_output)."""
+        self.ports = iter(range(41000, 60000))
+        self.created = []
+
+        def after(call, data):
+            if call == (str(self.conntrack), *CONNTRACK_DELETE) and self.kernel.guard \
+                    and 'dns_nat_output' in chains(self.kernel.table):
+                entry = self.zone_mapping(next(self.ports))
+                self.kernel.zone_entries.append(entry)
+                self.created.append(entry)
+        self.kernel.after_call = after
+
+    def corrupt(self, text='{"uid": 999,'):
+        for old in self.state_dir.glob('state.json.unreadable-*'):
+            old.unlink()
+        self.statefile.write_text(text)
+
+    def assert_clean_off(self, output, label=''):
+        self.assertIn('代理状态：已关闭（恢复原网络）', output, label)
+        self.assertEqual(self.kernel.zone_entries, [], label)
+        self.assertFalse([rule for rule in self.kernel.rules4 if rule['priority'] in RESERVED4], label)
+        self.assertFalse([rule for rule in self.kernel.rules6 if rule['priority'] in RESERVED6], label)
+        self.assertEqual((self.kernel.routes4, self.kernel.routes6, self.kernel.guard, self.kernel.core),
+                         ([], [], False, False), label)
+        self.assertFalse(self.enabled.exists() or self.runtime.exists(), label)
+        state = self.load_state()
+        self.assertEqual((state['phase'], state.get('unreadable_recovery')), ('off', None), label)
+        # The core UID taken for the guard is the guard's alone: never recorded (owned_rule by shape).
+        self.assertNotIn('uid', state, label)
+
+    # ---- upgrade.py's view of the same machine
+    def upgrade_view(self):
+        """upgrade.py's off_residue() (what --check and --install refuse over) on the fake machine: its
+        files copied below a root of its own, its commands answered by the same fake kernel."""
+        U = upgrade_module()
+        root = Path(tempfile.mkdtemp(prefix='xq-upgrade-view-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        state = root / 'var' / 'lib' / 'xq-proxy'
+        state.mkdir(parents=True)
+        for directory, mode in ((root, 0o755), (root / 'var', 0o755), (root / 'var' / 'lib', 0o755), (state, 0o700)):
+            directory.chmod(mode)
+        for directory in (root / 'run', root / 'etc'):
+            directory.mkdir()
+            directory.chmod(0o755)
+        for path in self.state_dir.iterdir():
+            if path.is_file() and not path.is_symlink():
+                copied = state / path.name
+                shutil.copyfile(path, copied)
+                copied.chmod(0o600)
+        if os.path.lexists(self.statefile) and not (self.statefile.is_file() and not self.statefile.is_symlink()):
+            (state / 'state.json').write_text('not a regular file in the controller sandbox')
+            (state / 'state.json').chmod(0o600)
+        if self.runtime.exists():
+            (root / 'run' / 'xq-proxy-enabled').write_text('on\n')
+        if self.resolv.exists():
+            (root / 'etc' / 'resolv.conf').write_bytes(self.resolv.read_bytes())
+        kernel = self.kernel
+
+        def answer(args, data=None, timeout=60):
+            def ask(*command):
+                r = kernel.run(list(command), check=False)
+                return SimpleNamespace(returncode=r.returncode, stdout=r.stdout, stderr=r.stderr)
+            if args[:3] == ['systemctl', 'show', U.SERVICE]:
+                active, sub = kernel.core_active_state or (('active', 'running') if kernel.core else ('inactive', 'dead'))
+                values = dict(LoadState='loaded', ActiveState=active, SubState=sub, UnitFileState='disabled',
+                              FragmentPath=str(U.UNIT_DIR / U.SERVICE), DropInPaths='', NeedDaemonReload='no',
+                              MainPID=kernel.main_pid if active == 'active' else '0')
+                return SimpleNamespace(returncode=0, stdout=''.join(f'{k}={v}\n' for k, v in values.items()), stderr='')
+            if args[:3] == ['systemctl', 'show', U.BOOT]:
+                values = dict(LoadState='loaded', ActiveState='active', SubState='exited', UnitFileState='enabled',
+                              FragmentPath=str(U.UNIT_DIR / U.BOOT), DropInPaths='', NeedDaemonReload='no', MainPID='0')
+                return SimpleNamespace(returncode=0, stdout=''.join(f'{k}={v}\n' for k, v in values.items()), stderr='')
+            if args == ['nft', '-j', 'list', 'tables']:
+                return ask('/usr/sbin/nft', '-j', 'list', 'tables')
+            if len(args) == 5 and args[:2] == ['ip', '-j'] and args[3:] == ['rule', 'show']:
+                # ip -j without -N: the controller's fake lists the -N form, which own_rule() takes as well.
+                return SimpleNamespace(returncode=0, stdout=json.dumps(kernel.listed_rules(args[2])), stderr='')
+            if len(args) == 8 and args[:3] == ['ip', '-N', '-j'] and args[4:] == ['route', 'show', 'table', 'all']:
+                return ask('/usr/sbin/ip', *args[1:])
+            if args == ['ip', '-j', 'link', 'show']:
+                return ask('/usr/sbin/ip', '-j', 'link', 'show')
+            if args == [U.CONNTRACK, '-L', '-f', 'ipv4', '--zone', str(U.DNS_ZONE)]:
+                return ask(str(self.conntrack), '-L', '-f', 'ipv4', '--zone', '20262')
+            raise AssertionError('upgrade.py asked the fake machine something unexpected: ' + repr(args))
+
+        system = U.System(root, runner=answer)
+        system.families = lambda: ('-4',) if kernel.no_ipv6 else ('-4', '-6')
+        return U.off_residue(system)
+
+    # ---- the regressions
+    def test_off_over_a_set_aside_record_stops_translating_before_it_deletes_mappings(self):
+        for from_boot in (False, True):
+            for retry in (False, True):
+                label = f"{'boot-off' if from_boot else 'off'}{', over the recovery record' if retry else ''}"
+                with self.subTest(label):
+                    self.reset()
+                    self.corrupt()
+                    if retry:
+                        # The first OFF stopped where it began (nft could not list the tables): the record
+                        # set aside, the recovery record in its place, nothing else changed.
+                        self.kernel.tables_error = (1, 'Error: Could not process rule: Operation not permitted')
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            self.assertEqual(self.run_entry('off')[0], 1)
+                        self.kernel.tables_error = None
+                        self.assertTrue(self.load_state()['unreadable_recovery'])
+                        self.kernel.calls.clear()
+                    self.kernel.zone_entries = [self.zone_mapping(40000)]
+                    self.dns_keeps_coming()
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        result, output = self.capture('off', from_boot=from_boot)
+                    self.assertEqual(result, 0, output)
+                    # No mapping was made after the first delete: the rewrite chain had gone before it.
+                    self.assertEqual(self.created, [])
+                    calls = self.kernel.calls
+                    load, stop = calls.index(('nft', '-f', '-')), calls.index(('systemctl', 'stop', 'xq-proxy.service'))
+                    first_delete = calls.index((str(self.conntrack), *CONNTRACK_DELETE))
+                    self.assertLess(load, stop)
+                    self.assertLess(stop, first_delete)
+                    # The stop form, for the core account's UID as ON takes it (the harness's getpwnam: 999).
+                    loaded = chains(self.kernel.loads[-1])
+                    self.assertNotIn('dns_nat_output', loaded)
+                    self.assertIn('meta skuid != 999 meta nfproto ipv4 meta l4proto { tcp, udp } th dport 53 '
+                                  'counter reject with icmpx type admin-prohibited', loaded['dns_zone_output'])
+                    self.assert_clean_off(output, label)
+                    (kept,) = self.state_dir.glob('state.json.unreadable-*')
+                    self.assertEqual(kept.read_text(), '{"uid": 999,')
+                    self.assertIn((syslog.LOG_WARNING, 'off over a state record set aside: shutdown-stage guard loaded '
+                                   'for the xq-proxy account (uid 999, not recorded)'), self.syslog.records)
+
+    def test_off_over_a_set_aside_record_without_the_core_account_or_a_gateway(self):
+        def no_account():
+            def missing(name):
+                raise KeyError(f'getpwnam(): name not found: {name!r}')
+            self.g['pwd'] = SimpleNamespace(getpwnam=missing)
+        def no_gateway():
+            # No default route while the record is set aside: it names no host or interface.
+            self.kernel.main_routes = [{'dst': '172.21.32.0/20', 'dev': 'eth0'}]
+        for label, arrange in (('no core account', no_account), ('no gateway on record', no_gateway)):
+            with self.subTest(label):
+                self.reset()
+                self.corrupt()
+                arrange()
+                self.kernel.zone_entries = [self.zone_mapping(40000)]
+                self.dns_keeps_coming()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    result, output = self.capture('off')
+                self.assertEqual(result, 0, output)
+                self.assertEqual(self.created, [])
+                calls = self.kernel.calls
+                # The rewrite chain goes before the core stops, nothing else of the guard is changed
+                # (no load), and the guard as a whole goes last as always.
+                self.assertNotIn(('nft', '-f', '-'), calls)
+                self.assertLess(calls.index(DELETE_DNS_NAT), calls.index(('systemctl', 'stop', 'xq-proxy.service')))
+                self.assertLess(calls.index(DELETE_DNS_NAT), calls.index((str(self.conntrack), *CONNTRACK_DELETE)))
+                self.assertEqual(calls.count(DELETE_DNS_NAT), 1)
+                self.assert_clean_off(output, label)
+                why = 'no xq-proxy account' if label == 'no core account' else 'no gateway on record'
+                self.assertIn((syslog.LOG_WARNING, f'off over a state record set aside ({why}): DNS rewrite chain '
+                               'dns_nat_output removed, the rest of the loaded guard kept'), self.syslog.records)
+
+    def test_a_rewrite_chain_still_listed_after_its_deletion_stops_the_off(self):
+        """The deletion is shown by listing again: a chain still loaded after nft returned 0 would keep making
+        mappings, so OFF stops there with the guard kept, and the next OFF finishes."""
+        self.corrupt()
+        self.g['pwd'] = SimpleNamespace(getpwnam=lambda name: (_ for _ in ()).throw(KeyError(name)))
+        kept_table = []
+
+        def back(call, data):
+            if call == DELETE_DNS_NAT and not kept_table:
+                kept_table.append(self.kernel.table)
+        def restore(call, data):
+            if call == DELETE_DNS_NAT and len(kept_table) == 1:
+                self.kernel.table = kept_table.pop()
+                kept_table.append(None)
+        self.kernel.on_call, self.kernel.after_call = back, restore
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, out, err = self.run_entry('off')
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('无法删除 DNS 改写链 dns_nat_output，DNS 映射会不断产生；guard 保留', err)
+        self.assertTrue(self.kernel.guard)
+        self.assertNotIn((str(self.conntrack), *CONNTRACK_DELETE), self.kernel.calls)
+        self.kernel.on_call = self.kernel.after_call = None
+        with contextlib.redirect_stderr(io.StringIO()):
+            result, output = self.capture('off')
+        self.assertEqual(result, 0, output)
+        self.assert_clean_off(output)
+
+    def test_a_converged_off_from_a_set_aside_record_is_a_clean_off_for_the_upgrade(self):
+        """修好后能继续升级: what upgrade.py --check and --install refuse over (off_residue), read from the
+        same machine. Before: the record that cannot be read and everything ON left. After OFF: nothing."""
+        U = upgrade_module()
+        self.corrupt()
+        self.kernel.zone_entries = [self.zone_mapping(40000)]
+        on, issues = self.upgrade_view()
+        self.assertTrue(on)
+        self.assertIn(f'{U.STATEFILE} 不是有效的 JSON', issues)
+        self.dns_keeps_coming()
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, out, err = self.run_entry('off')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.upgrade_view(), (False, []))
+        # And the controller agrees: status is 0, and a first ON starts from here.
+        self.assertEqual(self.capture('status')[0], 0)
+        result, output = self.capture('on')
+        self.assertEqual(result, 0, output)
+
+    def test_the_core_uid_taken_for_the_guard_is_never_recorded(self):
+        """The rule at 18401 of a core UID that has since changed (the account made again) is this
+        feature's by its shape while the record names no UID: OFF deletes it, so neither upgrade.py
+        (any rule at 18400-18402 is residue) nor the next ON (a reserved priority in use) stops at it."""
+        self.replace_rule('-4', 18401, {'priority': 18401, 'src': 'all', 'uid_start': 998, 'uid_end': 998,
+                                        'table': '254'})
+        self.corrupt()
+        self.kernel.zone_entries = [self.zone_mapping(40000)]
+        self.dns_keeps_coming()
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, out, err = self.run_entry('off')
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse([rule for rule in self.kernel.rules4 if rule['priority'] == 18401])
+        self.assertNotIn('uid', self.load_state())
+        self.assertEqual(self.upgrade_view(), (False, []))
+        result, output = self.capture('on')
+        self.assertEqual(result, 0, output)
+
+    def test_a_stop_between_setting_aside_and_the_recovery_record_keeps_the_record(self):
+        """Item 20 (2026-12-07): state.json that is not a regular file is renamed, not linked; an OFF
+        stopped (Ctrl-C, SIGTERM) after the rename and before the recovery record takes its place
+        still leaves the recovery record, so the next OFF knows the zone, mark and entry it owns."""
+        class StopAtReplace(Euid):
+            def replace(inner, source, target):
+                if Path(target) == self.statefile and '-recovery-' in Path(source).name and not stopped:
+                    stopped.append(source)
+                    raise KeyboardInterrupt
+                return os.replace(source, target)
+        for label, corrupt in (('directory', lambda: self.statefile.mkdir()),
+                               ('dangling symlink', lambda: self.statefile.symlink_to(self.state_dir / 'nowhere'))):
+            with self.subTest(label):
+                self.reset()
+                self.statefile.unlink()
+                corrupt()
+                stopped = []
+                self.g['os'] = StopAtReplace(os.geteuid())
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+                    self.g['set_aside_state'](ValueError('state.json 不是有效的 JSON'))
+                self.g['os'] = os
+                self.assertEqual(len(stopped), 1)
+                self.assertTrue(self.statefile.is_file() and not self.statefile.is_symlink())
+                record = self.load_state()
+                self.assertEqual((record['phase'], record['unreadable_recovery'], record['dns_zone'], record['dns_mark']),
+                                 ('disabling', True, 20262, DNS_MARK))
+                self.assertEqual(len(list(self.state_dir.glob('state.json.unreadable-*'))), 1)
+                self.assertEqual(list(self.state_dir.glob('.state.json-recovery-*')), [])
+                with contextlib.redirect_stderr(io.StringIO()):
+                    result, output = self.capture('off')
+                self.assertEqual(result, 0, output)
+                self.assertEqual(self.load_state()['phase'], 'off')
+                for old in self.state_dir.glob('state.json.unreadable-*'):
+                    shutil.rmtree(old) if old.is_dir() and not old.is_symlink() else old.unlink()
+        with self.subTest('stopped before the rename: state.json as it was, no temporary file left'):
+            class StopAtRename(Euid):
+                def rename(inner, source, target):
+                    raise KeyboardInterrupt
+            self.reset()
+            self.statefile.unlink()
+            self.statefile.mkdir()
+            self.g['os'] = StopAtRename(os.geteuid())
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+                self.g['set_aside_state'](ValueError('state.json 不是有效的 JSON'))
+            self.g['os'] = os
+            self.assertTrue(self.statefile.is_dir())
+            self.assertEqual(list(self.state_dir.glob('state.json.unreadable-*')), [])
+            self.assertEqual(list(self.state_dir.glob('.state.json-recovery-*')), [])
+            self.statefile.rmdir()
 
     def test_unreadable_state_recovery_is_retryable_across_every_off_interruption(self):
         # Reproduces the Revision A gap: corrupt state.json + transient failure during 1st OFF must keep

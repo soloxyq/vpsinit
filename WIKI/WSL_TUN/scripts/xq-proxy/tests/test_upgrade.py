@@ -635,18 +635,19 @@ class ReleaseAndSourceTests(Rehearsal):
                             '13d565953691edf55f28845e2d86b415f7b9db5cfc37bc9631aa9bfadeb6be5e': '2026-11-27',
                             'a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78': '2026-11-28',
                             '6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be': '2026-12-04',
-                            'a77a5d894e086bff364f2dbdecb58ebec5a6fded1f677ef194e0f70be7b1d882': '2026-12-05'},
+                            'a77a5d894e086bff364f2dbdecb58ebec5a6fded1f677ef194e0f70be7b1d882': '2026-12-05',
+                            '072373a8e6c1f20ae80e5548fd6d4fce1e8603924bad48922b442a1075e6cf9a': '2026-12-09'},
             SERVICE: {'c1d5352ada541ee0eccfbe8381181e83c451b5f3cf44c3788ceb0573ce412a37': '2026-11-14、2026-11-15',
                       'bb58a34dfd8f4df94b5624baf4b4ef5ace20f92ff71964f5de992a404a3b97e0': '2026-11-27',
                       '0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6': '2026-11-28',
-                      'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04、2026-12-05'},
+                      'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04、2026-12-05、2026-12-09'},
             BOOT: {'5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4':
-                   '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04、2026-12-05'},
+                   '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04、2026-12-05、2026-12-09'},
             'proxy.bash': {'7497fe2cdac850694e68e4b23867b87223638bf9c46433db33c58f6ba5928799':
                            '2026-11-14、2026-11-15、2026-11-27',
                            'b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c': '2026-11-28',
                            'd20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305': '2026-12-04',
-                           '1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0': '2026-12-05'},
+                           '1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0': '2026-12-05、2026-12-09'},
         }
         self.assertEqual(sorted(PUBLISHED), sorted(U.NAMES))
         for name, revisions in known.items():
@@ -1556,8 +1557,8 @@ class InstallTests(Rehearsal):
         self.assertEqual(code, 1, out)
         self.assertEqual(box.installed(U.UNIT_DIR / SERVICE)[0], SERVICE_OLD)
         self.assertIn('文件已恢复，但 systemctl daemon-reload 失败', out)
-        self.assertIn('请执行 sudo systemctl daemon-reload', out)
         (backup,) = box.backups()
+        self.assertIn(f'排除原因后执行 sudo python3 -I {U.SCRIPT} --rollback /var/backups/{backup.name}（补做 daemon-reload', out)
         self.assertEqual(box.manifest(backup)['result'], 'restore-failed')
         self.assertEqual(box.host.reloads, 0)
         box.host.loaded[SERVICE] = SERVICE_NEW                 # what the failed reload may have left loaded
@@ -1566,6 +1567,8 @@ class InstallTests(Rehearsal):
         self.assertIn('在内存中的副本与磁盘不同', out)
         self.assertEqual(box.host.reloads, 1)
         self.assertEqual(box.host.loaded, {SERVICE: SERVICE_OLD, BOOT: BOOT_OLD})
+        self.assertEqual(box.manifest(backup)['result'], 'rolled-back')
+        self.assertIn('restore-failed', [item['result'] for item in box.manifest(backup)['history']])
 
     def test_failure_writing_a_later_file_restores_the_earlier_ones(self):
         for failure in (OSError(28, 'No space left on device'), KeyboardInterrupt()):
@@ -1690,7 +1693,10 @@ class InstallTests(Rehearsal):
                                  'the status of the controller put back, never of the file that was not ours')
 
     def test_systemd_still_holding_the_old_units_after_the_reload_fails_the_upgrade(self):
-        """T5: daemon-reload returned 0 but systemd still reports NeedDaemonReload=yes."""
+        """T5: daemon-reload returned 0 but systemd still reports NeedDaemonReload=yes. The restore's own
+        daemon-reload loads nothing either, so the restore is not complete (2026-12-09, revision C: before it,
+        the record said restored and nothing stood in the way of the next upgrade): restore-failed, until a
+        --rollback of the backup has reloaded and checked; then the upgrade goes on (修好后能继续升级)."""
         box = self.box(layout='2026-11-15', sources=NEW_UNITS)
         box.host.fail[('systemctl', 'daemon-reload')] = done(0)          # says it did, loads nothing
         code, out = box.main('--install')
@@ -1699,7 +1705,26 @@ class InstallTests(Rehearsal):
                       'daemon-reload', out)
         self.assertEqual(box.installed(U.UNIT_DIR / SERVICE)[0], SERVICE_OLD)
         self.assertEqual(box.installed(U.UNIT_DIR / BOOT)[0], BOOT_OLD)
-        self.assertEqual(box.manifest(box.backups()[0])['result'], 'restored')
+        (backup,) = box.backups()
+        self.assertEqual(box.manifest(backup)['result'], 'restore-failed')
+        self.assertIn('恢复后的核对没有通过：', out)
+        self.assertIn('  - xq-proxy.service 仍需 daemon-reload（NeedDaemonReload=yes）', out)
+        self.assertIn(f'排除原因后执行：sudo python3 -I {U.SCRIPT} --rollback /var/backups/{backup.name}', out)
+        self.assertNotIn('已恢复本次替换前的文件', out)
+        for action in ('--check', '--install'):
+            code, out = box.main(action)
+            self.assertEqual(code, 1, out)
+            self.assertIn(f'--rollback /var/backups/{backup.name}', out)
+        self.assertEqual(len(box.backups()), 1)
+        del box.host.fail[('systemctl', 'daemon-reload')]                # the fault is gone
+        code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+        self.assertEqual(code, 0, out)
+        self.assertIn('rolled-back（原为 restore-failed）', out)
+        self.assertEqual(box.host.loaded, {SERVICE: SERVICE_OLD, BOOT: BOOT_OLD})
+        code, out = box.main('--check')
+        self.assertEqual(code, 0, out)
+        out = self.install(box)
+        self.assertEqual(box.host.loaded, {SERVICE: SERVICE_NEW, BOOT: BOOT_NEW})
 
     def test_the_core_unit_is_judged_as_systemd_holds_it_after_the_reload(self):
         """C3: the unit systemd held before the upgrade (a release before 2026-11-28: no prepare, no capability
@@ -2509,14 +2534,13 @@ class RollbackTests(Rehearsal):
                 for action in ('--check', '--install'):
                     code, out = box.main(action)
                     self.assertIn(f'未完成的回滚：/var/backups/{backup.name}（{started} 开始，清单结果仍是 rolling-back', out)
-                    if restored:
-                        self.assertEqual(code, 1, out)
-                        self.assertIn('不能升级（未改动任何东西）：', out)
-                        self.assertIn(f'/var/backups/{backup.name} 的回滚（{started} 开始）没有完成', out)
-                        self.assertIn(f'先补完回滚：sudo python3 -I {U.SCRIPT} --rollback /var/backups/{backup.name}', out)
-                    else:                       # nothing was put back: every file is this directory's still
-                        self.assertEqual(code, 0, out)
-                        self.assertIn('已是本目录的版本，无需升级', out)
+                    # Even when nothing was put back and every file is this directory's still: the record is
+                    # finished first, whether or not any file is to be replaced.
+                    self.assertEqual(code, 1, out)
+                    self.assertIn('不能升级（未改动任何东西）：', out)
+                    self.assertIn(f'/var/backups/{backup.name} 的回滚（{started} 开始）没有完成', out)
+                    self.assertIn(f'先补完回滚：sudo python3 -I {U.SCRIPT} --rollback /var/backups/{backup.name}', out)
+                    self.assertNotIn('已是本目录的版本，无需升级', out)
                     self.assertEqual(box.snapshot(), before, action)
                 code, out = box.main('--rollback', logical)
                 self.assertEqual(code, 0, out)
@@ -2887,6 +2911,489 @@ class FreshNamespaceTests(Rehearsal):
         self.assertEqual(code, 0, out)
         self.assertEqual(box.installed(U.CONTROLLER)[0], CTL_1114)
 
+    def test_a_failure_record_is_closed_only_from_a_clean_off_of_the_real_kernel(self):
+        """2026-12-09 (revision C, item 14): the close-out reads the real kernel as any rollback does."""
+        box = self.box(layout='2026-11-15', sources=NEW_UNITS)
+        real = U.System()
+
+        def answer(args, *, data=None, timeout=60):
+            args = [str(item) for item in args]
+            if args[0] in ('nft', 'ip', U.CONNTRACK) and args != ['ip', '-j', '-4', 'route', 'show', 'table', 'main']:
+                self.assertTrue(read_only(args), args)
+                return real.run(args, data=data, timeout=timeout)
+            return box.host.answer(args, data)
+
+        box.system.run = answer
+        self.install(box)
+        (backup,) = box.backups()
+        box.host.fail[('systemctl', 'daemon-reload')] = [done(1, '', 'Access denied')]
+        code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+        self.assertEqual(code, 1, out)
+        box.host.read_units()
+        sh(['nft', 'add', 'table', 'inet', 'xq_proxy'])
+        try:
+            code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+        finally:
+            sh(['nft', 'delete', 'table', 'inet', 'xq_proxy'])
+        self.assertEqual(code, 1, out)
+        self.assertIn('内核中仍有防直连规则表 inet xq_proxy', out)
+        self.assertEqual(box.manifest(backup)['result'], 'rollback-failed')
+        code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(box.manifest(backup)['result'], 'rolled-back')
+
+
+FILES = ((U.CONTROLLER, 'xq-proxyctl'), (U.UNIT_DIR / SERVICE, SERVICE), (U.UNIT_DIR / BOOT, BOOT),
+         (Path(USER_FILE), 'proxy.bash'))
+
+
+def failing_write(target, data, error):
+    """write_file() that raises `error` for `target` written with `data`, while `armed` holds True."""
+    real, armed = U.write_file, [True]
+
+    def write_file(system, logical, payload, *rest, **options):
+        if armed[0] and Path(logical) == Path(target) and payload == data:
+            raise error
+        return real(system, logical, payload, *rest, **options)
+    return write_file, armed
+
+
+class RecordLifecycleTests(Rehearsal):
+    """2026-12-09 (revision C, item 14). A failure record stands in the way of --check and --install until a
+    --rollback of its backup has put back the rest, checked every file and systemd, and recorded rolled-back;
+    then the upgrade goes on."""
+
+    def outside_backups(self, box):
+        return {path: value for path, value in box.snapshot()[0].items() if not path.startswith('/var/backups/')}
+
+    def assert_layout(self, box, layout):
+        for logical, name in FILES:
+            self.assertEqual(box.installed(logical)[0], LAYOUTS[layout][name], logical)
+
+    def assert_blocked(self, box, backup, said):
+        """--check and --install refuse, name the backup and its --rollback, and change nothing."""
+        before = box.snapshot()
+        count = len(box.backups())
+        box.host.calls.clear()
+        for action in ('--check', '--install'):
+            code, out = box.main(action)
+            self.assertEqual(code, 1, out)
+            self.assertIn('不能升级（未改动任何东西）：', out)
+            self.assertIn(said, out)
+            self.assertIn(f'sudo python3 -I {U.SCRIPT} --rollback /var/backups/{backup.name}', out)
+            self.assertEqual(box.snapshot(), before, action)
+            self.assertEqual(len(box.backups()), count, 'no new backup')
+        self.assertTrue(all(read_only(args) for args in box.host.calls), box.host.calls)
+
+    def assert_upgrade_goes_on(self, box, backup, closed_from):
+        """After the close-out: the record says rolled-back and keeps what it was; --check passes, --install
+        completes, records installed, and its backup holds the files as the earlier backup had them."""
+        manifest = box.manifest(backup)
+        self.assertEqual(manifest['result'], 'rolled-back')
+        self.assertIn(closed_from, [item.get('result') for item in manifest.get('history', [])], manifest)
+        code, out = box.main('--check')
+        self.assertEqual(code, 0, out)
+        self.assertIn('检查通过，未改动任何东西', out)
+        self.assertNotIn(backup.name, out)
+        out = self.install(box)
+        self.assertIn('升级完成：代理保持 OFF', out)
+        (later,) = [b for b in box.backups() if b != backup]
+        self.assertEqual(box.manifest(later)['result'], 'installed')
+        return later
+
+    # -- end to end: a failure injected into a rollback, then removed
+
+    def test_a_failed_rollback_blocks_the_upgrade_until_its_rollback_is_finished_and_checked(self):
+        """Revision B: --check and --install pass over the mixture."""
+        box = self.box(layout='2026-11-14', sources=NEW_ALL)
+        self.install(box)
+        (backup,) = box.backups()
+        write_file, armed = failing_write(USER_FILE, BASH_OLD, OSError(28, 'No space left on device'))
+        with mock.patch.object(U, 'write_file', write_file):
+            code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+        self.assertEqual(code, 1, out)
+        self.assertEqual(box.manifest(backup)['result'], 'rollback-failed')
+        self.assertEqual(box.installed(USER_FILE)[0], BASH_NEW, 'the mixture: proxy.bash is still the upgrade\'s')
+        self.assertEqual(box.installed(U.CONTROLLER)[0], CTL_1114)
+        self.assert_blocked(box, backup, f'/var/backups/{backup.name} 的回滚')
+        code, out = box.main('--rollback', f'/var/backups/{backup.name}')          # the fault is gone
+        self.assertEqual(code, 0, out)
+        self.assertIn('rolled-back（原为 rollback-failed）', out)
+        self.assert_layout(box, '2026-11-14')
+        self.assertEqual(box.host.loaded, {SERVICE: SERVICE_OLD, BOOT: BOOT_OLD})
+        later = self.assert_upgrade_goes_on(box, backup, 'rollback-failed')
+        self.assertEqual([item['name'] for item in box.manifest(later)['files']],
+                         ['xq-proxyctl', SERVICE, BOOT, 'proxy.bash'], 'the new backup is the whole 2026-11-14 layout')
+
+    # -- end to end: a failure injected into the restore of a failed --install, then removed
+
+    def test_a_failed_restore_blocks_the_upgrade_until_its_rollback_is_finished_and_checked(self):
+        """Revision B: --check and --install pass over the mixture."""
+        box = self.box(layout='2026-11-15', sources=NEW_ALL)
+        broken = [True]
+        box.host.status = lambda: ((1, '代理状态：OFF，但存在残留配置\n')
+                                   if broken[0] and box.path(U.CONTROLLER).read_bytes() == CTL_NEW else (0, OFF_STATUS))
+        write_file, armed = failing_write(U.CONTROLLER, CTL_1115, OSError(5, 'Input/output error'))
+        with mock.patch.object(U, 'write_file', write_file):
+            code, out = box.main('--install')
+        self.assertEqual(code, 1, out)
+        (backup,) = box.backups()
+        self.assertEqual(box.manifest(backup)['result'], 'restore-failed')
+        self.assertIn(f'排除原因后执行：sudo python3 -I {U.SCRIPT} --rollback /var/backups/{backup.name}', out)
+        self.assertEqual(box.installed(U.CONTROLLER)[0], CTL_NEW, 'never verified, never put back')
+        self.assert_blocked(box, backup, f'/var/backups/{backup.name} 的升级')
+        code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+        self.assertEqual(code, 0, out)
+        self.assertIn('rolled-back（原为 restore-failed）', out)
+        self.assert_layout(box, '2026-11-15')
+        broken[0] = False                                       # the new controller's fault is fixed too
+        self.assert_upgrade_goes_on(box, backup, 'restore-failed')
+
+    # -- the half-fix trap: everything is already back
+
+    def test_a_record_whose_files_and_units_are_already_back_is_checked_and_closed(self):
+        """Revision B: --rollback says 已是备份中的版本，无需回滚 and the record stays for ever."""
+        def rollback_failed(box):
+            self.install(box)
+            (backup,) = box.backups()
+            box.host.fail[('systemctl', 'daemon-reload')] = [done(1, '', 'Access denied')]
+            code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+            self.assertEqual(code, 1, out)
+            return backup
+
+        def restore_failed(box):
+            box.host.fail[('systemctl', 'daemon-reload')] = [done(1, '', 'Access denied')] * 2
+            code, out = box.main('--install')
+            self.assertEqual(code, 1, out)
+            (backup,) = box.backups()
+            return backup
+
+        for label, make, result in (('rollback-failed', rollback_failed, 'rollback-failed'),
+                                    ('restore-failed', restore_failed, 'restore-failed')):
+            for by_hand in (True, False):
+                with self.subTest(label, reloaded_by_hand=by_hand):
+                    box = self.box(layout='2026-11-15', sources=NEW_UNITS)
+                    backup = make(box)
+                    self.assertEqual(box.manifest(backup)['result'], result)
+                    self.assert_layout(box, '2026-11-15')
+                    self.assertTrue(box.host.stale(SERVICE))
+                    if by_hand:
+                        box.host.read_units()                   # sudo systemctl daemon-reload, or a restart
+                    self.assert_blocked(box, backup, f'/var/backups/{backup.name}')
+                    reloads, before = box.host.reloads, self.outside_backups(box)
+                    box.host.calls.clear()
+                    code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+                    self.assertEqual(code, 0, out)
+                    self.assertNotIn('无需回滚', out)
+                    self.assertIn(f'rolled-back（原为 {result}）', out)
+                    self.assertEqual(self.outside_backups(box), before, 'no installed file is written again')
+                    self.assertEqual(box.host.reloads, reloads + (0 if by_hand else 1))
+                    self.assertIn([str(U.CONTROLLER), 'status'], box.host.calls, 'the post-restore check ran')
+                    self.assertFalse(any(box.host.stale(unit) for unit in U.UNITS))
+                    if by_hand:
+                        self.assertIn('本次只核对并记下结果', out)
+                    self.assert_upgrade_goes_on(box, backup, result)
+
+    def test_closing_a_record_that_cannot_be_written_keeps_it_open_until_it_can(self):
+        """Revision B: the verify-only close-out does not exist; a lost final write reports 回滚完成 and 0."""
+        real = U.write_manifest
+
+        def unwritable(system, backup, manifest):
+            if manifest.get('result') in ('rolled-back', 'rollback-failed'):
+                raise OSError(28, 'No space left on device')
+            return real(system, backup, manifest)
+
+        for label in ('nothing left to put back', 'a file left to put back'):
+            with self.subTest(label):
+                box = self.box(layout='2026-11-15', sources=NEW_ALL)
+                self.install(box)
+                (backup,) = box.backups()
+                if label == 'nothing left to put back':
+                    box.host.fail[('systemctl', 'daemon-reload')] = [done(1, '', 'Access denied')]
+                    box.main('--rollback', f'/var/backups/{backup.name}')
+                    box.host.read_units()
+                    left = 'rollback-failed'
+                else:
+                    write_file, armed = failing_write(USER_FILE, BASH_OLD, OSError(28, 'No space left on device'))
+                    with mock.patch.object(U, 'write_file', write_file):
+                        box.main('--rollback', f'/var/backups/{backup.name}')
+                    left = 'rolling-back'                       # marked before the first write of the retry
+                self.assertEqual(box.manifest(backup)['result'], 'rollback-failed')
+                with mock.patch.object(U, 'write_manifest', unwritable):
+                    code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+                self.assertEqual(code, 1, out)
+                self.assertIn(f'无法在 /var/backups/{backup.name}/manifest.json 中记下结果', out)
+                self.assertIn(f'清单结果仍是 {left}，--check 和 --install 仍会拒绝', out)
+                self.assertEqual(box.manifest(backup)['result'], left)
+                self.assert_layout(box, '2026-11-15')
+                self.assert_blocked(box, backup, f'/var/backups/{backup.name}')
+                code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+                self.assertEqual(code, 0, out)
+                self.assertEqual(box.manifest(backup)['result'], 'rolled-back')
+                code, out = box.main('--check')
+                self.assertEqual(code, 0, out)
+
+    def test_a_restore_failed_upgrade_of_this_revision_is_not_taken_as_up_to_date(self):
+        """Revision B: every file is this directory's, so --check says 已是本目录的版本，无需升级, although the
+        upgrade that put them there failed its verification."""
+        box = self.box(layout='2026-11-14', sources=NEW)
+        broken = [True]
+        box.host.status = lambda: (1, '代理状态：OFF，但存在残留配置\n') if broken[0] else (0, OFF_STATUS)
+        write_file, armed = failing_write(U.CONTROLLER, CTL_1114, OSError(5, 'Input/output error'))
+        with mock.patch.object(U, 'write_file', write_file):
+            code, out = box.main('--install')
+        self.assertEqual(code, 1, out)
+        (backup,) = box.backups()
+        self.assertEqual(box.manifest(backup)['result'], 'restore-failed')
+        self.assertEqual(box.installed(U.CONTROLLER)[0], CTL_NEW)
+        self.assert_blocked(box, backup, f'/var/backups/{backup.name} 的升级')
+        broken[0] = False
+        code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(box.installed(U.CONTROLLER)[0], CTL_1114)
+        self.assert_upgrade_goes_on(box, backup, 'restore-failed')
+
+    def test_a_reload_that_loads_nothing_does_not_close_a_rollback(self):
+        """Revision B: daemon-reload exits 0, systemd still holds the upgrade's units, the record says rolled-back."""
+        box = self.box(layout='2026-11-15', sources=NEW_UNITS)
+        self.install(box)
+        (backup,) = box.backups()
+        box.host.fail[('systemctl', 'daemon-reload')] = done(0)
+        code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+        self.assertEqual(code, 1, out)
+        self.assertIn('xq-proxy.service 仍需 daemon-reload', out)
+        self.assertEqual(box.manifest(backup)['result'], 'rollback-failed')
+        self.assert_blocked(box, backup, f'/var/backups/{backup.name} 的回滚')
+        del box.host.fail[('systemctl', 'daemon-reload')]
+        code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(box.host.loaded, {SERVICE: SERVICE_OLD, BOOT: BOOT_OLD})
+        self.assert_upgrade_goes_on(box, backup, 'rollback-failed')
+
+    # -- records that can no longer be rolled back, and several records
+
+    def test_a_record_whose_files_moved_on_stands_in_no_ones_way(self):
+        """Revision B (for rolling-back): blocked, and its --rollback refused (在升级之后又被改动): no way on."""
+        for result in ('rolling-back', 'rollback-failed', 'restore-failed'):
+            with self.subTest(result):
+                box = self.box(layout='2026-11-14', sources=NEW)
+                self.install(box)
+                (backup,) = box.backups()
+                manifest = box.manifest(backup)
+                manifest['result'] = result                    # as an earlier tool left it
+                (backup / U.MANIFEST).write_text(json.dumps(manifest))
+                box.put(U.CONTROLLER, CTL_1115, 0o755)       # then a later change, by that tool, of a known release
+                code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+                self.assertEqual(code, 1, out)
+                self.assertIn('在升级之后又被改动', out)
+                code, out = box.main('--check')
+                self.assertEqual(code, 0, out)
+                out = self.install(box)
+                self.assertEqual(box.manifest(backup)['result'], result, 'left as it was')
+
+    def test_a_verified_upgrade_over_a_record_that_moved_on_replaces_it(self):
+        """superseded_by. Without it, the record above stands in the way again as soon as a
+        later upgrade puts back what its own upgrade installed, and only its rollback (a downgrade) and a third
+        --install get past it. Revision B passes it (failure records never blocked there)."""
+        box = self.box(layout='2026-11-14', sources=NEW)
+        self.install(box)
+        (backup,) = box.backups()
+        manifest = box.manifest(backup)
+        manifest['result'] = 'restore-failed'
+        (backup / U.MANIFEST).write_text(json.dumps(manifest))
+        box.put(U.CONTROLLER, CTL_1115, 0o755)
+        self.install(box)                                       # CTL_NEW again: what the record's upgrade installed
+        (later,) = [b for b in box.backups() if b != backup]
+        code, out = box.main('--check')
+        self.assertEqual(code, 0, out)
+        self.assertIn('已是本目录的版本，无需升级', out)
+        code, out = box.main('--rollback', f'/var/backups/{later.name}')
+        self.assertEqual(code, 0, out)                          # back to 1115: the record has moved on again
+        code, out = box.main('--check')
+        self.assertEqual(code, 0, out)
+
+    def test_an_older_backup_is_not_rolled_back_under_an_unfinished_newer_one(self):
+        """Revision B: rolling back the older one leaves the newer record neither its copy nor what it installed:
+        --check refuses for ever and that record's --rollback is refused."""
+        ctl_a, ctl_b = CTL_NEW, CTL_NEW + b'# revision B\n'
+        box = self.box(layout='2026-11-14', sources=NEW)
+        self.install(box)
+        (older,) = box.backups()
+        releases = {**STAND_IN_RELEASES, 'xq-proxyctl': {**STAND_IN_RELEASES['xq-proxyctl'], sha(ctl_a): '2026-11-28'}}
+        self.enterContext(mock.patch.object(U, 'RELEASES', releases))
+        box.write_sources({**NEW, 'xq-proxyctl': ctl_b})
+        self.install(box)
+        (newer,) = [b for b in box.backups() if b != older]
+
+        def end():
+            raise Died('ended during the status of the controller put back')
+        box.host.hooks[(str(U.CONTROLLER), 'status')] = end
+        with self.assertRaises(Died):
+            box.main('--rollback', f'/var/backups/{newer.name}')
+        box.host.hooks.clear()
+        self.assertEqual(box.manifest(newer)['result'], 'rolling-back')
+        before = box.snapshot()
+        code, out = box.main('--rollback', f'/var/backups/{older.name}')
+        self.assertEqual(code, 1, out)
+        self.assertIn(f'先补完它：sudo python3 -I {U.SCRIPT} --rollback /var/backups/{newer.name}', out)
+        self.assertEqual(box.snapshot(), before)
+        for backup in (newer, older):
+            code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+            self.assertEqual(code, 0, out)
+        self.assertEqual(box.installed(U.CONTROLLER)[0], CTL_1114)
+        code, out = box.main('--check')
+        self.assertEqual(code, 0, out)
+
+    def test_several_open_records_are_named_and_each_can_be_closed(self):
+        """Revision B: neither record is named."""
+        ctl_a, ctl_b = CTL_NEW, CTL_NEW + b'# revision B\n'
+        box = self.box(layout='2026-11-14', sources=NEW)
+        self.install(box)
+        (older,) = box.backups()
+        releases = {**STAND_IN_RELEASES, 'xq-proxyctl': {**STAND_IN_RELEASES['xq-proxyctl'], sha(ctl_a): '2026-11-28'}}
+        self.enterContext(mock.patch.object(U, 'RELEASES', releases))
+        box.write_sources({**NEW, 'xq-proxyctl': ctl_b})
+        self.install(box)
+        (newer,) = [b for b in box.backups() if b != older]
+        box.put(U.CONTROLLER, ctl_a, 0o755)                     # A: the newer one's copy, the older one's upgrade
+        for backup, result in ((older, 'rollback-failed'), (newer, 'restore-failed')):
+            manifest = box.manifest(backup)
+            manifest['result'] = result
+            (backup / U.MANIFEST).write_text(json.dumps(manifest))
+        code, out = box.main('--check')
+        self.assertEqual(code, 1, out)
+        for backup in (older, newer):
+            self.assertIn(f'--rollback /var/backups/{backup.name}', out)
+        code, out = box.main('--rollback', f'/var/backups/{newer.name}')
+        self.assertEqual(code, 0, out)                          # its file is already its copy: checked and closed
+        code, out = box.main('--check')
+        self.assertEqual(code, 1, out)
+        self.assertNotIn(f'--rollback /var/backups/{newer.name}', out)
+        code, out = box.main('--rollback', f'/var/backups/{older.name}')
+        self.assertEqual(code, 0, out)
+        code, out = box.main('--check')
+        self.assertEqual(code, 0, out)
+
+    def test_closing_needs_a_clean_off_and_changes_nothing_without_one(self):
+        """Revision B: the record is never examined, so ON does not matter to it."""
+        box = self.box(layout='2026-11-15', sources=NEW_UNITS)
+        self.install(box)
+        (backup,) = box.backups()
+        box.host.fail[('systemctl', 'daemon-reload')] = [done(1, '', 'Access denied')]
+        box.main('--rollback', f'/var/backups/{backup.name}')
+        box.host.read_units()
+        box.host.switch_on()
+        before = box.snapshot()
+        code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+        self.assertEqual(code, 1, out)
+        self.assertIn('代理当前为 ON', out)
+        self.assertEqual(box.snapshot(), before)
+        self.assertEqual(box.manifest(backup)['result'], 'rollback-failed')
+        box.host.switch_off()
+        code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(box.manifest(backup)['result'], 'rolled-back')
+
+    def test_list_says_how_a_record_was_closed(self):
+        """Revision B: no such remark."""
+        box = self.box(layout='2026-11-15', sources=NEW_UNITS)
+        self.install(box)
+        (backup,) = box.backups()
+        box.host.fail[('systemctl', 'daemon-reload')] = [done(1, '', 'Access denied')]
+        box.main('--rollback', f'/var/backups/{backup.name}')
+        code, out = box.main('--list')
+        self.assertEqual(code, 0, out)
+        self.assertIn('结果：rollback-failed — 回滚未全部完成（需先用 --rollback 补完并核对）', out)
+        box.main('--rollback', f'/var/backups/{backup.name}')
+        code, out = box.main('--list')
+        self.assertEqual(code, 0, out)
+        self.assertIn('结果：rolled-back — 已回滚（此前为 rollback-failed，经 --rollback 核对后收尾）', out)
+    def test_a_file_changed_while_the_rollback_reloads_keeps_the_record_open(self):
+        """Every file is checked again once systemd has reloaded, not only as put_back() wrote it: a file
+        changed in between (by hand, by another tool) leaves the record open, naming that file."""
+        box = self.box(layout='2026-11-15', sources=NEW_UNITS)
+        self.install(box)
+        (backup,) = box.backups()
+        box.host.hooks[('systemctl', 'daemon-reload')] = lambda: box.put(U.CONTROLLER, CTL_1115, 0o775)
+        code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+        box.host.hooks.clear()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f'  - {U.CONTROLLER} 与备份中的内容、权限或属主不一致', out)
+        self.assertEqual(box.manifest(backup)['result'], 'rollback-failed')
+        self.assert_blocked(box, backup, f'/var/backups/{backup.name}')
+        code, out = box.main('--rollback', f'/var/backups/{backup.name}')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(box.installed(U.CONTROLLER), (CTL_1115, 0o755, 0, 0))
+        self.assert_upgrade_goes_on(box, backup, 'rollback-failed')
+
+    def test_a_record_with_a_file_that_cannot_be_read_still_stands_in_the_way(self):
+        """A file of the record that cannot be read now is not taken as moved on: the record keeps blocking,
+        and its --rollback is what is named, not 不能再回滚的失败记录."""
+        box = self.box(layout='2026-11-14', sources=NEW)
+        self.install(box)
+        (backup,) = box.backups()
+        manifest = box.manifest(backup)
+        manifest['result'] = 'rollback-failed'
+        (backup / U.MANIFEST).write_text(json.dumps(manifest))
+        self.assertEqual([item['name'] for item in manifest['files']], ['xq-proxyctl'])
+        target = box.path(U.CONTROLLER)
+        target.unlink()
+        target.symlink_to(target.with_name('elsewhere'))
+        code, out = box.main('--check')
+        self.assertEqual(code, 1, out)
+        self.assertIn(f'{U.CONTROLLER} 是符号链接；拒绝', out)
+        self.assertNotIn('不能再回滚的失败记录', out)
+        self.assertIn(f'  - /var/backups/{backup.name} 的回滚', out)
+
+    def test_an_open_record_while_on_says_off_first_then_rollback_then_upgrade(self):
+        """While ON: the steps in the order they work (OFF, the --rollback of every open record newest first,
+        --check, --install), with or without a newer revision to install; nothing is changed."""
+        for label, sources in (('a newer revision in this directory', NEW_ALL), ('this directory already installed', NEW)):
+            with self.subTest(label):
+                box = self.box(layout='2026-11-14', sources=NEW)
+                self.install(box)
+                (backup,) = box.backups()
+                manifest = box.manifest(backup)
+                manifest['result'] = 'rollback-failed'
+                (backup / U.MANIFEST).write_text(json.dumps(manifest))
+                box.write_sources(sources)
+                box.host.switch_on()
+                before = box.snapshot()
+                for action in ('--check', '--install'):
+                    code, out = box.main(action)
+                    self.assertEqual(code, 1, out)
+                    self.assertEqual(box.snapshot(), before, action)
+                    self.assertIn('代理当前为 ON', out)
+                    steps = [line.split(maxsplit=1)[1] for line in out.split('请在自己的终端', 1)[1].splitlines()[1:]]
+                    self.assertEqual([step.split()[0] for step in steps[:2]], ['xq_proxyoff', 'xq_proxystatus'], out)
+                    self.assertEqual(steps[2:], [f'sudo python3 -I {U.SCRIPT} --rollback /var/backups/{backup.name}',
+                                                 f'sudo python3 -I {U.SCRIPT} --check',
+                                                 f'sudo python3 -I {U.SCRIPT} --install'], out)
+                self.assertEqual(len(box.backups()), 1)
+
+    def test_a_converged_off_from_a_set_aside_state_record_lets_the_upgrade_go_on(self):
+        """Item 13 (2026-12-09, revision C), 修好后能继续升级: after the OFF over a state.json that could not be read
+        has converged, the record names no core UID and the unreadable original is kept beside it; --check and
+        --install take that as the clean OFF it is. While that OFF has not finished (its recovery record), they
+        refuse and change nothing."""
+        converged = {'phase': 'off', 'dns_zone': 20262, 'dns_mark': 0x02000000, 'dns_port': 40, 'dns_active': False,
+                     'host': '172.21.32.1', 'interface': 'eth0'}
+        kept = U.STATEFILE.with_name('state.json.unreadable-20261209T060000Z-0123abcd')
+        box = self.box(state={**converged, 'phase': 'disabling', 'unreadable_recovery': True})
+        box.put(kept, b'{"uid": 999,', 0o600)
+        before = box.snapshot()
+        code, out = box.main('--check')
+        self.assert_unchanged(box, before, code, out)
+        self.assertIn("记录的阶段是 'disabling'", out)
+        box = self.box(state=converged)
+        box.put(kept, b'{"uid": 999,', 0o600)
+        code, out = box.main('--check')
+        self.assertEqual(code, 0, out)
+        self.assertIn('开关与残留：干净的 OFF', out)
+        out = self.install(box)
+        self.assertIn('升级完成：代理保持 OFF', out)
+        self.assertEqual(box.path(kept).read_bytes(), b'{"uid": 999,', 'the original record is kept as it is')
+
 
 def fresh_namespace():
     """Refuse to touch a network namespace that has anything but lo, such as the host's."""
@@ -2906,6 +3413,7 @@ if __name__ == '__main__':
         suite = loader.loadTestsFromTestCase(FreshNamespaceTests)
     else:
         suite = unittest.TestSuite(loader.loadTestsFromTestCase(case) for case in (
-            ReleaseAndSourceTests, CheckTests, InstallTests, RollbackTests, HostTests, CommandLineTests))
+            ReleaseAndSourceTests, CheckTests, InstallTests, RollbackTests, RecordLifecycleTests, HostTests,
+            CommandLineTests))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(0 if result.wasSuccessful() else 1)

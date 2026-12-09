@@ -64,6 +64,8 @@ class FakeRun:
         if key not in self.table:
             raise AssertionError(f'unexpected command: {key}')
         answer = self.table[key]
+        if isinstance(answer, list):        # one answer per call, in order
+            answer = answer.pop(0)
         if isinstance(answer, BaseException):
             raise answer
         code, out, err = answer
@@ -117,7 +119,8 @@ class Base(unittest.TestCase):
         # Nothing may reach the system unless a test puts a stand-in in place.
         def refuse(*args, **kwargs):
             raise AssertionError('a test reached the real system')
-        for name in ('run', 'resolve', 'udp_exchange', 'tcp_dns', 'tcp_connect', 'udp_bound_send', 'fetch'):
+        for name in ('run', 'resolve', 'udp_exchange', 'tcp_dns', 'tcp_connect', 'tcp_bound_probe',
+                     'udp_bound_send', 'fetch'):
             patcher = mock.patch.object(ha, name, side_effect=refuse)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -329,39 +332,192 @@ class ResolverAndDnsTest(Base):
                 ha.dns_answer_ipv4(packet, qid)
 
 
+LOCAL = '172.24.41.203'                 # eth0's address on the host the samples come from
+NEIGH = f'{IP} -N -j -4 neigh show to 1.1.1.1 dev {DEV} nud all'
+FAILED = '[{"dst":"1.1.1.1","state":["FAILED"]}]'          # what ARP leaves when nobody answers
+INCOMPLETE = '[{"dst":"1.1.1.1","state":["INCOMPLETE"]}]'  # ... while it is still asking
+REJECTED = [(3, 13, LOCAL)]           # the guard's reject: 3/13 sent by this host
+ARP_FAILED = [(3, 1, LOCAL)]          # the kernel's own host unreachable after failed ARP
+EHOSTUNREACH = OSError(errno.EHOSTUNREACH, 'No route to host')
+# struct sock_extended_err + sender of the guard's 3/13, as recvmsg(MSG_ERRQUEUE) gave it on that host.
+RECVERR_SAMPLE = bytes.fromhex('7100000002030d00000000000000000002000000ac1829cb0000000000000000')
+
+
 class AntiLeakTest(Base):
     def setUp(self):
         super().setUp()
         self.ctx._gateway = (GATEWAY, DEV)
-        ha.tcp_connect.side_effect = None
+        ha.tcp_bound_probe.side_effect = None
         ha.udp_bound_send.side_effect = None
+        ha.udp_bound_send.return_value = ('SO_BINDTODEVICE', OSError(errno.EPERM, 'Operation not permitted'), LOCAL)
 
-    def outcome(self, tcp_result, udp_result=('SO_BINDTODEVICE', OSError(errno.EPERM, 'Operation not permitted'), '172.24.41.203')):
-        ha.tcp_connect.return_value = tcp_result
-        ha.udp_bound_send.return_value = udp_result
-        return self.statuses(ha.check_anti_leak)[0]
+    def tcp(self, error, icmp=(), took=0.0, before='[]', after='[]', method='SO_BINDTODEVICE', local=LOCAL):
+        """The TCP line for a probe that ended so, with dev's neighbour table as read before and after."""
+        answer = lambda value: ok(value) if isinstance(value, str) else value
+        self.fake = self.fake_run({NEIGH: [answer(before), answer(after)]})
+        ha.tcp_bound_probe.return_value = (method, error, local, list(icmp), took)
+        statuses, out, _ = self.statuses(ha.check_anti_leak)
+        return statuses[0], out[0]
 
-    def test_classification(self):
-        for code in (errno.EHOSTUNREACH, errno.ECONNREFUSED, errno.EPERM, errno.EACCES, errno.ENETUNREACH):
-            self.assertEqual(self.outcome(('SO_BINDTODEVICE', OSError(code, 'x'), None)), ['PASS', 'PASS'], code)
-        # TCP timeout means packets left without immediate local rejection (e.g. on-link ARP when guard is missing).
-        self.assertEqual(self.outcome(('SO_BINDTODEVICE', socket.timeout('timed out'), None)), ['FAIL', 'PASS'])
-        self.assertEqual(self.outcome(('SO_BINDTODEVICE', None, '172.24.41.203')), ['FAIL', 'PASS'])
-        # IP_UNICAST_IF connecting with physical source IP is a real bypass leak -> FAIL; TUN source IP -> UNVERIFIED.
-        self.assertEqual(self.outcome(('IP_UNICAST_IF', None, '172.24.41.203')), ['FAIL', 'PASS'])
-        self.assertEqual(self.outcome(('IP_UNICAST_IF', None, ha.TUN_IP)), ['UNVERIFIED', 'PASS'])
-        self.assertEqual(self.outcome(('IP_UNICAST_IF', OSError(errno.EHOSTUNREACH, 'x'), None)), ['PASS', 'PASS'])
-        self.assertEqual(self.outcome(('SO_BINDTODEVICE', OSError(errno.EINVAL, 'x'), None)), ['UNVERIFIED', 'PASS'])
-        # UDP bound send succeeding with physical source IP proves the output guard is missing -> FAIL.
-        self.assertEqual(self.outcome(('SO_BINDTODEVICE', OSError(errno.EHOSTUNREACH, 'x'), None),
-                                      ('SO_BINDTODEVICE', None, '172.24.41.203')), ['PASS', 'FAIL'])
-        self.assertEqual(self.outcome(('SO_BINDTODEVICE', OSError(errno.EHOSTUNREACH, 'x'), None),
-                                      ('IP_UNICAST_IF', None, ha.TUN_IP)), ['PASS', 'UNVERIFIED'])
-        self.assertEqual(ha.tcp_connect.call_args[1], {'dev': DEV})
+    def test_guard_reject_passes(self):
+        status, line = self.tcp(EHOSTUNREACH, REJECTED)
+        self.assertEqual(status, 'PASS', line)
+        self.assertIn('（0.0s）；本机拒绝（ICMP 3/13 来自 172.24.41.203），eth0 上没有 1.1.1.1 的邻居条目', line)
+        self.assertEqual(self.fake.calls, [NEIGH, NEIGH])
+        self.assertEqual(ha.tcp_bound_probe.call_args[0], (('1.1.1.1', 443), DEV, self.ctx.timeout))
+
+    def test_time_never_decides(self):
+        # The guard's reject after a SYN retransmission (a blocking connect takes ~1 s) or a slow
+        # machine still passes, and says nothing about ARP.
+        for took in (1.02, 3.1):
+            status, line = self.tcp(EHOSTUNREACH, REJECTED, took=took)
+            self.assertEqual(status, 'PASS', line)
+            self.assertNotIn('ARP', line)
+
+    def test_arp_failure_after_three_seconds_fails(self):
+        # The guard gone: the SYN goes to ARP for the on-link public address, which fails ~3 s later.
+        status, line = self.tcp(EHOSTUNREACH, ARP_FAILED, took=3.06, after=FAILED)
+        self.assertEqual(status, 'FAIL', line)
+        self.assertIn('（3.1s，约 3 秒，像 ARP 无人应答）', line)
+        self.assertIn('eth0 上新出现 1.1.1.1 的邻居条目（FAILED）', line)
+
+    def test_three_seconds_alone_is_unverified(self):
+        for icmp in (ARP_FAILED, []):
+            status, line = self.tcp(EHOSTUNREACH, icmp, took=3.06)
+            self.assertEqual(status, 'UNVERIFIED', line)
+            self.assertIn('像 ARP 无人应答', line)
+
+    def test_entry_already_there_is_unverified(self):
+        status, line = self.tcp(EHOSTUNREACH, REJECTED, before=FAILED, after=FAILED)
+        self.assertEqual(status, 'UNVERIFIED', line)
+        self.assertIn('eth0 上原有 1.1.1.1 的邻居条目（FAILED）', line)
+        self.assertIn('重启 WSL', line)
+
+    def test_unreadable_neighbour_table_is_unverified(self):
+        refused = (1, '', 'Cannot send dump request: Operation not permitted\n')
+        for before, after in ((refused, '[]'), ('[]', refused), ('[]', 'not json'), (FileNotFoundError(IP), '[]')):
+            status, line = self.tcp(EHOSTUNREACH, REJECTED, before=before, after=after)
+            self.assertEqual(status, 'UNVERIFIED', (before, after, line))
+            self.assertIn('读不到 eth0 的邻居表', line)
+
+    def test_icmp_from_another_host_fails(self):
+        # The bound route through the gateway (blackhole gone) and no guard: a router answers at once.
+        for icmp in ([(3, 13, GATEWAY)], [(3, 1, '198.51.100.1')]):
+            status, line = self.tcp(EHOSTUNREACH, icmp)
+            self.assertEqual(status, 'FAIL', line)
+            self.assertIn(f'来自 {icmp[0][2]}（不是本机）：SYN 已离开本机', line)
+
+    def test_timeout(self):
+        status, line = self.tcp(socket.timeout('timed out'), took=8.0, after=INCOMPLETE)
+        self.assertEqual(status, 'FAIL', line)
+        self.assertIn('连接超时（8.0s）；eth0 上新出现 1.1.1.1 的邻居条目（INCOMPLETE）', line)
+        status, line = self.tcp(socket.timeout('timed out'), took=8.0)
+        self.assertEqual(status, 'UNVERIFIED', line)
+        self.assertIn('无法判断', line)
+
+    def test_errors_without_the_guards_answer_are_unverified(self):
+        for error in (EHOSTUNREACH, ConnectionRefusedError(errno.ECONNREFUSED, 'Connection refused'),
+                      OSError(errno.ENETUNREACH, 'x'), OSError(errno.EINVAL, 'x')):
+            status, line = self.tcp(error)          # nothing in the error queue (a kernel that queues none)
+            self.assertEqual(status, 'UNVERIFIED', (error, line))
+        self.assertIn('错误队列为空', line)
+        # EPERM or EACCES with an ICMP error queued as well is not a plain local drop either.
+        self.assertEqual(self.tcp(PermissionError(errno.EPERM, 'x'), ARP_FAILED)[0], 'UNVERIFIED')
+        # A local 3/13 that is not EHOSTUNREACH, or one beside another error, is no proof either.
+        self.assertEqual(self.tcp(EHOSTUNREACH, REJECTED + ARP_FAILED)[0], 'UNVERIFIED')
+        # Without the socket's own address no sender can be told apart: neither PASS nor FAIL.
+        self.assertEqual(self.tcp(EHOSTUNREACH, REJECTED, local=None)[0], 'UNVERIFIED')
+
+    def test_a_local_drop_passes_only_with_a_clean_neighbour_table(self):
+        # EPERM/EACCES fail the connect itself (a local drop, a prohibit route): ARP never gives them.
+        for error in (PermissionError(errno.EPERM, 'Operation not permitted'),
+                      PermissionError(errno.EACCES, 'Permission denied')):
+            status, line = self.tcp(error)
+            self.assertEqual(status, 'PASS', line)
+            self.assertIn(f'本机规则同步拒绝了发送（{errno.errorcode[error.errno]}', line)
+            self.assertIn('eth0 上没有 1.1.1.1 的邻居条目', line)
+            self.assertEqual(self.tcp(error, before=FAILED, after=FAILED)[0], 'UNVERIFIED')
+            self.assertEqual(self.tcp(error, after=INCOMPLETE)[0], 'FAIL')
+
+    def test_connected_or_unicast_if(self):
+        self.assertEqual(self.tcp(None, local=LOCAL)[0], 'FAIL')
+        self.assertEqual(self.tcp(None, method='IP_UNICAST_IF', local=LOCAL)[0], 'FAIL')
+        self.assertEqual(self.tcp(None, method='IP_UNICAST_IF', local=ha.TUN_IP)[0], 'UNVERIFIED')
+        # TCP takes its way out from SO_BINDTODEVICE alone: under IP_UNICAST_IF nothing went to eth0.
+        status, line = self.tcp(EHOSTUNREACH, [(3, 13, ha.TUN_IP)], method='IP_UNICAST_IF', local=ha.TUN_IP)
+        self.assertEqual(status, 'UNVERIFIED', line)
+        self.assertIn('内核不按 IP_UNICAST_IF 为 TCP 选出口', line)
+
+    def test_udp_classification(self):
+        self.fake_run({NEIGH: [ok('[]'), ok('[]')]})
+        ha.tcp_bound_probe.return_value = ('SO_BINDTODEVICE', EHOSTUNREACH, LOCAL, REJECTED, 0.0)
+        for udp_result, expected in ((('SO_BINDTODEVICE', OSError(errno.EPERM, 'x'), LOCAL), 'PASS'),
+                                     (('SO_BINDTODEVICE', None, LOCAL), 'FAIL'),
+                                     (('IP_UNICAST_IF', None, ha.TUN_IP), 'UNVERIFIED'),
+                                     (('SO_BINDTODEVICE', OSError(errno.EINVAL, 'x'), LOCAL), 'UNVERIFIED')):
+            self.fake_run({NEIGH: [ok('[]'), ok('[]')]})
+            ha.udp_bound_send.return_value = udp_result
+            self.assertEqual(self.statuses(ha.check_anti_leak)[0], ['PASS', expected], udp_result)
 
     def test_no_bind_method_is_unverified(self):
-        ha.tcp_connect.side_effect = ha.Unverified('SO_BINDTODEVICE 和 IP_UNICAST_IF 都不可用')
+        self.fake_run({NEIGH: [ok('[]'), ok('[]')]})
+        ha.tcp_bound_probe.side_effect = ha.Unverified('SO_BINDTODEVICE 和 IP_UNICAST_IF 都不可用')
         self.assertEqual(self.statuses(ha.check_anti_leak)[0], ['UNVERIFIED'])
+
+    def test_neighbour_command(self):
+        self.fake_run({NEIGH: ok(FAILED)})
+        self.assertEqual(ha.neighbours('1.1.1.1', DEV), [{'dst': '1.1.1.1', 'state': ['FAILED']}])
+
+
+class ErrorQueueSocket:
+    """A socket whose error queue holds the given (level, type, data) ancillary items, one per read."""
+
+    def __init__(self, *items):
+        self.items, self.calls = list(items), []
+
+    def setblocking(self, flag):
+        self.calls.append(('setblocking', flag))
+
+    def recvmsg(self, size, ancsize, flags):
+        self.calls.append(('recvmsg', flags))
+        if not self.items:
+            raise BlockingIOError(errno.EAGAIN, 'Resource temporarily unavailable')
+        return b'', [self.items.pop(0)], 0, ('1.1.1.1', 443)
+
+
+class ErrorQueueTest(unittest.TestCase):
+    def test_reads_every_icmp_error_without_waiting(self):
+        local = bytearray(RECVERR_SAMPLE)
+        local[4] = 1                                    # SO_EE_ORIGIN_LOCAL: not an ICMP error
+        s = ErrorQueueSocket((socket.IPPROTO_IP, ha.IP_RECVERR, RECVERR_SAMPLE),
+                             (socket.IPPROTO_IP, ha.IP_RECVERR, bytes(local)),
+                             (socket.IPPROTO_IP, ha.IP_RECVERR, RECVERR_SAMPLE[:20]))
+        self.assertEqual(ha.icmp_errors(s), [(3, 13, LOCAL)])
+        # Non-blocking first: a socket with a timeout would wait it out on the empty queue.
+        self.assertEqual(s.calls[0], ('setblocking', False))
+        self.assertEqual({c[1] for c in s.calls[1:]}, {socket.MSG_ERRQUEUE})
+
+    def test_bound_probe_asks_for_errors(self):
+        class Probe(FakeSocket):
+            def setsockopt(self, level, name, value):
+                self.options.append((level, name, value))
+                FakeSocket.last = self
+
+            def getsockname(self):
+                return (LOCAL, 40000)
+
+            setblocking = ErrorQueueSocket.setblocking
+            recvmsg = ErrorQueueSocket.recvmsg
+
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.items, self.calls = [(socket.IPPROTO_IP, ha.IP_RECVERR, RECVERR_SAMPLE)], []
+
+        with mock.patch.object(ha.socket, 'socket', Probe):
+            method, error, local, icmp, took = ha.tcp_bound_probe(('1.1.1.1', 443), 'eth0', 1.0)
+        self.assertEqual((method, error.errno, local, icmp), ('SO_BINDTODEVICE', errno.EHOSTUNREACH, LOCAL, REJECTED))
+        self.assertIn((socket.IPPROTO_IP, ha.IP_RECVERR, 1), FakeSocket.last.options)
+        self.assertGreaterEqual(took, 0)
 
 
 class FakeSocket:
@@ -675,6 +831,16 @@ class RunnerTest(Base):
                 ha.main(['--expect', 'off', '--timeout', '3'])
             self.assertIs(runner.call_args[0][0], ha.OFF_CHECKS)
             self.assertEqual(runner.call_args[0][1].timeout, 3.0)
+
+    def test_a_usage_error_has_its_own_exit_status(self):
+        # 2 is "no FAIL, some UNVERIFIED": a wrong option must not read as an acceptance result.
+        for argv in (['--expect', 'maybe'], ['--timeout', 'x'], ['--unknown']):
+            with mock.patch.object(ha, 'run_checks') as runner, mock.patch('sys.stderr', io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as caught:
+                ha.main(argv)
+            self.assertEqual(caught.exception.code, 3, argv)
+            self.assertIn('usage:', err.getvalue())
+            runner.assert_not_called()
 
     def test_command_runner_environment(self):
         with mock.patch.object(ha.subprocess, 'run', return_value='done') as run:

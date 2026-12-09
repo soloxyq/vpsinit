@@ -47,9 +47,15 @@ the machine stopped) leaves a manifest that still says backed-up: the next
 --rollback restores such a backup, also only from a clean OFF. Ctrl-C, SIGHUP and
 SIGTERM stop it only before its first change; from then on they are ignored and it
 completes, its output kept in upgrade.log whether or not it can be shown. One ended
-outright (killed, the machine stopped) leaves a manifest that says rolling-back:
-the next --rollback of that backup finishes it, and --check and --install name it
-and replace nothing until then. The controller's
+outright (killed, the machine stopped) leaves a manifest that says rolling-back; one
+that could not put back every file or reload systemd says rollback-failed, and an
+--install whose own restore could not says restore-failed. Until a --rollback of that
+backup has put back the rest and checked every file and systemd, recording rolled-back,
+--check and --install name it and replace nothing, whether or not files are to be
+replaced; it does so even when every file is already back (a daemon-reload by hand, a
+restart), and only then records the result. A backup whose files have since become
+something else can no longer be rolled back and stands in no one's way; while one
+that can is open, no other backup is rolled back. The controller's
 lock is not taken: do not switch the proxy while this runs.
 
 --root DIR puts DIR in front of every absolute path. It exists for
@@ -110,9 +116,13 @@ MANIFEST_RESULTS = {
     'rolling-back': '回滚中断（需先用 --rollback 补完）',
     'restored': '当次升级失败并已自动恢复原文件',
     'not-installed': '当次升级在替换文件前停止',
-    'restore-failed': '当次升级失败且自动恢复未全部完成（需人工核对）',
-    'rollback-failed': '回滚未全部完成（需人工核对）',
+    'restore-failed': '当次升级失败且自动恢复未全部完成（需先用 --rollback 放回并核对）',
+    'rollback-failed': '回滚未全部完成（需先用 --rollback 补完并核对）',
 }
+# What a change of the installed files left unfinished: some files may be the backup's copies and some
+# what its upgrade installed, and systemd may hold other units than the disk. --check and --install
+# refuse until a --rollback of that backup has checked every file and systemd (open_records()).
+OPEN_RESULTS = ('rolling-back', 'rollback-failed', 'restore-failed')
 TUN = 'xq-tun'
 TABLE = '20260'
 PRIORITIES = (18400, 18401, 18402)
@@ -168,22 +178,23 @@ RELEASES = {
         'a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78': '2026-11-28',
         '6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be': '2026-12-04',
         'a77a5d894e086bff364f2dbdecb58ebec5a6fded1f677ef194e0f70be7b1d882': '2026-12-05',
+        '072373a8e6c1f20ae80e5548fd6d4fce1e8603924bad48922b442a1075e6cf9a': '2026-12-09',
     },
     SERVICE: {
         'c1d5352ada541ee0eccfbe8381181e83c451b5f3cf44c3788ceb0573ce412a37': '2026-11-14、2026-11-15',
         'bb58a34dfd8f4df94b5624baf4b4ef5ace20f92ff71964f5de992a404a3b97e0': '2026-11-27',
         '0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6': '2026-11-28',
-        'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04、2026-12-05',
+        'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04、2026-12-05、2026-12-09',
     },
     BOOT: {
         '5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4':
-            '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04、2026-12-05',
+            '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04、2026-12-05、2026-12-09',
     },
     'proxy.bash': {
         '7497fe2cdac850694e68e4b23867b87223638bf9c46433db33c58f6ba5928799': '2026-11-14、2026-11-15、2026-11-27',
         'b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c': '2026-11-28',
         'd20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305': '2026-12-04',
-        '1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0': '2026-12-05',
+        '1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0': '2026-12-05、2026-12-09',
     },
 }
 
@@ -535,7 +546,7 @@ class Plan:
         self.sums = False               # every source is the reviewed one of SHA256SUMS
         self.revision = []              # what the new revision needs of this machine and does not find
         self.pending = []               # unfinished --install of this revision: (backup, manifest, entries)
-        self.rollbacks = []             # --rollback that ended after it began changing files: (backup, manifest)
+        self.records = []               # backups of OPEN_RESULTS: (backup, manifest, files changed since)
 
     @property
     def changes(self):
@@ -556,17 +567,38 @@ class Plan:
         return bool(self.changes) or self.reload or bool(self.pending)
 
     def blockers(self):
-        """The problems, and what stands in the way only because files are to be replaced."""
+        """The problems, what stands in the way only because files are to be replaced, and an unfinished
+        change of the files, which stands in the way whether or not any is to be replaced."""
         return (self.problems + ([self.backups] if self.changes and self.backups else [])
-                + (self.revision if self.changes else []) + (self.unfinished_rollbacks() if self.needed else []))
+                + (self.revision if self.changes else []) + self.unfinished_records())
 
-    def unfinished_rollbacks(self):
-        """An interrupted --rollback left some files as its backup has them and some as the upgrade
-        installed them. An upgrade over that would back up a mixture, and undoing it would take both
-        backups in the right order: the rollback is finished first."""
-        return [f'{backup} 的回滚（{manifest.get("rollback_started", "?")} 开始）没有完成：已安装的文件可能一部分'
-                f'已放回、一部分仍是升级换上的版本。先补完回滚：sudo python3 -I {SCRIPT} --rollback {backup}，'
-                '再重新检查和升级' for backup, manifest in self.rollbacks]
+    def unfinished_records(self):
+        """A --rollback that ended (rolling-back) or failed (rollback-failed), or an --install whose own
+        restore failed (restore-failed), may have left some files as its backup has them and some as the
+        upgrade installed them, and systemd holding other units than the disk. An upgrade over that would
+        back up a mixture, undoing it would take both backups in the right order, and the files of a
+        restore-failed upgrade never passed its verification, even when they are all this directory's:
+        that backup's --rollback is finished first. One whose files have since become something else
+        can no longer be rolled back, and stands in no one's way (describe() names it). Newest first."""
+        found = []
+        for backup, manifest, changed in reversed(self.records):
+            if changed:
+                continue
+            command = f'sudo python3 -I {SCRIPT} --rollback {backup}'
+            result = manifest.get('result')
+            if result == 'rolling-back':
+                found.append(f'{backup} 的回滚（{manifest.get("rollback_started", "?")} 开始）没有完成：已安装的文件可能一部分'
+                             f'已放回、一部分仍是升级换上的版本。先补完回滚：{command}，再重新检查和升级')
+            elif result == 'rollback-failed':
+                found.append(f'{backup} 的回滚（{manifest.get("rolled_back", "?")} 结束）没有全部完成：已安装的文件可能一部分'
+                             '已放回、一部分仍是升级换上的版本，systemd 也可能仍是之前载入的单元。排除原因后先补完回滚：'
+                             f'{command}（逐个核对文件和 systemd，全部通过才记下 rolled-back），再重新检查和升级')
+            else:
+                found.append(f'{backup} 的升级（{manifest.get("created", "?")} 开始）失败，自动恢复没有全部完成：已安装的文件'
+                             '可能一部分已放回、一部分仍是那次升级换上、没有通过验证的版本，systemd 也可能仍是之前载入的单元。'
+                             f'排除原因后先补完恢复：{command}（逐个核对文件和 systemd，全部通过才记下 rolled-back），'
+                             '再重新检查和升级')
+        return found
 
     def refused(self):
         return bool(self.blockers()) or (self.needed and bool(self.residue))
@@ -1180,7 +1212,7 @@ def examine(system, source, user):
         plan.revision = attempt(lambda: revision_issues(system, plan)) or []
     if plan.sources:
         plan.pending = unfinished(system, plan)
-    plan.rollbacks = interrupted_rollbacks(system)
+    plan.records = open_records(system)
     attempt(lambda: check_core(system, plan))
     attempt(lambda: check_core_user(system, plan))
     shown = attempt(lambda: unit_issues(system))
@@ -1251,9 +1283,20 @@ def describe(plan, out):
     for backup, manifest, _ in plan.pending:
         out.say(f'未完成的升级：{backup}（{manifest.get("created", "?")} 建立，清单结果仍是 backed-up：'
                 '文件换上之后没有记下结果）；--install 补做验证')
-    for backup, manifest in plan.rollbacks:
-        out.say(f'未完成的回滚：{backup}（{manifest.get("rollback_started", "?")} 开始，清单结果仍是 rolling-back：'
-                f'可能只放回了一部分文件）；用 sudo python3 -I {SCRIPT} --rollback {backup} 补完')
+    for backup, manifest, changed in plan.records:
+        result, command = manifest.get('result'), f'sudo python3 -I {SCRIPT} --rollback {backup}'
+        if changed:
+            out.say(f'不能再回滚的失败记录：{backup}（清单结果 {result}）：' + '、'.join(map(str, changed))
+                    + ' 已既不是这份备份的副本，也不是那次升级换上的版本（之后被其他升级或回滚改动）；它不挡升级')
+        elif result == 'rolling-back':
+            out.say(f'未完成的回滚：{backup}（{manifest.get("rollback_started", "?")} 开始，清单结果仍是 rolling-back：'
+                    f'可能只放回了一部分文件）；用 {command} 补完')
+        elif result == 'rollback-failed':
+            out.say(f'未收尾的回滚：{backup}（{manifest.get("rolled_back", "?")} 结束，清单结果是 rollback-failed：可能只放回了'
+                    f'一部分文件，或 systemd 没有重新载入）；用 {command} 补完并核对')
+        else:
+            out.say(f'未收尾的升级恢复：{backup}（{manifest.get("created", "?")} 建立，清单结果是 restore-failed：升级失败后的'
+                    f'自动恢复可能只放回了一部分文件，或 systemd 没有重新载入）；用 {command} 补完并核对')
     if plan.residue:
         out.say('开关与残留：' + ('ON' if plan.on else 'OFF，但不干净'))
         for issue in plan.residue:
@@ -1518,15 +1561,36 @@ def put_back(system, entries, reload_after, out):
     return failed, reload_failed
 
 
-def report_put_back(out, failed, reload_failed, backup):
-    if failed:
-        out.say('恢复没有全部完成：')
-        for item in failed + ([reload_failed] if reload_failed else []):
+def not_in_place(system, entries):
+    """After a put_back(): each entry as its backup has it (sha256, mode, owner), and systemd holding the units on
+    the disk, since a daemon-reload that exits 0 may load nothing. What is not, as lines for report_put_back()."""
+    issues = []
+    for entry in entries:
+        try:
+            if not entry.wanted(inspect(system, entry.path, entry.account)):
+                issues.append(f'{entry.path} 与备份中的内容、权限或属主不一致')
+        except FAILURES as exc:
+            issues.append(f'{entry.path}：{exc}')
+    try:
+        issues += [f'{unit} 仍需 daemon-reload（NeedDaemonReload=yes）' for unit in UNITS
+                   if unit_properties(system, unit)['NeedDaemonReload'] != 'no']
+    except FAILURES as exc:
+        issues.append(str(exc))
+    return issues
+
+
+def report_put_back(out, failed, reload_failed, backup, unverified=()):
+    """What a restore left undone, and the --rollback that finishes it, checks it and records its result:
+    a daemon-reload by hand would leave the record open."""
+    command = f'sudo python3 -I {SCRIPT} --rollback {backup}'
+    if failed or unverified:
+        out.say('恢复没有全部完成：' if failed else '恢复后的核对没有通过：')
+        for item in [*failed, *([reload_failed] if reload_failed else []), *unverified]:
             out.say('  - ' + item)
-        out.say(f'备份完整保留在 {backup}。排除原因后执行：sudo python3 -I {SCRIPT} --rollback {backup}')
+        out.say(f'备份完整保留在 {backup}。排除原因后执行：{command}；在此之前 --check 和 --install 会拒绝。')
     elif reload_failed:
-        out.say(f'文件已恢复，但 {reload_failed}。请执行 sudo systemctl daemon-reload，'
-                '再用 xq_proxystatus 确认已关闭且没有残留。')
+        out.say(f'文件已恢复，但 {reload_failed}。systemd 可能仍载入着之前的单元：排除原因后执行 {command}'
+                '（补做 daemon-reload，核对后记下结果）；在此之前 --check 和 --install 会拒绝。')
 
 
 def after_restore(system, out):
@@ -1599,18 +1663,19 @@ def install(system, plan, out):
                     return 1
                 out.say('按备份恢复升级前的文件……')
                 touched_units = any(entry.name in UNITS for entry in written)
-                failed, reload_failed = put_back(system, [previous(entry) for entry in reversed(written)],
-                                                 touched_units or reloaded, out)
+                restored = [previous(entry) for entry in reversed(written)]
+                failed, reload_failed = put_back(system, restored, touched_units or reloaded, out)
+                unverified = [] if failed or reload_failed else not_in_place(system, restored)
                 healthy = after_restore(system, out)
-                report_put_back(out, failed, reload_failed, backup)
-                if not failed and not reload_failed:
+                report_put_back(out, failed, reload_failed, backup, unverified)
+                if not failed and not reload_failed and not unverified:
                     out.say('已恢复本次替换前的文件；代理保持 OFF，网络没有改动。' if healthy else
                             '已恢复本次替换前的文件，但恢复后的检查不正常；请执行 xq_proxystatus 查看。')
                 out.say(f'备份保留在 {backup}')
                 if pending:
                     out.say('上次中断的升级换上的文件不在本次的备份中，保持现状（即本目录的版本）。')
                     rollback_commands(out, pending, '回到升级前的版本（须先 OFF）')
-                incomplete = bool(failed or reload_failed)
+                incomplete = bool(failed or reload_failed or unverified)
                 manifest['result'] = 'restore-failed' if incomplete else 'restored'
                 with contextlib.suppress(*FAILURES):
                     write_manifest(system, backup, manifest)
@@ -1631,6 +1696,14 @@ def install(system, plan, out):
                     write_manifest(system, backup, manifest)
                 except FAILURES as exc:              # the upgrade itself is complete and verified
                     out.say(f'注意：备份清单的结果没有更新（{exc}）；备份本身完整，--rollback 仍可使用。')
+            # Every record still open here could not be rolled back when this upgrade was planned (the plan
+            # refuses over one that can): this verified upgrade replaces it, for as long as it stays installed.
+            for earlier, record, changed in (plan.records if backup is not None else []):
+                if not changed:
+                    continue
+                record['superseded_by'] = str(backup)
+                with contextlib.suppress(*FAILURES):
+                    write_manifest(system, earlier, record)
             system.event('upgrade installed: '
                          + (', '.join(f'{entry.name} {short(entry.new)}' for entry in written) or 'no file replaced')
                          + ('; daemon-reload' if reloaded else '') + (f'; backup {backup}' if backup else '')
@@ -1678,6 +1751,44 @@ def unfinished(system, plan):
     return [(backup, manifest, entries) for backup, manifest, entries in own_backups(system)
             if manifest.get('result') == 'backed-up' and entries
             and all(entry.installed == new.get(entry.name) for entry in entries)]
+
+
+def moved_on(entry, now):
+    """Whether a file of a backup is now, by content, neither the backup's copy nor what its upgrade
+    installed: a later upgrade, another backup's rollback or a local edit changed it, and this backup's
+    --rollback refuses to overwrite it."""
+    return now is not None and digest(now.data) not in (entry.installed, digest(entry.new))
+
+
+def open_records(system):
+    """The backups whose last change of the installed files did not complete (OPEN_RESULTS), oldest first,
+    as (backup, manifest, the files that have since moved on). A file that cannot be read counts as not
+    moved: classify() refuses it, and the record keeps standing in the way. One that a verified upgrade
+    has replaced (superseded_by, see install()) is left out while that upgrade's backup says installed."""
+    backups = own_backups(system)
+    results = {str(backup): manifest.get('result') for backup, manifest, _ in backups}
+    found = []
+    for backup, manifest, entries in backups:
+        later = manifest.get('superseded_by')
+        if manifest.get('result') not in OPEN_RESULTS or (isinstance(later, str) and results.get(later) == 'installed'):
+            continue
+        changed = []
+        for entry in entries:
+            try:
+                now = inspect(system, entry.path, entry.account)
+            except FAILURES:
+                continue
+            if moved_on(entry, now):
+                changed.append(entry.path)
+        found.append((backup, manifest, changed))
+    return found
+
+
+def note_result(manifest, result, at):
+    """Set the manifest's result, keeping the one it replaces (and when) in its history."""
+    if manifest.get('result') != result:
+        manifest.setdefault('history', []).append({'result': manifest.get('result'), 'until': at})
+    manifest['result'] = result
 
 
 # ---- rollback
@@ -1765,21 +1876,37 @@ def rollback(system, given, out):
 
 
 def restore(system, logical, out, interruptions):
-    """rollback() under its Interruptions: the checks, then the restore, which nothing stops."""
+    """rollback() under its Interruptions: the checks, then the restore, which nothing stops.
+
+    A backup of OPEN_RESULTS is never taken as done because its files are already in place (a
+    daemon-reload by hand, a restart): every file and systemd are checked, and only then is
+    rolled-back recorded, which lets --check and --install go on. A backup that is not open is not
+    rolled back while another one is open and can still be: undoing an older upgrade under an
+    unfinished newer one would leave that one's files neither its copies nor what it installed."""
     problems = list(system.host_issues())
     manifest, entries = load_backup(system, logical)
-    out.say(f'备份目录：{logical}（{manifest.get("created", "?")} 建立，结果 {manifest.get("result", "?")}）')
+    result = manifest.get('result')
+    out.say(f'备份目录：{logical}（{manifest.get("created", "?")} 建立，结果 {result or "?"}）')
     # An earlier --rollback of this backup ended after it began changing files (rolling_back()).
-    finishing = manifest.get('result') == 'rolling-back'
+    finishing = result == 'rolling-back'
+    closing = result in OPEN_RESULTS
     if finishing:
         out.say(f'上次回滚（{manifest.get("rollback_started", "?")} 开始）没有记下结果，可能只放回了一部分文件；'
                 '本次逐个核对，放回其余的文件，再检查状态')
+    elif closing:
+        out.say(f'清单结果是 {result}（{MANIFEST_RESULTS[result]}）：本次逐个核对已安装的文件和 systemd，放回其余的文件，'
+                '全部核对通过才记下 rolled-back')
+    else:
+        for other, record, changed in open_records(system):
+            if other != logical and not changed:
+                problems.append(f'{other} 的清单结果是 {record.get("result")}（{MANIFEST_RESULTS[record.get("result")]}）：'
+                                f'先补完它：sudo python3 -I {SCRIPT} --rollback {other}，再回滚这份备份')
     pending = []
     for entry in entries:
         now = inspect(system, entry.path, entry.account)
         if entry.wanted(now):
             out.say(f'  不变  {entry.path}：已是备份中的版本')
-        elif now is not None and digest(now.data) not in (entry.installed, digest(entry.new)):
+        elif moved_on(entry, now):
             problems.append(f'{entry.path}（sha256 {short(now.data)}）在升级之后又被改动；拒绝覆盖，请人工核对')
         else:
             pending.append(entry)
@@ -1791,7 +1918,7 @@ def restore(system, logical, out, interruptions):
     stale = [unit for unit in UNITS if unit_properties(system, unit)['NeedDaemonReload'] == 'yes']
     if stale:
         out.say('systemd：' + '、'.join(stale) + ' 在内存中的副本与磁盘不同，将执行 systemctl daemon-reload')
-    on, residue = off_residue(system) if pending or stale or finishing else (False, [])
+    on, residue = off_residue(system) if pending or stale or closing else (False, [])
     if residue:
         out.say('开关与残留：' + ('ON' if on else 'OFF，但不干净'))
         for issue in residue:
@@ -1804,48 +1931,67 @@ def restore(system, logical, out, interruptions):
         guidance(out, '回滚', problems, on=on, residue=residue,
                  then=[f'sudo python3 -I {SCRIPT} --rollback {logical}'], leftovers_off=clears_leftovers(system, newer))
         return 1
-    if not pending and not stale and not finishing:
+    if not pending and not stale and not closing:
         out.say('已是备份中的版本，无需回滚。')
         return 0
     # From here on nothing stops the rollback: not a signal, not output that cannot be shown.
     interruptions.disarm()
-    if not finishing:
-        manifest['result'] = 'rolling-back'
-        manifest['rollback_started'] = utc()
+    changing = bool(pending or stale)
+    if changing and not finishing:
+        started = utc()
+        note_result(manifest, 'rolling-back', started)
+        manifest['rollback_started'] = started
         try:
             write_manifest(system, logical, manifest)
         except FAILURES as exc:
             out.say(f'不能回滚（未改动任何东西）：无法在 {logical / MANIFEST} 中记下回滚开始（{exc}）；'
                     '被中断的回滚要靠这条记录才能被认出')
             return 1
+    elif not changing:
+        out.say('文件都已是备份中的版本，systemd 也已载入磁盘上的单元：本次只核对并记下结果')
     try:
         failed, reload_failed = put_back(system, pending,
                                          bool(stale) or any(entry.name in UNITS for entry in pending), out)
+        # Whatever was put back now or before, by this tool or by hand: every file of the backup as it has
+        # it, and systemd holding the units on the disk (a daemon-reload that exits 0 may load nothing).
+        unverified = [] if failed or reload_failed else not_in_place(system, entries)
+        complete = not failed and not reload_failed and not unverified
+        if complete:
+            out.say(f'已核对：备份中的 {len(entries)} 个文件的 sha256、权限和属主都已在原位，systemd 已载入磁盘上的单元')
         healthy = after_restore(system, out)
-        incomplete = bool(failed or reload_failed)
-        manifest['result'] = 'rollback-failed' if incomplete else 'rolled-back'
-        manifest['rolled_back'] = utc()
-        with contextlib.suppress(*FAILURES):
+        ended = utc()
+        on_disk = 'rolling-back' if changing or finishing else result
+        note_result(manifest, 'rolled-back' if complete else 'rollback-failed', ended)
+        manifest['rolled_back'] = ended
+        try:
             write_manifest(system, logical, manifest)
+            unrecorded = ''
+        except FAILURES as exc:
+            unrecorded = str(exc)
         system.event(f'rollback from {logical}: '
-                     + ('failed: ' + '; '.join(filter(None, failed + [reload_failed])) if incomplete else 'files restored')
-                     + ('; finished an interrupted rollback' if finishing else ''),
-                     syslog.LOG_WARNING if incomplete or not healthy else syslog.LOG_INFO)
-        if incomplete:
-            report_put_back(out, failed, reload_failed, logical)
+                     + ('failed: ' + '; '.join(filter(None, failed + [reload_failed] + unverified)) if not complete
+                        else 'files restored' if pending else 'systemd reloaded' if stale else 'checked in place')
+                     + ('; finished an interrupted rollback' if finishing else '')
+                     + (f'; closed the {result} record' if closing and not finishing and complete else '')
+                     + (f'; result not recorded: {unrecorded}' if unrecorded else ''),
+                     syslog.LOG_WARNING if not complete or not healthy or unrecorded else syslog.LOG_INFO)
+        if not complete:
+            report_put_back(out, failed, reload_failed, logical, unverified)
+            if unrecorded:
+                out.say(f'（清单结果也没能更新：{unrecorded}；它仍是 {on_disk}）')
             return 1
+        if unrecorded:
+            out.say(f'文件和 systemd 已核对，但无法在 {logical / MANIFEST} 中记下结果（{unrecorded}）：清单结果仍是 '
+                    f'{on_disk}，--check 和 --install 仍会拒绝。排除原因后再执行一次：sudo python3 -I {SCRIPT} --rollback '
+                    f'{logical}（文件已在原位，只核对并记下结果）')
+            return 1
+        if closing and not finishing:
+            out.say(f'已在 {logical / MANIFEST} 记下 rolled-back（原为 {result}）：--check 和 --install 不再因这份备份拒绝')
         out.say('回滚完成：代理保持 OFF，网络和服务没有改动。' if healthy else
                 '文件已恢复，但恢复后的检查不正常；请执行 xq_proxystatus 查看。')
         return 0 if healthy else 1
     finally:
         save_log(system, logical, out)
-
-
-def interrupted_rollbacks(system):
-    """The backups whose --rollback ended after it began changing files, before it recorded its
-    result (the manifest still says rolling-back), oldest first, as (backup, manifest)."""
-    return [(backup, manifest) for backup, manifest, _ in own_backups(system)
-            if manifest.get('result') == 'rolling-back']
 
 
 def safe_source_digest(path):
@@ -1983,10 +2129,17 @@ def list_backups(system, out):
                 extra_time = f'，回滚开始于 {rb_start}'
             elif result == 'installed' and isinstance(inst_done, str) and inst_done:
                 extra_time = f'，完成于 {inst_done}'
+            elif result == 'rollback-failed' and isinstance(rb_done, str) and rb_done:
+                extra_time = f'，回滚结束于 {rb_done}'
             files_note = ', '.join(entry.name for entry in entries)
             result_desc = MANIFEST_RESULTS[result]
             if result == 'installed' and len(installed_paths) > 1 and logical != installed_paths[-1]:
                 result_desc = '升级完成（多步升级的较早备份；如需回退请按从新到旧顺序先回滚后续备份）'
+            history = manifest.get('history')
+            earlier = [item.get('result') for item in history if isinstance(item, dict)] if isinstance(history, list) else []
+            closed = [item for item in earlier if item in ('rollback-failed', 'restore-failed')]
+            if result == 'rolled-back' and closed:
+                result_desc += f'（此前为 {closed[-1]}，经 --rollback 核对后收尾）'
             out.say(f'  {logical}')
             out.say(f'    时间：{created}{extra_time} | 版本：{backup_span(entries, system)} | '
                     f'文件：{files_note} | 结果：{result} — {result_desc}')
@@ -2023,9 +2176,12 @@ def run_action(system, args):
     plan = examine(system, system.source, args.user)
     describe(plan, out)
     if plan.refused():
-        guidance(out, '升级', plan.blockers(), on=plan.needed and plan.on,
-                 residue=plan.residue if plan.needed else [],
-                 then=[f'sudo python3 -I {SCRIPT} --check', f'sudo python3 -I {SCRIPT} --install'],
+        # An open record is finished by its --rollback, newest first, which itself needs a clean OFF.
+        records = [backup for backup, _, changed in reversed(plan.records) if not changed]
+        guidance(out, '升级', plan.blockers(), on=(plan.needed or bool(records)) and plan.on,
+                 residue=plan.residue if plan.needed or records else [],
+                 then=[f'sudo python3 -I {SCRIPT} --rollback {backup}' for backup in records]
+                 + [f'sudo python3 -I {SCRIPT} --check', f'sudo python3 -I {SCRIPT} --install'],
                  leftovers_off=clears_leftovers(system, {digest(data) for name, data in plan.sources.items()
                                                          if name == 'xq-proxyctl'}))
         return 1

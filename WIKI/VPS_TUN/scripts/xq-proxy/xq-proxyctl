@@ -386,14 +386,15 @@ def set_aside_state(exc):
     can be retried without losing ownership of zone 20262. The zone, mark and entry are this
     feature's constants (every revision since 2026-11-27 records exactly these), the gateway the
     current one. The core UID is left out: a rule at 18401 is this feature's by its shape whatever
-    UID it names (owned_rule() without a UID), and without it OFF leaves the loaded guard as it
-    is (no block-only form) until it deletes it."""
+    UID it names (owned_rule() without a UID). OFF's shutdown stage takes the core account's UID
+    for its guard alone (stop_translation()), never for this record."""
     s = {'phase': 'disabling', 'unreadable_recovery': True,
          'dns_zone': DNS_ZONE, 'dns_mark': DNS_MARK, 'dns_port': DNS_PORT, 'dns_active': False}
     with contextlib.suppress(RuntimeError, OSError, ValueError, KeyError):
         s['host'], s['interface'] = gateway()
     data = (json.dumps(s, indent=2) + '\n').encode()
     fd, temp = tempfile.mkstemp(prefix='.' + STATEFILE.name + '-recovery-', dir=STATEFILE.parent)
+    kept = None
     try:
         with os.fdopen(fd, 'wb') as stream:
             stream.write(data)
@@ -416,7 +417,13 @@ def set_aside_state(exc):
         os.replace(temp, STATEFILE)
     finally:
         if os.path.lexists(temp):
-            os.unlink(temp)
+            if kept is not None and os.path.lexists(kept) and not os.path.lexists(STATEFILE):
+                # Stopped between the rename (state.json was not a regular file) and the replace:
+                # the recovery record still takes its place, or the next OFF finds no record at all.
+                with contextlib.suppress(OSError):
+                    os.replace(temp, STATEFILE)
+            if os.path.lexists(temp):
+                os.unlink(temp)
     directory = os.open(STATEFILE.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         os.fsync(directory)
@@ -771,6 +778,43 @@ def install_guard(s, dns_active=True):
         # Only the full guard translates, so only it makes mappings, all to DNS_PORT. The
         # block-only form leaves the record as it is: the mappings still lead where they did.
         s['dns_port'] = DNS_PORT
+
+
+def stop_translation(s):
+    """OFF's shutdown stage, before the core stops and the mappings are deleted: from here on no DNS
+    query makes a new mapping, so that their deletion comes to an end (delete_dns_connections()).
+
+    The stop form of the guard (guard_text(s, dns_active=False)) is loaded for the core UID, Windows
+    host and physical interface on record; every record an ON saved names them. A record set aside
+    (set_aside_state()) names no core UID, so that a rule at 18401 stays this feature's by its shape
+    whatever UID it names: the stop form then takes the core account's UID as ON does
+    (planned_state()), for the guard alone, never for the record, with the host and interface
+    set_aside_state() took from the gateway. Without the account, or without a gateway on record,
+    the loaded guard keeps everything but its DNS rewrite chain dns_nat_output, the one chain that
+    makes mappings (that of every controller version since DNS was taken over by rewriting):
+    nothing is let out that was not let out before, and the deletion is shown by listing again.
+    """
+    if {'uid', 'host', 'interface'} <= s.keys():
+        install_guard(s, dns_active=False)
+        return
+    try:
+        uid = pwd.getpwnam(USER).pw_uid
+    except KeyError:
+        uid = None
+    if uid is not None and {'host', 'interface'} <= s.keys():
+        install_guard(dict(s, uid=uid), dns_active=False)
+        event(f'off over a state record set aside: shutdown-stage guard loaded for the {USER} account '
+              f'(uid {uid}, not recorded)', syslog.LOG_WARNING)
+        return
+    why = 'no gateway on record' if uid is not None else f'no {USER} account'
+    done = 'not loaded'
+    if 'dns_nat_output' in loaded_chains():
+        run([NFT, 'delete', 'chain', 'inet', 'xq_proxy', 'dns_nat_output'])
+        if 'dns_nat_output' in loaded_chains():
+            raise RuntimeError('无法删除 DNS 改写链 dns_nat_output，DNS 映射会不断产生；guard 保留')
+        done = 'removed'
+    event(f'off over a state record set aside ({why}): DNS rewrite chain dns_nat_output {done}, '
+          'the rest of the loaded guard kept', syslog.LOG_WARNING)
 
 
 def guard_condition(s, exists=None):
@@ -2188,11 +2232,11 @@ def off(*, from_boot=False):
     # xq-proxy-boot.service is left as it is. Stopped, it would be started again by a start of
     # multi-user.target (isolate, systemctl default) in the middle of a later ON, and its
     # boot-off would end that ON; boot-off refuses outside a start of the system as well.
-    if uses_dns_nat and guard_exists and {'uid', 'host', 'interface'} <= s.keys():
+    if uses_dns_nat and guard_exists:
         # Keep replies/classification and the independent guard, but reject new
-        # DNS flows before conntrack and stop creating fresh NAT bindings. (Over a state that
-        # was set aside the core UID is not known: the loaded guard stays as it is until deleted.)
-        install_guard(s, dns_active=False)
+        # DNS flows before conntrack and stop creating fresh NAT bindings; over a record
+        # that was set aside as well (stop_translation()).
+        stop_translation(s)
     if cleanup:
         ENABLED.unlink(missing_ok=True)
         s['phase'] = 'disabling'

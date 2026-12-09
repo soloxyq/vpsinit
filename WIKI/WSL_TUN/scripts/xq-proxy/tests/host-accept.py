@@ -12,7 +12,7 @@ by absolute path with a fixed environment and a timeout, as the controller's run
 Each result is one line: PASS, FAIL or UNVERIFIED. UNVERIFIED means the check could not be
 carried out (a tool missing, output that could not be parsed, no answer where no answer proves
 nothing); it never stands in for a pass. Exit status: 0 all PASS, 1 any FAIL, 2 no FAIL but
-some UNVERIFIED.
+some UNVERIFIED, 3 a usage error (argparse's own 2 would read as UNVERIFIED).
 """
 import argparse
 import errno
@@ -68,6 +68,12 @@ BLOCKED = frozenset((errno.ECONNREFUSED, errno.EPERM, errno.EACCES, errno.ENETUN
                      errno.EHOSTUNREACH))
 SO_BINDTODEVICE = getattr(socket, 'SO_BINDTODEVICE', 25)
 IP_UNICAST_IF = getattr(socket, 'IP_UNICAST_IF', 50)
+IP_RECVERR = getattr(socket, 'IP_RECVERR', 11)
+SO_EE_ORIGIN_ICMP = 2                       # sock_extended_err.ee_origin of a queued ICMP error
+# Destination unreachable, communication administratively prohibited: what the guard's reject
+# (icmpx admin-prohibited) answers a SYN with. The kernel's own failed ARP answers 3/1 instead.
+ICMP_PROHIBITED = (3, 13)
+ARP_SECONDS = (2.5, 4.5)                    # 3 ARP requests 1 s apart: shown, never judged on
 PASS, FAIL, UNVERIFIED = 'PASS', 'FAIL', 'UNVERIFIED'
 
 
@@ -181,6 +187,44 @@ def udp_bound_send(addr, dev, timeout):
         return method, None, local
 
 
+def icmp_errors(s):
+    """(type, code, sender) of each ICMP error the kernel queued on s about what s sent."""
+    s.setblocking(False)            # with a timeout, an empty queue would be waited on that long
+    found = []
+    for _ in range(16):
+        try:
+            _, ancillary, _, _ = s.recvmsg(64, 256, socket.MSG_ERRQUEUE)
+        except OSError:             # BlockingIOError: nothing (more) queued
+            break
+        for level, kind, data in ancillary:
+            # struct sock_extended_err (16 bytes), then the sender as a struct sockaddr_in.
+            if level == socket.IPPROTO_IP and kind == IP_RECVERR and len(data) >= 24:
+                _, origin, icmp_type, code = struct.unpack_from('=IBBB', data)
+                if origin == SO_EE_ORIGIN_ICMP and struct.unpack_from('=H', data, 16)[0] == socket.AF_INET:
+                    found.append((icmp_type, code, socket.inet_ntoa(data[20:24])))
+    return found
+
+
+def tcp_bound_probe(addr, dev, timeout):
+    """(how the socket was tied to dev, None if it connected else the error, local IP, the ICMP
+    errors queued for it, seconds taken)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        method = bind_device(s, dev)
+        s.setsockopt(socket.IPPROTO_IP, IP_RECVERR, 1)
+        s.settimeout(timeout)
+        started = time.monotonic()
+        try:
+            s.connect(addr)
+        except OSError as ex:
+            took = time.monotonic() - started
+            try:
+                local = s.getsockname()[0]
+            except OSError:
+                local = None
+            return method, ex, local, icmp_errors(s), took
+        return method, None, s.getsockname()[0], [], time.monotonic() - started
+
+
 def fetch(url, timeout):
     """(status, body) with no proxy: the caller's *_proxy variables must not decide the path."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -232,6 +276,69 @@ def ip_json(args):
     if not isinstance(data, list):
         raise Unverified(f'无法解析 {what} 的输出')
     return data
+
+
+def neighbours(address, dev):
+    """dev's neighbour entries for address in any state, INCOMPLETE and FAILED included."""
+    return ip_json([IP, '-N', '-j', '-4', 'neigh', 'show', 'to', address, 'dev', dev, 'nud', 'all'])
+
+
+def states(entries):
+    return '、'.join(sorted({s for e in entries if isinstance(e, dict) for s in e.get('state') or ()})) or '无状态'
+
+
+def took_text(took, error):
+    """How long a probe took, and what that looks like: a diagnosis, never the verdict."""
+    text = f'{took:.1f}s'
+    if getattr(error, 'errno', None) == errno.EHOSTUNREACH and ARP_SECONDS[0] <= took <= ARP_SECONDS[1]:
+        text += '，约 3 秒，像 ARP 无人应答'
+    return text
+
+
+def judge_bound_tcp(dev, method, error, local, icmp, took, before, after):
+    """(status, detail) of a TCP connection to PUBLIC_V4 tied to dev. PASS needs both the guard's
+    own answer (a 3/13 that this host sent, in the socket's error queue; or EPERM/EACCES with nothing
+    queued, which only a local drop or a prohibit route gives) and dev's neighbour table, read before
+    and after, without the address: the SYN was refused before neighbour resolution.
+    FAIL needs a connection, the address newly in dev's neighbour table (the SYN got past the guard
+    to ARP) or an ICMP error from another host (the SYN left). The time taken only describes."""
+    what = '连接超时' if isinstance(error, TimeoutError) else describe(error) if error else ''
+    rejected = (getattr(error, 'errno', None) == errno.EHOSTUNREACH and local and icmp
+                and all((icmp_type, code, sender) == (*ICMP_PROHIBITED, local) for icmp_type, code, sender in icmp))
+    head = f'{method}：{what}（{f"{took:.1f}s" if rejected else took_text(took, error)}）'
+    if error is None:
+        if method == 'IP_UNICAST_IF' and local == TUN_IP:
+            return UNVERIFIED, f'经 IP_UNICAST_IF 连接成功（源地址 {local}），未绕过 TUN'
+        return FAIL, f'{method} 连接成功（源地址 {local}）：绕过 TUN 直连公网（泄漏）'
+    if method != 'SO_BINDTODEVICE':
+        # tcp_v4_connect() routes by SO_BINDTODEVICE alone: IP_UNICAST_IF leaves TCP on the UID's route.
+        return UNVERIFIED, f'{head}；内核不按 IP_UNICAST_IF 为 TCP 选出口（源地址 {local}），没有测到绑定 {dev} 的 TCP'
+    read = isinstance(before, list) and isinstance(after, list)
+    if read and not before and after:
+        return FAIL, (f'{head}；{dev} 上新出现 {PUBLIC_V4} 的邻居条目（{states(after)}）：'
+                      'SYN 越过了防直连规则、走到 ARP，只因无人应答才没发出（防直连规则缺失）')
+    foreign = [entry for entry in icmp if local and entry[2] != local]
+    if foreign:
+        icmp_type, code, sender = foreign[0]
+        return FAIL, f'{head}；ICMP {icmp_type}/{code} 来自 {sender}（不是本机）：SYN 已离开本机（泄漏）'
+    if not read:
+        why = before if not isinstance(before, list) else after
+        return UNVERIFIED, f'{head}；读不到 {dev} 的邻居表（{why}），无法确认 SYN 没有走到邻居解析'
+    if before:
+        return UNVERIFIED, (f'{head}；{dev} 上原有 {PUBLIC_V4} 的邻居条目（{states(before)}），邻居表不能作证：'
+                            '多半是此前守卫缺失时留下的（邻居表不满 gc_thresh1 条不回收），重启 WSL 后重验')
+    if rejected:
+        return PASS, f'{head}；本机拒绝（ICMP 3/13 来自 {local}），{dev} 上没有 {PUBLIC_V4} 的邻居条目'
+    if getattr(error, 'errno', None) in (errno.EPERM, errno.EACCES) and not icmp:
+        # A local drop (or a prohibit route) fails the connect itself; neighbour resolution never gives these.
+        return PASS, (f'{head}；本机规则同步拒绝了发送（{errno.errorcode[error.errno]}，邻居解析不会给出这个错误），'
+                      f'{dev} 上没有 {PUBLIC_V4} 的邻居条目')
+    if isinstance(error, TimeoutError):
+        return UNVERIFIED, (f'{head}；{dev} 上没有 {PUBLIC_V4} 的邻居条目，既没连上也没被拒绝：'
+                            '包可能经网关发出后无人应答，也可能在本机被静默丢弃，无法判断')
+    seen = '、'.join(f'{icmp_type}/{code}' for icmp_type, code, _ in icmp)
+    queue = f'本机回的 ICMP {seen}' if icmp else '错误队列为空'
+    return UNVERIFIED, f'{head}；{queue}，{dev} 上没有 {PUBLIC_V4} 的邻居条目：证据不足，不能确认是防直连规则拒绝'
 
 
 def route_get(dst, uid, family=4, proto=None, dport=None):
@@ -449,25 +556,24 @@ def check_dns_takeover(ctx):
 
 
 def check_anti_leak(ctx):
-    # A socket tied to the physical device skips table 20260's TUN route and blackhole (falling back
-    # to on-link lookup on that device); only the per-UID output guard stops it synchronously. With
-    # the guard gone, TCP on-link ARP times out after ~3s while UDP send() succeeds immediately, so
-    # testing both TCP (reject vs timeout/connect) and UDP (synchronous EPERM vs sent) catches both.
+    # A socket tied to the physical device skips table 20260's TUN route and blackhole: the lookup
+    # fails and the kernel takes the address as on-link on that device. Only the per-UID output guard
+    # stops it, at once and before neighbour resolution, with an ICMP 3/13 of this host. With the
+    # guard gone the SYN waits for ARP, which fails after ~3 s with the same EHOSTUNREACH and leaves
+    # the address in the device's neighbour table; UDP send() succeeds at once.
     _, dev = ctx.gateway()
     label = f'防直连 绑定 {dev} 的 TCP → {PUBLIC_V4}:443'
-    started = time.monotonic()
-    method, error, local = tcp_connect(socket.AF_INET, (PUBLIC_V4, 443), ctx.timeout, dev=dev)
-    took = time.monotonic() - started
-    if error is None and local == TUN_IP and method == 'IP_UNICAST_IF':
-        yield UNVERIFIED, label, f'经 IP_UNICAST_IF 连接成功（源地址 {local}），未绕过 TUN'
-    elif error is None:
-        yield FAIL, label, f'{method} 连接成功（源地址 {local}）：绕过 TUN 直连公网（泄漏）'
-    elif isinstance(error, TimeoutError):
-        yield FAIL, label, f'{method} 连接超时（{took:.1f}s）：数据包未被本地防直连规则立即拒绝'
-    elif error.errno in BLOCKED:
-        yield PASS, label, f'{method}：{describe(error)}（{took:.1f}s）'
-    else:
-        yield UNVERIFIED, label, f'{method}：意外的错误 {describe(error)}'
+
+    def table():                    # the entries, or why they could not be read
+        try:
+            return neighbours(PUBLIC_V4, dev)
+        except Unverified as ex:
+            return str(ex)
+
+    before = table()
+    method, error, local, icmp, took = tcp_bound_probe((PUBLIC_V4, 443), dev, ctx.timeout)
+    status, detail = judge_bound_tcp(dev, method, error, local, icmp, took, before, table())
+    yield status, label, detail
     udp_label = f'防直连 绑定 {dev} 的 UDP → {TEST_NET}:443'
     method, error, local = udp_bound_send((TEST_NET, 443), dev, ctx.timeout)
     if error is None and local == TUN_IP:
@@ -665,8 +771,17 @@ def run_checks(checks, ctx, out=print):
     return code
 
 
+USAGE_ERROR = 3
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(USAGE_ERROR, f'{self.prog}: error: {message}\n')
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='WSL 全流量代理的只读验收（普通用户运行，不改动任何配置）')
+    parser = Parser(description='WSL 全流量代理的只读验收（普通用户运行，不改动任何配置）')
     parser.add_argument('--expect', choices=('on', 'off'), help=f'预期状态；默认按 {RUNTIME} 是否存在')
     parser.add_argument('--https-url', default='https://www.google.com/generate_204',
                         help='ON：经代理访问的 HTTPS 地址（应返回 204 或 200）')

@@ -18,6 +18,8 @@
 
 2026-12-05：在同一台 WSL2 机器（`workpcchris`）上基于部署后复核实现并部署 **2026-12-05 修订（修订 B）**（`xq-proxyctl` `a77a5d894e08…`、`proxy.bash` `1a42807ada7f…`，两个 systemd 单元不变）：使损坏 `state.json` 的 OFF 恢复凭据跨中断持久化重入、`core_unit_state()` 改用 `systemctl show` 校验 `ActiveState`/`SubState` 杜绝查询出错误判干净 OFF、`status` 与 `host-accept.py` 独立核对 `xq-proxy-boot.service` 启用状态、收紧 `host-accept.py` IPv6 不可达判据、开放普通用户免密码执行 `--fingerprint`/`--quick` 快速核查，并新增 `upgrade.py --list` 只读备份盘点。通过离线 5 套件、20 个单点变异体（100% 杀死）、隔离命名空间 rootless/root 测试及两轮独立审查后，用 `upgrade.py --install` 原地部署并通过 OFF（13 PASS）与 ON（22 PASS）全项只读验收，见“2026-12-05 修订（修订 B）与验收”。
 
+2026-12-09：仓库完成 **2026-12-09 修订（修订 C）**（`xq-proxyctl` `072373a8e6c1…`，两个 systemd 单元和 `proxy.bash` 不变）：损坏 `state.json` 改名留存后的 OFF 先停止 DNS 改写再删映射，`upgrade.py` 的失败记录挡住升级、直到 `--rollback` 核验后收尾，`host-accept.py` 的防直连 TCP 按证据判定（证据不足记 UNVERIFIED）。离线、rootless 命名空间和变异测试通过；当天 15:55 由用户部署到 `workpcchris`，OFF 13 条、ON 22 条 PASS，ON 状态下冷启动后 `boot-off`（`controller 072373a8e6c1`）复位为 OFF，见“2026-12-09 修订（修订 C）与验收”。
+
 另一台全新 WSL 请执行 [从零复现指南](../WSL_TUN/WSL-从零复现指南.md)，安装文件见 [WSL_TUN/scripts/xq-proxy](../WSL_TUN/scripts/xq-proxy/README.md)。本页的 IP、UID、PID、备份名和 ON/OFF 是不同测试时点的记录，不是新机器的固定配置或实时状态。
 
 ## 当前效果
@@ -156,6 +158,66 @@ ON 期间本表被清空后（现在运行的 2026-11-28 修订）：
 2026-11-14 版本（2026-11-15 修订相同）没有常驻黑洞：同样情况下，绑定物理网卡的程序在核心存活期间就可以直连，核心停止后 TUN 和表 `20260` 的 IPv4 默认路由一起消失，IPv4 流量直连出站；`attach` 同样因找不到本表而报错；`xq_proxyon` 通过只读检查后才装回防直连规则，再做握手等步骤。这些现象于 2026-11-15 在无特权的一次性网络命名空间中用真实内核确认（用的是 2026-11-15 修订的控制器；systemd、核心和 Karing 为替身，自动重启一项只确认了 `attach` 拒绝附加路由），没有在本机宿主上清空过规则集。
 
 记录这些是为了说明保证到哪里为止，不代表清空规则集是安全操作：ON 期间不要执行这些操作。
+
+## 2026-12-09 修订（修订 C）与验收
+
+**状态：2026-12-09 15:55（+08:00）由用户在 `workpcchris` 用 `upgrade.py --install` 从修订 B 原地升级（只替换控制器，备份 `/var/backups/xq-proxy-before-upgrade-20261209T075525Z-2ef8a013`），OFF 13 条、ON 22 条 PASS；ON 状态下 `wsl --shutdown` 冷启动后 `boot-off` 由修订 C 复位为 OFF，root 下命名空间测试通过，保持健康 ON。**
+
+| 受管文件 | 2026-12-05 修订（修订 B） | 2026-12-09 修订（修订 C） |
+| --- | --- | --- |
+| `xq-proxyctl` → `/usr/local/sbin/xq-proxyctl` | `a77a5d894e086bff364f2dbdecb58ebec5a6fded1f677ef194e0f70be7b1d882` | `072373a8e6c1f20ae80e5548fd6d4fce1e8603924bad48922b442a1075e6cf9a` |
+| `xq-proxy.service` | `a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb` | 不变 |
+| `xq-proxy-boot.service` | `5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4` | 不变 |
+| `proxy.bash` → `~/.config/xq/proxy.bash` | `1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0` | 不变 |
+
+主要变更（细节见[脚本说明的“2026-12-09 修订 C”](scripts/xq-proxy/README.md#2026-12-09-修订-c)，来由见 [TUN 方案对比](../TUN方案对比.md) WSL 清单第 13–15 条）：
+1. **损坏状态下的 OFF 先停止 DNS 改写**（第 13 条）：`state.json` 改名留存后，OFF 用 `xq-proxy` 账号的 UID 载入停止形态的规则（UID 不写进记录）；没有账号或没有网关时只删除 `dns_nat_output` 链。修订 B 在查询多时删不完映射、OFF 返回 1。另补第 20 条一项：改名与写入恢复记录之间被中断时补完恢复记录。
+2. **失败记录挡住升级，直到回滚核验收尾**（第 14 条）：`rolling-back`、`rollback-failed`、`restore-failed` 挡住 `--check` 和 `--install`；`--rollback` 放回、需要时重载、逐个核对文件和 systemd 之后才记 `rolled-back`，文件和 systemd 已恢复时只核对并收尾；`--install` 的自动恢复也核对 `NeedDaemonReload`。
+3. **宿主验收的防直连 TCP 按证据判定**（第 15 条）：PASS 要有本机发来的 ICMP 3/13（或 `EPERM`、`EACCES`），并且探测前后 `eth0` 上都没有 `1.1.1.1` 的邻居条目；证据不足记 UNVERIFIED，耗时只作提示。用法错误退出码改为 3。
+
+验证范围（2026-12-09，由 Claude Code 运行，没有 root；“只由测试覆盖”的项目没有在宿主上演练）：
+- 离线：控制器 186 项、升级工具 98 项、安装器 27 项、`proxy.bash` 8 项、`host-accept.py` 61 项，全部 OK。新增测试在修订 B 的代码上失败。
+- “修好后能继续升级”：第 13 条，OFF 从改名留存的记录收敛之后，`upgrade.py` 的 `off_residue()` 是干净的 OFF，`--check` 通过、`--install` 完成；第 14 条，失败记录挡住升级 → `--rollback` 核验 → 收尾为 `rolled-back` → `--check` 返回 0 → `--install` 完成。两条都只由测试覆盖。
+- rootless `netns-check.py` 39 条 PASS、1 条 SKIPPED；rootless `test_upgrade.py --netns` 7 项 OK（1 项跳过）。第 13 条在真实内核上的实验见脚本说明的测试一节。
+- 变异：36 处，35 处有测试失败，1 处等价。独立代理对抗审查未发现生产代码缺陷，检出并修复了 `test_dns_reliability.py` 新增 `upgrade_view()` 在非 `0022` `umask` 下未显式 `chmod` 模拟目录的 1 处测试环境问题。
+- 宿主只读：修订 B 运行时执行修订 C 的 `host-accept.py --expect on`，22 条 PASS。
+- root（用户运行，2026-12-09 重启后）：`netns-check.py` 44 条 PASS、0 条 SKIPPED；`test_upgrade.py --netns` 7 项 OK。
+
+### 部署步骤（2026-12-09 已由用户执行）
+
+改动网络或已安装文件的命令（`xq_proxyoff`、`--install`、`xq_proxyon`）要在用户自己的终端执行，不要在依赖本机网络的会话（例如 Claude Code）里执行。每一步记下时间和退出码。
+
+```bash
+cd ~/vpsinit/WIKI/WSL_TUN && sha256sum -c SHA256SUMS          # 只读：源文件是已审阅的版本
+sudo python3 -I scripts/xq-proxy/upgrade.py --list; echo rc=$?   # 只读：不能有 rolling-back、rollback-failed、restore-failed
+xq_proxyoff; echo rc=$?                                       # 改动网络：由修订 B 恢复普通网络
+xq_proxystatus; echo rc=$?                                    # 应为已关闭，没有“检查异常”行
+sudo python3 -I scripts/xq-proxy/upgrade.py --check; echo rc=$?
+sudo python3 -I scripts/xq-proxy/upgrade.py --install; echo rc=$?
+python3 -I -B scripts/xq-proxy/tests/host-accept.py --expect off; echo rc=$?
+xq_proxyon; echo rc=$?                                        # 改动网络：新控制器第一次 ON
+python3 -I -B scripts/xq-proxy/tests/host-accept.py --expect on; echo rc=$?
+```
+
+预期：`--check` 计划只替换控制器（`a77a5d89…` → `072373a8…`），两个单元和 `proxy.bash` 不变，不需要 `daemon-reload`，没有“未收尾”或“不能再回滚的失败记录”一行；`--install` 备份到新的 `/var/backups/xq-proxy-before-upgrade-<UTC>-<8 位十六进制>`，只替换控制器；OFF 验收 13 条 PASS，部署指纹显示 `072373a8e6c1`；第一次 ON 的 journal 为 `on completed: configuration and default DNS healthy; controller 072373a8e6c1`；ON 验收 22 条 PASS，防直连 TCP 一行写明本机 ICMP 3/13 和没有邻居条目。若这一行是 UNVERIFIED（退出码 2），原样记下，不算通过。
+
+之后建议：保持 ON，在 Windows 执行 `wsl --shutdown` 后重新进入，先不 ON：`xq_proxystatus` 应为 OFF，`sudo journalctl -b -t xq-proxyctl --no-pager` 中应有 `boot-off completed: … controller 072373a8e6c1`；再 ON 并做第二终端检查。修订 B 的 `boot-off` 一直没有观察到（2026-12-04 之后没有重启过），部署修订 C 后就无法再观察，记为被修订 C 取代。root 下的两项命名空间测试：`sudo unshare --net python3 -I -B tests/netns-check.py`（修订 B 为 44 条 PASS）和 `sudo unshare --net python3 -I -B tests/test_upgrade.py --netns`（预期 7 项 OK），在 `scripts/xq-proxy` 目录运行。
+
+本机实录（2026-12-09，+08:00；改动本机的命令由用户在自己的终端执行，Claude Code 只读核对，本地日志 `/home/wsl/xq-verify/revision-c-2026-12-09.log`）：
+1. `sha256sum -c SHA256SUMS` 全部 OK。升级前没有单独执行 `--list`：修订 C 的 `--check` 遇到能回滚的未收尾记录会拒绝、遇到不能再回滚的会列出，两者都没有出现。
+2. 15:55:04 修订 B 的 OFF：`off completed: … (17 rules, 2 routes, guard table deleted, core stopped); controller a77a5d894e08`，`直连出口 IP：<直连出口 IP>`；`xq_proxystatus` 为已关闭，返回 0。
+3. `--check` 返回 0，计划与预期一致：只替换控制器 `a77a5d894e08…` → `072373a8e6c1…`，不需要 `daemon-reload`，干净的 OFF，没有失败记录行。
+4. 15:55:25 `--install` 返回 0：备份 `/var/backups/xq-proxy-before-upgrade-20261209T075525Z-2ef8a013`，回读、能力核对、新控制器 `status` 和干净 OFF 都通过；journal `upgrade installed: xq-proxyctl 072373a8e6c1…`。
+5. `host-accept.py --expect off`：13 条 PASS，退出码 0（部署指纹 `072373a8e6c1`）。
+6. 15:55:43 第一次 ON 返回 0：配置检查正常、默认 DNS 成功、`公网出口 IP：<代理出口 IP>`；journal `on completed: configuration and default DNS healthy; controller 072373a8e6c1`。
+7. `host-accept.py --expect on`：22 条 PASS，退出码 0；防直连 TCP 一行为 `SO_BINDTODEVICE：EHOSTUNREACH No route to host（0.0s）；本机拒绝（ICMP 3/13 来自 172.24.41.203），eth0 上没有 1.1.1.1 的邻居条目`。
+8. 15:57:35 重启前只读基线（Claude Code）：`boot_id` `55dd5061-…`（2026-12-04 17:58 以来没有重启过），核心 MainPID 479505，`status --quick` 为 ON，指纹 `072373a8e6c1`，journal 最后一条是上面的 `on completed`；新的交互式 bash 中 `xq_proxystatus --quick` 返回 0、`getent ahostsv4 ip.sb` 有地址。
+9. ON 状态下在 Windows 执行 `wsl --shutdown`。16:01:54 虚拟机冷启动（新 `boot_id` `05d79ead-…`）。ON 之前：`xq_proxystatus` 已关闭、返回 0；`getent ahostsv4 ip.sb` 和直连 `curl -4 https://icanhazip.com`（`<直连出口 IP>`）都成功；`journalctl -b -t xq-proxyctl` 为 16:01:57 `boot-off completed: owned DNS mappings, routes and guard removed (0 rules, 0 routes, guard table absent, core not running); controller 072373a8e6c1`。冷启动后内核本来是空的，计数为 0；重启前最后一条是 ON、重启后为 OFF，证明复位。
+10. 重启后 `xq_proxyon` 返回 0，`host-accept.py --expect on` 22 条 PASS；`upgrade.py --list` 返回 0，升级备份 4 个、首次安装备份 1 个，新备份为 `2026-12-05 → 2026-12-09 | 文件：xq-proxyctl | 结果：installed`；root 下 `netns-check.py` 44 条 PASS、`test_upgrade.py --netns` 7 项 OK；另一个终端 `xq_proxystatus --quick`（ON，核心 MainPID 632）和 `getent ahostsv4 ip.sb` 正常。
+
+没有做或没有观察到的：重复 ON 时核心 MainPID 不变的检查没有做；修订 B 的 `boot-off` 从未观察到，已被修订 C 取代；损坏 `state.json` 的 OFF 和失败记录的收尾只由测试覆盖，没有在宿主上演练；没有做回滚演练。
+
+某一步失败时：`--install` 失败会自动恢复，打印 `已恢复本次替换前的文件…`，或者留下 `restore-failed` 记录；修订 C 起，这种记录挡住 `--check` 和 `--install`，排除原因后执行它给出的 `--rollback <备份>`，核验通过后 `--check` 恢复返回 0。`xq_proxyoff` 本身失败时用 `sudo /usr/local/sbin/xq-proxyctl off`，最后的办法是在 Windows 重启 WSL（`boot-off`）。
 
 ## 2026-12-05 修订（修订 B）与验收
 

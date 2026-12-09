@@ -2,14 +2,18 @@
 
 本目录是 [WSL 从零复现指南](../../WSL-从零复现指南.md) 使用的全部程序副本，对应 WSL 中的 `xq-proxy.service`，作用于当前 WSL 网络命名空间中的全部普通程序。它与 VPS 方案中的用户级 `xq-user-proxy`、独立命名空间 `xq-tun` 不同，不能混用服务或控制器。
 
-本目录当前为 **2026-12-05 修订（修订 B）**（下表首四行，在 2026-12-04 修订 A 基础上补齐损坏状态跨中断可重入恢复、systemd 状态精确查询与过渡态识别、下次开机复位单元独立自检、普通用户免密码 `--fingerprint`/`--quick` 查询与 `upgrade.py --list` 备份清点）。2026-12-04 修订 A 已在 `workpcchris` 完成离线/隔离测试、原地升级、回滚演练、再升级、`host-accept.py` 与 ON 态冷启动 `boot-off` 复位验收，见 [部署记录](../../WSL-全流量代理部署记录.md) 与 [从零复现指南](../../WSL-从零复现指南.md) 第 9、12 节。更早的 2026-11-28 修订曾于 2026-11-29 00:33 由用户在自己的终端从干净的 OFF 用 `upgrade.py` 部署到原机器（America/Los_Angeles 时间），00:33–00:46 完成验收；2026-11-27 修订在原机器上从 2026-11-28 02:18:37 运行到 2026-11-29 00:33（备份 `/var/backups/xq-proxy-before-upgrade-20261129T083305Z-75ff7da9/`），2026-11-14 版本运行至 2026-11-28 02:18:37，2026-11-15 修订从未部署：
+本目录当前为 **2026-12-09 修订（修订 C）**（下表首四行，只改控制器；`upgrade.py` 和 `tests/host-accept.py` 同时修改，见下文“2026-12-09 修订 C”）。修订 C 通过离线、命名空间和变异测试后，2026-12-09 15:55（+08:00）由用户在 `workpcchris` 用 `upgrade.py --install` 从修订 B 原地升级（只替换控制器，备份 `/var/backups/xq-proxy-before-upgrade-20261209T075525Z-2ef8a013`），OFF 13 条、ON 22 条 PASS；ON 状态下 `wsl --shutdown` 冷启动后 `boot-off` 由修订 C 复位为 OFF，root 下命名空间测试通过，见[部署记录](../../WSL-全流量代理部署记录.md)。修订 B 为 2026-12-05 修订（在 2026-12-04 修订 A 基础上补齐损坏状态跨中断可重入恢复、systemd 状态精确查询与过渡态识别、下次开机复位单元独立自检、普通用户免密码 `--fingerprint`/`--quick` 查询与 `upgrade.py --list` 备份清点）。2026-12-04 修订 A 已在 `workpcchris` 完成离线/隔离测试、原地升级、回滚演练、再升级、`host-accept.py` 与 ON 态冷启动 `boot-off` 复位验收，见 [部署记录](../../WSL-全流量代理部署记录.md) 与 [从零复现指南](../../WSL-从零复现指南.md) 第 9、12 节。更早的 2026-11-28 修订曾于 2026-11-29 00:33 由用户在自己的终端从干净的 OFF 用 `upgrade.py` 部署到原机器（America/Los_Angeles 时间），00:33–00:46 完成验收；2026-11-27 修订在原机器上从 2026-11-28 02:18:37 运行到 2026-11-29 00:33（备份 `/var/backups/xq-proxy-before-upgrade-20261129T083305Z-75ff7da9/`），2026-11-14 版本运行至 2026-11-28 02:18:37，2026-11-15 修订从未部署：
 
 | 版本 | 文件 | SHA256 | 状态 |
 | --- | --- | --- | --- |
-| 2026-12-05 修订（本目录） | `xq-proxyctl` | `a77a5d894e086bff364f2dbdecb58ebec5a6fded1f677ef194e0f70be7b1d882` | 修订 B：损坏 `state.json` 恢复凭据跨中断持久化、`systemctl show` 校验 `ActiveState`/`SubState`（杜绝查询异常误报干净 OFF）、`xq-proxy-boot.service` 启用状态独立诊断、普通用户免 `sudo` 执行 `fingerprint`/`status --quick` |
-| 2026-12-05 修订（本目录） | `xq-proxy.service` | 与 2026-12-04 相同 | 不变 |
-| 2026-12-05 修订（本目录） | `proxy.bash` | `1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0` | `xq_proxystatus` 支持 `--local`（`sudo`）、`--quick`（免密码）与 `--fingerprint`（免密码） |
-| 2026-12-05 修订（本目录） | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变 |
+| 2026-12-09 修订（本目录） | `xq-proxyctl` | `072373a8e6c1f20ae80e5548fd6d4fce1e8603924bad48922b442a1075e6cf9a` | `workpcchris` 2026-12-09 15:55 起运行，验收通过；修订 C：损坏 `state.json` 改名留存后的 OFF 先停止 DNS 改写再删映射（第 13 条）；改名与写入恢复记录之间被中断时补完恢复记录（第 20 条） |
+| 2026-12-09 修订（本目录） | `xq-proxy.service` | 与 2026-12-04 相同 | 不变 |
+| 2026-12-09 修订（本目录） | `proxy.bash` | 与 2026-12-05 相同 | 不变 |
+| 2026-12-09 修订（本目录） | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变 |
+| 2026-12-05 修订（修订 B） | `xq-proxyctl` | `a77a5d894e086bff364f2dbdecb58ebec5a6fded1f677ef194e0f70be7b1d882` | 修订 B：损坏 `state.json` 恢复凭据跨中断持久化、`systemctl show` 校验 `ActiveState`/`SubState`（杜绝查询异常误报干净 OFF）、`xq-proxy-boot.service` 启用状态独立诊断、普通用户免 `sudo` 执行 `fingerprint`/`status --quick` |
+| 2026-12-05 修订（修订 B） | `xq-proxy.service` | 与 2026-12-04 相同 | 不变 |
+| 2026-12-05 修订（修订 B） | `proxy.bash` | `1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0` | `xq_proxystatus` 支持 `--local`（`sudo`）、`--quick`（免密码）与 `--fingerprint`（免密码） |
+| 2026-12-05 修订（修订 B） | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变 |
 | 2026-12-04 修订（修订 A） | `xq-proxyctl` | `6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be` | 修订 A：公网 ICMP 拒绝、干净 ON 前 DoH 路径预检、内核实际选路与部署文件检查、区分“没有”与“无法核实”、`prepare` 校验配置内容、消除多次 UID 变更孤儿规则、`state.json` 损坏留存清理、`status --local`/`--fingerprint` |
 | 2026-12-04 修订（修订 A） | `xq-proxy.service` | `a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb` | `Restart=always`、`RestartSteps=5`、`RestartMaxDelaySec=60`、`StartLimitIntervalSec=0`（保留 `ConditionPathExists`） |
 | 2026-12-04 修订（修订 A） | `proxy.bash` | `d20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305` | `xq_proxyon` 返回码以控制器为准、优先查询 `icanhazip.com`、清理 `ftp_proxy`/`FTP_PROXY` |
@@ -78,6 +82,21 @@
 截至 03:23 的验收，宿主上还没有观察过：虚拟机冷启动后的 `boot-off`（这次重启保留了虚拟机）、`eth0` 自己的 IPv6 RS/MLD 计入最后一条 reject、入口回包规则真正丢包、ON 期间从 Windows 经 WSL IP 访问 WSL 内的服务（2026-11-27 修订中会失败，本修订放行）。前两项当天下午观察到了：虚拟机在 16:26:32 和 16:27:09 两次冷启动（第一次只运行约 28 秒），两次 `boot-off` 都由 2026-11-27 控制器正常完成；冷启动之前最后一个事件是 03:20:15 的 ON，所以第一次正是内核干净、ON 标记仍在的 `boot-off`。用户 16:28:21 执行 `xq_proxyon`，核心重启，之后只读的状态检查健康、返回 0。`eth0` 的 RS 见“防直连规则”。第四项 2026-11-29 在本修订下观察到了，见上文本修订的验证状态。只由测试覆盖的部分见“测试”。
 
 原机器此前验收过的是 2026-11-14 版本：隔离测试，以及宿主 DNS、HTTPS、重复开关、核心停止和 resolver 重建模拟验收，详见部署记录。2026-11-27 只读核对：原机器四个已安装文件与上表的 2026-11-14 值逐字节相同，只有 `xq-proxy-boot.service` 启用；部署后已有三次完整的发行版启动（2026-11-15 06:21、2026-11-27 16:10 和 19:58），每次 `xq-proxy-boot.service` 都在用户会话之前完成 `boot-off`、复位为 OFF，之后手动 ON 都记录 `on completed: configuration and default DNS healthy`。指南第 9 节要求的 OFF 时联网检查和第二终端检查没有记录，所以只能说“完整启动后 boot-off 复位为 OFF、随后手动 ON 正常，已观察三次”，那一版的重启验收没有完成；新机器仍须完整执行第 9 节。旧版控制器在 ON 时改写 `/etc/resolv.conf`，已被替换；不要用旧归档或 2026-11-13 的迁移包覆盖本目录。
+
+## 2026-12-09 修订 C
+
+出自 [TUN 方案对比](../../../TUN方案对比.md) WSL 清单第 13、14、15 条和第 20 条中的两项，以及用户 2026-12-09 的取舍（原话见方案对比）。只有控制器是受管文件中改动的一个；`upgrade.py` 和 `tests/host-accept.py` 不安装，用仓库中的版本运行。
+
+- 控制器（第 13 条）：`state.json` 无法读取、被改名留存之后，恢复记录不写核心 UID（`18401` 的规则按形状归属）。修订 B 的 OFF 因此不换停止形态的防直连规则，删除 DNS 映射期间 `dns_nat_output` 仍为新查询建立映射，查询多时删不完、返回 1，规则、路由和防直连规则表都留下。修订 C 的 `stop_translation()`：记录完整时照旧载入停止形态；记录被改名留存时取 `xq-proxy` 账号的 UID，只用于这次载入的规则，不写进记录，journal 记 `off over a state record set aside: shutdown-stage guard loaded for the xq-proxy account (uid N, not recorded)`；账号不存在或记录里没有网关时，只删除 `dns_nat_output` 链并再列一次确认，journal 记 `off over a state record set aside (no xq-proxy account | no gateway on record): DNS rewrite chain dns_nat_output removed, the rest of the loaded guard kept`，删不掉就停在那里并保留规则表。
+- 控制器（第 20 条）：`state.json` 不是普通文件时先改名再放入恢复记录；两步之间被中断（Ctrl-C、SIGTERM）时，`finally` 补完恢复记录，不再只删掉临时文件。
+- `upgrade.py`（第 14 条）：`rolling-back`、`rollback-failed`、`restore-failed` 三种未收尾的记录，只要还能回滚，就挡住 `--check` 和 `--install`，没有文件要替换时也一样，并给出 `--rollback <备份>`。`--rollback` 从干净的 OFF 放回其余文件，需要时 `daemon-reload`，再逐个核对备份中每个文件的 sha256、权限和属主，以及两个单元 `NeedDaemonReload=no`；全部通过并写下清单之后，结果才改为 `rolled-back`，原来的结果记进 `history`。文件都已在原位、systemd 也已重新载入时（例如照旧提示手工执行过 `daemon-reload`），它只核对并收尾，不再直接说“已是备份中的版本，无需回滚”。清单写不下时返回 1，记录保持未收尾，排除原因后再执行一次。`--install` 失败后的自动恢复做同样的核对：`daemon-reload` 退出 0 却没有载入时记 `restore-failed`（修订 B 记 `restored`）。恢复没有完成时的提示不再建议手工 `daemon-reload`，改为给出 `--rollback`。之后被其他升级或手工改成别的内容的记录不能再回滚，只列为“不能再回滚的失败记录……它不挡升级”，之后通过核验的升级在它的清单中写下 `superseded_by`；有能回滚的未收尾记录时，拒绝回滚其他备份。`--list` 写明记录如何收尾，例如 `rolled-back — 已回滚（此前为 rollback-failed，经 --rollback 核对后收尾）`。
+- `tests/host-accept.py`（第 15 条）：绑定 `eth0` 的 TCP 只在有两项与耗时无关的证据时记 PASS：套接字错误队列中是本机地址发来的 ICMP 3/13（或没有 ICMP 的 `EPERM`、`EACCES`，只有本机丢弃或 `prohibit` 路由给出），并且探测前后 `eth0` 上都没有 `1.1.1.1` 的邻居条目。新出现邻居条目，或 ICMP 来自别的主机，记 FAIL；读不到邻居表、原来就有条目、超时而没有新条目等证据不足的情形记 UNVERIFIED。耗时只作提示，约 3 秒时注明“像 ARP 无人应答”。用法错误的退出码由 2 改为 3，不再与“没有 FAIL、有 UNVERIFIED”相同。
+
+“修好后能继续升级”的验收：
+
+- 第 13 条：离线测试中，从改名留存的记录执行的 OFF 收敛之后，`upgrade.py` 自己的 `off_residue()` 读同一台模拟机器得到干净的 OFF，`status` 退出 0，ON 成功；`tests/test_upgrade.py` 中，收敛后的记录和留存的原文件让 `--check` 通过、`--install` 完成，OFF 没有完成（仍是恢复记录）时拒绝，且不改动任何东西。
+- 第 14 条：离线测试覆盖完整过程：失败记录挡住 `--check` 和 `--install` → `--rollback` 放回并核对 → 记录收尾为 `rolled-back` → `--check` 返回 0 → `--install` 完成。演练了 `rollback-failed`、`restore-failed`（含 `daemon-reload` 退出 0 却没有载入）、文件和 systemd 都已恢复（手工 `daemon-reload` 前后）、清单写不下、回滚期间文件被改，以及 ON 时的提示顺序（OFF → `--rollback` → `--check` → `--install`）。
+- 宿主上验证了成功路径：2026-12-09 部署后 `--check`、`--install`、OFF/ON 验收和冷启动 `boot-off` 都通过（见部署记录）；失败记录的收尾和损坏状态下的 OFF 只由测试覆盖。
 
 ## 文件
 
@@ -759,17 +778,21 @@ xq_proxyon                                            # 改动网络：新控制
 
 以下命令在本目录运行。只有带 `sudo` 的两条以 root 运行；所有网络对象只建在新建的一次性网络命名空间中，不改动宿主网络，在宿主的网络命名空间中运行会被拒绝。
 
-| 套件 | 命令 | 结果（2026-12-05 修订 B） |
+| 套件 | 命令 | 结果（2026-12-09 修订 C；括号中为修订 B） |
 | --- | --- | --- |
-| 控制器离线回归 | `python3 -I -B test_dns_reliability.py` | 180 项 OK（含损坏 `state.json` 全步中断恢复、systemd 查询错误/过渡态、启动复位诊断与免密码快速查询） |
-| 升级工具离线演练 | `python3 -I -B tests/test_upgrade.py` | 82 项 OK（含 `--list` 备份清点、畸形字段类型与非信任权限校验） |
+| 控制器离线回归 | `python3 -I -B test_dns_reliability.py` | 186 项 OK（修订 B 180 项；新增第 13 条的 5 项、第 20 条的 1 项） |
+| 升级工具离线演练 | `python3 -I -B tests/test_upgrade.py` | 98 项 OK（修订 B 82 项；新增失败记录的收尾 15 项、第 13 条的升级侧 1 项；T5 等 3 项改为新的预期） |
 | 安装器写入演练 | `python3 -I -B tests/test_install.py` | 27 项 OK |
 | `proxy.bash` 离线测试 | `python3 -I -B tests/test_proxy_bash.py` | 8 项 OK（含 `--local`、`--quick`、`--fingerprint` 分发校验） |
-| 宿主验收脚本离线测试 | `python3 -I -B tests/test_host_accept.py` | 46 项 OK（含 IPv6 选路精确匹配与 `xq-proxy-boot.service` 启用核对） |
+| 宿主验收脚本离线测试 | `python3 -I -B tests/test_host_accept.py` | 61 项 OK（修订 B 46 项；新增错误队列、邻居表、判定和用法退出码） |
 | 包级与路由，rootless | `unshare --user --map-root-user --net python3 -I -B tests/netns-check.py` | 39 条 PASS，1 条 SKIPPED（`exercise` 需要两个真实 UID），退出码 0 |
-| 包级与路由，root | `sudo unshare --net python3 -I -B tests/netns-check.py` | 44 条 PASS（全部组），0 条 SKIPPED，退出码 0 |
-| 升级工具对真实内核，rootless | `unshare --user --map-root-user --net python3 -I -B tests/test_upgrade.py --netns` | 6 项 OK，其中 1 项跳过（与 `/proc/1/ns/net` 的比较需要 root） |
-| 升级工具对真实内核，root | `sudo unshare --net python3 -I -B tests/test_upgrade.py --netns` | 6 项 OK |
+| 包级与路由，root | `sudo unshare --net python3 -I -B tests/netns-check.py` | 44 条 PASS（全部组），0 条 SKIPPED，退出码 0（2026-12-09 由用户运行；修订 B 相同） |
+| 升级工具对真实内核，rootless | `unshare --user --map-root-user --net python3 -I -B tests/test_upgrade.py --netns` | 7 项 OK，其中 1 项跳过（与 `/proc/1/ns/net` 的比较需要 root；修订 B 6 项） |
+| 升级工具对真实内核，root | `sudo unshare --net python3 -I -B tests/test_upgrade.py --netns` | 7 项 OK（2026-12-09 由用户运行；修订 B 6 项） |
+
+修订 C 的验证（2026-12-09，`workpcchris`；root 的两行由用户运行，其余由 Claude Code 运行，没有 root）：rootless 的 `netns-check.py` 仍为 39 条 PASS、1 条 SKIPPED，修订 C 没有改它。第 13 条另在 rootless 命名空间中对真实内核做了实验（不是仓库中的测试，脚本和输出在 `/home/wsl/xq-verify/revc/`）：真实的 `off()` 作用于无法读取的 `state.json`，同时一个进程不停发送 DNS 查询，OFF 开始时有约 840 条映射；账号存在、账号缺失、没有默认路由三种情形，修订 C 都返回 0，规则表、保留优先级的规则、表 `20260` 的路由和 zone `20262` 都清空，`upgrade.py` 的 `kernel_residue()` 为空；同样条件下修订 B 有两种情形返回 1，留下规则表、规则和路由（修订 B 的失败与查询速率有关，账号存在那种情形这次碰巧成功）。`host-accept.py --expect on` 在修订 B 仍运行时只读执行：22 条 PASS，防直连 TCP 一行为 `SO_BINDTODEVICE：EHOSTUNREACH No route to host（0.0s）；本机拒绝（ICMP 3/13 来自 172.24.41.203），eth0 上没有 1.1.1.1 的邻居条目`。
+
+变异测试（修订 C）：手工逐处改坏 36 处（控制器 10 处、`upgrade.py` 17 处、`host-accept.py` 9 处），每处单独一份副本；35 处都有测试失败，1 处是等价变异（`rejected` 中对 ICMP 发送方的比较：发送方不是本机的 ICMP 在前面已记 FAIL）。第一轮有 5 处存活，补了 4 项测试：删除改写链后仍能列出时停止 OFF、改名前被中断不留临时文件、回滚期间文件被改时记录不收尾、读不出的文件不把记录当作“已被改动”。变异脚本和结果在 `/home/wsl/xq-verify/revc-mut/`。独立代理对抗审查未发现生产代码缺陷，检出并修复了 `test_dns_reliability.py` 新增 `upgrade_view()` 在非 `0022` `umask` 下未显式 `chmod` 模拟目录的 1 处测试环境问题。
 
 每次运行之后核对宿主：网络接口仍是 `lo`、`eth0`、`xq-tun`、`dummy0`（`dummy0` 早于这些运行，见下文），策略规则不变（仍是当时已部署的 2026-11-27 修订的规则），仓库中没有 root 所有的文件。2026-11-27 修订的最终文件的结果（历史记录）：离线回归 145 项、升级演练 65 项、安装器演练 14 项 OK；`netns-check.py` rootless 22 组 PASS（连跑 3 次，5 个需要多个真实 UID 的 DNS 组跳过），root 27 组 PASS（连跑 2 次）。
 

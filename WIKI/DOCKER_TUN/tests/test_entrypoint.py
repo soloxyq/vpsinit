@@ -277,8 +277,8 @@ class EntrypointTests(unittest.TestCase):
         self.start()
         self.ready()
         self.assertEqual((self.root / "confined").read_text().splitlines(), [
-            'setpriv --reuid=990 --regid=990 --clear-groups --inh-caps=-all,+net_admin,+net_raw '
-            '--ambient-caps=-all,+net_admin,+net_raw --bounding-set=-all,+net_admin,+net_raw --no-new-privs'])
+            'setpriv --reuid=990 --regid=990 --clear-groups --inh-caps=-all,+net_admin '
+            '--ambient-caps=-all,+net_admin --bounding-set=-all,+net_admin --no-new-privs'])
         self.assertEqual((self.root / 'loaded').read_text().split(),
                          [hashlib.sha256((self.root / name).read_bytes()).hexdigest()
                           for name in ('sing-box.json', 'sing-box')])

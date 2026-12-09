@@ -54,19 +54,19 @@ def mapped(address, family=1):
     return 0x0020, struct.pack('!BBHI', 0, family, 0, number)
 
 
-def process(root, pid, argv, start=START, state='S', bounding='0000000000003000', no_new_privs='1',
-            uid='990\t990\t990\t990', gid='990\t990\t990\t990', groups='', permitted='0000000000003000',
-            others='0000000000003000'):
+def process(root, pid, argv, start=START, state='S', no_new_privs='1',
+            uid='990\t990\t990\t990', gid='990\t990\t990\t990', groups='', caps=None):
     """A process as /proc shows it: stat with its start time (field 22), cmdline and status."""
     base = root / str(pid)
     base.mkdir(parents=True, exist_ok=True)
     (base / 'stat').write_text(f'{pid} (sing box) {state} ' + ' '.join(['0'] * 18 + [start] + ['0'] * 30) + '\n')
     (base / 'cmdline').write_bytes(b'\0'.join(map(str.encode, argv)) + b'\0')
-    # As the kernel writes it: tabs, and a blank after each group (none here). others: the inheritable, effective
-    # and ambient sets, which say nothing the permitted set does not bound.
+    masks = dict.fromkeys(('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb'), 0x1000)
+    masks.update(caps or {})
+    # As the kernel writes it: tabs, a blank after each group (none here), and hexadecimal capability masks.
     (base / 'status').write_text(f'Name:\tsing-box\nUid:\t{uid}\nGid:\t{gid}\nGroups:\t{groups}\n'
-                                 f'NoNewPrivs:\t{no_new_privs}\nCapInh:\t{others}\nCapPrm:\t{permitted}\n'
-                                 f'CapEff:\t{others}\nCapBnd:\t{bounding}\nCapAmb:\t{others}\n')
+                                 f'NoNewPrivs:\t{no_new_privs}\n' +
+                                 ''.join(f'{key}:\t{value:016x}\n' for key, value in masks.items()))
 
 
 class FakeDevice:
@@ -236,7 +236,7 @@ class StatusTests(unittest.TestCase):
             'core starting': lambda: self.state.write_text('starting\n'),
             'core gone': lambda: process(self.proc, 4242, [str(self.core), 'run'], start='778'),
             'core with more privilege': lambda: process(self.proc, 4242, [str(self.core), 'run'],
-                                                        bounding='000001ffffffffff'),
+                                                        caps={'CapBnd': 0x1ffffffffff}),
             'core as root': lambda: process(self.proc, 4242, [str(self.core), 'run'], uid='0\t0\t0\t0'),
             'egress filter': lambda: setattr(self, 'egress', 'OUTPUT does not jump to docker-tun-egress first'),
             'public route refused': lambda: self.routes.update(
@@ -294,13 +294,18 @@ class StatusTests(unittest.TestCase):
         (self.proc / '4242/cmdline').write_bytes(b'')       # do_exit() cleared mm before setting Z
         with self.assertRaisesRegex(RuntimeError, '刚退出'):
             status.core_status()
-        for bounding, no_new_privs in (('0000000000003001', '1'), ('0000000000003000', '0')):
-            with self.subTest(bounding=bounding, no_new_privs=no_new_privs):
-                process(self.proc, 4242, [str(self.core), 'run'], bounding=bounding, no_new_privs=no_new_privs)
-                with self.assertRaisesRegex(RuntimeError, '权限超出预期'):
+        process(self.proc, 4242, [str(self.core), 'run'], no_new_privs='0')
+        with self.assertRaisesRegex(RuntimeError, 'NoNewPrivs=0'):
+            status.core_status()
+        process(self.proc, 4242, [str(self.core), 'run'])
+        self.assertIn('只有 NET_ADMIN，带 no_new_privs', status.core_status())
+        for key in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb'):
+            with self.subTest(extra_raw_in=key):
+                process(self.proc, 4242, [str(self.core), 'run'], caps={key: 0x3000})
+                with self.assertRaisesRegex(RuntimeError, f'{key}=0x3000'):
                     status.core_status()
-        process(self.proc, 4242, [str(self.core), 'run'], bounding='0000000000001000')     # only NET_ADMIN
-        self.assertIn('在运行', status.core_status())
+        process(self.proc, 4242, [str(self.core), 'run'], caps={'CapEff': 0})
+        self.assertIn('CapEff=0x0', status.core_status())
         for name, fields, said in (
                 ('root', {'uid': '0\t0\t0\t0', 'gid': '0\t0\t0\t0'}, 'Uid=0 0 0 0，Gid=0 0 0 0，附加组=无'),
                 ('root kept as the saved UID', {'uid': '990\t990\t0\t990'}, 'Uid=990 990 0 990'),
@@ -314,8 +319,8 @@ class StatusTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, expected):
                     status.core_status()
         # Capabilities it holds, not only those it could get back.
-        process(self.proc, 4242, [str(self.core), 'run'], permitted='0000000000203000')
-        with self.assertRaisesRegex(RuntimeError, 'CapPrm=0000000000203000'):
+        process(self.proc, 4242, [str(self.core), 'run'], caps={'CapPrm': 0x201000})
+        with self.assertRaisesRegex(RuntimeError, 'CapPrm=0x201000'):
             status.core_status()
 
     def test_a_tun_device_that_the_core_may_not_open_is_named(self):

@@ -48,7 +48,7 @@
 | --- | --- | --- |
 | 核对整套规则和防直连路由，而不只看选路。此前删掉防直连路由或多出一条规则，状态仍是全部通过 | VPS、WSL | [policy.py](DOCKER_TUN/policy.py) `audit`，`docker-tun-status` |
 | 核心退出后原地重启，每次启动前先补回保护；核心起不来、配置写坏也能 SSH 登录修，只有保护本身装不上才停容器。此前核心一崩溃，容器和全部会话一起结束 | VPS、WSL | [entrypoint.sh](DOCKER_TUN/entrypoint.sh) |
-| 核心只留 `NET_ADMIN`、`NET_RAW`，加 `no_new_privs`（2026-12-09 B 批起改用专用账号 `docker-tun-core`，UID/GID 990） | VPS、WSL | entrypoint.sh |
+| 核心以专用账号 `docker-tun-core`（UID/GID 990）运行，设置 `no_new_privs`，B 批后原地升级将核心能力收窄到 `NET_ADMIN` | VPS、WSL | entrypoint.sh |
 | 检查配置的含义：拒绝 `auto_route`、不经代理的 DNS、缺少 53 端口接管 | VPS | [config.py](DOCKER_TUN/config.py) |
 | 记录核心加载的配置，改了没重启就报异常；`--fingerprint` 核对版本 | VPS、WSL | entrypoint.sh、[status.py](DOCKER_TUN/status.py) |
 | 上游握手探测、普通 UDP 的 STUN 探测、不经代理的 DNS 给出警告、运行中复查 IPv6 | WSL、VPS | status.py |
@@ -138,7 +138,7 @@ C 批（2026-12-07，见上）和 2026-12-06 的两处边界修正已在 2026-12
 B 批于 2026-12-09 在本机完成正式重建。预检和正式重建各运行一次隔离测试，均通过；新容器通过默认诊断后完成交接，`:checked` 指向 `1cd53ebeadbe`。`iptables` 和账号要先装进现有容器，再用 `rebuild.sh` 重建：它以现有容器为基底，并核对软件包和账号与容器一致。`upgrade.sh` 带不进去，它的隔离测试用的是旧镜像，`docker-cycle.sh` 一开始就拒绝并说明缘由。宿主还要满足两项：`/dev/net/tun` 允许容器内的 UID/GID 990 读写，宿主内核已提供 `ip_tables`。`install.sh` 新装时在构建前预检，本地无映射 Docker 按属主、属组及模式计算权限位；使用用户映射时由容器启动验证设备访问。`docker-cycle.sh` 缺 `ip_tables` 时一开始就拒绝。本次隔离测试验证了 UID/GID 990、过滤链缺失与恢复、核心退出后的公网拒绝及局域网选路。步骤见 [README 的「重建镜像」](DOCKER_TUN/README.md#重建镜像)。与下面原计划的对应：
 
 - 第 1 项照计划做。`policy.py prepare` 每次在核心启动前用 `iptables-legacy-restore --noflush -w 5` 一次装好 `OUTPUT` → `docker-tun-egress`（放行 `lo`、TUN、`DIRECT_CIDRS` 和直连网段外的上游 `/32`，其余 DROP）和 `FORWARD` → `docker-tun-forward`（全部 DROP，即第 3 项），再用 `iptables-legacy-save` 核对；已经完好时不写。跳转总在第一条，别人的规则原样留在后面。装链的函数捕获所有异常（`iptables` 缺失、没有权限、出错、超过 20 秒、装上后核对不对，或者别的任何异常），只在日志里报告，`prepare` 的退出码不变；`iptables-legacy-restore` 报错时也再核对一次，因为它可能已经提交（计数器回填失败、提交后才超时被杀），日志里引出它报错的那一行。`docker-tun-status` 新增「出站过滤」（`policy.py egress`），以 root 运行时核对，普通用户读不了规则，为 `[WARN]`；它不是 `[PASS]` 时，「DNS 应答」不再提示“问题在核心”。`docker-cycle.sh` 在临时容器中分别移除两条链的跳转，检查诊断能定位缺失项，并核对核心恢复后两条链的结构；新容器内已实测普通用户对 `203.0.113.9` 强绑 `eth0` 的 UDP（立即返回 `EPERM`）与 `ping -I eth0` 不建邻居项且精确命中 `docker-tun-egress` 的 `DROP` 计数（`[3:150]`），卸下过滤链的反例对照与 root `SO_BINDTODEVICE` 的 TCP 超时留给独占网络环境验收。启动前只预留空闲接口名；已有同名的 TUN/TAP 或其他网卡均不加入例外。运行中按接口和路由核对。解析器按 save 的记录边界区分裸名字和已知扩展的多行字符串；有歧义的多行参数报告解析失败。宿主内核没有 `ip_tables` 时，日志和「出站过滤」都说明要在宿主 `modprobe ip_tables` 再重启容器。
-- 第 2 项照计划做。入口改为 `setpriv --reuid=990 --regid=990 --clear-groups --inh-caps=-all,+net_admin,+net_raw --ambient-caps=-all,+net_admin,+net_raw --bounding-set=-all,+net_admin,+net_raw --no-new-privs`。「核心进程」核对 `Uid`、`Gid` 四项都是 990、没有附加组，`CapPrm`、`CapBnd` 不超出这两项。`docker-cycle.sh` 按数字断言 UID、GID，五组能力都恰好是 `0x3000`；核心的 fd 0 以核心账号的文件系统身份（`setfsuid`、`setfsgid` 为 990）去读，同时核对核心可转储（`/proc/PID/fd` 属 990），这样一次性测试容器不必加 `SYS_PTRACE`，能力与正式容器相同，诊断里若有要靠 `SYS_PTRACE` 才读得到的东西，测试会先暴露出来。镜像缺账号或 `iptables` 时，Dockerfile 的检查和 `docker-cycle.sh` 都先拒绝。换了 UID 带出的几处一并处理：核心的命令行关掉入口的空转管道（bash 不给 `{var}` 打开的描述符设 close-on-exec，否则核心持有 root 入口的一个读写管道）；容器里的 `/dev/net/tun` 权限位不允许 UID/GID 990 读写时，核心起不来，「核心进程」在失败的一步是 TUN 时指出设备的权限；`config.py` 拒绝写日志文件（`log.output`）和启用缓存文件（`experimental.cache_file`）的配置，UID 990 在 root 的目录里建不了文件，而 `sing-box check` 不会发现。`NET_RAW` 暂留：等 B 批的镜像就位后可以用 `upgrade.sh` 单独去掉（要改的都是它装进容器的文件，或从检出目录运行的测试），再用完整的 `docker-tun-status` 验证转发。去掉的理由：核心留着 `NET_RAW` 就能用 `AF_PACKET` 直接发帧，绕过两层而不被发现；去掉之后只剩会被诊断发现的改路由、改 iptables。要改的不止入口的 `confine` 和注释，还有 `test_entrypoint.py` 期望的 `setpriv` 参数、`docker-cycle.sh` 的 `CAPABILITIES`（改为 `1 << 12`）和说明、`status.py` 的 `[PASS]` 文字和注释、README 里核心有这两项能力的说法；要让健康检查也发现它被加回，再把 `status.py` 的 `CORE_CAPABILITIES` 收窄，并同步 `test_status.py` 里 `process()` 的默认值。`config.py` 还要拒绝 `type` 为 `dhcp`、`mdns` 的 DNS 服务器和 `tls_spoof`（DNS 的 `tls.spoof`），它们要用 `NET_RAW`（绑网卡、原始套接字），而且本来就绕过 SOCKS5。
+- 第 2 项照计划做。入口改为 `setpriv --reuid=990 --regid=990 --clear-groups --inh-caps=-all,+net_admin,+net_raw --ambient-caps=-all,+net_admin,+net_raw --bounding-set=-all,+net_admin,+net_raw --no-new-privs`。「核心进程」核对 `Uid`、`Gid` 四项都是 990、没有附加组，`CapPrm`、`CapBnd` 不超出这两项。`docker-cycle.sh` 按数字断言 UID、GID，五组能力都恰好是 `0x3000`；核心的 fd 0 以核心账号的文件系统身份（`setfsuid`、`setfsgid` 为 990）去读，同时核对核心可转储（`/proc/PID/fd` 属 990），这样一次性测试容器不必加 `SYS_PTRACE`，能力与正式容器相同，诊断里若有要靠 `SYS_PTRACE` 才读得到的东西，测试会先暴露出来。镜像缺账号或 `iptables` 时，Dockerfile 的检查和 `docker-cycle.sh` 都先拒绝。换了 UID 带出的几处一并处理：核心的命令行关掉入口的空转管道（bash 不给 `{var}` 打开的描述符设 close-on-exec，否则核心持有 root 入口的一个读写管道）；容器里的 `/dev/net/tun` 权限位不允许 UID/GID 990 读写时，核心起不来，「核心进程」在失败的一步是 TUN 时指出设备的权限；`config.py` 拒绝写日志文件（`log.output`）和启用缓存文件（`experimental.cache_file`）的配置，UID 990 在 root 的目录里建不了文件，而 `sing-box check` 不会发现。B 批镜像保留 `NET_RAW`。12 月 9 日的后续原地升级已从核心的五组能力中移除 `NET_RAW`，入口、诊断及隔离测试同步收窄到 `NET_ADMIN`。配置校验拒绝 `dhcp`、`mdns` DNS 服务器及启用 `tls_spoof` / `tls.spoof` 的配置。
 - 第 3 项评估后改了做法，不用 `--sysctl net.ipv4.ip_forward=0`：`rebuild.sh` 只许新容器的镜像、名字和重启策略与旧容器不同，加 sysctl 就得手工替换；容器里的 `/proc/sys` 只读，入口也改不了。改为第 1 项里的 `FORWARD` 丢弃链：什么都转发不出去，由同一项检查核对。测试核对 FORWARD 的首条跳转和专用链的 DROP 规则。与关掉转发的区别只在 ICMP：TTL 用尽、需要分片、重定向这几种回应是内核在转发钩子之前发的，仍会回给直连网段内把路由指向本容器的对端，无害。`rp_filter` 为 1，只有反向路由经 `eth0` 的来源（网桥上的容器、宿主、经宿主的局域网）够得着这个入口。
 - 三项低优先级改动也已完成。sshd 启动后不到 10 秒就退出时，入口先跑 `sshd -t`：配置写坏了就直接记 `sshd rejects its configuration`，与随后重试的说法相同，只记一次；否则仍是端口或地址的提示。`docker-cycle.sh` 让写坏的配置保留 13 秒（至少经过一次重试），断言 SSH 仍关着、诊断失败，再修好。`prepare-core.sh` 的 curl 加了 `--disable --proto '=https' --proto-redir '=https'`。
 - 动手前先按上游源码核对了设计依赖的说法，每条由一个代理查证、另一个代理反驳：iptables 1.8.7（`--noflush` 下声明已有的链会清空、缺的会创建，按内容 `-D`、`-I 1`，整表在 `COMMIT` 一次提交，任一行失败什么都不提交，`-w 5` 的写法，`save` 的输出格式；Ubuntu 22.04 的包提供三个 legacy 命令，维护脚本只改 alternatives），Linux 5.4（含 Ubuntu 5.4.0-150 的补丁：强绑网卡的查表失败后按同链路处理，`OUTPUT` 丢弃让 UDP 得到 `EPERM`、不建邻居项，TCP 的 SYN 被丢后一直重传；新命名空间里第一次 `save` 就建出空的 filter 表），util-linux 2.37.2 的 `setpriv` 与能力计算，sing-box 1.14.4 和 sing-tun 以 UID 990 运行这份配置。被推翻或修正的只有细节，都已改进代码和文档：内置链行带实时计数（解析只看链名）；只有 `SO_BINDTODEVICE` 的 TCP 会挂起（约 127 秒），普通用户只能用 `IP_UNICAST_IF`、`IP_PKTINFO`，TCP 不认它们；关转发与 `FORWARD` 丢弃在 ICMP 上不同；Ubuntu 22.04 的 `iptables` 默认指向 nft，在容器里用它会让宿主加载 `nf_tables`，准备一步和 SSH 基础镜像因此把它改指 legacy；`/dev/net/tun` 须允许容器内 UID、GID 990 读写。
@@ -157,7 +157,7 @@ B 批于 2026-12-09 在本机完成正式重建。预检和正式重建各运行
    - 2026-12-07 补充：账号 `docker-tun-core`，UID 990。收益比原来写的大：uid 0 的核心能改写 `HEALTHCHECK` 每 60 秒以 root 运行的 `docker-tun-status`，进而以完整 root 改写绑定挂载进来的宿主家目录。
    - `docker-cycle.sh` 找核心进程已改为看 `/proc/PID/cmdline`（C 批）：没有 `CAP_SYS_PTRACE` 的 root 读不了别的 UID 进程的 `exe` 链接。2026-12-07 新加的 fd 0 断言（核心的标准输入就是 `0600` 快照）也要读这种链接，换 UID 时要给测试容器加 `--cap-add SYS_PTRACE`，或改用别的办法核对。
    - 「核心进程」再核对进程的 UID 就是这个账号（C 批已核对能力边界和 `no_new_privs`）。
-   - 去掉 `NET_RAW` 后核心能否照常转发 TCP、UDP 和 DNS，只能在替换容器后用完整的 `docker-tun-status` 验证。
+   - 2026-12-09 在正式容器验证了降权后的 DNS、HTTPS 和 STUN UDP 转发，公网 UDP 与 HTTPS 出口一致。
 3. （2026-12-07 新想法，没有评估）下次替换容器时加 `--sysctl net.ipv4.ip_forward=0`：容器的命名空间从宿主继承了 `ip_forward=1`，同一网桥上的其他容器或宿主若把路由指向本容器，可以借它进代理。这不是泄漏，只是多开了一个入口。
 
 以下两项优先级低，随下次发新版顺手做（2026-12-08 已随 B 批做了，见上）：
@@ -166,9 +166,9 @@ B 批于 2026-12-09 在本机完成正式重建。预检和正式重建各运行
 
 - `prepare-core.sh` 的 curl 加 `--disable --proto '=https' --proto-redir '=https'`。只影响新机器首次下载；归档的 SHA-256 已固定，收益小。
 
-2026-12-08 核对 B 批时顺带发现，与 B 批无关，下次改 `config.py` 时做：
+2026-12-08 核对 B 批时另发现一项配置冲突。2026-12-09 已在本机原地升级表号校验与核心降权，两轮隔离测试通过，正式容器的 UDP 与 HTTPS 出口一致。见 [Docker TUN 验收记录](DOCKER_TUN/README.md#验收记录)。
 
-- `config.py` 不拒绝 TUN 入站的 `iproute2_table_index`。`auto_route` 关着时核心默认挑一个没有规则引用的随机表，`route_address`、`route_address_set` 的前缀加进去也无害；可一旦显式写成 `2022`，核心启动时会把这些前缀加进策略表 `2022`、关闭时删掉，挂接后的核对会因为多出的路由失败。`config.py` 和 `sing-box check` 都接受这个写法（已实测）。拒绝这个键即可：`auto_route` 已被拒绝，它没有别的用处。
+- B 批的 `config.py` 允许 TUN 入站显式设置 `iproute2_table_index`。`auto_route` 关着时核心默认挑一个没有规则引用的随机表，`route_address`、`route_address_set` 的前缀加进去也无害；可一旦显式写成 `2022`，核心启动时会把这些前缀加进策略表 `2022`、关闭时删掉，挂接后的核对会因为多出的路由失败。B 批的 `config.py` 和 `sing-box check` 都接受这个写法（已实测）。新版 `config.py` 在启动前拒绝显式表号。
 
 评估过、不用做的：
 

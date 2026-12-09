@@ -17,12 +17,12 @@ restart_max=30
 stable_after=60     # seconds of uptime that reset the delay
 sshd_retry=10       # seconds between attempts to start sshd while SSH is down
 # The core runs as docker-tun-core (UID and GID 990, made in the image), so that it cannot change what root runs:
-# this script, policy.py, the HEALTHCHECK's docker-tun-status. It keeps NET_ADMIN and NET_RAW alone, carried past
-# exec as ambient capabilities, with no supplementary group and no way to gain more.
+# this script, policy.py, the HEALTHCHECK's docker-tun-status. It keeps NET_ADMIN for the TUN, carried past
+# exec as an ambient capability, with no supplementary group and no way to gain more.
 core_id=990
 confine=(setpriv --reuid="$core_id" --regid="$core_id" --clear-groups
-         --inh-caps=-all,+net_admin,+net_raw --ambient-caps=-all,+net_admin,+net_raw
-         --bounding-set=-all,+net_admin,+net_raw --no-new-privs --)
+         --inh-caps=-all,+net_admin --ambient-caps=-all,+net_admin
+         --bounding-set=-all,+net_admin --no-new-privs --)
 proxy_pid=
 sshd_pid=
 sshd_next=0         # SECONDS from which sshd may be started again

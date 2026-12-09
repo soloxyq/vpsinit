@@ -710,6 +710,38 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.runtime_settings(self.settings),
                          ('sing-tun0', '172.31.255.1/30', '192.168.5.34', 4066))
 
+    def test_tun_must_omit_iproute2_table_index(self):
+        tun, = self.settings['inbounds']
+        for index in (2022, 2023, 0, None):
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, 'iproute2_table_index'):
+                tun['iproute2_table_index'] = index
+                config.runtime_settings(self.settings)
+        del tun['iproute2_table_index']
+        config.runtime_settings(self.settings)
+
+    def test_dns_transports_that_use_the_lan_are_refused_even_with_a_detour(self):
+        servers = self.settings['dns']['servers']
+        for transport in ('dhcp', 'mdns'):
+            with self.subTest(transport=transport):
+                servers.append({'type': transport, 'tag': 'local-network', 'detour': 'proxy'})
+                with self.assertRaisesRegex(ValueError, 'DNS type ' + transport):
+                    config.runtime_settings(self.settings)
+                servers.pop()
+
+    def test_tls_spoof_options_require_raw_sockets(self):
+        server, = self.settings['dns']['servers']
+        server['headers'] = {'tls_spoof': 'example.org', 'spoof': 'example.org'}
+        rule = {'action': 'route-options', 'tls_spoof': ''}
+        self.settings['route']['rules'].append(rule)
+        server['tls']['spoof'] = ''
+        config.runtime_settings(self.settings)
+        for target, key in ((rule, 'tls_spoof'), (server['tls'], 'spoof')):
+            with self.subTest(key=key):
+                target[key] = 'example.org'
+                with self.assertRaisesRegex(ValueError, 'requires NET_RAW'):
+                    config.runtime_settings(self.settings)
+                target[key] = ''
+
     def test_settings_the_deployment_cannot_work_without(self):
         tun, = self.settings['inbounds']
         server, = self.settings['dns']['servers']

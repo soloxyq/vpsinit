@@ -29,17 +29,22 @@ def unique_keys(pairs):
     return dict(pairs)
 
 
-def check_keys(value, data=False):
-    """Refuse an option key that the core would read as another option; data marks a map's own keys."""
+def check_options(value, data=False):
+    """Check option names and TLS spoofing wherever they occur; data marks a map's own keys."""
     if isinstance(value, dict):
         for key, item in value.items():
-            if not data and key not in ODD_KEYS and not re.fullmatch(r"[a-z0-9_]+", key):
-                raise ValueError("key {!r} is not lower-case: sing-box would read it as the option {!r}".format(
-                    key, key.lower()))
-            check_keys(item, not data and key in MAP_OPTIONS and isinstance(item, dict))
+            if not data:
+                if key not in ODD_KEYS and not re.fullmatch(r"[a-z0-9_]+", key):
+                    raise ValueError("key {!r} is not lower-case: sing-box would read it as the option {!r}".format(
+                        key, key.lower()))
+                if key == "tls_spoof" and item:
+                    raise ValueError("tls_spoof requires NET_RAW")
+                if key == "tls" and isinstance(item, dict) and item.get("spoof"):
+                    raise ValueError("tls.spoof requires NET_RAW")
+            check_options(item, not data and key in MAP_OPTIONS and isinstance(item, dict))
     elif isinstance(value, list):
         for item in value:
-            check_keys(item)
+            check_options(item)
 
 
 def proxy_outbound(settings):
@@ -168,13 +173,15 @@ def write_copy(path, data):
 def runtime_settings(settings):
     if not isinstance(settings, dict):
         raise ValueError("configuration must be a JSON object")
-    check_keys(settings)
+    check_options(settings)
     tun, = (item for item in settings["inbounds"] if item.get("type") == "tun")
     proxy = proxy_outbound(settings)
     rules = settings["route"]["rules"]
     # What sing-box check accepts but this deployment cannot work without.
     if tun.get("auto_route"):
         raise ValueError("auto_route must stay off: policy.py owns the rules and table 2022")
+    if "iproute2_table_index" in tun:
+        raise ValueError("omit iproute2_table_index: policy.py owns table 2022")
     # Any other mode takes UDP to the TUN's next address as DNS on every port, ahead of the route rules
     # (protocol/tun/inbound.go JudgeFlow), and on Linux sets DNS in systemd-resolved, which is not here.
     if tun.get("dns_mode") not in (None, "", "disabled"):
@@ -202,6 +209,8 @@ def runtime_settings(settings):
     if not settings["dns"]["servers"]:
         raise ValueError("dns.servers is empty")
     for server in settings["dns"]["servers"]:
+        if server.get("type") in ("dhcp", "mdns"):
+            raise ValueError(f"DNS type {server['type']} uses the local network instead of the SOCKS5 outbound")
         if server.get("detour") != proxy["tag"]:
             raise ValueError(f"DNS server {server.get('tag')} must use the SOCKS5 outbound as its detour")
     dns_hijacked_first(rules, tun.get("tag"))

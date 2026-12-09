@@ -27,9 +27,9 @@ LOADED = Path('/run/docker-tun.loaded')
 STATE = Path('/run/docker-tun.state')     # the entrypoint's line on the last start of the core
 PROC = Path('/proc')
 CORE = Path('/usr/local/bin/sing-box')
-# What the entrypoint's setpriv leaves the core: an account of its own, CAP_NET_ADMIN and CAP_NET_RAW.
+# What the entrypoint's setpriv leaves the core: an account of its own and CAP_NET_ADMIN.
 CORE_ACCOUNT, CORE_ID = 'docker-tun-core', 990
-CORE_CAPABILITIES = 1 << 12 | 1 << 13
+CORE_CAPABILITIES = 1 << 12
 TUN_DEVICE = Path('/dev/net/tun')       # its mode is that of the host's node: the core must open it as UID 990
 # Why a start of the core failed, by the step the entrypoint recorded.
 STEPS = {
@@ -231,12 +231,13 @@ def core_process(pid, start):
     if ids != [[str(CORE_ID)] * 4, [str(CORE_ID)] * 4, []]:
         raise RuntimeError(f'核心（PID {pid}）不是以 {CORE_ACCOUNT}（UID、GID {CORE_ID}）运行：'
                            f'Uid={" ".join(ids[0])}，Gid={" ".join(ids[1])}，附加组={" ".join(ids[2]) or "无"}')
-    caps = {key: fields[key].strip() for key in ('CapPrm', 'CapBnd')}
+    caps = {key: int(fields[key], 16) for key in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')}
+    detail = '，'.join(f'{key}={value:#x}' for key, value in caps.items())
     no_new_privs = fields['NoNewPrivs'].strip()
-    if any(int(value, 16) & ~CORE_CAPABILITIES for value in caps.values()) or no_new_privs != '1':
-        raise RuntimeError(f'核心（PID {pid}）的权限超出预期：CapPrm={caps["CapPrm"]}，CapBnd={caps["CapBnd"]}，'
-                           f'NoNewPrivs={no_new_privs}')
-    return f'PID {pid} 在运行，以 {CORE_ACCOUNT}（UID {CORE_ID}）运行，只有 NET_ADMIN、NET_RAW，带 no_new_privs'
+    if any(value & ~CORE_CAPABILITIES for value in caps.values()) or no_new_privs != '1':
+        raise RuntimeError(f'核心（PID {pid}）的权限超出预期：{detail}，NoNewPrivs={no_new_privs}')
+    held = '只有 NET_ADMIN' if all(value == CORE_CAPABILITIES for value in caps.values()) else detail
+    return f'PID {pid} 在运行，以 {CORE_ACCOUNT}（UID {CORE_ID}）运行，{held}，带 no_new_privs'
 
 
 def loaded_status(config, running=None):

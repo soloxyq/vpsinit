@@ -46,7 +46,7 @@ NOBODY = 65534
 CORE_ID = 990                   # docker-tun-core, the core's own UID and GID
 EGRESS = 'docker-tun-egress'    # the chain that OUTPUT jumps to first
 NO_FORWARD = 'docker-tun-forward'   # the chain that FORWARD jumps to first
-CAPABILITIES = 1 << 12 | 1 << 13
+CAPABILITIES = 1 << 12
 LIBC = ctypes.CDLL(None, use_errno=True)
 # What this revision needs of the image itself, which upgrade.sh cannot bring.
 try:
@@ -280,7 +280,7 @@ assert status() == 0, said_last
 core = core_pid()
 credentials = {key: value.split() for key, value in
                (line.split(':', 1) for line in Path(f'/proc/{core}/status').read_text().splitlines())}
-# An account of its own, by number, with NET_ADMIN and NET_RAW alone, kept past exec as ambient capabilities.
+# An account of its own, by number, with NET_ADMIN alone, kept past exec as an ambient capability.
 assert credentials['Uid'] == credentials['Gid'] == [str(CORE_ID)] * 4 and credentials['Groups'] == [], credentials
 assert [int(credentials[key][0], 16) for key in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')] == \
     [CAPABILITIES] * 5 and credentials['NoNewPrivs'] == ['1'], credentials
@@ -425,7 +425,7 @@ for broken in (good[:-3], json.dumps(taken)):
     stop(controller)
 print('PASS: fail-closed outage with controls, in-place recovery, SSH through a core that cannot start and '
       'through a broken configuration, sshd configuration refused through a retry and repaired in place, restart in '
-      'the same namespace, the core as UID 990 with NET_ADMIN and NET_RAW alone, configuration on stdin (0600) and a '
+      'the same namespace, the core as UID 990 with NET_ADMIN alone, configuration on stdin (0600) and a '
       'SIGHUP that changes nothing, missing OUTPUT and FORWARD jumps diagnosed separately, '
       'the filter put back on restart, UDP and TCP 53 hijacked on the TUN and 8443 not, public ICMP unanswered with its '
       'control, the state of the core and the wording of refused and direct routes')

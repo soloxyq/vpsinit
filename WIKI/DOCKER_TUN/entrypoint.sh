@@ -3,7 +3,10 @@ set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 config=/etc/sing-box/docker-tun.json
+running=/run/docker-tun.json    # the bytes of $config that config.py read and accepted: the core gets these
 loaded=/run/docker-tun.loaded   # SHA-256 of the configuration and of the binary the core was started with
+state=/run/docker-tun.state     # what became of the last start of the core, for docker-tun-status
+proc=/proc
 libdir=/usr/local/lib/docker-tun
 core=/usr/local/bin/sing-box
 sshd=/usr/sbin/sshd
@@ -20,9 +23,21 @@ sshd_pid=
 sshd_next=0         # SECONDS from which sshd may be started again
 sshd_started=0      # SECONDS at which the running sshd was started
 sshd_trouble=       # what went wrong with sshd last, so that a lasting fault is logged once
+keygen_trouble=     # what went wrong with ssh-keygen -A last, likewise logged once
 pause=              # the sleep between two starts of the core
+step=               # the step of a start that failed: config, check, record, tun or attach; exited once ready
+failures=0          # starts in a row that did not last stable_after
 
 log() { printf 'docker-tun: %s\n' "$1" >&2; }
+
+# One line for docker-tun-status, replaced as a whole and written only when the core changes state:
+# "starting", "ready PID STARTTIME" or "down NEXT_START FAILURES STEP STATUS". A line that cannot be
+# written goes, rather than stay behind as if it were current.
+note() {
+    printf '%s\n' "$1" > "$state.new" && mv -f -- "$state.new" "$state" && return
+    rm -f -- "$state" "$state.new" 2>/dev/null || true
+    log "cannot record the state of the core in $state; docker-tun-status leaves it out"
+}
 
 die() {
     log "$1"
@@ -45,8 +60,9 @@ cleanup() {
 # These run in conditions, where errexit is off: each step has to return its own failure.
 read_config() {
     local values
-    values=$(python3 -I "$libdir/config.py" "$config") || return
+    values=$(python3 -I "$libdir/config.py" "$config" --copy-to "$running") || return
     read -r tun tun_address upstream_ip upstream_port <<< "$values"
+    [[ -n $upstream_port ]]
 }
 
 # Guard and rules, created or put back. Without them nothing else may run here. A configuration that
@@ -66,37 +82,78 @@ ensure_policy() {
     esac
 }
 
+# Policy, check, record and core all take the one copy that config.py read, whatever happens to
+# $config meanwhile.
 start_core() {
     local digest binary
     started=$SECONDS
+    step=config
     ensure_policy || return
-    "$core" check -c "$config" || return
-    digest=$(sha256sum < "$config") || return
+    step=check
+    "$core" check -c "$running" || return
+    step=record
+    digest=$(sha256sum < "$running") || return
     binary=$(sha256sum < "$core") || return
     # Replaced by rename so that a concurrent HEALTHCHECK never reads a truncated record.
     printf '%s\n%s\n' "${digest%% *}" "${binary%% *}" > "$loaded.new" || return
     mv -f -- "$loaded.new" "$loaded" || return
-    "${confine[@]}" "$core" run -c "$config" &
+    # On stdin, so that a SIGHUP cannot make the core read a file again: such a reload makes the TUN
+    # anew, without the route that attach puts in table 2022. With stdin it fails and changes nothing.
+    "${confine[@]}" "$core" run -c stdin < "$running" &
     proxy_pid=$!
+    step=tun
     python3 -I "$libdir/policy.py" wait "$tun" "$tun_address" "$proxy_pid" || return
+    step=attach
     python3 -I "$libdir/policy.py" attach "$tun" "$upstream_ip" "$uplink"
 }
 
 try_core() {
+    local stat fields
+    note starting
     if start_core; then
+        step=exited
         log "ready: $tun $tun_address, SOCKS5 $upstream_ip:$upstream_port via $uplink"
+        # Its start time tells this core from a later process with the same PID.
+        if read -r stat 2>/dev/null < "$proc/$proxy_pid/stat"; then
+            read -ra fields <<< "${stat##*) }"
+            note "ready $proxy_pid ${fields[19]}"
+        fi
     else
-        log 'sing-box did not become ready; public traffic stays refused'
+        log "sing-box did not become ready (step $step); public traffic stays refused"
         ! running "$proxy_pid" || kill -KILL "$proxy_pid" 2>/dev/null || true
     fi
 }
 
-# sshd is looked after as the core is: a configuration that sshd -t rejects keeps SSH closed until it
-# is repaired (with docker exec), and takes nothing else down. It forks only while SSH is down.
-# SECONDS follows the wall clock, so every wait on it is also bounded by its own length.
+# sshd is looked after as the core is: a configuration that sshd -t rejects, or host keys that cannot
+# be made, keep SSH closed until it is repaired (with docker exec), and take nothing else down. It
+# forks only while SSH is down. SECONDS follows the wall clock, so every wait on it is also bounded by
+# its own length.
 start_sshd() {
-    local error
+    local error made key_err out
     sshd_next=$((SECONDS + sshd_retry))
+    if ! error=$(install -d -m 0755 /run/sshd 2>&1); then
+        error="sshd lacks its run directory; SSH stays closed until it is repaired: ${error:-no message}"
+        [[ $error == "$sshd_trouble" ]] || log "$error"
+        sshd_trouble=$error
+        return
+    fi
+    # Fill in missing default host keys where possible, then still let sshd -t judge whether the
+    # keys that already exist satisfy its actual HostKey configuration.
+    exec {out}<> <(:)
+    if key_err=$(ssh-keygen -A 2>&1 >&"$out") && [[ -z $key_err ]]; then
+        printf '\0' >&"$out"
+        IFS= read -rd '' -u "$out" made || true
+        exec {out}<&-
+        made=${made%$'\n'}
+        [[ -z $made ]] || log "$made"
+        keygen_trouble=
+    else
+        exec {out}<&-
+        key_err="ssh-keygen could not make all default host keys: ${key_err:-no message}"
+        key_err=${key_err//.XXXX??????/}
+        [[ $key_err == "$keygen_trouble" ]] || log "$key_err"
+        keygen_trouble=$key_err
+    fi
     if error=$("$sshd" -t 2>&1); then
         "$sshd" -D -e &
         sshd_pid=$!
@@ -146,8 +203,6 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 ensure_policy || log 'The configuration is not usable; SSH opens for its repair.'
-install -d -m 0755 /run/sshd
-ssh-keygen -A
 
 # SSH follows the first attempt to start the core, whatever came of it: the policy above already
 # refuses public traffic, and SSH from the LAN is the way in to repair a core that will not start.
@@ -166,14 +221,20 @@ while :; do
         read -rt "$poll" -u "$idle" || true
         continue
     fi
-    outcome='did not start'
+    outcome='did not start' code=-
     if [[ -n $proxy_pid ]]; then
-        status=0
-        wait "$proxy_pid" || status=$?
-        outcome="exited (status $status)"
+        code=0
+        wait "$proxy_pid" || code=$?
+        outcome="exited (status $code)"
     fi
     proxy_pid=
-    (( SECONDS - started < stable_after )) || delay=$restart_delay
+    if (( SECONDS - started < stable_after )); then
+        failures=$((failures + 1))
+    else
+        delay=$restart_delay failures=1
+    fi
+    printf -v now '%(%s)T' -1
+    note "down $((now + delay)) $failures $step $code"
     log "sing-box $outcome, public traffic is refused; next start in ${delay}s"
     sleep "$delay" &
     pause=$!

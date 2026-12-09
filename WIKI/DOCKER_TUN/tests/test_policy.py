@@ -9,6 +9,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -313,8 +314,13 @@ class ConfigTests(unittest.TestCase):
         tun, = self.settings['inbounds']
         server, = self.settings['dns']['servers']
         hijack = self.settings['route']['rules'][0]
-        for target, key, value in ((tun, 'auto_route', True), (server, 'detour', None),
+        for target, key, value in ((tun, 'auto_route', True), (tun, 'dns_mode', 'hijack'),
+                                   (tun, 'dns_mode', 'native'), (server, 'detour', None),
                                    (server, 'detour', 'direct'), (hijack, 'port', 5353),
+                                   # Port 0 takes neither 53 nor anything else; no port at all takes every
+                                   # port, ordinary traffic too (both measured with sing-box 1.14.4).
+                                   (hijack, 'port', 0), (hijack, 'port', [0]),
+                                   (hijack, 'port', []), (hijack, 'port', None),
                                    (hijack, 'action', 'route')):
             with self.subTest(key=key, value=value):
                 kept = target.get(key)
@@ -323,7 +329,47 @@ class ConfigTests(unittest.TestCase):
                     config.runtime_settings(self.settings)
                 target[key] = kept
         hijack['port'] = [53, 5353]
+        tun['dns_mode'] = 'disabled'
         config.runtime_settings(self.settings)
+
+    def test_icmp_check_holds_on_its_own(self):
+        # runtime_settings refuses these hijacks earlier; the ICMP check must not rely on that order.
+        reject = {'network': 'icmp', 'action': 'reject'}
+        config.icmp_rejected_first([{'port': 53, 'action': 'hijack-dns'}, reject])
+        for hijack in ({'action': 'hijack-dns'}, {'port': [], 'action': 'hijack-dns'},
+                       {'port': 0, 'action': 'hijack-dns'}, {'port': 53, 'invert': True, 'action': 'hijack-dns'},
+                       {'port': 53, 'port_range': ['1000:2000'], 'action': 'hijack-dns'},
+                       {'port': 53, 'rule_set': ['wide'], 'action': 'hijack-dns'}):
+            with self.subTest(hijack=hijack), self.assertRaisesRegex(ValueError, 'may take ICMP'):
+                config.icmp_rejected_first([hijack, reject])
+
+    def test_keys_are_read_as_the_core_reads_them(self):
+        # The core takes an option in any letter case ("Port" is port; measured: "Server" changed the
+        # upstream and "Action" turned a reject into hijack-dns) while Python sees another key.
+        def trojan(key):
+            return {'type': 'trojan', 'tag': 'trojan-in', 'fallback_for_alpn': {'http/1.1': {key: '127.0.0.1'}}}
+        for name, change in (
+                ('an action', lambda s: s['route']['rules'][-1].update(Action='hijack-dns')),
+                ('a port', lambda s: s['route']['rules'][0].update(Port=8443)),
+                ('a method', lambda s: s['route']['rules'][-1].update(Method='reply')),
+                ('a port rewrite', lambda s: s['route']['rules'].insert(0, {
+                    'network': 'udp', 'action': 'route-options', 'Override_Port': 5353})),
+                ('the upstream', lambda s: s['outbounds'][0].update(Server='192.168.5.99')),
+                ('auto_route', lambda s: s['inbounds'][0].update(Auto_Route=True)),
+                # 1.14.4 folds ASCII only and refuses this key itself; refused here for any later core too.
+                ('a key outside ASCII', lambda s: s['route']['rules'][0].update({'networK': 'tcp'})),
+                ('an option inside a map', lambda s: s['inbounds'].append(trojan('Server')))):
+            with self.subTest(case=name):
+                settings = json.loads(json.dumps(self.settings))
+                change(settings)
+                with self.assertRaisesRegex(ValueError, 'is not lower-case'):
+                    config.runtime_settings(settings)
+        # A map's own keys are the user's, the options inside it are not; the schema's odd names stay allowed.
+        settings = json.loads(json.dumps(self.settings))
+        settings['dns']['servers'][0]['headers'] = {'Authorization': ['Bearer x'], 'X-Client': 'docker-tun'}
+        settings['inbounds'].append(trojan('server'))
+        settings['$schema'] = 'https://sing-box.sagernet.org/schema.json'
+        config.runtime_settings(settings)
 
     def test_the_core_sends_only_to_the_upstream(self):
         # What sing-box check accepts and the examples of sing-box are full of.
@@ -339,15 +385,112 @@ class ConfigTests(unittest.TestCase):
                 ('detected interface', lambda s: s['route'].update(auto_detect_interface=True)),
                 ('no DNS server', lambda s: s['dns'].update(servers=[])),
                 ('ICMP not rejected', lambda s: s['route']['rules'].pop()),
-                ('ICMP routed', lambda s: s['route']['rules'][-1].update(action='route'))):
+                ('ICMP routed', lambda s: s['route']['rules'][-1].update(action='route')),
+                # The core's own stack answers an echo that one of these lets past the ICMP reject.
+                ('a rule to the proxy first', lambda s: s['route']['rules'].insert(1, {'ip_cidr': ['203.0.113.0/24'],
+                                                                                    'outbound': 'proxy'})),
+                ('ICMP to the proxy first', lambda s: s['route']['rules'].insert(1, {'network': ['icmp'],
+                                                                                  'outbound': 'proxy'})),
+                ('every network but TCP', lambda s: s['route']['rules'].insert(1, {'network': 'tcp', 'invert': True,
+                                                                                'outbound': 'proxy'})),
+                ('an empty network list', lambda s: s['route']['rules'].insert(1, {'network': [],
+                                                                                'outbound': 'proxy'})),
+                ('a logical rule', lambda s: s['route']['rules'].insert(1, {'type': 'logical', 'mode': 'or',
+                                                                         'rules': [{'network': 'tcp'}],
+                                                                         'outbound': 'proxy'})),
+                ('DNS hijacked only for TCP', lambda s: s['route']['rules'][0].update(network='tcp')),
+                ('DNS hijacked only for UDP', lambda s: s['route']['rules'][0].update(network=['udp'])),
+                ('DNS hijacked for another inbound', lambda s: s['route']['rules'][0].update(inbound='other')),
+                ('DNS hijacked on untagged TUN', lambda s: s['inbounds'][0].pop('tag')),
+                ('DNS hijacked with IP condition', lambda s: s['route']['rules'][0].update(ip_cidr=['8.8.8.8/32'])),
+                ('DNS hijacked inverted', lambda s: s['route']['rules'][0].update(invert=True)),
+                ('UDP routed before DNS hijack', lambda s: s['route']['rules'].insert(0, {'network': 'udp',
+                                                                                          'outbound': 'proxy'})),
+                ('port 53 overridden away before hijack', lambda s: s['route']['rules'].insert(
+                    0, {'network': 'udp', 'action': 'route-options', 'override_port': 5353})),
+                ('DNS hijacked without a port', lambda s: s['route']['rules'].insert(1, {'action': 'hijack-dns'})),
+                ('DNS hijacked with empty port list', lambda s: s['route']['rules'].insert(1, {'port': [],
+                                                                                               'action': 'hijack-dns'})),
+                ('DNS hijacked on port 0', lambda s: s['route']['rules'].insert(1, {'port': [53, 0],
+                                                                                 'action': 'hijack-dns'})),
+                ('DNS hijacked with port range', lambda s: s['route']['rules'].insert(1, {'port': 53,
+                                                                                          'port_range': ['0:53'],
+                                                                                          'action': 'hijack-dns'})),
+                ('route-options overriding port', lambda s: s['route']['rules'].insert(1, {'action': 'route-options',
+                                                                                           'override_port': 53})),
+                # Ordinary traffic must not be hijacked, by a rule after the ICMP reject either.
+                ('a hijack of every port', lambda s: s['route']['rules'].append({'action': 'hijack-dns'})),
+                ('a hijack of every port, as []', lambda s: s['route']['rules'].append({'port': [],
+                                                                                        'action': 'hijack-dns'})),
+                ('a hijack of every port but 53', lambda s: s['route']['rules'].append({'port': 53, 'invert': True,
+                                                                                        'action': 'hijack-dns'})),
+                # The core joins port_range and the ports of a rule set to "port" (measured with 1.14.4).
+                # Later rules match the rewritten port (measured: UDP 8443 rewritten to 53 was hijacked).
+                ('UDP port rewritten to 53 first', lambda s: s['route']['rules'].insert(0, {
+                    'network': 'udp', 'action': 'route-options', 'override_port': 53})),
+                ('a port rewrite ahead of a later hijack', lambda s: s['route']['rules'].extend([
+                    {'action': 'route-options', 'override_port': 5353}, {'port': 5353, 'action': 'hijack-dns'}])),
+                # The core reads null in a port list as 0, the port of ICMP.
+                ('a null port', lambda s: s['route']['rules'][0].update(port=[53, None])),
+                ('a port that is a boolean', lambda s: s['route']['rules'][0].update(port=[53, True])),
+                ('a hijack widened by port_range', lambda s: s['route']['rules'].append({
+                    'port': 5353, 'port_range': ['1:65535'], 'action': 'hijack-dns'})),
+                ('a hijack widened by a rule set', lambda s: s['route']['rules'].append({
+                    'port': 5353, 'rule_set': ['wide'], 'action': 'hijack-dns'})),
+                ('port 53 joined by port_range before hijack', lambda s: s['route']['rules'].insert(0, {
+                    'network': ['tcp', 'udp'], 'port': 443, 'port_range': ['50:60'], 'outbound': 'proxy'})),
+                ('port 53 joined by a rule set before hijack', lambda s: s['route']['rules'].insert(0, {
+                    'network': ['tcp', 'udp'], 'port': 443, 'rule_set': ['dns-ports'], 'outbound': 'proxy'})),
+                ('a logical hijack', lambda s: s['route']['rules'].append({'type': 'logical', 'mode': 'and',
+                                                                           'rules': [{'port': 53}],
+                                                                           'action': 'hijack-dns'})),
+                # Only a port list shows what a hijack takes.
+                ('a hijack by sniffed protocol', lambda s: s['route']['rules'].extend([
+                    {'action': 'sniff'}, {'protocol': 'dns', 'action': 'hijack-dns'}])),
+                ('a hijack by port range', lambda s: s['route']['rules'].append({'port_range': ['5300:5400'],
+                                                                                 'action': 'hijack-dns'})),
+                ('drop combined with no_drop', lambda s: s['route']['rules'][-1].update(method='drop', no_drop=True)),
+                ('a reject that replies', lambda s: s['route']['rules'][-1].update(method='reply')),
+                ('a reject that replies first', lambda s: s['route']['rules'].insert(1, {'action': 'reject',
+                                                                                      'method': 'reply'})),
+                ('the reject narrowed', lambda s: s['route']['rules'][-1].update(ip_cidr=['198.51.100.0/24'])),
+                ('the reject inverted', lambda s: s['route']['rules'][-1].update(invert=True))):
             with self.subTest(case=name):
                 settings = json.loads(json.dumps(self.settings))
                 change(settings)
                 with self.assertRaises(ValueError):
                     config.runtime_settings(settings)
         for name, change in (
-                ('rule to the proxy', lambda s: s['route']['rules'].insert(0, {'ip_cidr': ['203.0.113.0/24'],
-                                                                             'outbound': 'proxy'})),
+                ('rule to the proxy', lambda s: s['route']['rules'].append({'ip_cidr': ['203.0.113.0/24'],
+                                                                          'outbound': 'proxy'})),
+                ('TCP and UDP before ICMP', lambda s: s['route']['rules'].insert(1, {'network': ['tcp', 'udp'],
+                                                                                     'ip_cidr': ['203.0.113.0/24'],
+                                                                                     'outbound': 'proxy'})),
+                ('non-DNS port before hijack', lambda s: s['route']['rules'].insert(0, {'network': ['tcp', 'udp'],
+                                                                                        'port': 443,
+                                                                                        'outbound': 'proxy'})),
+                ('split TCP and UDP DNS hijack', lambda s: s['route']['rules'].__setitem__(
+                    slice(0, 1), [{'inbound': 'tun-in', 'network': 'tcp', 'port': 53, 'action': 'hijack-dns'},
+                                  {'inbound': 'tun-in', 'network': 'udp', 'port': 53, 'action': 'hijack-dns'}])),
+                ('DNS hijack for all inbounds', lambda s: s['route']['rules'][0].pop('inbound')),
+                ('DNS hijacked on a port list', lambda s: s['route']['rules'][0].update(port=[53])),
+                # Port 0, alone or listed, is not every port: such a rule cannot take port 53.
+                ('port 0 before hijack', lambda s: s['route']['rules'].insert(0, {'network': ['tcp', 'udp'],
+                                                                                  'port': 0, 'outbound': 'proxy'})),
+                ('port [0] before hijack', lambda s: s['route']['rules'].insert(0, {'network': ['tcp', 'udp'],
+                                                                                    'port': [0], 'outbound': 'proxy'})),
+                ('another DNS port hijacked after the reject', lambda s: s['route']['rules'].append(
+                    {'port': 5353, 'action': 'hijack-dns'})),
+                ('a sniff first', lambda s: s['route']['rules'].insert(0, {'action': 'sniff'})),
+                ('a reject before ICMP', lambda s: s['route']['rules'].insert(1, {'ip_cidr': ['198.51.100.0/24'],
+                                                                                  'action': 'reject'})),
+                ('a narrowed ICMP reject first', lambda s: s['route']['rules'].insert(0, {
+                    'network': 'icmp', 'ip_cidr': ['198.51.100.0/24'], 'action': 'reject'})),
+                ('a dropping reject', lambda s: s['route']['rules'][-1].update(method='drop')),
+                ('a reject without drop', lambda s: s['route']['rules'][-1].update(no_drop=True)),
+                ('a port rewrite after every hijack', lambda s: s['route']['rules'].insert(1, {
+                    'network': ['tcp', 'udp'], 'port': 8080, 'action': 'route-options', 'override_port': 80})),
+                ('a plain rule type', lambda s: s['route']['rules'][-1].update(type='default')),
                 ('no detection', lambda s: s['route'].update(auto_detect_interface=False)),
                 ('no endpoints', lambda s: s.update(endpoints=[])),
                 ('ICMP as a word', lambda s: s['route']['rules'][-1].update(network='icmp'))):
@@ -355,6 +498,96 @@ class ConfigTests(unittest.TestCase):
                 settings = json.loads(json.dumps(self.settings))
                 change(settings)
                 config.runtime_settings(settings)
+
+
+class ConfigCommandTests(unittest.TestCase):
+    """config.py as the entrypoint and the host run it."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.config = self.root / 'docker-tun.json'
+        self.config.write_bytes(Path(config.__file__).with_name('sing-box.json').read_bytes())
+        self.copy = self.root / 'run' / 'docker-tun.json'
+        self.copy.parent.mkdir()
+
+    def run_config(self, *args):
+        return subprocess.run([sys.executable, '-I', '-B', config.__file__, str(self.config), *map(str, args)],
+                              capture_output=True, text=True)
+
+    def test_copy_holds_the_bytes_that_were_validated(self):
+        self.copy.write_text('from before\n')
+        self.copy.chmod(0o644)
+        result = self.run_config('--copy-to', self.copy)
+        self.assertEqual((result.returncode, result.stdout), (0, 'sing-tun0 172.31.255.1/30 192.168.5.34 4066\n'))
+        self.assertEqual(self.copy.read_bytes(), self.config.read_bytes())
+        self.assertEqual(self.copy.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(path.name for path in self.copy.parent.iterdir()), ['docker-tun.json'])
+
+    def test_private_configuration_stays_private_in_the_copy(self):
+        self.config.chmod(0o600)
+        self.copy.write_text('public before\n')
+        self.copy.chmod(0o644)
+        result = self.run_config('--copy-to', self.copy)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.copy.stat().st_mode & 0o777, 0o600)
+
+    def test_source_named_dot_new_beside_the_target_is_preserved(self):
+        source = self.copy.with_name(self.copy.name + '.new')
+        original = self.config.read_bytes()
+        source.write_bytes(original)
+        result = subprocess.run([sys.executable, '-I', '-B', config.__file__, str(source), '--copy-to', str(self.copy)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(source.is_file(), 'source .new file was moved away')
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(self.copy.read_bytes(), original)
+        self.assertEqual(self.copy.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(path.name for path in self.copy.parent.iterdir()),
+                         ['docker-tun.json', 'docker-tun.json.new'])
+
+    def test_configuration_that_fails_leaves_no_copy(self):
+        for text in ('{', json.dumps({'inbounds': []})):
+            with self.subTest(text=text):
+                self.copy.write_text('from before\n')
+                self.config.write_text(text)
+                result = self.run_config('--copy-to', self.copy)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f'docker-tun: invalid {self.config}', result.stderr)
+                self.assertFalse(self.copy.exists())
+
+    def test_copy_that_cannot_be_written_is_said_so(self):
+        result = self.run_config('--copy-to', self.root / 'missing' / 'docker-tun.json')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('docker-tun: cannot write', result.stderr)
+        self.assertEqual(result.stdout, '')
+
+    def test_copy_must_not_be_the_configuration_itself(self):
+        original = self.config.read_bytes()
+        link = self.root / 'same.json'
+        link.symlink_to(self.config)
+        for target in (self.config, link):
+            with self.subTest(target=target.name):
+                result = self.run_config('--copy-to', target)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(self.config.read_bytes(), original)
+
+    def test_keys_given_twice_are_refused(self):
+        # A second object for the same key keeps the first one's options in the core (measured: "route").
+        text = self.config.read_text()
+        twice = text.replace('"route": {', '"route": {"auto_detect_interface": true, "rules": []}, "route": {', 1)
+        self.config.write_text(twice)
+        result = self.run_config('--copy-to', self.copy)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("key 'route' appears twice in one object", result.stderr)
+        self.assertFalse(self.copy.exists())
+
+    def test_host_uses_are_unchanged(self):
+        result = self.run_config('--set-proxy', '192.168.5.35', '4067')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(config.runtime_settings(json.loads(result.stdout))[2:], ('192.168.5.35', 4067))
+        self.assertEqual(self.run_config('--set-proxy', '1.2.3.4', '5', '--copy-to', self.copy).returncode, 2)
 
 
 if __name__ == '__main__':

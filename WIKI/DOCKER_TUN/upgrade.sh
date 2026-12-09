@@ -38,6 +38,7 @@ done
 if [[ -n $rollback ]]; then
     [[ -d $rollback ]] || die "没有备份目录 $rollback"
     rollback=$(realpath -- "$rollback")
+    [[ $rollback != *.partial ]] || die "$rollback 是没有复制完的备份，其中的文件可能不全，不能放回"
 fi
 
 files=(entrypoint.sh status.py config.py policy.py)
@@ -164,10 +165,20 @@ trap 'finish 141' PIPE
 trap 'finish 143' TERM
 
 exec 9<"$src"
-flock -n 9 || die '另一个 upgrade.sh 还在进行，等它结束再运行'
+flock -n 9 || die '另一个 upgrade.sh 或 rebuild.sh 还在进行，等它结束再运行'
 setsid -w true || die '缺少 setsid（util-linux）'
 docker info >/dev/null || die '当前用户无法访问 Docker daemon'
-running=$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null) || die "容器 $name 不存在"
+# One inspect: whether it runs, and whether Docker starts it again after its own or the host's restart
+# (procedures in the README set --restart=no for a while, and one that was cut off leaves it so).
+info=$(docker inspect -f '{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' "$name" 2>/dev/null) ||
+    die "容器 $name 不存在"
+read -r running restart <<< "$info"
+case ${restart:-no} in
+    always) ;;
+    no) say "注意：容器 $name 的重启策略是 no，Docker 服务或宿主重启之后它不会自己启动。恢复：docker update --restart=always $name" ;;
+    # unless-stopped comes back after such a restart, unless it was stopped by hand (docker stop) before.
+    *) say "注意：容器 $name 的重启策略是 $restart，Docker 服务或宿主重启之后它不一定会自己启动（unless-stopped 被 docker stop 停过就不会）。恢复：docker update --restart=always $name" ;;
+esac
 [[ $running == true || -n $rollback ]] || die "容器 $name 没有运行，先 docker start $name 再升级$(way_back)"
 mkdir "$stage/old" "$stage/new"
 differs=
@@ -191,8 +202,10 @@ for file in "${files[@]}"; do
 done
 if [[ -z $differs && $running == true ]]; then
     healthy 3 || die "容器 $name 里已经是 ${rollback:-$src} 的文件，但 docker-tun-status 没有通过$([[ -n $rollback ]] || way_back)"
-    printf '容器 %s 里的文件与 %s 相同，docker-tun-status 通过，不需要替换。\n' "$name" "${rollback:-$src}"
-    exit 0
+    if [[ -z $check_only ]]; then
+        printf '容器 %s 里的文件与 %s 相同，docker-tun-status 通过，不需要替换。\n' "$name" "${rollback:-$src}"
+        exit 0
+    fi
 fi
 
 if [[ -z $rollback ]]; then

@@ -25,9 +25,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import time
 
@@ -35,6 +37,8 @@ ENTRY = ['/bin/bash', '/usr/local/sbin/docker-tun-entrypoint']
 STATUS = ['/usr/bin/python3', '-I', '/usr/local/bin/docker-tun-status', '--local']
 CORE = Path('/usr/local/bin/sing-box')
 CONFIG = Path('/etc/sing-box/docker-tun.json')
+RUNNING = Path('/run/docker-tun.json')
+STATE = Path('/run/docker-tun.state')
 UNREACHABLE = {errno.ENETUNREACH, errno.EHOSTUNREACH}
 NOBODY = 65534
 # Copies, so that root owns them as it does in an image. One of the first revision (919b9d9) lacks some of them.
@@ -71,6 +75,78 @@ def route_device(destination):
 
 def status():
     return subprocess.run(STATUS, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+
+
+def said(label):
+    """The line that docker-tun-status --local prints for one check."""
+    lines = subprocess.run(STATUS, capture_output=True, text=True).stdout.splitlines()
+    found = [line for line in lines if re.match(rf'\[\w+\] {label}：', line)]
+    assert len(found) == 1, lines
+    return found[0]
+
+
+def state():
+    try:
+        return STATE.read_text().split()
+    except FileNotFoundError:
+        return []
+
+
+def start_time(pid):
+    return Path(f'/proc/{pid}/stat').read_text().rpartition(') ')[2].split()[19]
+
+
+def ifindex():
+    return int(Path('/sys/class/net', tun, 'ifindex').read_text())
+
+
+def echo_answered(address, seconds=1):
+    """Whether an ICMP echo to address comes back with its payload. SOCKS5 cannot carry ICMP: an answer
+    from a public address through the TUN is the core's own, and would show an outage as online."""
+    payload = os.urandom(16)
+    packet = struct.pack('!BBHHH', 8, 0, 0, os.getpid() & 0xffff, 1) + payload
+    total = sum(struct.unpack(f'!{len(packet) // 2}H', packet))
+    total = (total >> 16) + (total & 0xffff)
+    total += total >> 16
+    packet = packet[:2] + struct.pack('!H', ~total & 0xffff) + packet[4:]
+    with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP) as raw:
+        raw.connect((address, 0))           # only what comes from that address
+        try:
+            raw.send(packet)
+        except OSError:
+            return False
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            raw.settimeout(max(0.01, deadline - time.monotonic()))
+            try:
+                data = raw.recv(2048)
+            except OSError:
+                return False
+            icmp = data[(data[0] & 15) * 4:]
+            if icmp[:1] == b'\0' and icmp[8:] == payload:
+                return True
+    return False
+
+
+def dns_hijacked(address, kind, port=53):
+    """Whether a DNS query to address:port over UDP or TCP is hijacked and answered by the core."""
+    query = b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03dns\x05cycle\x04test\x00\x00\x01\x00\x01'
+    try:
+        with socket.socket(socket.AF_INET, kind) as client:
+            client.settimeout(3)
+            client.connect((address, port))
+            if kind == socket.SOCK_STREAM:
+                client.sendall(struct.pack('!H', len(query)) + query)
+                with client.makefile('rb') as reader:
+                    head = reader.read(2)
+                    reply = reader.read(struct.unpack('!H', head)[0]) if len(head) == 2 else b''
+            else:
+                client.send(query)
+                reply = client.recv(512)
+    except OSError:
+        return False
+    return (len(reply) >= len(query) + 16 and reply[:2] == b'\x12\x34'
+            and not reply[3] & 15 and reply[-4:] == socket.inet_aton('198.51.100.53'))
 
 
 def until(condition, seconds, what, controller=None):
@@ -113,12 +189,13 @@ def forwarding():
 
 
 def core_pid():
+    """By its command line: a root without CAP_SYS_PTRACE cannot read the exe link of another user's process."""
     pids = []
-    for exe in Path('/proc').glob('[0-9]*/exe'):
+    for cmdline in Path('/proc').glob('[0-9]*/cmdline'):
         try:
-            if os.readlink(exe) == str(CORE):
-                pids.append(int(exe.parent.name))
-        except (FileNotFoundError, PermissionError):
+            if cmdline.read_bytes().split(b'\0')[0] == str(CORE).encode():
+                pids.append(int(cmdline.parent.name))
+        except (FileNotFoundError, ProcessLookupError):
             continue
     assert len(pids) == 1, pids
     return pids[0]
@@ -149,9 +226,27 @@ assert status() == 0
 core = core_pid()
 credentials = dict(line.split(':', 1) for line in Path(f'/proc/{core}/status').read_text().splitlines())
 assert int(credentials['CapBnd'], 16) == 1 << 12 | 1 << 13 and int(credentials['NoNewPrivs']) == 1, credentials
-# What the core was started with, for docker-tun-status to compare: the configuration and the binary.
+# What the core was started with, for docker-tun-status to compare: the configuration and the binary. The
+# core reads the copy that config.py accepted, on stdin.
 record = Path('/run/docker-tun.loaded').read_text().split()
 assert record == [hashlib.sha256(path.read_bytes()).hexdigest() for path in (CONFIG, CORE)], record
+assert RUNNING.read_bytes() == CONFIG.read_bytes() and RUNNING.stat().st_mode & 0o777 == 0o600
+assert Path(f'/proc/{core}/cmdline').read_bytes().split(b'\0')[1:4] == [b'run', b'-c', b'stdin']
+# Its stdin is that copy itself, not the file it was made from (here the two hold the same bytes). Root
+# may read the descriptor of a root core whose capabilities it holds; under a UID of its own the core
+# would need this test to have CAP_SYS_PTRACE.
+stdin, running = os.stat(f'/proc/{core}/fd/0'), RUNNING.stat()
+assert (stdin.st_dev, stdin.st_ino) == (running.st_dev, running.st_ino), os.readlink(f'/proc/{core}/fd/0')
+assert state() == ['ready', str(core), start_time(core)], state()
+assert said('核心进程').startswith('[PASS]')
+# A public echo gets no answer: the core rejects ICMP rather than answer it itself.
+assert route_device(public) == tun and not echo_answered(public)
+# A SIGHUP cannot make the core read its configuration again, which would make the TUN anew without
+# the route in table 2022: it logs that stdin cannot be read twice, and goes on as it was.
+index = ifindex()
+os.kill(core, signal.SIGHUP)
+time.sleep(2)
+assert core_pid() == core and ifindex() == index and forwarding() and status() == 0
 
 # A configuration that sshd rejects, as after an edit with a typo and a reload: SSH closes, the core
 # and the entrypoint stay, status fails, and SSH opens again once the file is repaired.
@@ -171,17 +266,22 @@ assert route_device(lan) == lan_dev and route_device(upstream) == uplink and ban
 table = ip_json('route', 'show', 'table', '2022')
 assert len(table) == 1 and str(table[0].get('type')) == '7' and table[0]['dst'] == 'default', table
 assert status() == 1
+assert re.search(r'^\[FAIL\] 公网路由：\S+ 被拒（内核：No route to host）', said('公网路由'))
+assert said('核心进程').startswith('[FAIL]') and '退出' in said('核心进程')
 # Controls: without the terminal rule, or without the guard, the same lookup would go out directly.
 ip('rule', 'del', 'priority', '110')
 assert route_device(public) == uplink
+assert f'会从 {uplink} 直连' in said('公网路由')
 ip('rule', 'add', 'priority', '110', 'lookup', '2022')
 assert blocked()
 ip('route', 'del', 'unreachable', 'default', 'table', '2022', 'metric', '32767')
 assert route_device(public) == uplink
+assert f'会从 {uplink} 直连' in said('公网路由')
 
 # In-place recovery puts the guard back and keeps the same entrypoint.
 os.kill(first.pid, signal.SIGCONT)
 until(forwarding, 30, 'recovery', first)
+until(lambda: state()[:2] == ['ready', str(core_pid())], 5, 'the state of the new core', first)
 assert first.poll() is None and core_pid() != core and status() == 0
 
 # A core that cannot start: SSH stays, public stays refused, and it recovers by itself.
@@ -190,17 +290,50 @@ CORE.rename(CORE.with_suffix('.off'))
 os.kill(first.pid, signal.SIGCONT)
 time.sleep(8)
 assert first.poll() is None and banner() and blocked()
+until(lambda: state()[:1] == ['down'] and state()[3:] == ['check', '-'], 10, 'the failed step', first)
+until(lambda: 'sing-box check 没有通过' in said('核心进程'), 10, 'the failed step in the status', first)
 CORE.with_suffix('.off').rename(CORE)
-until(forwarding, 60, 'recovery after a failed start', first)
+until(lambda: forwarding() and state()[:1] == ['ready'], 60, 'recovery after a failed start', first)
 assert status() == 0
 
 stop(first)
+good = CONFIG.read_text()
+# Both UDP 53 and TCP 53 on the TUN must reach hijack-dns: a predefined rule lets the core answer offline.
+with_dns = json.loads(good)
+with_dns['dns']['rules'] = [{'domain': ['dns.cycle.test'], 'action': 'predefined', 'rcode': 'NOERROR',
+                             'answer': ['dns.cycle.test. IN A 198.51.100.53']},
+                            *(with_dns['dns'].get('rules') or [])]
+CONFIG.write_text(json.dumps(with_dns))
 second = start()
 assert status() == 0
+assert dns_hijacked(public, socket.SOCK_DGRAM), 'UDP 53 on the TUN was not hijacked by the core'
+assert dns_hijacked(public, socket.SOCK_STREAM), 'TCP 53 on the TUN was not hijacked by the core'
+# And nothing else: a hijack that names no port takes ordinary traffic too (measured on 8443).
+assert not dns_hijacked(public, socket.SOCK_DGRAM, 8443), 'UDP 8443 on the TUN was hijacked as DNS'
+assert not dns_hijacked(public, socket.SOCK_STREAM, 8443), 'TCP 8443 on the TUN was hijacked as DNS'
 stop(second)
+CONFIG.write_text(good)
+
+# Control for the ICMP assertion: the same core without the reject rule, started by hand (config.py
+# refuses such a configuration), answers the same echo itself, as measured on WSL with this core.
+loose = json.loads(good)
+loose['route']['rules'] = [rule for rule in loose['route']['rules'] if rule.get('action') != 'reject']
+Path('/run/docker-cycle-icmp.json').write_text(json.dumps(loose))
+control = subprocess.Popen([str(CORE), 'run', '-c', '/run/docker-cycle-icmp.json'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    until(lambda: any('UP' in link.get('flags', []) for link in ip_json('link', 'show')
+                      if link.get('ifname') == tun), 10, 'the TUN of the control core')
+    ip('route', 'replace', 'default', 'dev', tun, 'table', '2022', 'metric', '10')
+    assert route_device(public) == tun, ip_json('route', 'show', 'table', '2022')
+    assert echo_answered(public), ('control: the core without the ICMP reject did not answer the echo, '
+                                   'so the assertion that public ICMP goes unanswered proves nothing here')
+finally:
+    control.terminate()
+    control.wait(timeout=10)
+until(lambda: not Path('/sys/class/net', tun).exists(), 5, 'the TUN of the control core to go')
 
 # A configuration that cannot be read, or that takes a subnet in use, at boot: the same, until it is repaired.
-good = CONFIG.read_text()
 taken = json.loads(good)
 address = ip_json('address', 'show', 'dev', uplink)[0]['addr_info'][0]
 for inbound in taken['inbounds']:
@@ -212,9 +345,11 @@ for broken in (good[:-3], json.dumps(taken)):
     until(banner, 30, 'SSH without a usable configuration', controller)
     assert blocked() and route_device(lan) == lan_dev and status() != 0
     CONFIG.write_text(good)
-    until(forwarding, 60, 'recovery after a repaired configuration', controller)
+    until(lambda: forwarding() and state()[:1] == ['ready'], 60, 'recovery after a repaired configuration', controller)
     assert status() == 0
     stop(controller)
 print('PASS: fail-closed outage with controls, in-place recovery, SSH through a core that cannot start and '
-      'through a broken configuration, sshd configuration repaired in place, restart in the same namespace')
+      'through a broken configuration, sshd configuration repaired in place, restart in the same namespace, '
+      'configuration on stdin (0600) and a SIGHUP that changes nothing, UDP and TCP 53 hijacked on the TUN and 8443 not, '
+      'public ICMP unanswered with its control, the state of the core and the wording of refused and direct routes')
 PY

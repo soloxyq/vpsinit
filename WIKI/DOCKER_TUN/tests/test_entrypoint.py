@@ -34,6 +34,13 @@ CONFIG = PLAN + '''
 log('config')
 if told('fail-config'):
     sys.exit('docker-tun: planned config failure')
+if told('quiet'):
+    sys.exit(0)
+if '--copy-to' in sys.argv:
+    data = open(sys.argv[1], 'rb').read()
+    open(sys.argv[sys.argv.index('--copy-to') + 1], 'wb').write(data)
+    if told('edit-after-read'):
+        open(sys.argv[1], 'w').write('{"an edit": 2}\\n')
 print('fake0 172.31.255.1/30 192.0.2.1 1080')
 '''
 POLICY = PLAN + '''
@@ -47,21 +54,33 @@ if action == 'prepare' and told('unusable'):
 if action == 'prepare' and not base:
     print('eth-fake')
 elif action == 'wait':
-    os.kill(int(sys.argv[4]), 0)
+    if told('slow-wait'):
+        time.sleep(1)
+    pid, pid_file = int(sys.argv[4]), os.path.join(root, 'core.pid')
+    for _ in range(500):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            sys.exit('sing-box exited')
+        if os.path.exists(pid_file) and open(pid_file).read().strip() == str(pid):
+            break
+        time.sleep(0.01)
 elif action == 'attach' and told('kill-in-attach'):
     os.kill(int(open(os.path.join(root, 'core.pid')).read()), signal.SIGKILL)
     time.sleep(0.2)
 '''
 CORE = '''#!/bin/bash
 echo "core $1" >> "$LOG"
-if [[ $1 == check ]]; then [[ ! -e $ROOT/check-fails ]]; exit; fi
+if [[ $1 == check ]]; then echo "$3" > "$ROOT/core.checked"; [[ ! -e $ROOT/check-fails ]]; exit; fi
 [[ ! -e $ROOT/core-fails ]] || exit 7
+[[ $3 != stdin ]] || sha256sum > "$ROOT/core.stdin"
 echo $$ > "$ROOT/core.pid.new" && mv "$ROOT/core.pid.new" "$ROOT/core.pid"
 exec /bin/sleep 90
 '''
 SSHD = '''#!/bin/bash
 echo "sshd $1" >> "$LOG"
 if [[ $1 == -t ]]; then
+    [[ ! -e $ROOT/sshd-no-key ]] || { echo 'sshd: no hostkeys available -- exiting.' >&2; exit 255; }
     [[ ! -e $ROOT/sshd-bad ]] || { echo "line 1: Bad configuration option: $(<"$ROOT/sshd-bad")" >&2; exit 255; }
     exit 0
 fi
@@ -78,6 +97,16 @@ echo "sleep $1" >> "$LOG"
 [[ -n ${SLEEP_STATUS:-} ]] || exec /bin/sleep "${SLEEP_SECONDS:-0.02}"
 /bin/sleep "${SLEEP_SECONDS:-0.02}"
 exit "$SLEEP_STATUS"
+'''
+KEYGEN = '''#!/bin/bash
+echo keygen >> "$ROOT/keygen.calls"
+[[ ! -e $ROOT/keygen-fails ]] || {
+    echo 'ssh-keygen: generating new host keys: RSA'
+    echo "Could not save your private key in /etc/ssh/ssh_host_rsa_key.XXXX$((RANDOM % 900000 + 100000)): No space left on device" >&2
+    exit 0
+}
+rm -f "$ROOT/sshd-no-key"
+[[ ! -e $ROOT/keygen-new ]] || { rm "$ROOT/keygen-new"; echo 'ssh-keygen: generating new host keys: ED25519'; }
 '''
 SETPRIV = '''#!/bin/bash
 options=
@@ -107,7 +136,7 @@ class EntrypointTests(unittest.TestCase):
         (self.root / 'config.py').write_text(CONFIG)
         (self.root / 'policy.py').write_text(POLICY)
         for name, text in (('sing-box', CORE), ('sshd', SSHD), ('sleep', SLEEP), ('setpriv', SETPRIV),
-                           ('ssh-keygen', '#!/bin/bash\n')):
+                           ('ssh-keygen', KEYGEN)):
             (self.root / name).write_text(text)
             (self.root / name).chmod(0o755)
         self.process = None
@@ -124,7 +153,9 @@ class EntrypointTests(unittest.TestCase):
         for pattern, value, count in (*also,
                 (r'(?m)^export PATH=.*$', f'export PATH={self.root}:/usr/bin:/bin', 1),
                 (r'(?m)^config=\S+', f'config={self.root}/sing-box.json', 1),
+                (r'(?m)^running=\S+', f'running={self.root}/running.json', 1),
                 (r'(?m)^loaded=\S+', f'loaded={self.root}/loaded', 1),
+                (r'(?m)^state=\S+', f'state={self.root}/state', 1),
                 (r'(?m)^libdir=\S+', f'libdir={self.root}', 1),
                 (r'(?m)^core=\S+', f'core={self.root}/sing-box', 1),
                 (r'(?m)^sshd=\S+', f'sshd={self.root}/sshd', 1),
@@ -161,10 +192,33 @@ class EntrypointTests(unittest.TestCase):
             time.sleep(0.02)
 
     def steps(self):
-        return self.log.read_text().splitlines()
+        # The entrypoint starts the core in the background and then runs policy.py wait at once, which waits for
+        # it: which of the two logs first is up to the scheduler.
+        steps = self.log.read_text().splitlines()
+        for index in range(len(steps) - 1):
+            if steps[index:index + 2] == ['wait', 'core run']:
+                steps[index:index + 2] = ['core run', 'wait']
+        return steps
 
     def pid(self, name):
         return int((self.root / f'{name}.pid').read_text())
+
+    def state(self):
+        try:
+            return (self.root / 'state').read_text().split()
+        except FileNotFoundError:
+            return []
+
+    def wait_state(self, check, what):
+        seen = []
+        def matches():
+            words = self.state()
+            if words and check(words):
+                seen.append(words)
+                return True
+            return False
+        self.until(matches, what)
+        return seen[-1]
 
     def ssh(self):
         pid = self.root / 'sshd.pid'
@@ -285,10 +339,12 @@ class EntrypointTests(unittest.TestCase):
         self.assertEqual(delays, [f'sleep {n}' for n in (2, 4, 8, 16, 30, 30, 30)])
 
     def test_uptime_resets_the_delay(self):
-        self.start(stable_after=0)
+        self.start(stable_after=0, SLEEP_SECONDS='0.3')
         self.ready()
         for times in range(2, 6):
             os.kill(self.pid('core'), signal.SIGKILL)
+            down = self.wait_state(lambda s: s[:1] == ['down'], 'down')
+            self.assertEqual(down[2], '1')                      # and so does the count of failures in a row
             self.ready(times=times)
         self.assertEqual([step for step in self.steps() if step.startswith('sleep')], ['sleep 2'] * 4)
 
@@ -488,9 +544,163 @@ class EntrypointTests(unittest.TestCase):
         self.ready(times=2)
         os.kill(self.process.pid, signal.SIGTERM)
         _, errors = self.finish()
+        self.assertIn('sing-box did not become ready (step check); public traffic stays refused', errors)
         self.assertIn('sing-box did not start, public traffic is refused', errors)
         self.assertIn('sing-box exited (status 137), public traffic is refused', errors)
         self.assertNotIn('status 0', errors)
+
+    def test_core_runs_on_the_bytes_that_were_validated(self):
+        # An edit that lands after config.py has read the file reaches neither the check, the record nor
+        # the core: they all take the copy. The core reads it on stdin, where a SIGHUP cannot reread it.
+        (self.root / 'edit-after-read').write_text('0\n1\n')     # the read at boot, then the start's own
+        original = (self.root / 'sing-box.json').read_bytes()
+        self.start()
+        self.ready()
+        digest = hashlib.sha256(original).hexdigest()
+        self.assertNotEqual((self.root / 'sing-box.json').read_bytes(), original)
+        self.assertEqual((self.root / 'running.json').read_bytes(), original)
+        self.assertEqual((self.root / 'core.checked').read_text().strip(), str(self.root / 'running.json'))
+        self.assertEqual((self.root / 'core.stdin').read_text().split()[0], digest)
+        self.assertEqual((self.root / 'loaded').read_text().split()[0], digest)
+
+    def test_configuration_that_reads_as_nothing_keeps_the_core_down(self):
+        (self.root / 'quiet').write_text('1\n' * 1000)
+        self.start()
+        self.ssh()
+        self.until(lambda: self.steps().count('prepare base') >= 3, 'retries')
+        self.assertNotIn('core check', self.steps())
+        self.assertIsNone(self.process.poll())
+
+    def test_records_are_replaced_whole(self):
+        # A HEALTHCHECK that reads one while it is being written must never see a part of it.
+        self.start()
+        self.ready()
+        self.until(lambda: self.state()[:1] == ['ready'], 'the state')
+        # Held open: a record replaced by rename loses its last link, one written over keeps it. (Inode numbers
+        # alone would not tell, as a file replaced twice may get the number of the first back.)
+        first = {name: open(str(self.root / name), 'rb') for name in ('loaded', 'state')}  # config.py writes the copy
+        try:
+            os.kill(self.pid('core'), signal.SIGKILL)
+            self.ready(times=2)
+            self.until(lambda: self.state()[1:2] == [str(self.pid('core'))], 'the new state')
+            for name, handle in first.items():
+                with self.subTest(file=name):
+                    self.assertEqual(os.fstat(handle.fileno()).st_nlink, 0)
+                    self.assertNotEqual((self.root / name).stat().st_ino, os.fstat(handle.fileno()).st_ino)
+                    self.assertFalse((self.root / f'{name}.new').exists())
+        finally:
+            for handle in first.values():
+                handle.close()
+
+    def test_state_of_the_core_is_recorded(self):
+        (self.root / 'slow-wait').write_text('1\n')
+        self.start(SLEEP_SECONDS='0.3')
+        self.until(lambda: self.state() == ['starting'], 'starting')
+        self.ready()
+        core = self.pid('core')
+        start = Path(f'/proc/{core}/stat').read_text().rpartition(') ')[2].split()[19]
+        self.until(lambda: self.state() == ['ready', str(core), start], 'ready')
+        os.kill(core, signal.SIGKILL)
+        _, when, failures, step, code = self.wait_state(lambda s: s[:1] == ['down'], 'down')
+        self.assertEqual((failures, step, code), ('1', 'exited', '137'))
+        self.assertLessEqual(abs(int(when) - (time.time() + 2)), 2)
+        self.ready(times=2)
+        self.until(lambda: self.state()[:2] == ['ready', str(self.pid('core'))], 'ready again')
+        os.kill(self.pid('core'), signal.SIGKILL)
+        down = self.wait_state(lambda s: s[:1] == ['down'], 'down again')
+        self.assertEqual(down[2:], ['2', 'exited', '137'])
+
+    def test_failed_start_records_its_step(self):
+        for plans, step, code in (({'unusable': '1\n' * 1000}, 'config', '-'),
+                                  ({'check-fails': ''}, 'check', '-'),
+                                  ({'core-fails': '', 'fail-wait': '1\n' * 1000}, 'tun', '7'),
+                                  ({'fail-attach': '1\n' * 1000}, 'attach', '137')):
+            with self.subTest(step=step):
+                self.again()
+                for name, text in plans.items():
+                    (self.root / name).write_text(text)
+                self.start(SLEEP_SECONDS='0.3')
+                first = self.wait_state(lambda s: s[:1] == ['down'], 'down')
+                self.assertEqual(first[2:], ['1', step, code])
+                second = self.wait_state(lambda s: s[:1] == ['down'] and s[2:3] == ['2'], 'another failure')
+                self.assertEqual(second[3:], [step, code])
+
+    def test_state_that_cannot_be_written_is_left_out(self):
+        (self.root / 'state').write_text('ready 1 1\n')       # from before, and no longer true
+        (self.root / 'state.new').mkdir()                       # nothing can be written in its place
+        self.start()
+        self.ready()
+        self.assertFalse((self.root / 'state').exists())
+        self.assertIsNone(self.process.poll())
+        os.kill(self.process.pid, signal.SIGTERM)
+        _, errors = self.finish()
+        self.assertIn('cannot record the state of the core', errors)
+
+    def test_host_keys_that_cannot_be_made_take_nothing_down(self):
+        (self.root / 'keygen-fails').touch()
+        (self.root / 'sshd-no-key').touch()
+        self.start()
+        self.until(lambda: 'attach' in self.steps(), 'the core')
+        core = self.pid('core')
+        calls = self.root / 'keygen.calls'
+        self.until(lambda: calls.exists() and len(calls.read_text().splitlines()) >= 3, 'keygen retries')
+        self.assertNotIn('sshd -D', self.steps())
+        self.assertIsNone(self.process.poll())
+        (self.root / 'keygen-new').touch()
+        (self.root / 'keygen-fails').unlink()
+        self.ssh()
+        self.assertEqual(self.pid('core'), core)
+        time.sleep(2.2)
+        os.kill(self.process.pid, signal.SIGTERM)
+        _, errors = self.finish()
+        self.assertEqual(errors.count('No space left on device'), 1, errors)
+        self.assertEqual(errors.count('no hostkeys available'), 1, errors)
+        self.assertEqual(errors.count('generating new host keys'), 1, errors)
+        self.assertEqual(errors.count('SSH is open again'), 1, errors)
+
+    def test_sshd_run_directory_that_cannot_be_made_takes_nothing_down(self):
+        # As with a file where /run/sshd should be: SSH stays closed and is tried again, the core runs on.
+        run = self.root / 'run-sshd'
+        run.write_text('not a directory\n')
+        (self.root / 'install').write_text('#!/bin/bash\necho "install $*" >> "$LOG"\nexec /usr/bin/install "$@"\n')
+        (self.root / 'install').chmod(0o755)
+        self.start()
+        self.until(lambda: 'attach' in self.steps(), 'the core')
+        core = self.pid('core')
+        self.until(lambda: sum('run-sshd' in step for step in self.steps()) >= 3, 'retries')
+        self.assertFalse((self.root / 'keygen.calls').exists())
+        self.assertNotIn('sshd -t', self.steps())
+        self.assertFalse((self.root / 'sshd.pid').exists())
+        self.assertIsNone(self.process.poll())
+        run.unlink()
+        self.ssh()
+        self.assertEqual(self.pid('core'), core)
+        self.assertEqual(self.steps().count('attach'), 1)
+        self.assertTrue(run.is_dir())
+        self.assertEqual(run.stat().st_mode & 0o7777, 0o755)
+        time.sleep(2.2)                                 # sshd stays up for sshd_retry: then it is said to be open
+        os.kill(self.process.pid, signal.SIGTERM)
+        _, errors = self.finish()
+        # Logged once, however often it is tried, and once when it is over.
+        self.assertEqual(errors.count('sshd lacks its run directory'), 1, errors)
+        self.assertEqual(errors.count('SSH is open again'), 1, errors)
+
+    def test_configured_host_key_serves_even_when_other_default_keys_cannot_be_made(self):
+        # As with a read-only /etc/ssh that already holds the one key named by HostKey in sshd_config:
+        # ssh-keygen -A fails to add the rest, yet sshd -t accepts the configuration and SSH opens.
+        (self.root / 'keygen-fails').touch()
+        self.start()
+        self.ready()
+        sshd = self.pid('sshd')
+        time.sleep(1.5)
+        self.assertEqual(self.steps().count('sshd -D'), 1)
+        os.kill(sshd, signal.SIGUSR1)
+        self.until(lambda: self.pid('sshd') != sshd, 'a restarted sshd')
+        os.kill(self.process.pid, signal.SIGTERM)
+        _, errors = self.finish()
+        self.assertEqual(errors.count('No space left on device'), 1, errors)
+        self.assertEqual(errors.count('generating new host keys'), 0, errors)
+        self.assertEqual(errors.count('SSH is open again'), 0, errors)
 
     def test_terminate_stops_both(self):
         self.start()

@@ -91,7 +91,11 @@ if args[0] == verb and calls.count(verb) == int(number or 1):
 if args[0] == 'inspect':
     if args[-1] != 'dev':
         sys.exit('No such object')
-    print(str(running()).lower() if 'Running' in args[2] else 'sha256:image')
+    restart = (root / 'restart').read_text() if (root / 'restart').exists() else 'always'
+    if 'Running' in args[2]:
+        print(str(running()).lower() + (' ' + restart if 'RestartPolicy' in args[2] else ''))
+    else:
+        print('sha256:image')
 elif args[0] == 'cp' and args[1] == '-':
     assert args[2] == 'dev:/', args
     archive = tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read()))
@@ -272,6 +276,21 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(verbs[verbs.index('stop'):], ['stop', 'cp', 'start', 'exec'])
         self.assertEqual((self.root / 'owners').read_text().splitlines(), ['0 0 True'] * len(TARGETS))
 
+    def test_restart_policy_that_is_not_always_is_named_and_does_not_stop_the_upgrade(self):
+        for policy in ('no', 'unless-stopped', 'on-failure'):
+            with self.subTest(policy=policy):
+                self.again()
+                (self.root / 'restart').write_text(policy)
+                result = self.run_upgrade()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f'重启策略是 {policy}', result.stderr)
+                self.assertIn('docker update --restart=always dev', result.stderr)
+                # Only "no" is sure to stay down; unless-stopped comes back unless stopped by hand before.
+                self.assertEqual('不一定会自己启动' in result.stderr, policy != 'no', result.stderr)
+                self.assertEqual(self.installed(), self.new())
+        self.again()
+        self.assertNotIn('重启策略', self.run_upgrade('--check').stderr)
+
     def test_nothing_to_do(self):
         for name, target in TARGETS.items():
             shutil.copy(SOURCE / name, self.box / target)
@@ -294,6 +313,16 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / 'cycle').exists())
         self.assert_untouched()
+
+    def test_check_runs_isolated_test_even_when_files_already_match(self):
+        self.install(self.new())
+        result = self.run_upgrade('--check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / 'cycle').exists())
+        self.assertFalse({'stop', 'start'} & set(self.verbs()))
+        (self.root / 'cycle').unlink()
+        self.assertEqual(self.run_upgrade('--check', CYCLE_STATUS='1').returncode, 1)
+        self.assertTrue((self.root / 'cycle').exists())
 
     def test_refusals_leave_the_container_alone(self):
         for name, change in {
@@ -669,6 +698,20 @@ class UpgradeTests(unittest.TestCase):
                 self.assertRegex(self.backups()[0].name, r'\.partial$')
                 self.stopped()
                 self.assertNotIn('--rollback', self.run_upgrade().stderr)
+
+    def test_unfinished_backup_is_never_put_back(self):
+        partial = self.root / 'home/docker-tun-backup/dev-20260103T000000Z.partial'
+        partial.mkdir(parents=True)
+        for name in TARGETS:
+            (partial / name).write_text('cut off\n')
+        (self.root / 'link').symlink_to(partial)
+        for path in (partial, self.root / 'link'):
+            with self.subTest(path=path):
+                result = self.run_upgrade('--rollback', str(path))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('没有复制完的备份', result.stderr)
+                self.assertEqual(self.installed(), OLD)
+                self.assertEqual(self.verbs(), [])
 
     def test_two_at_once(self):
         first = subprocess.Popen(self.command(), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

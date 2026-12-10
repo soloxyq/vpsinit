@@ -175,3 +175,26 @@ xq_proxystatus
 如果旧 Codex 后台进程仍持有旧 PATH 或配置，先退出已有会话，再在普通终端查看 `codex app-server daemon --help`；源机器版本支持 `codex app-server daemon restart`。最后重新启动 Codex 验证。不要在进行中的工作会话里强制重启共享后台进程。
 
 工具安装完成后可执行 `xq_proxyoff` 恢复直连；这会切换整个 WSL 的网络状态，不是只影响当前终端。关闭终端本身不会执行 OFF。
+
+## 8. 不并入 Windows PATH（2026-12-09，`workpcchris`）
+
+WSL 默认把 Windows 的 PATH 接在 Linux PATH 后面。Linux 中没有、Windows 中有的命令（例如没装 Linux Node 时的 `npm`、`npx`）会解析到 `/mnt/c/...` 下的 Windows 程序，它们作为 Windows 进程联网，不经 WSL TUN。`workpcchris` 2026-12-09 改为只保留互操作、不并入 Windows PATH：
+
+```ini
+# /etc/wsl.conf（原文件备份为 /etc/wsl.conf.before-appendwindowspath-20261209）
+[boot]
+systemd=true
+
+[interop]
+enabled=true
+appendWindowsPath=false
+```
+
+仍要从 WSL 调用的 Windows 程序在 `~/.local/bin` 放符号链接：`code` → VS Code 的 `bin/code`（本机为 `/mnt/d/devtools/Microsoft VS Code/bin/code`，Remote-WSL 用它），`explorer.exe` → `/mnt/c/WINDOWS/explorer.exe`。`/etc/wsl.conf` 在发行版完整重启之后才生效（Windows 侧 `wsl --terminate <发行版名>` 或 `wsl --shutdown`，见[从零复现指南](WSL-从零复现指南.md)第 3 节）；当日 19:09 虚拟机冷启动后在本机核对通过：
+
+```bash
+echo "$PATH" | tr : '\n' | grep -c '^/mnt/'      # 实测为 0
+command -v node npm npx code explorer.exe        # node、npm、npx 在 /run/user/1000/fnm_multishells/.../bin，后两个是 ~/.local/bin 中的链接
+```
+
+同日整理 shell 初始化（备份 `~/.bashrc.before-path-dedupe-20261209`、`~/.profile.before-path-dedupe-20261209`，0600）：Bun 和 `~/.local/bin` 的 PATH 追加都改为 `case ":$PATH:" in *":<目录>:"*) ;; *) PATH="<目录>:$PATH" ;; esac`，登录 shell 再开交互 shell 之后 PATH 为 13 项、没有重复。`.bashrc` 不含密钥：API key 在 `~/.config/secrets/` 中的 0600 文件里，由 `.bashrc` 读入；fnm 只初始化一次；旧的 16791 端口代理函数 `xq_legacy_env_on/off` 已删除（这三项 2026-12-04、12-05 已经做完，2026-12-09 只是核对）。Windows 侧 2026-12-09 仍有程序在网关地址的 16791 端口监听，WSL 中已没有用到它的配置。

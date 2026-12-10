@@ -20,6 +20,8 @@
 
 2026-12-09：仓库完成 **2026-12-09 修订（修订 C）**（`xq-proxyctl` `072373a8e6c1…`，两个 systemd 单元和 `proxy.bash` 不变）：损坏 `state.json` 改名留存后的 OFF 先停止 DNS 改写再删映射，`upgrade.py` 的失败记录挡住升级、直到 `--rollback` 核验后收尾，`host-accept.py` 的防直连 TCP 按证据判定（证据不足记 UNVERIFIED）。离线、rootless 命名空间和变异测试通过；当天 15:55 由用户部署到 `workpcchris`，OFF 13 条、ON 22 条 PASS，ON 状态下冷启动后 `boot-off`（`controller 072373a8e6c1`）复位为 OFF，见“2026-12-09 修订（修订 C）与验收”。
 
+2026-12-09 晚些时候：仓库完成 **2026-12-09 修订（修订 D）**（`xq-proxyctl` `51cacb56db50…`、`xq-proxy.service` `db2771ef112a…`，启动复位单元和 `proxy.bash` 不变）：核心从标准输入读配置，`SIGHUP` 不再让它重建 TUN；DoH 预检改发 `POST`；配置中重复的键算偏离；OFF 状态分清“存在残留”和“无法核实”、报告挡住开启的 `xq-tun`，`--quick` 不把别人的路由算作残留；另改了 `upgrade.py --list`、`install.py` 的完成标记、`netns-check.py` 和文档。离线、命名空间（含 root）、变异测试与独立代理审查通过；当天 19:06 由用户部署到 `workpcchris`（备份 `/var/backups/xq-proxy-before-upgrade-20261209T110647Z-41fd7157`），OFF 13 条、ON 22 条 PASS，`SIGHUP` 后核心拒绝重载（`reload service: decode config at stdin`）、路由仍在，ON 状态下重启 WSL（虚拟机冷启动）后 `boot-off`（`controller 51cacb56db50`）复位为 OFF 且 `appendWindowsPath=false` 生效，重启后再 ON 22 条 PASS，见“2026-12-09 修订（修订 D）与验收”。
+
 另一台全新 WSL 请执行 [从零复现指南](../WSL_TUN/WSL-从零复现指南.md)，安装文件见 [WSL_TUN/scripts/xq-proxy](../WSL_TUN/scripts/xq-proxy/README.md)。本页的 IP、UID、PID、备份名和 ON/OFF 是不同测试时点的记录，不是新机器的固定配置或实时状态。
 
 ## 当前效果
@@ -158,6 +160,69 @@ ON 期间本表被清空后（现在运行的 2026-11-28 修订）：
 2026-11-14 版本（2026-11-15 修订相同）没有常驻黑洞：同样情况下，绑定物理网卡的程序在核心存活期间就可以直连，核心停止后 TUN 和表 `20260` 的 IPv4 默认路由一起消失，IPv4 流量直连出站；`attach` 同样因找不到本表而报错；`xq_proxyon` 通过只读检查后才装回防直连规则，再做握手等步骤。这些现象于 2026-11-15 在无特权的一次性网络命名空间中用真实内核确认（用的是 2026-11-15 修订的控制器；systemd、核心和 Karing 为替身，自动重启一项只确认了 `attach` 拒绝附加路由），没有在本机宿主上清空过规则集。
 
 记录这些是为了说明保证到哪里为止，不代表清空规则集是安全操作：ON 期间不要执行这些操作。
+
+## 2026-12-09 修订（修订 D）与验收
+
+**状态：2026-12-09 19:06（+08:00）由用户在 `workpcchris` 用 `upgrade.py --install` 从修订 C 原地升级（替换控制器与 `xq-proxy.service` 并 `daemon-reload`，备份 `/var/backups/xq-proxy-before-upgrade-20261209T110647Z-41fd7157`），OFF 13 条、ON 22 条 PASS，`systemctl kill -s HUP xq-proxy.service` 后核心记 `reload service: decode config at stdin`、MainPID `94202` 不变，随后 ON 验收 22 条 PASS（TUN 和路由没有被重建）；ON 状态下重启 WSL（虚拟机冷启动）后 `boot-off` 由修订 D 复位为 OFF（`controller 51cacb56db50`），`appendWindowsPath=false` 生效，重启后再 ON 22 条 PASS，保持健康 ON。**
+
+| 受管文件 | 2026-12-09 修订 C | 2026-12-09 修订 D |
+| --- | --- | --- |
+| `xq-proxyctl` → `/usr/local/sbin/xq-proxyctl` | `072373a8e6c1f20ae80e5548fd6d4fce1e8603924bad48922b442a1075e6cf9a` | `51cacb56db500d114e9b97d72b052b5972b6aab75be17d5c1d58de864e0d5712` |
+| `xq-proxy.service` | `a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb` | `db2771ef112ad6a1b4f54ca3ef74dc13cc2bd0fdf14edba84823f9592ff19bab` |
+| `xq-proxy-boot.service` | `5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4` | 不变 |
+| `proxy.bash` → `~/.config/xq/proxy.bash` | `1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0` | 不变 |
+
+主要变更（细节见[脚本说明的“2026-12-09 修订 D”](scripts/xq-proxy/README.md#2026-12-09-修订-d)，来由见 [TUN 方案对比](../TUN方案对比.md) WSL 清单第 11、12、16、17、19–23 条）：
+1. **`SIGHUP` 不再让核心重建 TUN**（第 17 条）：`StandardInput=file:/etc/xq-proxy/sing-box.json`、`ExecStart=/usr/bin/sing-box run -c stdin`。重载时核心读不到配置，记 `reload service: decode config at stdin`，原实例和路由不动。
+2. **DoH 预检与核心一致**（第 22 条）：`POST /dns-query`、`application/dns-message`。
+3. **重复的键**（第 23 条）：核心配置中同一对象里重复的键算偏离，`prepare` 拒绝启动核心。
+4. **OFF 状态**（第 20 条三项）：分清“存在残留配置”和“无法核实是否还有残留”；没有核心而已有 `xq-tun` 时报告开启会被拒绝；`--quick` 只把指向 `xq-tun` 或表 `20260` 的选路算作失败。
+5. 工具与测试：`upgrade.py --list` 认 `mkdtemp` 名称的首次安装备份，`install.py` 在最后一步之后写完成标记（第 16 条）；`netns-check.py` 按 `(st_dev, st_ino)` 比较命名空间（第 12 条），以应用 UID 核对 LSRR、SSRR（第 19 条，见下），核对被拒绝的绑定网卡 SYN 不留邻居条目（第 20 条）。文档改正“本修订”等过时说法（第 21 条），写明测试要 Python 3.11 以上（第 11 条）。
+
+验证范围（2026-12-09，由 Claude Code 运行；root 的命名空间测试经 `sudo` 在新建的网络命名空间中运行，没有改动宿主网络）：
+- 离线：控制器 189 项、升级工具 102 项、安装器 28 项、`proxy.bash` 8 项、`host-accept.py` 61 项，全部 OK。
+- 命名空间：`netns-check.py` root 47 条 PASS、rootless 39 条 PASS 和 1 条 SKIPPED。
+- 变异：29 处，全部有测试失败（第一轮存活的 1 处补了子测试）。独立代理在 `umask 0000` 沙箱下重跑全部离线套件并逐行复核改动文件与本机环境配置，未发现代码缺陷。
+- 本机实验（不是仓库测试）：用临时 systemd 单元核对 `-c stdin` 时 `SIGHUP` 不重载、`-c /dev/stdin` 时照样重载，`StandardInput=file:` 由 systemd 以 root 打开（`User=nobody` 的临时单元读到了 0600 的文件）；新的 DoH 探测经 Karing 对真实上游退出 0；LSRR、SSRR 在本机 6.18 内核上普通用户 `setsockopt` 即得 `EPERM`（没有 nft 规则的新命名空间里也一样），RR、TS 选项可以设置，所以这个 `EPERM` 来自内核的能力检查，不是防直连第 9、10 条（第 19 条的前提在本机不成立）。
+- 只由测试覆盖、没有在宿主上演练：核心配置含重复键（第 23 条）、OFF 状态列不出对象报“无法核实” / 外来 `xq-tun` 提示 / `--quick` 第三方路由提示（第 20 条三项），以及 `upgrade.py --list` 的 `mkdtemp`/未完成安装情形与 `install.py` 完成标记（第 16 条）。
+
+### 部署步骤（建议的顺序；2026-12-09 实际执行的见下面的本机实录）
+
+整套步骤在用户自己的终端执行，不要在依赖本机网络的会话里执行；OFF 期间经代理的连接会断开。
+
+```bash
+cd <仓库>/WIKI/WSL_TUN && sha256sum -c SHA256SUMS
+xq_proxyoff && xq_proxystatus                   # 应为已关闭，没有“检查异常”行
+cd scripts/xq-proxy
+sudo python3 -I upgrade.py --check             # 计划：替换控制器和 xq-proxy.service，需要 daemon-reload
+sudo python3 -I upgrade.py --install
+python3 -I -B tests/host-accept.py --expect off
+xq_proxyon && xq_proxystatus
+python3 -I -B tests/host-accept.py --expect on
+systemctl show -p MainPID --value xq-proxy.service
+sudo systemctl kill -s HUP xq-proxy.service     # 可选：第 17 条
+systemctl show -p MainPID --value xq-proxy.service    # 应与上面相同
+sudo journalctl -u xq-proxy.service -n 20 --no-pager  # 应有 reload service: decode config at stdin
+xq_proxystatus                                  # 仍应返回 0
+```
+
+之后照 `upgrade.py` 打印的验收步骤做 ON 状态下的冷启动，`boot-off completed: … controller 51cacb56db50`。回滚：OFF 之后 `sudo python3 -I upgrade.py --rollback <这次的备份目录>`。
+
+本机实录（2026-12-09，+08:00；改动本机的命令由用户在自己的终端执行，独立代理只读核对已安装文件与前后两次启动的 journal，Claude Code 另外只读核对了 journal、`/proc` 和 `upgrade.py --list`）。用户在 `WIKI/WSL_TUN` 目录用 `scripts/xq-proxy/…` 路径执行，顺序为 OFF、`--check`、`--install`、`--expect off`、ON、`SIGHUP` 前后各查一次 MainPID、`--expect on`；上面命令块中的 `xq_proxystatus` 和 `journalctl -u` 没有执行，第 7 步的 journal 是事后从持久 journal 读出的：
+1. `sha256sum -c SHA256SUMS` 全部 27 项 OK。
+2. 19:06:28 修订 C 的 OFF：`off completed: … (17 rules, 2 routes, guard table deleted, core stopped); controller 072373a8e6c1`，`直连出口 IP：<直连出口 IP>`，退出码 0。
+3. `--check` 返回 0：计划替换控制器 `072373a8e6c1…` → `51cacb56db50…` 和 `xq-proxy.service` `a8eeb9fecf95…` → `db2771ef112a…`，启动复位单元和 `proxy.bash` 不变，需要 `daemon-reload`，干净的 OFF。
+4. 19:06:47 `--install` 返回 0：备份 `/var/backups/xq-proxy-before-upgrade-20261209T110647Z-41fd7157`，替换控制器与 `xq-proxy.service`，执行 `systemctl daemon-reload`，四个文件回读、`systemd` 单元加载、能力与 `prepare`/`attach` 核对、新版控制器 `status` 和干净 OFF 均通过；journal `upgrade installed: xq-proxyctl 51cacb56db50…, xq-proxy.service db2771ef112a…; daemon-reload; backup /var/backups/xq-proxy-before-upgrade-20261209T110647Z-41fd7157`。
+5. `host-accept.py --expect off`：13 条 PASS，退出码 0（部署指纹 `51cacb56db50`、`db2771ef112a`）。
+6. 19:07:01 第一次 ON 返回 0（走真实 `POST /dns-query` 预检）：配置检查正常、默认 DNS 成功、`公网出口 IP：<代理出口 IP>`，核心 `MainPID 94202`；journal `on completed: configuration and default DNS healthy; controller 51cacb56db50`。
+7. 19:07:07 执行 `sudo systemctl kill -s HUP xq-proxy.service`：服务 journal 记录 `Sent signal SIGHUP to main process 94202 (sing-box) on client request.` 与 `ERROR[0007] reload service: decode config at stdin: unexpected end of JSON input: row 1, column 0`，再次查询 `MainPID` 仍为 `94202`；紧接着运行 `host-accept.py --expect on`，22 条 PASS，退出码 0。重载被拒绝（上面那行 journal），选路仍经 `xq-tun` 和表 `20260`，说明 TUN 和 `attach` 装的路由没有被重建或丢失；MainPID 不变本身说明不了这一点，旧单元收到 `SIGHUP` 时也在同一进程内重载、重建 TUN。
+8. ON 状态下重启 WSL（给用户的步骤是在 Windows 执行 `wsl --shutdown`，实录里没有这条命令）：重启前 `xq-proxyctl` 的最后一条是 19:07:01 的 `on completed`，19:08:04 关机流程停止核心；19:09:03 虚拟机冷启动（`uptime -s`，新 `boot_id` `892665c4-…`）：
+   - 主机环境核对：`echo "$PATH" | tr : '\n' | grep -c '^/mnt/'` 为 `0`；`command -v node npm npx code explorer.exe` 分别解析到 `/run/user/1000/fnm_multishells/.../bin/{node,npm,npx}` 与 `/home/wsl/.local/bin/{code,explorer.exe}`；`ip -br link show` 仅 `lo`、`eth0`（此前跑 VPS `core-check.py` 产生的 `dummy0` 已消失）。
+   - 启动复位核对：19:09:07 `journalctl -b -t xq-proxyctl` 记录 `boot-off completed: owned DNS mappings, routes and guard removed (0 rules, 0 routes, guard table absent, core not running); controller 51cacb56db50`；`xq_proxystatus` 为已关闭、返回 0。
+9. 19:09:50 重启后执行 `xq_proxyon` 返回 0（`公网出口 IP：<代理出口 IP>`，`on completed: … controller 51cacb56db50`），`host-accept.py --expect on` 22 条 PASS、0 FAIL、0 UNVERIFIED，退出码 0。
+10. 重启后 Claude Code 只读核对：核心 `/proc/602/cmdline` 为 `/usr/bin/sing-box run -c stdin`，标准输入指向 `/etc/xq-proxy/sing-box.json`（0644 root:root）；`systemctl show` 为 `StandardInput=file`、`NRestarts=0`、`NeedDaemonReload=no`；普通用户 `xq-proxyctl status --quick` 返回 0，`--fingerprint` 为 `51cacb56db50`、`db2771ef112a`、`5c71563b0b72`；`upgrade.py --list` 返回 0，升级备份 5 个，这次的为 `2026-12-09 修订 C → 2026-12-09 修订 D | 文件：xq-proxyctl, xq-proxy.service | 结果：installed`，首次安装备份按第 16 条标为“旧版 install.py 的记录没有完成标记，按开机复位单元和 .bashrc 推断”。
+
+没有做或没有观察到的：冷启动后首次 ON 前的直连 `getent`/`curl` 和第二终端检查没有重做（3 小时前修订 C 冷启动后做过，修订 D 没有改这些路径）；重复 `xq_proxyon` 不重启核心的检查没有做（修订 C 也没有做，最近一次是 2026-12-05 修订 B，MainPID `342078` 不变）；ON 状态下没有运行完整的 `xq_proxystatus`（ON 自己的配置检查和默认 DNS 探测、两次 ON 验收和 Claude Code 的 `status --quick` 都通过）；`upgrade.py` 打印的最后一步（OFF 后状态干净）没有做，保持 ON，所以修订 D 的 `xq_proxyoff` 还没有在宿主上拆过 ON 状态（19:06:28 的 OFF 是修订 C 的，19:09:07 的 `boot-off` 面对的是冷启动后空的内核）；没有做 `--rollback` 回滚演练。
 
 ## 2026-12-09 修订（修订 C）与验收
 

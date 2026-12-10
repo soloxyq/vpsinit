@@ -182,8 +182,27 @@ glibc 的读法有四个依据：
 - `status --quick`（`xq_proxystatus --quick`）省略末尾说明开启后行为的各行，退出码与完整 `status` 相同；每次 `status` 的第二行给出控制器路径和 SHA256 前 12 位。
 - `xq_proxyon` 的出口查询先用 `icanhazip.com`、再用 `api.ipify.org`（每个最多 8 秒），控制器开启成功而出口查询都失败时返回 3。
 
-验证：`tests/test_lifecycle.py` 增加到 144 项，新增 10 项：上游握手成功但不转发（应答码 1、4、握手后关闭、请求无应答、应答截断、域名应答截断）时拒绝且不改动；TLS 失败时拒绝且不改动，成功后用的名称是 `cloudflare-dns.com`；绑定地址为域名或 IPv6 的应答能读完；整个探测共用一个期限；换了二进制时报告并重启核心；旧记录照常认可；状态第二行的控制器指纹；`--quick` 的退出码和省略范围；服务单元文本；命令超时转为普通失败。`tests/test_portable.py` 16 项通过（含重新生成的 `dist/` 部署包）。`xq-user-proxy.bash` 用替身 `sudo`、`curl` 核对了返回码：第一个站点成功 0、只有第二个成功 0、都失败 3、`xq_proxystatus` 参数错误 2、`--quick` 透传。`core-check.py` 改了一处（把 `CORE` 指向被测的 sing-box，使启动记录的二进制摘要可计算），改后没有运行过。2026-12-06 在 Mico-system 上以普通用户、不改动网络地单独调用新的 `check_upstream`：对现有上游 `192.168.5.34:4066` 通过（含证书校验，0.54 秒），对没有服务的 `4067` 立即报 `Connection refused`。
+验证：`tests/test_lifecycle.py` 增加到 144 项，新增 10 项：上游握手成功但不转发（应答码 1、4、握手后关闭、请求无应答、应答截断、域名应答截断）时拒绝且不改动；TLS 失败时拒绝且不改动，成功后用的名称是 `cloudflare-dns.com`；绑定地址为域名或 IPv6 的应答能读完；整个探测共用一个期限；换了二进制时报告并重启核心；旧记录照常认可；状态第二行的控制器指纹；`--quick` 的退出码和省略范围；服务单元文本；命令超时转为普通失败。`tests/test_portable.py` 16 项通过（含重新生成的 `dist/` 部署包）。`xq-user-proxy.bash` 用替身 `sudo`、`curl` 核对了返回码：第一个站点成功 0、只有第二个成功 0、都失败 3、`xq_proxystatus` 参数错误 2、`--quick` 透传。`core-check.py` 改了一处（把 `CORE` 指向被测的 sing-box，使启动记录的二进制摘要可计算），写下这一句时改后还没有运行过，同日稍后的 root 验收中 12 项通过（见下段）。`core-check.py` 把 `check_upstream` 换成空函数（命名空间里没有上游可连），所以它没有测到新的探测；探测只由 `tests/test_lifecycle.py` 和下面在 Mico-system 上的单独调用覆盖。2026-12-06 在 Mico-system 上以普通用户、不改动网络地单独调用新的 `check_upstream`：对现有上游 `192.168.5.34:4066` 通过（含证书校验，0.54 秒），对没有服务的 `4067` 立即报 `Connection refused`。
 
 root 验收（2026-12-06，Mico-system，Ubuntu 22.04）：`sudo unshare --net python3 -I tests/netns-check.py` 三个真实身份全部 PASS；`sudo unshare --net python3 -I tests/core-check.py --core /usr/local/lib/xq-user-proxy/bin/sing-box`（真实 sing-box 1.14.4）12 项全部 PASS，包括改过的 `CORE` 指向。随后不停核心部署到 Mico-system，经过见[归档说明](scripts/xq-user-proxy/README.md#2026-12-06-部署-2026-12-06-修订控制器服务单元与-xq-tunbash)。2026-11-30 那一节“没有做的”三项（`core-check.py` 未运行、未做三身份验收、未部署）也由这次一并完成。
 
 仍没有做的：在第二台新 VPS 上用安装器完整安装；`Restart=always` 在真实 systemd 下的自动重启（本次部署没有杀核心验证）。
+
+## 2026-12-09 下一版（仓库中，尚未部署）
+
+按 [TUN 方案对比](../TUN方案对比.md) VPS 清单「2026-12-07 新增」的第 7、8、9（前四项）、10、11 条修改，只在仓库中实现并测试，没有部署到 Mico-system。nft 规则文本、策略规则和路由不变；控制器 SHA256 `fd481e73a0578a1b2420918e119953e0c54acdd78c7d38651e1652a36f27fe46`，服务单元 `ff31808ea9764009b20d310c919e4cb6343f08dd08b64579feb72f7945935506`。
+
+- 第 7 条：修复式开启要停掉运行中的核心时（例如换了 sing-box 二进制），先用 `sing-box check` 核对磁盘上的二进制和配置；不通过就拒绝，旧核心连同 TUN 和路由照常运行。配置由 `check_config()` 核对过，所以报错指明是二进制不接受控制器生成的配置（二进制在核心启动之后被替换时也写明）。没有运行中的核心要停时不多做这一步。
+- 第 8 条：替身 TLS 在连接里还有没读的字节时失败，像真实的握手一样。绑定地址的用例改为 IPv4、名字、IPv6 三种，各自整块和分两块到达；多读一个字节算 TLS 服务器的，握手失败；另加未知地址类型（ATYP 5）的用例。控制器原本就拒绝未知 ATYP，这一条只改测试。
+- 第 9 条：探测的 8 秒期限在每次读应答之前都按剩余时间设超时（之前各阶段开头设一次）；时间在两步之间用完时算前一步的。`status --quick` 开启时打印默认 DNS 的警告。`run()` 的超时改为单独的 `CommandTimeout`，OFF 残留检查不再把 conntrack 列表超时记为“未核验”：`status` 和 `off` 报出超时的命令、返回 1，`off` 只在 conntrack 缺失或不可执行时建议安装它。服务单元 `StandardInput=file:/etc/xq-user-proxy/sing-box.json`、`ExecStart=… run -c stdin`，`SIGHUP` 不再让核心重建 TUN。第 9 条最后一项（探测再发一次 DoH 查询，`status` 可选地探测上游）没有做。
+- 第 11 条：`read_json` 拒绝同一对象中重复的键，`settings.json` 和 `sing-box.json` 都适用。
+- 第 10 条：本节上面 2026-12-06 一节关于 `core-check.py` 的说法、`xq-user-tun/README.md` 第 77 行和镜像目录 `scripts/xq-proxy/README.md` 都已改正或补上。
+
+验证（2026-12-09，`workpcchris`，Ubuntu 24.04、内核 6.18.58 WSL2；由 Claude Code 运行，root 的两项经 `sudo` 在新建的网络命名空间中运行）：
+- 离线：`tests/test_lifecycle.py` 147 项 OK（新增 3 项：重复的键、conntrack 列表超时、新二进制不接受配置时不停核心；另有 7 项扩充或改了预期），`tests/test_portable.py` 16 项 OK（单元以标准输入交给核心配置，`dist/` 部署包已重新生成）。
+- `sudo unshare --net python3 -I tests/netns-check.py`：三个真实身份全部通过（20 条 PASS）。
+- `sudo unshare --net python3 -I tests/core-check.py --core /usr/bin/sing-box`（真实 sing-box 1.14.4）：12 项 PASS。`core-check.py` 改为像新单元那样把配置从标准输入交给核心（`run -c stdin`）。
+- 副作用：`core-check.py` 在命名空间里建 dummy 接口当上联，`workpcchris` 原来没有加载 `dummy` 模块，内核自动加载它时在宿主命名空间也建了一个 `dummy0`（未启用、无地址，不影响流量；WSL 虚拟机重启后消失，当日 19:09 冷启动后已消失，也可由用户 `sudo ip link del dummy0` 删除）。在 VPS 上同样可能出现。
+- 变异：手工逐处改坏 16 处（控制器 14 处、服务单元 2 处），每处单独一份副本，全部有测试失败。变异脚本和结果在 `/home/wsl/xq-verify/vps-mut/`。
+
+部署时（在 Mico-system 上由管理员执行）：替换控制器和服务单元需要 `systemctl daemon-reload`，单元的改动要到核心下次启动才生效；从干净的 OFF 替换、再 `xq_proxyon` 最简单。Mico-system 是 Ubuntu 22.04（systemd 249），支持 `StandardInput=file:`。部署后可核对：`sudo systemctl kill -s HUP xq-user-proxy.service` 之后核心 PID 不变，服务 journal 有 `reload service: decode config at stdin`，`xq_proxystatus` 仍返回 0。

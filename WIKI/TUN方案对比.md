@@ -180,6 +180,8 @@ B 批于 2026-12-09 在本机完成正式重建。预检和正式重建各运行
 
 依据 2026-11-28 修订（`54c83b0`）的现行代码，`ctl` 指 `scripts/xq-proxy/xq-proxyctl`，行号是这一版的。都是读代码所得，每条提案都经过另一个代理反驳；要在 WSL 机器上实现、测试、验收。括号里的“原第 N 条”是 11-30 那份清单的编号。
 
+现状（2026-12-09 晚些时候）：修订 D 做完第 11（README 写明 Python 3.11 以上）、12（`netns-check.py` 改按 `(st_dev, st_ino)` 比较，第 12 条至此全部做完）、16、17、19（核对后前提在本机不成立，见该条）、21、22、23 条和第 20 条中余下的四项，已通过离线、命名空间（含 root）、变异测试与独立代理审查，并于当日 19:06 部署到 `workpcchris`，通过 OFF/ON、`SIGHUP` 不重建 TUN 与冷启动 `boot-off`（`controller 51cacb56db50`）验收；见[印证记录](#2026-12-09--修订-d-与-vps-下一版实现验证与-wsl-本机部署验收)。仍没有做的：第 5 条（`check` 命令）、第 18 条（`status` 可选地探测上游）和“可选”各项。以下是修订 C 时的现状。
+
 现状（2026-12-09 按修订 C 的仓库代码核对）：修订 C 做完第 13、14、15 条，以及第 20 条中 `state.json` 改名中断、`host-accept.py` 用法退出码两项（见各条下的「2026-12-09」和[印证记录](#2026-12-09--修订-c-实现离线隔离验证与本机部署验收)）；修订 C 已于 2026-12-09 部署到 `workpcchris` 并通过验收。以下是 2026-12-07 的现状，仍然成立：第 1–4、6–10 条已由修订 A、B 做完。第 5 条没有做：没有 `check` 命令，`status` 只返回 0 或 1。第 11 条的中断注入已做，但文档没有写测试要 Python 3.11 以上（在 3.10 上 `test_upgrade.py` 79 个、`test_install.py` 39 个错误，都是缺 `enterContext`）。第 12 条里 `netns-check.py` 仍比较整个 `stat` 结果。可选的“去掉 18400、18401”没有做。新增条目在本清单末尾「2026-12-07 新增」。
 
 **下一修订先做**
@@ -201,8 +203,8 @@ B 批于 2026-12-09 在本机完成正式重建。预检和正式重建各运行
 8. **修复式开启先校验再写配置**（原第 6 条）：在 `preflight`（`ctl:1774`）之后、`atomic(CONF, …)`（`ctl:1776`）之前调用 `check_candidate_config(s)`，去掉事后的检查（`ctl:1777-1779`）。
 9. **核心账号 UID 变化后的孤儿规则**（原第 7 条，比原来写的更容易触发）：重复开启时，新 UID 在握手（`ctl:1774`）和 `install_routes`（`ctl:1786`）之前就写进记录（`ctl:1771`）。握手一失败就留下旧 UID 的 18401，此后 `owned_rule`（`ctl:1974-1977`）不认它：开启被拒，关闭悄悄留下它。最省事的修法是新 UID 在 `install_routes` 成功之后再写，约 5 行。
 10. **`state.json` 存在但读不出**（原第 3 条）：关闭和 `boot-off` 把它改名为 `state.json.unreadable-<UTC>`，再用常量、`pwd.getpwnam('xq-proxy')`（要处理账号不存在）和 `gateway()` 推出需要的值。文件不存在时维持现状：没有记录时，连接跟踪区里的条目不算本功能的（`zone_conflict`，`ctl:719-729`）。
-11. **测试**（原第 11 条）：把 `interrupt_at()`（`test_dns_reliability.py:2400-2540`）推广为对开启、重复开启（UID 或网关变化）、关闭里的每一次 `run()` 分别注入“失败”和“生效后中断”。断言关闭能收敛，状态不在有残留时报干净，下一次干净开启不被自己的残留挡住（第 9 条就属于这类）。README 写明测试要 Python 3.11 以上。
-12. 小处（原第 10、12 条余下）：`state.json` 缺 `uid` 时只报 `'uid'`；`upgrade.py` 打印的验收第 5 步在 OFF 之后重启，证明不了复位；`--rollback` 没有信号保护；`netns-check.py` 比较整个 `stat` 结果；`install.py` 在输出为空时抛未处理的异常；关闭完成时记下清掉了什么。
+11. **测试**（原第 11 条）：把 `interrupt_at()`（`test_dns_reliability.py:2400-2540`）推广为对开启、重复开启（UID 或网关变化）、关闭里的每一次 `run()` 分别注入“失败”和“生效后中断”。断言关闭能收敛，状态不在有残留时报干净，下一次干净开启不被自己的残留挡住（第 9 条就属于这类）。README 写明测试要 Python 3.11 以上。（2026-12-09 修订 D：README 的“测试”一节写明 Python 3.11 以上。）
+12. 小处（原第 10、12 条余下）：`state.json` 缺 `uid` 时只报 `'uid'`；`upgrade.py` 打印的验收第 5 步在 OFF 之后重启，证明不了复位；`--rollback` 没有信号保护；`netns-check.py` 比较整个 `stat` 结果；`install.py` 在输出为空时抛未处理的异常；关闭完成时记下清掉了什么。（2026-12-09 修订 D：`netns-check.py` 按 `(st_dev, st_ino)` 比较；其余几项修订 A、B 已做，第 12 条全部做完。）
 
 **可选**
 
@@ -221,25 +223,27 @@ B 批于 2026-12-09 在本机完成正式重建。预检和正式重建各运行
 15. **宿主验收的 TCP 防直连在守卫缺失时也报 PASS**：`tests/host-accept.py:467` 把 `EHOSTUNREACH` 一律记为通过，而守卫不在时，强绑网卡的连接因 ARP 失败也在约 3 秒后得到同一个错误。修法：只在很快（例如 2 秒内）得到这个错误时记 PASS，否则记 FAIL 并说明只是 ARP 没人应答；加一个 3 秒后才报错的测试。
     - 2026-12-09 用户不同意上面的修法，原话：“第 15 条的“两秒”可以帮助诊断，但单靠耗时不能证明守卫命中；证据不足时用现有的 UNVERIFIED 更准确。”命名空间实验也表明耗时不可靠：守卫和表 `20260` 的黑洞都不在时，强绑网卡的 SYN 经网关发出，路由器立即回 ICMP，0.0 秒就得到 `EHOSTUNREACH`，`eth0` 上也没有邻居条目。
     - 2026-12-09（修订 C，2026-12-09 已部署）：PASS 要求套接字错误队列中是本机地址发来的 ICMP 3/13（或没有 ICMP 的 `EPERM`、`EACCES`），并且探测前后 `eth0` 上都没有 `1.1.1.1` 的邻居条目；新出现邻居条目或 ICMP 来自别的主机记 FAIL；其余证据不足的情形记 UNVERIFIED，耗时只作提示。`workpcchris` 修订 B 运行时只读执行仍为 22 条 PASS。
-16. **`upgrade.py --list` 的三个问题**：首次安装备份的名称只认十六进制，2026-11-14 用 `mkdtemp` 建的真实备份被报“无法核验”、返回 1（`upgrade.py:102`）；安装停在最后的开机自启检查时仍报“首次安装完成”（`:1927`，修法是让 `install.py` 在最后一步之后写完成标记）；测试只有一个完整、十六进制命名的记录，只看 `--list` 的 6 个变异有 5 个存活，要补 `mkdtemp` 名称、未完成的安装、`.bashrc` 副本异常、两份升级备份的情形。
-17. **`SIGHUP` 让核心重建 TUN**：`xq-proxy.service` 没有 `ExecReload`，但 `systemctl kill -s HUP` 或 `kill -HUP` 仍会让 sing-box 从配置路径重新加载、重建 TUN，而 `attach` 装的路由不会回来，WSL 断网到下次重启核心。修法同 Docker C 批：单元里 `StandardInput=file:<配置>`，`ExecStart=… run -c stdin`（systemd 236 以上，本机 255）；不要用 `/dev/stdin`，它会重新打开文件、照样重载。`attach` 对磁盘文件的核对不变。
+16. **`upgrade.py --list` 的三个问题**：首次安装备份的名称只认十六进制，2026-11-14 用 `mkdtemp` 建的真实备份被报“无法核验”、返回 1（`upgrade.py:102`）；安装停在最后的开机自启检查时仍报“首次安装完成”（`:1927`，修法是让 `install.py` 在最后一步之后写完成标记）；测试只有一个完整、十六进制命名的记录，只看 `--list` 的 6 个变异有 5 个存活，要补 `mkdtemp` 名称、未完成的安装、`.bashrc` 副本异常、两份升级备份的情形。（2026-12-09 修订 D 已做。）
+17. **`SIGHUP` 让核心重建 TUN**：`xq-proxy.service` 没有 `ExecReload`，但 `systemctl kill -s HUP` 或 `kill -HUP` 仍会让 sing-box 从配置路径重新加载、重建 TUN，而 `attach` 装的路由不会回来，WSL 断网到下次重启核心。修法同 Docker C 批：单元里 `StandardInput=file:<配置>`，`ExecStart=… run -c stdin`（systemd 236 以上，本机 255）；不要用 `/dev/stdin`，它会重新打开文件、照样重载。`attach` 对磁盘文件的核对不变。（2026-12-09 修订 D 已做并部署：本机对真实单元 `SIGHUP` 后，核心记 `reload service: decode config at stdin`，随后 `host-accept.py --expect on` 22 条 PASS、选路仍经 `xq-tun` 和表 `20260`。核心 PID 不变只说明没有重启，旧单元在进程内重载、重建 TUN 时 PID 也不变。）
 18. **`status` 可选地探测上游**：`DOH_PROBE` 只在干净开启前用。默认 DNS 或出口检查失败时，若以核心账号再跑一次探测（Docker C 批的「SOCKS5 上游转发」），就能分清是节点死了还是核心卡住。
-19. **LSRR、SSRR 的说法不准**：README 第 316 行和 `netns-check.py:3109` 说普通用户设置 LSRR、SSRR 会得到 `EPERM`。主线内核对 LSRR、SSRR 不检查 `CAP_NET_RAW`，`IP_OPTIONS` 设置失败时返回的是 `EINVAL`；Docker 这台 5.4 宿主上普通用户设置成功。WSL 看到的 `EPERM` 多半是 nft 第 9、10 条规则拒绝了发送，那么它们保护的是所有 UID。改正文档；命名空间测试加普通用户发送者，并在卸下守卫后重做一次作对照。
+19. **LSRR、SSRR 的说法不准**：README 第 316 行和 `netns-check.py:3109` 说普通用户设置 LSRR、SSRR 会得到 `EPERM`。主线内核对 LSRR、SSRR 不检查 `CAP_NET_RAW`，`IP_OPTIONS` 设置失败时返回的是 `EINVAL`；Docker 这台 5.4 宿主上普通用户设置成功。WSL 看到的 `EPERM` 多半是 nft 第 9、10 条规则拒绝了发送，那么它们保护的是所有 UID。改正文档；命名空间测试加普通用户发送者，并在卸下守卫后重做一次作对照。（2026-12-09 复核：前提在本机不成立。6.18.58 WSL 内核上，普通用户 `setsockopt(IP_OPTIONS)` 设置 LSRR、SSRR 本身就返回 `EPERM`，在没有任何 nft 规则的新命名空间里也一样，RR、TS 选项可以设置，在自己的用户命名空间里映射为 root 时都能设置；README 原来的说法对本机是对的，补上了这些证据和 5.4 内核上的差别。命名空间测试照建议加了应用 UID 的发送者和卸下守卫的对照，分开报告 `setsockopt` 阶段和发送阶段，修订 D 已做。）
 20. **小处**：
-    - 关闭状态下列不出规则、路由或映射时，`status` 说“存在残留配置”并建议 `xq_proxyoff`（`ctl:2898`），应说“无法核实”。
+    - 关闭状态下列不出规则、路由或映射时，`status` 说“存在残留配置”并建议 `xq_proxyoff`（`ctl:2898`），应说“无法核实”。（2026-12-09 修订 D 已做并部署。）
     - `state.json` 不是普通文件时，在 `os.rename` 和 `os.replace` 之间中断会丢掉恢复记录（`ctl:415`），`finally` 里应补完替换。（2026-12-09 修订 C 已做并部署。）
-    - 关闭状态下 `status --quick` 把 VPN、Tailscale 等第三方路由算作“内核选路不符”并返回 1，完整 `status` 却报干净（`ctl:3136`）；只在查到本功能的表 20260 或 `xq-tun` 时算失败。
-    - 关闭状态下的 `status` 不管已有的 `xq-tun` 接口，干净开启却因它拒绝（`ctl:2891`）。
+    - 关闭状态下 `status --quick` 把 VPN、Tailscale 等第三方路由算作“内核选路不符”并返回 1，完整 `status` 却报干净（`ctl:3136`）；只在查到本功能的表 20260 或 `xq-tun` 时算失败。（2026-12-09 修订 D 已做并部署。）
+    - 关闭状态下的 `status` 不管已有的 `xq-tun` 接口，干净开启却因它拒绝（`ctl:2891`）。（2026-12-09 修订 D 已做并部署。）
     - `host-accept.py` 的用法错误返回 2，和“没有 FAIL、有 UNVERIFIED”同一个码（`:675`）。（2026-12-09 修订 C 改为 3。）
     - 将来若把第 11–14 条 nft 规则移植到 iptables，不要用 `! --uid-owner`：没有套接字的包也会匹配这个取反。
-    - 守卫拒绝强绑网卡的发送之后，验收和命名空间测试可以再断言上联网卡没有这个地址的邻居条目，并以卸下守卫作对照。
-21. **文档**：README 第 411–490 行开启步骤没写修订 A 的 DoH 探测各阶段、`xq-tun` 占用拒绝、先校验再写、启动次数上限的变化（`ctl:2130` 和 `test_dns_reliability.py:3541` 的注释同样过时）；第 449 行的 journal 示例仍是修订 A 的 `controller 6b45c3c2b2e1`，修订 B 是 `a77a5d894e08`；第 754 行仍用旧的升级步骤编号；第 774 行在修订 B 的结果表下描述 2026-11-27 的宿主检查；第 792 行说 `xq_proxystatus` 带任何参数都返回 2，实际接受 `--local`、`--quick`、`--fingerprint`；全文 47 处“本修订”仍指 2026-11-28 修订（第 32、60、718 行等）。从零复现指南第 234 行的控制器摘要应为修订 B 的 `a77a5d89…`，第 542 行“升级到本修订”、第 618 行 `--netns` 结果的归属也要改成修订 B 的说法。
-22. **DoH 探测发的是 `GET`，核心发的是 `POST`**（2026-12-07 Docker 第三轮复核，仅对照代码）：`xq-proxyctl:273` 拼的是 `GET {path}?dns=…`，`test_dns_reliability.py:918、1504` 的替身和断言也只认 `GET`。在 Docker 机器上用同一版本 sing-box 1.14.4 实测，核心的 DoH 一律是 `POST /dns-query`、请求体为 `application/dns-message`，配置写 `method: GET` 也一样。Cloudflare 两种都收，所以现在不出错；换成只收 `POST` 的 DoH 端点时，`DOH_PROBE` 会把能用的上游报为失败、挡住开启。建议照 Docker `status.py` 改发 `POST`（加 `Content-Type: application/dns-message` 和 `Content-Length`），替身改为只收 `POST`、其余回 `405`。优先级低。
-23. **核心配置的偏离检查放过重复的键**（2026-12-07 Docker 第三轮复核，仅对照代码）：`xq-proxyctl:2795` 用 `json.loads(CONF.read_text()) != config(s)` 比较整份配置，大小写不同的键会让两边不等、能查出来，但同一对象里重复的键 Python 只留最后一个，核心却会合并对象（Docker 机器上用同一版本 1.14.4 实测：第二个 `route` 保留了第一个里的 `auto_detect_interface`）。照 Docker `config.py` 加 `object_pairs_hook` 拒绝重复的键即可。配置由控制器自己写，只有手工改坏才会出现，优先级低。
+    - 守卫拒绝强绑网卡的发送之后，验收和命名空间测试可以再断言上联网卡没有这个地址的邻居条目，并以卸下守卫作对照。（`host-accept.py` 修订 C 起已核对邻居条目；`netns-check.py` 修订 D 已加，带对照。）
+21. **文档**：README 第 411–490 行开启步骤没写修订 A 的 DoH 探测各阶段、`xq-tun` 占用拒绝、先校验再写、启动次数上限的变化（`ctl:2130` 和 `test_dns_reliability.py:3541` 的注释同样过时）；第 449 行的 journal 示例仍是修订 A 的 `controller 6b45c3c2b2e1`，修订 B 是 `a77a5d894e08`；第 754 行仍用旧的升级步骤编号；第 774 行在修订 B 的结果表下描述 2026-11-27 的宿主检查；第 792 行说 `xq_proxystatus` 带任何参数都返回 2，实际接受 `--local`、`--quick`、`--fingerprint`；全文 47 处“本修订”仍指 2026-11-28 修订（第 32、60、718 行等）。从零复现指南第 234 行的控制器摘要应为修订 B 的 `a77a5d89…`，第 542 行“升级到本修订”、第 618 行 `--netns` 结果的归属也要改成修订 B 的说法。（2026-12-09 修订 D 已做：README 中仍指 2026-11-28 的“本修订”都写明版本，开启步骤、journal 示例、验收步骤编号、`xq_proxystatus` 参数说明和 2026-11-27 的宿主检查归属已改；指南的三处也改了；`ctl:2130` 和测试中的启动次数上限注释也改了。）
+22. **DoH 探测发的是 `GET`，核心发的是 `POST`**（2026-12-07 Docker 第三轮复核，仅对照代码）：`xq-proxyctl:273` 拼的是 `GET {path}?dns=…`，`test_dns_reliability.py:918、1504` 的替身和断言也只认 `GET`。在 Docker 机器上用同一版本 sing-box 1.14.4 实测，核心的 DoH 一律是 `POST /dns-query`、请求体为 `application/dns-message`，配置写 `method: GET` 也一样。Cloudflare 两种都收，所以现在不出错；换成只收 `POST` 的 DoH 端点时，`DOH_PROBE` 会把能用的上游报为失败、挡住开启。建议照 Docker `status.py` 改发 `POST`（加 `Content-Type: application/dns-message` 和 `Content-Length`），替身改为只收 `POST`、其余回 `405`。优先级低。（2026-12-09 修订 D 已做并部署。）
+23. **核心配置的偏离检查放过重复的键**（2026-12-07 Docker 第三轮复核，仅对照代码）：`xq-proxyctl:2795` 用 `json.loads(CONF.read_text()) != config(s)` 比较整份配置，大小写不同的键会让两边不等、能查出来，但同一对象里重复的键 Python 只留最后一个，核心却会合并对象（Docker 机器上用同一版本 1.14.4 实测：第二个 `route` 保留了第一个里的 `auto_detect_interface`）。照 Docker `config.py` 加 `object_pairs_hook` 拒绝重复的键即可。配置由控制器自己写，只有手工改坏才会出现，优先级低。（2026-12-09 修订 D 已做并部署。）
 
 **评估后不做**：黑洞改成 `unreachable`（黑洞返回的 EINVAL 是独有的诊断信号）；改用 sing-box 的 `auto_route`、`strict_route`；去掉 DNS 改写（本地解析器只能这样接管）；Docker 那条没有选择器的终结规则（会接管其他命名空间）；Docker 的整套规则归属审计；`attach` 在每次核心启动时补装防护；去掉 `state.json`；上游失效时自动关闭；把核心的 UDP 限到单个端口。
 
 ### VPS：迁移清单（到 VPS 上执行）
+
+2026-12-09：仓库中实现了「2026-12-07 新增」的第 7、8、10、11 条和第 9 条的前四项，离线、root 命名空间（`netns-check.py`、真实核心的 `core-check.py`）和变异测试通过，**没有部署到 Mico-system**；第 9 条最后一项（探测再发一次 DoH 查询、`status` 可选地探测上游）没有做。见[印证记录](#2026-12-09--修订-d-与-vps-下一版实现验证与-wsl-本机部署验收)。
 
 现状：2026-12-06 起 Mico-system 运行控制器 `19b926ee9178`，同日以 root 通过三身份 `netns-check.py` 和 `core-check.py` 12 项（见文末 2026-12-06 一节）。下面第 2、3 条和第 5 条中的三项（超时转换、二进制摘要、出口查询失败返回 3）已在那次做完；第 1、4 条按单人 VPS 的取舍暂不做。新增条目在本清单末尾「2026-12-07 新增」。`ctl` 指仓库里现在的 `scripts/xq-user-tun/xq-user-proxyctl`。括号里的“原第 N 条”是 11-30 那份清单的编号。
 
@@ -286,16 +290,16 @@ B 批于 2026-12-09 在本机完成正式重建。预检和正式重建各运行
 
 **2026-12-07 新增**（审查 2026-12-06 修订和对照 Docker C 批所得；行号是 `19b926ee9178` 的，都是离线替身里复现的，没有在 VPS 上验证）
 
-7. **换了 sing-box 二进制后，`xq_proxyon` 不先检查就停掉能用的核心**：修复路径（`ctl:1116`）发现二进制被换就 `systemctl stop` 再 `start`，中间没有 `sing-box check`。新二进制不兼容时，用户被黑洞挡住，再执行 `xq_proxyon` 也修不好，只能 `xq_proxyoff`。修法：停核心之前先跑 `check_core()`，不通过就拒绝，旧核心继续运行，并指出是二进制还是配置的问题。
-8. **SOCKS5 应答的测试查不出按固定长度读**：`tests/test_lifecycle.py:1577` 那个“绑定地址是名字或 IPv6 时要读完”的测试，在不认 ATYP、少读端口、固定按 IPv4 长度读的三种变异下都通过，因为替身 TLS 不读底层连接。修法：替身 TLS 在连接里还有没读的字节时报错；或者像 Docker C 批那样用真实 TLS 握手（多余的字节会让握手失败）；再加一个未知 ATYP 的用例。
+7. **换了 sing-box 二进制后，`xq_proxyon` 不先检查就停掉能用的核心**：修复路径（`ctl:1116`）发现二进制被换就 `systemctl stop` 再 `start`，中间没有 `sing-box check`。新二进制不兼容时，用户被黑洞挡住，再执行 `xq_proxyon` 也修不好，只能 `xq_proxyoff`。修法：停核心之前先跑 `check_core()`，不通过就拒绝，旧核心继续运行，并指出是二进制还是配置的问题。（2026-12-09 已在仓库实现并通过测试，未部署到 Mico-system。）
+8. **SOCKS5 应答的测试查不出按固定长度读**：`tests/test_lifecycle.py:1577` 那个“绑定地址是名字或 IPv6 时要读完”的测试，在不认 ATYP、少读端口、固定按 IPv4 长度读的三种变异下都通过，因为替身 TLS 不读底层连接。修法：替身 TLS 在连接里还有没读的字节时报错；或者像 Docker C 批那样用真实 TLS 握手（多余的字节会让握手失败）；再加一个未知 ATYP 的用例。（2026-12-09 已做：替身 TLS 在连接里还有没读的字节时失败；绑定地址用例改为 IPv4、名字、IPv6 各自整块和分两块，加多读一个字节和未知 ATYP 的用例。控制器原本就拒绝未知 ATYP。）
 9. **小处**：
-    - 探测的“约 8 秒总期限”在 SOCKS5 各阶段里没有真正执行（`ctl:777`），超时还会算到没开始的阶段头上；每次 `recv` 前按剩余时间设超时（WSL 和 Docker C 批都这样做）。
-    - `status --quick` 不打印默认 DNS 的警告（`ctl:1358`），DNS 绕过代理时仍报“完整”。
-    - `run()` 的超时被 `kernel_leftovers()` 吞掉（`ctl:1244`）：`conntrack` 卡住时 `off` 建议安装 conntrack，关闭状态的 `status` 返回 0，与 README 不符。
-    - `SIGHUP` 同 WSL 第 17 条：单元用 `StandardInput=file:` 加 `run -c stdin`。
-    - 开启前的探测停在 TLS，WSL 和 Docker 还发一次 DoH 查询、核对应答；`status` 可选地跑这个探测，分清节点死了还是核心卡住。
-10. **文档**：验证记录第 185 行说 `core-check.py` 改后没运行过，两行后又说它 12 项通过（而且它替换掉了新的探测函数，没有测到它）；`xq-user-tun/README.md` 第 77 行仍说“没有部署，没有在真实内核上重做验收”；镜像目录 `scripts/xq-proxy/README.md` 第 13 行仍说副本“现在”是 2026-11-28 修订，第 19 行的修订 B 没写部署状态，第 73 行的命名空间结果停在修订 A。
-11. **`check_config` 放过重复的键**（2026-12-07 Docker 第三轮复核，仅对照代码）：`xq-user-proxyctl:154` 用 `read_json`（普通 `json.loads`）读配置再逐段比较，大小写不同的键和多出的顶层键都能查出来，但同一对象里重复的键 Python 只留最后一个，核心却会合并对象（Docker 机器上用同一版本 1.14.4 实测：第二个 `route` 保留了第一个里的 `auto_detect_interface`）。`read_json` 加 `object_pairs_hook` 拒绝重复的键即可。配置由 root 所有、控制器自己写，优先级低。
+    - 探测的“约 8 秒总期限”在 SOCKS5 各阶段里没有真正执行（`ctl:777`），超时还会算到没开始的阶段头上；每次 `recv` 前按剩余时间设超时（WSL 和 Docker C 批都这样做）。（2026-12-09 已做，未部署。）
+    - `status --quick` 不打印默认 DNS 的警告（`ctl:1358`），DNS 绕过代理时仍报“完整”。（2026-12-09 已做，未部署。）
+    - `run()` 的超时被 `kernel_leftovers()` 吞掉（`ctl:1244`）：`conntrack` 卡住时 `off` 建议安装 conntrack，关闭状态的 `status` 返回 0，与 README 不符。（2026-12-09 已做，未部署。）
+    - `SIGHUP` 同 WSL 第 17 条：单元用 `StandardInput=file:` 加 `run -c stdin`。（2026-12-09 已做，未部署。）
+    - 开启前的探测停在 TLS，WSL 和 Docker 还发一次 DoH 查询、核对应答；`status` 可选地跑这个探测，分清节点死了还是核心卡住。（2026-12-09 没有做。）
+10. **文档**：验证记录第 185 行说 `core-check.py` 改后没运行过，两行后又说它 12 项通过（而且它替换掉了新的探测函数，没有测到它）；`xq-user-tun/README.md` 第 77 行仍说“没有部署，没有在真实内核上重做验收”；镜像目录 `scripts/xq-proxy/README.md` 第 13 行仍说副本“现在”是 2026-11-28 修订，第 19 行的修订 B 没写部署状态，第 73 行的命名空间结果停在修订 A。（2026-12-09 已改：验证记录那一句写明当时的顺序和 `core-check.py` 没有测到探测，README 第 77 行写明 2026-12-06 已部署并通过 root 验收，镜像目录的三处已改并补上修订 D。）
+11. **`check_config` 放过重复的键**（2026-12-07 Docker 第三轮复核，仅对照代码）：`xq-user-proxyctl:154` 用 `read_json`（普通 `json.loads`）读配置再逐段比较，大小写不同的键和多出的顶层键都能查出来，但同一对象里重复的键 Python 只留最后一个，核心却会合并对象（Docker 机器上用同一版本 1.14.4 实测：第二个 `route` 保留了第一个里的 `auto_detect_interface`）。`read_json` 加 `object_pairs_hook` 拒绝重复的键即可。配置由 root 所有、控制器自己写，优先级低。（2026-12-09 已在仓库实现并通过测试，未部署到 Mico-system。）
 
 ## WSL 机器上的印证记录
 
@@ -382,6 +386,15 @@ B 批于 2026-12-09 在本机完成正式重建。预检和正式重建各运行
 - 隔离：rootless `netns-check.py` 39 条 PASS、1 条 SKIPPED（与修订 B 相同），rootless `test_upgrade.py --netns` 7 项 OK（1 项跳过）；root 的两条由用户运行：`netns-check.py` 44 条 PASS，`test_upgrade.py --netns` 7 项 OK。第 13 条另在 rootless 命名空间中对真实内核做了实验（不是仓库测试）：OFF 开始时约 840 条映射、查询不停，修订 C 三种情形都收敛，修订 B 有两种情形返回 1。
 - 变异：手工逐处改坏 36 处，35 处有测试失败，1 处等价；第一轮存活的几处补了 4 项测试。独立代理逐行对抗审查未发现生产代码缺陷，检出并修复了 `test_dns_reliability.py` 新增 `upgrade_view()` 在非 `0022` `umask` 下未显式 `chmod` 模拟目录的 1 处测试环境问题。
 - 宿主：修订 B 运行时，Claude Code 只读执行修订 C 的 `host-accept.py --expect on`，22 条 PASS，防直连 TCP 一行写明 ICMP 3/13 来自本机、`eth0` 上没有 `1.1.1.1` 的邻居条目。15:55 用户在自己的终端从干净的 OFF 部署（只替换控制器），OFF 13 条、ON 22 条 PASS；ON 状态下 `wsl --shutdown` 冷启动后 `boot-off completed: … controller 072373a8e6c1` 复位为 OFF，重启后 ON 仍为 22 条 PASS。失败记录收尾和损坏状态下的 OFF 只由测试覆盖。见[部署记录](WSL_TUN/WSL-全流量代理部署记录.md)。
+
+### 2026-12-09 · 修订 D 与 VPS 下一版：实现、验证与 WSL 本机部署验收
+
+按用户 2026-12-09 给出的 Codex 计划（Claude 审阅后执行，并经另一独立代理逐文件复核）。WSL 修订 D 的细节见[脚本说明的“2026-12-09 修订 D”](WSL_TUN/scripts/xq-proxy/README.md#2026-12-09-修订-d)与[部署记录](WSL_TUN/WSL-全流量代理部署记录.md)，已于当日 19:06 由用户在 `workpcchris` 部署并通过验收；VPS 下一版见 [VPS 验证记录](VPS_TUN/VPS-用户级TUN一键部署-验证记录.md#2026-12-09-下一版仓库中尚未部署)，尚未在 Mico-system 上部署。
+
+- WSL：控制器 `51cacb56…`、`xq-proxy.service` `db2771ef…`，已登记进 `upgrade.py` 的 `RELEASES`（同一天的两版标为“修订 C”“修订 D”）。离线：控制器 189 项、升级工具 102 项、安装器 28 项、`proxy.bash` 8 项、`host-accept.py` 61 项，全部 OK。`netns-check.py` root 47 条 PASS（经 `sudo` 在新建的命名空间中运行）、rootless 39 条 PASS 和 1 条 SKIPPED。变异 29 处全部有测试失败。独立代理在 `umask 0000` 沙箱下重跑 WSL + VPS 全部 7 个离线套件（共 551 项）并逐行复核 30 个改动文件与本机环境配置，未发现代码缺陷。
+- WSL 本机实验与部署验收（`workpcchris`，+08:00）：部署前用临时单元核对 sing-box 1.14.4 在 `-c stdin` 时收到 `SIGHUP` 记 `reload service: decode config at stdin`、原实例照常运行，`-c /dev/stdin` 时照样重载，`StandardInput=file:` 由 systemd 以 root 打开；第 19 条在本机 6.18 内核上 LSRR、SSRR 的 `EPERM` 来自 `setsockopt` 的能力检查（没有 nft 规则的新命名空间里也一样），不是第 9、10 条。19:06 用户从干净的 OFF 执行 `upgrade.py --check`、`--install`（备份 `/var/backups/xq-proxy-before-upgrade-20261209T110647Z-41fd7157`，替换控制器与 `xq-proxy.service` 并 `daemon-reload`），OFF 验收 13 条 PASS；`xq_proxyon`（经真实 `POST /dns-query` 预检）开启后核心 `MainPID 94202`，执行 `sudo systemctl kill -s HUP xq-proxy.service` 后 `MainPID` 保持 `94202` 不变、服务 journal 记 `reload service: decode config at stdin`，紧接着 ON 验收 22 条 PASS；保持 ON 重启 WSL（给用户的步骤是 `wsl --shutdown`，实录里没有这条命令），19:09 虚拟机冷启动后 `boot-off completed: … controller 51cacb56db50` 复位为 OFF，再 `xq_proxyon` 后 ON 验收 22 条 PASS。
+- VPS：控制器 `fd481e73…`、服务单元 `ff31808e…`（**尚未部署到 Mico-system**）。离线：`test_lifecycle.py` 147 项、`test_portable.py` 16 项 OK（`dist/` 已重新生成）。root：`netns-check.py` 三身份 20 条 PASS，`core-check.py` 用真实 sing-box 1.14.4 从标准输入读配置 12 项 PASS（本机 WSL 内核，不是 Mico-system）。变异 16 处全部有测试失败。
+- 主机环境（同一计划的第一项）：`/etc/wsl.conf` 加 `appendWindowsPath=false`（保留互操作），`code`、`explorer.exe` 改由 `~/.local/bin` 中的链接提供，`.bashrc`、`.profile` 的 PATH 追加去重，见 [WSL 开发工具配置](WSL_TUN/WSL-开发工具配置.md)第 8 节；密钥迁出 `.bashrc`、fnm 去重和删除 16791 端口函数在 2026-12-04、12-05 已经做完。19:09 虚拟机冷启动后核对生效：`PATH` 中 `/mnt/` 项为 `0`，`node`/`npm`/`npx` 解析到 Linux fnm 路径，`code`/`explorer.exe` 解析到 `~/.local/bin` 链接，跑 `core-check.py` 产生的 `dummy0` 一并消失。
 
 ## 2026-12-07 审查记录（Docker 机器）
 

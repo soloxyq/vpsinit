@@ -739,6 +739,7 @@ def main():
         assert (scope['LAN_V4'], scope['LAN_V6']) == (LAN_V4, LAN_V6), (scope['LAN_V4'], scope['LAN_V6'])
         lifecycle(ctl, scope, events, full)
         guard_listing(ctl, scope, full)
+        check_verdicts(ctl, scope, full)
         foreign_tun_check(ctl)
         core_connections(ctl)
         dns_entry_packets(ctl, full)
@@ -1588,6 +1589,118 @@ def guard_listing(ctl, scope, full):
         scope['run'] = inner
         for family, name in (('inet', TABLE), ('ip', TABLE), ('inet', 'filter')):
             run([NFT, 'delete', 'table', family, name], check=False)
+    fresh()
+
+
+def check_verdicts(ctl, scope, full):
+    """check() (2026-12-10, revision E, item 5) by the guard as the real kernel lists it, ON with the core
+    not running, so that status always names something and check never says 0. The guard the controller
+    loaded and recorded is verified, 1, also once packets have hit its counters (the listing it digests
+    is stateless); so is its block-only form, so recorded. Once the guard is not what was recorded, 2: an
+    accept rule inserted ahead of its rejects, or a public address added to its private set (altered),
+    through either of which an application's datagram to a public address, rejected before, now leaves
+    by the physical interface; its output chain flushed (altered too, with the same note), through which
+    the datagram still does not leave: the chain's policy drop stays, the note's example; the ruleset
+    flushed (missing). OFF: 3, after the whole status OFF, which sends no packet (no default DNS probe,
+    nothing run as the core account)."""
+    guard_uid = CORE_UID if full else NOBODY        # rootless, every test process is an application
+    app = APP_UID if full else 0
+    state = {'uid': guard_uid, 'host': HOST, 'interface': 'test-wan', 'port': 4066}
+    run([IP, 'link', 'set', 'lo', 'up'])
+    far = far_end('test-wan')
+    inner, dns_probe = scope['run'], scope['dns_probe']
+
+    def verdict():
+        """check's exit status and its own lines, from its result on (status' come first)."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = ctl['check']()
+        lines = out.getvalue().splitlines()
+        first = [index for index, line in enumerate(lines) if line.startswith('检查结果：')]
+        assert len(first) == 1 and lines[first[0]].startswith(f'检查结果：{code}（'), out.getvalue()
+        return code, lines[first[0]:]
+
+    def leaves():
+        """Whether an application's datagram to a public address left by the physical interface; the
+        guard's reject (EPERM) lets nothing out."""
+        before = counted('public_wan')[0]
+        result = probe(app, PUBLIC, 9)
+        left = counted('public_wan')[0] > before
+        assert left == (result.get('errno') != errno.EPERM), result
+        return left
+
+    try:
+        run([IP, 'link', 'set', 'test-wan', 'up'])
+        run([IP, 'address', 'add', US + '/24', 'dev', 'test-wan'])
+        run([IP, 'route', 'add', 'default', 'via', HOST, 'dev', 'test-wan'])
+        load_exits([('public_wan', f'ip daddr {PUBLIC} oifname "test-wan"')])
+        scope['ENABLED'].write_text('on\n')
+        for dns_active, condition in ((False, 'blocking'), (True, 'full')):
+            ctl['install_guard'](state, dns_active=dns_active)
+            ctl['save'](dict(state, phase='active'))
+            assert ctl['guard_condition'](state) == condition
+            assert verdict()[0] == 1, condition
+        rejected = reject_hits()
+        assert not leaves()
+        assert reject_hits() > rejected, 'the datagram did not hit the guard'
+        assert ctl['guard_condition'](state) == 'full' and verdict()[0] == 1
+        for label, damage in (('an accept rule inserted',
+                               [NFT, 'insert', 'rule', 'inet', TABLE, 'output', 'oifname', 'test-wan', 'accept']),
+                              ('a public address in the private set',
+                               [NFT, 'add', 'element', 'inet', TABLE, 'lan_v4', f'{{ {PUBLIC} }}'])):
+            ctl['install_guard'](state)
+            ctl['save'](dict(state, phase='active'))
+            assert not leaves(), label
+            run(damage)
+            assert ctl['guard_condition'](state) == 'altered', label
+            code, lines = verdict()
+            assert code == 2 and lines[1].startswith('说明：规则被改动不一定会直连'), (label, lines)
+            assert leaves(), label + ': the datagram was not let out'
+        # nft flush chain of the guard's output chain (2026-12-10, revision E, item 5): altered, said with
+        # the note, and still nothing leaves: the chain keeps its policy drop.
+        ctl['install_guard'](state)
+        ctl['save'](dict(state, phase='active'))
+        assert not leaves(), 'before nft flush chain'
+        run([NFT, 'flush', 'chain', 'inet', TABLE, 'output'])
+        assert ctl['guard_condition'](state) == 'altered'
+        code, lines = verdict()
+        assert code == 2 and lines[:2] == ['检查结果：2（已加载的防直连规则与记录不一致：无法确认没有直连）',
+                                           ctl['ALTERED_NOTE']], lines
+        assert not leaves(), 'nft flush chain: the datagram was let out'
+        run([NFT, 'flush', 'ruleset'])
+        assert ctl['guard_condition'](state) == 'missing'
+        code, lines = verdict()
+        assert code == 2 and lines[0] == '检查结果：2（防直连规则表缺失：DNS 和绑定物理网卡的程序可能正在直连）', lines
+        load_exits([('public_wan', f'ip daddr {PUBLIC} oifname "test-wan"')])
+        assert leaves()
+        scope['ENABLED'].unlink()
+        # OFF (2026-12-10, revision E, item 5): status OFF runs, and sends nothing; nothing of this feature
+        # left, then the block-only guard of an OFF that did not complete left loaded.
+        for leftover, said in ((False, '检查结果：3（代理为 OFF：不经代理，按设计直连）'),
+                               (True, '检查结果：3（代理为 OFF：不经代理；上文列出的问题可能让网络不通或让 xq_proxyon 被拒绝，'
+                                      '请按上文处理）')):
+            if leftover:
+                ctl['install_guard'](state, dns_active=False)
+            listed, probed = [], []
+            scope['run'] = lambda args, **kwargs: listed.append(args) or inner(args, **kwargs)
+            scope['dns_probe'] = lambda *args, **kwargs: probed.append(args) or (True, 'not to be sent')
+            code, lines = verdict()
+            scope['run'], scope['dns_probe'] = inner, dns_probe
+            assert (code, lines) == (3, [said]), (leftover, code, lines)
+            assert listed and probed == [] and not [args for args in listed if args[0] == ctl['RUNUSER']], listed
+        print('PASS: check() over the real kernel\'s listing, ON with the core not running: the recorded guard and '
+              'its block-only form are verified (1), its counters moving after a rejected datagram included; an '
+              'accept rule inserted or a public address added to the private set is altered (2, with the note), '
+              'and the datagram the guard rejected leaves by the physical interface; nft flush chain of its output '
+              'chain is altered (2, with the note) and the datagram still does not leave (policy drop); nft flush '
+              'ruleset is missing (2); OFF is 3 after status OFF, no default DNS probe, nothing run as the core '
+              'account, in the line for an OFF with something listed once its block-only guard is left', flush=True)
+    finally:
+        scope['run'], scope['dns_probe'] = inner, dns_probe
+        far.close()
+        run([NFT, 'flush', 'ruleset'])
+        for path in (scope['ENABLED'], scope['STATEFILE']):
+            path.unlink(missing_ok=True)
     fresh()
 
 

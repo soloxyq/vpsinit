@@ -638,21 +638,23 @@ class ReleaseAndSourceTests(Rehearsal):
                             '6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be': '2026-12-04',
                             'a77a5d894e086bff364f2dbdecb58ebec5a6fded1f677ef194e0f70be7b1d882': '2026-12-05',
                             '072373a8e6c1f20ae80e5548fd6d4fce1e8603924bad48922b442a1075e6cf9a': '2026-12-09 修订 C',
-                            '51cacb56db500d114e9b97d72b052b5972b6aab75be17d5c1d58de864e0d5712': '2026-12-09 修订 D'},
+                            '51cacb56db500d114e9b97d72b052b5972b6aab75be17d5c1d58de864e0d5712': '2026-12-09 修订 D',
+                            'b326a0d8d087cba04af7036d57c6803bf348769b5a6889ce0c610928c29d968f': '2026-12-10 修订 E'},
             SERVICE: {'c1d5352ada541ee0eccfbe8381181e83c451b5f3cf44c3788ceb0573ce412a37': '2026-11-14、2026-11-15',
                       'bb58a34dfd8f4df94b5624baf4b4ef5ace20f92ff71964f5de992a404a3b97e0': '2026-11-27',
                       '0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6': '2026-11-28',
                       'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04、2026-12-05、2026-12-09 修订 C',
-                      'db2771ef112ad6a1b4f54ca3ef74dc13cc2bd0fdf14edba84823f9592ff19bab': '2026-12-09 修订 D'},
+                      'db2771ef112ad6a1b4f54ca3ef74dc13cc2bd0fdf14edba84823f9592ff19bab':
+                      '2026-12-09 修订 D、2026-12-10 修订 E'},
             BOOT: {'5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4':
                    '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04、2026-12-05、2026-12-09 修订 C、'
-                   '2026-12-09 修订 D'},
+                   '2026-12-09 修订 D、2026-12-10 修订 E'},
             'proxy.bash': {'7497fe2cdac850694e68e4b23867b87223638bf9c46433db33c58f6ba5928799':
                            '2026-11-14、2026-11-15、2026-11-27',
                            'b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c': '2026-11-28',
                            'd20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305': '2026-12-04',
                            '1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0':
-                           '2026-12-05、2026-12-09 修订 C、2026-12-09 修订 D'},
+                           '2026-12-05、2026-12-09 修订 C、2026-12-09 修订 D、2026-12-10 修订 E'},
         }
         self.assertEqual(sorted(PUBLISHED), sorted(U.NAMES))
         for name, revisions in known.items():

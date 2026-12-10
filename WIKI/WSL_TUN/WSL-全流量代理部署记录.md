@@ -22,6 +22,8 @@
 
 2026-12-09 晚些时候：仓库完成 **2026-12-09 修订（修订 D）**（`xq-proxyctl` `51cacb56db50…`、`xq-proxy.service` `db2771ef112a…`，启动复位单元和 `proxy.bash` 不变）：核心从标准输入读配置，`SIGHUP` 不再让它重建 TUN；DoH 预检改发 `POST`；配置中重复的键算偏离；OFF 状态分清“存在残留”和“无法核实”、报告挡住开启的 `xq-tun`，`--quick` 不把别人的路由算作残留；另改了 `upgrade.py --list`、`install.py` 的完成标记、`netns-check.py` 和文档。离线、命名空间（含 root）、变异测试与独立代理审查通过；当天 19:06 由用户部署到 `workpcchris`（备份 `/var/backups/xq-proxy-before-upgrade-20261209T110647Z-41fd7157`），OFF 13 条、ON 22 条 PASS，`SIGHUP` 后核心拒绝重载（`reload service: decode config at stdin`）、路由仍在，ON 状态下重启 WSL（虚拟机冷启动）后 `boot-off`（`controller 51cacb56db50`）复位为 OFF 且 `appendWindowsPath=false` 生效，重启后再 ON 22 条 PASS，见“2026-12-09 修订（修订 D）与验收”。
 
+2026-12-10：仓库完成 **2026-12-10 修订（修订 E）**（`xq-proxyctl` `b326a0d8d087…`，两个 systemd 单元和 `proxy.bash` 不变）：新增 `sudo xq-proxyctl check`（退出码 0 为 ON 且健康，1 为有问题但防直连规则已核实，2 为无法确认没有直连，3 为 OFF，4 为控制锁被占用而跳过）；默认 DNS 探测失败时以核心账号绕过核心、经 Karing 探测上游并复测，判断故障在上游还是在核心（`status --upstream` 单独探测）。离线、命名空间（含 root）与变异测试通过；尚未部署，见[脚本说明的“2026-12-10 修订 E”](../WSL_TUN/scripts/xq-proxy/README.md#2026-12-10-修订-e)。
+
 另一台全新 WSL 请执行 [从零复现指南](../WSL_TUN/WSL-从零复现指南.md)，安装文件见 [WSL_TUN/scripts/xq-proxy](../WSL_TUN/scripts/xq-proxy/README.md)。本页的 IP、UID、PID、备份名和 ON/OFF 是不同测试时点的记录，不是新机器的固定配置或实时状态。
 
 ## 当前效果

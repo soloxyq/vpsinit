@@ -156,7 +156,7 @@ STALE_GUARD = ('已加载的防直连规则不是本版本控制器生成的规�
 # status when nft cannot list its tables: neither a guard that is there nor one that is not is claimed.
 UNKNOWN_GUARD = '无法列出 nft 规则表，无法核实防直连规则和 DNS 接管'
 CONTINUE = '请执行 xq_proxyon 继续，或执行 xq_proxyoff 关闭'
-NEED_ROOT = ('需要 root 权限：请用 sudo 执行（sudo /usr/local/sbin/xq-proxyctl on|off|status），'
+NEED_ROOT = ('需要 root 权限：请用 sudo 执行（sudo /usr/local/sbin/xq-proxyctl on|off|status|check），'
              '或在 Bash 中使用 xq_proxyon、xq_proxyoff、xq_proxystatus')
 # The hint after a failure without an ON marker while something of this feature is left.
 INCOMPLETE_OFF = ('上一次关闭没有完成，本功能的残留配置仍在：请执行 xq_proxyoff（sudo xq-proxyctl off）完成清理；'
@@ -172,6 +172,17 @@ QUICK_SCOPE = ('检查范围：普通用户本机快速查看（仅核对运行�
 # names of the DNS zone (someone else's connections there) keeps the next ON from starting.
 ZONE_AFTER_OFF = ('警告：关闭已完成；上面列出的 DNS conntrack zone 问题不影响现在的网络，'
                   '但下一次 xq_proxyon 会因此拒绝启用')
+# What check exits with (2026-12-10, revision E, item 5), for a script to act on: 0 ON, complete and healthy
+# (status would exit 0); 1 ON with the loaded guard verified as the one on record, but something else wrong:
+# traffic or DNS may fail, nothing goes direct (fail-closed); 2 no claim of safety: the guard missing, altered
+# or not verifiable, or the check could not complete at all; 3 OFF, direct by design; 4 skipped: another
+# controller holds the control lock, which check never waits for.
+CHECK_HEALTHY, CHECK_BLOCKED, CHECK_EXPOSED, CHECK_OFF, CHECK_SKIPPED = 0, 1, 2, 3, 4
+# The guard conditions (guard_condition()) that verify the loaded guard as the one on record: only under
+# these is check ever 0 or 1.
+GUARD_VERIFIED = frozenset({'full', 'stale', 'blocking'})
+CHECK_BUSY = ('检查结果：4（已跳过：另一个 xq-proxyctl 正在执行，控制锁被占用；这不算失败，'
+              '请稍后再执行 sudo xq-proxyctl check）')
 MAXNS = 3       # glibc asks only the first three nameservers of resolv.conf
 # What glibc asks when it accepts no nameserver (or cannot open resolv.conf); under ON its
 # queries are taken over like those to any other IPv4 address.
@@ -1284,6 +1295,12 @@ def entry_faults():
     return [fault for fault in (endpoint_fault(), unit_fault()) if fault]
 
 
+# What dns_probe() says when it sent no query at all: no IPv4 server among those glibc asks, or no time
+# left before the first one (2026-12-10, revision E, item 18): nothing an upstream probe can be compared with.
+DNS_NO_IPV4 = '默认 resolver 没有 IPv4 DNS（IPv6 仍按策略阻断）'
+DNS_NO_TIME = '默认 DNS 探测超时'
+
+
 def dns_probe(timeout=4):
     """Bound the complete UDP probe across the IPv4 servers glibc asks by default."""
     servers, _, _ = glibc_servers(resolver_data())
@@ -1294,7 +1311,7 @@ def dns_probe(timeout=4):
     packet = query_id + struct.pack('!HHHHH', 0x0100, 1, 0, 0, 0) + question
     ipv4 = [str(taken_over(address)) for address, _ in servers if taken_over(address)]
     if not ipv4:
-        return False, '默认 resolver 没有 IPv4 DNS（IPv6 仍按策略阻断）'
+        return False, DNS_NO_IPV4
     for server in ipv4:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -1313,7 +1330,7 @@ def dns_probe(timeout=4):
                 return True, f'成功（默认 DNS {server}，example.com A）'
         except (OSError, RuntimeError) as exc:
             failures.append(f'{server}: {exc}')
-    return False, '; '.join(failures) or '默认 DNS 探测超时'
+    return False, '; '.join(failures) or DNS_NO_TIME
 
 
 def config(s):
@@ -1361,11 +1378,13 @@ def check_candidate_config(s):
         raise RuntimeError('代理核心配置未通过 sing-box check：' + (detail or f'exit {result.returncode}'))
 
 
-def preflight(s, path=False):
-    """SOCKS5 greeting to Karing as the dedicated UID, which an installed guard allows; with path
-    (a first ON from a clean OFF, where nothing is installed yet), the core's whole DNS path through
-    Karing as well (DOH_PROBE): a Karing that answers while its node is dead or its subscription has
-    expired would otherwise have this ON cut off every public destination and every name.
+def karing_probe(host, path=False, limit=DOH_LIMIT, timeout=None):
+    """(exit status, failure) of SOCKS_PROBE, or with path DOH_PROBE, run as the dedicated account
+    against Karing at host:PORT: failure names the stage that failed as preflight() refuses with it,
+    None when the probe got its answer. Shared by preflight() and status' upstream probe
+    (2026-12-10, revision E, item 18). OSError and RuntimeError (run()) are the caller's.
+    DOH_PROBE ends within limit seconds; timeout, when given, is run()'s bound for the whole run
+    (status' probe, 2026-12-10, revision E, item 18); preflight() keeps run()'s own.
 
     The interpreter runs isolated (-I): runuser keeps the working directory, and without it a
     socket.py there, or anything PYTHONPATH names, would run as the dedicated UID, which the
@@ -1374,22 +1393,35 @@ def preflight(s, path=False):
     address.) run() starts it from / as well.
     """
     probe = (DOH_PROBE if path else SOCKS_PROBE).format(
-        host=s['host'], port=PORT, server=DOH_SERVER, server_port=DOH_PORT, name=DOH_NAME,
-        path=DOH_PATH, limit=DOH_LIMIT)
-    result = run([RUNUSER, '-u', USER, '--', PYTHON, '-I', '-c', probe], check=False)
+        host=host, port=PORT, server=DOH_SERVER, server_port=DOH_PORT, name=DOH_NAME,
+        path=DOH_PATH, limit=limit)
+    command = [RUNUSER, '-u', USER, '--', PYTHON, '-I', '-c', probe]
+    result = run(command, check=False) if timeout is None else run(command, check=False, timeout=timeout)
     detail = (result.stderr.strip().splitlines() or ['无错误输出'])[-1]
     target = f'{DOH_NAME}（{DOH_SERVER}:{DOH_PORT}）'
-    if result.returncode in (3, 4):
-        raise RuntimeError(f'Karing {s["host"]}:{PORT} SOCKS5 握手失败：' + detail)
-    if path and result.returncode == 5:
-        raise RuntimeError(f'Karing {s["host"]}:{PORT} 没有接受到 {target} 的代理连接：' + detail)
-    if path and result.returncode == 6:
-        raise RuntimeError(f'经 Karing 与 {target} 的 TLS 失败（节点不可用、订阅失效或被拦截）：' + detail)
-    if path and result.returncode == 7:
-        raise RuntimeError(f'经 Karing 向 {target} 的 DoH 查询没有得到应答：' + detail)
-    if result.returncode:
-        raise RuntimeError(f'无法以 {USER} 身份执行 Karing 握手检查：'
-                           + (result.stderr.strip() or f'exit {result.returncode}'))
+    code = result.returncode
+    if code in (3, 4):
+        return code, f'Karing {host}:{PORT} SOCKS5 握手失败：' + detail
+    if path and code == 5:
+        return code, f'Karing {host}:{PORT} 没有接受到 {target} 的代理连接：' + detail
+    if path and code == 6:
+        return code, f'经 Karing 与 {target} 的 TLS 失败（节点不可用、订阅失效或被拦截）：' + detail
+    if path and code == 7:
+        return code, f'经 Karing 向 {target} 的 DoH 查询没有得到应答：' + detail
+    if code:
+        return code, f'无法以 {USER} 身份执行 Karing 握手检查：' + (result.stderr.strip() or f'exit {code}')
+    return 0, None
+
+
+def preflight(s, path=False):
+    """SOCKS5 greeting to Karing as the dedicated UID, which an installed guard allows; with path
+    (a first ON from a clean OFF, where nothing is installed yet), the core's whole DNS path through
+    Karing as well (DOH_PROBE): a Karing that answers while its node is dead or its subscription has
+    expired would otherwise have this ON cut off every public destination and every name.
+    """
+    failure = karing_probe(s['host'], path)[1]
+    if failure:
+        raise RuntimeError(failure)
 
 
 def check_dns_port(s):
@@ -2927,14 +2959,186 @@ def dns_takeover(s, condition):
             f'新 DNS 不会被改写到 {DNS_LISTEN}:{DNS_PORT}）')
 
 
-def status(outcome=None, local_only=False, *, check_boot=True):
+# status' line for the upstream probe (upstream_probe()), and what a stage of it that failed comes down
+# to, by the probe's exit status (2026-12-10, revision E, item 18). An answer alone does not put the
+# fault in the core (CORE_SUSPECT below).
+UPSTREAM_PROBE = f'上游 DoH 探测（以 {USER} 身份绕过核心，经 Karing 直接发出）：'
+UPSTREAM_VERDICTS = {
+    3: f'Windows 上的 Karing 没有响应（未运行，或端口 {PORT} 不通）：故障多半在 Karing，而不是 WSL 内的代理核心',
+    4: f'端口 {PORT} 上的不是无认证的 SOCKS5 服务：故障多半在 Karing 的设置，而不是 WSL 内的代理核心',
+    5: 'Karing 没有接受到 DoH 服务器的代理连接：故障多半在 Karing 或它的节点，而不是 WSL 内的代理核心',
+    6: '经 Karing 的 TLS 失败：故障多半在 Karing 当前的节点或订阅（节点不可用、订阅失效或被拦截），而不是 WSL 内的代理核心',
+    7: '经 Karing 连上了 DoH 服务器，但没有得到 DNS 应答：故障多半在节点或 DoH 服务，而不是 WSL 内的代理核心',
+}
+# What status' probes take in all (2026-12-10, revision E, item 18): the default DNS probe and the
+# upstream probe it is compared with have the same budget, so that an upstream answering within it while
+# the default DNS did not is no merely slow upstream. run() gives a probe's process PROBE_GRACE seconds
+# beyond its own limit, never run()'s default.
+STATUS_PROBE_LIMIT = 4
+PROBE_GRACE = 10
+# Where status runs no upstream probe, or one that tells nothing of the upstream (2026-12-10, revision E,
+# item 18).
+UPSTREAM_NOT_COMPARED = '未进行（默认 DNS 探测没有发出查询，无法对照）'
+UPSTREAM_GUARD_UNVERIFIED = '未探测：本机防直连规则未经核实，探测可能被它拦下'
+UPSTREAM_GUARD_LEFT = '未探测：OFF 状态仍加载着防直连规则或无法核实，探测可能被它拦下'
+UPSTREAM_UNTOLD = '：无法判断上游'
+# What an upstream probe that answered comes down to, by the default DNS probe run once more (2026-12-10,
+# revision E, item 18). The fault is put in the WSL only for a core seen running as the same process
+# before the first probe and after the second. A core that runs but is stuck passes every check that
+# makes xq_proxyon start it again (core_faults()); systemctl restart takes it through prepare and attach
+# as after a crash, the guard kept, public IPv4 in the blackhole until attach has routed its new TUN.
+DNS_RECOVERED = '复测时默认 DNS 已恢复：首次查询多半因上游慢或核心刚启动而超时；稍后执行 xq_proxystatus 复查'
+CORE_SUSPECT = ('绕过核心、经 Karing 的同一 DoH 查询正常（用时 {elapsed:.1f} 秒），默认 DNS 复测仍失败：故障多半在 WSL 内，'
+                '即代理核心（sing-box）或它的 DNS 接管（包括其他程序的 nft 规则）。'
+                f'可执行 sudo systemctl restart {SERVICE} 重启核心（防直连规则保持，重启期间断网而不直连，已有的代理连接会断开），'
+                '然后执行 xq_proxystatus 复查；xq_proxyon 不会重启仍在运行的核心')
+CORE_CHANGED = '探测期间代理核心退出或重启了（MainPID {} → {}），无法判断；稍后执行 xq_proxystatus 复查'
+CORE_UNVERIFIED = '无法核实探测期间代理核心是否退出或重启（{}），无法判断；稍后执行 xq_proxystatus 复查'
+RERUN_NOT_SENT = '默认 DNS 复测没有发出查询，无法对照；稍后执行 xq_proxystatus 复查'
+
+
+def upstream_probe(s, enabled, limit=DOH_LIMIT):
+    """status' upstream probe (2026-12-10, revision E, item 18): (exit status, what it found); never
+    raises. The exit status is the probe's own when it ran to its end, 0 (answered) or 3–7 (the stage
+    that failed, UPSTREAM_VERDICTS); None otherwise: not probed ('未探测：…', no runuser), or a run
+    that tells nothing of the upstream (runuser or the interpreter failing, any other exit status, or
+    no end within run()'s bound: its failure, then UPSTREAM_UNTOLD).
+
+    The core's DNS path (DOH_PROBE, within limit seconds) run as the dedicated account straight to
+    Karing, as a first ON's preflight() runs it: past the core, so that a default DNS probe that
+    failed is told apart, upstream (Karing, its node: the stage that failed) or in the core (the
+    same query gets its answer). Karing is the one on record while ON; while OFF, the one an ON would
+    take now (the gateway, as planned_state()). Only while the kernel routes the account's
+    connection to Karing directly, by the physical interface in the main table: never through the
+    core that may be the fault. The account's UID is the one runuser sends as.
+    """
+    try:
+        host, interface = (s.get('host'), s.get('interface')) if enabled else gateway()
+    except (RuntimeError, OSError, ValueError) as exc:
+        return None, f'未探测：无法确定 Karing 的地址（{exc}）'
+    if not host or not interface:
+        return None, '未探测：状态记录中没有 Karing 的地址和网卡'
+    try:
+        uid = pwd.getpwnam(USER).pw_uid
+    except KeyError:
+        return None, f'未探测：专用账号 {USER} 不存在'
+    path = f'核心账号 {USER}（UID {uid}）到 Karing {host}:{PORT} 的选路'
+    try:
+        found, failure = route_get(host, uid, 'ipproto', 'tcp', 'dport', str(PORT))
+    except (RuntimeError, OSError) as exc:
+        found, failure = None, str(exc) or type(exc).__name__
+    if found is None:
+        return None, f'未探测：{path}无法核实（{failure}）'
+    if found != (interface, 'main'):
+        return None, f'未探测：{path}不是直连：实际走 {found[0]}（表 {found[1]}），应走 {interface}（表 main）'
+    try:
+        code, failure = karing_probe(host, path=True, limit=limit, timeout=limit + PROBE_GRACE)
+    except RuntimeError as exc:
+        # run()'s own words name the whole command, the probe's source with it: only what follows it.
+        return None, f'以 {USER} 身份运行探测失败（{str(exc).rpartition("：")[2]}）' + UPSTREAM_UNTOLD
+    except OSError as exc:
+        return None, f'以 {USER} 身份运行探测失败（{exc}）' + UPSTREAM_UNTOLD
+    if code == 0:
+        return 0, f'成功（经 Karing {host}:{PORT}，{DOH_NAME}（{DOH_SERVER}:{DOH_PORT}）的 TLS 与 DoH 查询正常）'
+    if code in UPSTREAM_VERDICTS:
+        return code, failure
+    return None, ' | '.join(failure.splitlines()) + UPSTREAM_UNTOLD
+
+
+def upstream_unprobed(enabled, guard, condition):
+    """Why this feature's own rules may be what stops status' upstream probe, or None (2026-12-10,
+    revision E, item 18): ON, only a guard verified as the one on record (it lets the core account
+    reach Karing) or none loaded is no such reason; OFF, only no guard of this feature loaded."""
+    if enabled:
+        return None if condition in GUARD_VERIFIED or condition == 'missing' else UPSTREAM_GUARD_UNVERIFIED
+    return None if guard is False else UPSTREAM_GUARD_LEFT
+
+
+def timed_upstream_probe(s, enabled, guard, condition, limit):
+    """upstream_probe() within limit seconds where nothing of this feature's may stop it
+    (upstream_unprobed()): (exit status, its line, seconds it took). The seconds are said for a
+    probe that ran to its end (2026-12-10, revision E, item 18)."""
+    blocked = upstream_unprobed(enabled, guard, condition)
+    if blocked:
+        return None, blocked, None
+    started = time.monotonic()
+    code, found = upstream_probe(s, enabled, limit)
+    if code is None:
+        return None, found, None
+    elapsed = time.monotonic() - started
+    return code, f'{found}（用时 {elapsed:.1f} 秒）', elapsed
+
+
+def default_dns_probe():
+    """status' default DNS probe, within STATUS_PROBE_LIMIT seconds: (answered, what it found, whether
+    a query went out at all) (2026-12-10, revision E, item 18). A resolv.conf that cannot be read now,
+    or no IPv4 server or time for one, sends none."""
+    try:
+        ok, detail = dns_probe(timeout=STATUS_PROBE_LIMIT)
+    except (OSError, ValueError) as exc:
+        return False, str(exc), False
+    return ok, detail, ok or detail not in (DNS_NO_IPV4, DNS_NO_TIME)
+
+
+def core_process():
+    """((ActiveState, MainPID), None) of the core unit, or (None, why they cannot be read); read-only,
+    by the same show as status --quick (2026-12-10, revision E, item 18)."""
+    try:
+        result = run([SYSTEMCTL, 'show', '--property=ActiveState', '--property=SubState', '--property=MainPID',
+                      SERVICE], check=False)
+    except (RuntimeError, OSError) as exc:
+        return None, str(exc)
+    if result.returncode:
+        return None, f'无法查询 {SERVICE}：' + (result.stderr.strip() or f'exit {result.returncode}')
+    values = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    active, main = values.get('ActiveState', '').strip(), values.get('MainPID', '').strip()
+    if not active or not main.isdigit():
+        return None, f'systemctl show {SERVICE} 缺少 ActiveState 或 MainPID'
+    return (active, main), None
+
+
+def core_verdict(elapsed, before, after):
+    """The verdict on an upstream that answered in elapsed seconds while the default DNS failed twice:
+    the core's (CORE_SUSPECT) only for one active as the same process (MainPID) before the first
+    default DNS probe and after the second (core_process() then); none otherwise (2026-12-10,
+    revision E, item 18)."""
+    (was, why), (now, why_now) = before, after
+    if was is None or now is None:
+        return CORE_UNVERIFIED.format(why or why_now)
+    if was == now and now[0] == 'active' and now[1] != '0':
+        return CORE_SUSPECT.format(elapsed=elapsed)
+    return CORE_CHANGED.format(*(pid if state == 'active' else f'{pid}（{state}）' for state, pid in (was, now)))
+
+
+def answered_upstream(elapsed, core_before):
+    """After an upstream probe that answered in elapsed seconds while the default DNS probe failed: the
+    default DNS probe once more, within the same budget, and the verdict, both printed; returns what
+    the journal record adds (2026-12-10, revision E, item 18). The exit status stays 1."""
+    ok, again, sent = default_dns_probe()
+    print('默认 DNS 复测：' + again)
+    if ok:
+        verdict = DNS_RECOVERED
+    elif not sent:
+        verdict = RERUN_NOT_SENT
+    else:
+        verdict = core_verdict(elapsed, core_before, core_process())
+    print('判断：' + verdict)
+    return '；默认 DNS 复测：' + again
+
+
+def status(outcome=None, local_only=False, *, check_boot=True, upstream=False):
     """Exit status 0 for an ON that is complete and healthy (its default DNS answers too) or
     an OFF without residue that an ON could start from; 1 for anything listed, an ON not
     complete included. outcome, a dict when given, is told whether anything listed is this
     feature's (residue) and, of an OFF, what keeps an ON from starting in the DNS zone alone
-    (zone): never this feature's own there, which OFF and a clean ON delete. local_only (status
-    --local) leaves out the one check that sends a packet out, the default DNS probe: what is
-    left reads this host alone."""
+    (zone): never this feature's own there, which OFF and a clean ON delete; and, for check,
+    whether it found ON (enabled) and the guard's condition. local_only (status --local) leaves
+    out the checks that send a packet out, the default DNS probe and the upstream probe: what is
+    left reads this host alone. The upstream probe (upstream_probe()) follows a default DNS probe
+    that failed after a query went out, within the same budget (STATUS_PROBE_LIMIT), and an
+    answer to it has the default DNS probed once more; upstream (status --upstream) runs it
+    whatever else is found, on its own within DOH_LIMIT as a first ON's preflight, and it has to
+    succeed for 0 (2026-12-10, revision E, item 18)."""
     s = load()
     enabled = ENABLED.exists()
     core_transition = core_error = None
@@ -2972,7 +3176,9 @@ def status(outcome=None, local_only=False, *, check_boot=True):
         # TUN's name with no core running, which foreign_tun() refuses. Not residue: OFF leaves it.
         blocked = []
         try:
-            if not core and tun_exists():
+            # Only for a core known to be stopped (2026-12-10, revision E, item 20 follow-up): not
+            # one whose state cannot be queried (named above) or one that is starting or stopping.
+            if core is False and not core_transition and tun_exists():
                 blocked.append(FOREIGN_TUN.replace('拒绝启用。', 'xq_proxyon 会因此拒绝启用。'))
         except (RuntimeError, ValueError, OSError) as exc:
             blocked.append(f'无法检查是否已有名为 {TUN} 的网络接口（{exc}），xq_proxyon 会因此拒绝启用')
@@ -3016,27 +3222,145 @@ def status(outcome=None, local_only=False, *, check_boot=True):
         else:
             print('开机复位：异常 — ' + '；'.join(boot_issues)
                   + f'（请检查单元并执行 sudo systemctl daemon-reload && sudo systemctl enable {BOOT_SERVICE}）')
-    dns_ok = True
+    dns_ok, probed = True, None
     if enabled and not issues and local_only:
         print('默认 DNS 连通性：未探测（--local 只检查本机）')
     elif enabled and not issues:
-        try:
-            dns_ok, detail = dns_probe(timeout=4)
-        except (OSError, ValueError) as exc:
-            dns_ok, detail = False, str(exc)
+        # The core's process as the probe starts, for a verdict on it after (2026-12-10, revision E, item 18).
+        core_before = core_process()
+        dns_ok, detail, sent = default_dns_probe()
         print('默认 DNS 连通性：' + detail)
         if not dns_ok:
-            event('default DNS health probe failed: ' + detail, syslog.LOG_WARNING)
             print('配置完整，但默认 DNS 探测失败；请检查上游和服务日志。')
+            # Upstream or the core: the same query past the core within the same budget, compared only
+            # with a query that went out; one record of what both found (2026-12-10, revision E, item 18).
+            said = UPSTREAM_NOT_COMPARED
+            if sent:
+                probed = timed_upstream_probe(s, enabled, guard, condition, STATUS_PROBE_LIMIT)
+                said = probed[1]
+            print(UPSTREAM_PROBE + said)
+            if probed and probed[0] in UPSTREAM_VERDICTS:
+                print('判断：' + UPSTREAM_VERDICTS[probed[0]])
+            elif probed and probed[0] == 0:
+                said += answered_upstream(probed[2], core_before)
+            event(f'default DNS health probe failed: {detail}; upstream DoH probe as {USER}: {said}',
+                  syslog.LOG_WARNING)
     elif enabled:
         print('默认 DNS 连通性：未探测（先修复配置异常）')
+    if upstream and probed is None:
+        # Asked for, with nothing to compare it with: whether an ON could take this upstream, as a first
+        # ON's preflight proves it, with no verdict (2026-12-10, revision E, item 18).
+        probed = timed_upstream_probe(s, enabled, guard, condition, DOH_LIMIT)
+        print(UPSTREAM_PROBE + probed[1])
     if outcome is not None:
         outcome.update(residue=bool(residue), confirmed=confirmed_residue, zone=zone, issues=bool(issues),
-                       dns_ok=dns_ok, boot=boot_issues)
-    return 1 if issues or not dns_ok or boot_issues else 0
+                       dns_ok=dns_ok, boot=boot_issues, enabled=enabled, condition=condition,
+                       recovery=bool(s.get('unreadable_recovery')))
+    return 1 if issues or not dns_ok or boot_issues or (upstream and probed[0] != 0) else 0
 
 
 _DEFAULT_STATUS = status
+# check's 2, by the guard's condition as status found it (2026-12-10, revision E, item 5): what is at
+# risk, and what mends it. 'unknown', or any other condition, is the guard not verified at all.
+CHECK_RISKS = {'missing': '防直连规则表缺失：DNS 和绑定物理网卡的程序可能正在直连',
+               'altered': '已加载的防直连规则与记录不一致：无法确认没有直连'}
+CHECK_REMEDIES = {'missing': '执行 xq_proxyon 重建防直连规则，或执行 xq_proxyoff 恢复原网络',
+                  'altered': '执行 xq_proxyon 重新加载防直连规则，或执行 xq_proxyoff 恢复原网络'}
+CHECK_UNVERIFIED = ('无法核实防直连规则：无法确认没有直连',
+                    '先查明上面无法核实的原因（列出 nft 规则表的命令能否执行），再执行 sudo xq-proxyctl check 复查')
+CHECK_RECOVERY = '执行 xq_proxyoff 完成关闭（状态记录曾损坏，恢复尚未完成；xq_proxyon 会拒绝开启）'
+# A guard verified by status, but not found the same once more before 0 or 1 (2026-12-10, revision E, item 5).
+CHECK_CHANGED = ('检查期间防直连规则发生了变化或无法再次核实：无法确认没有直连',
+                 '执行 xq_proxyon 重新加载防直连规则，或执行 xq_proxyoff 恢复原网络；然后再执行 sudo xq-proxyctl check 复查')
+ALTERED_NOTE = ('说明：规则被改动不一定会直连（例如清空规则链后默认策略仍是丢弃；nft 升级改变列表格式也会显示为改动），'
+                '但改动后的规则未经核实，无法确认没有直连')
+# check's other results (2026-12-10, revision E, item 5): OFF with nothing listed by status, OFF with
+# something, 0, 1; and one it could not reach (CHECK_UNFINISHED, by the __main__ block).
+CHECK_OFF_CLEAN = '检查结果：3（代理为 OFF：不经代理，按设计直连）'
+CHECK_OFF_LISTED = '检查结果：3（代理为 OFF：不经代理；上文列出的问题可能让网络不通或让 xq_proxyon 被拒绝，请按上文处理）'
+CHECK_HEALTHY_LINE = '检查结果：0（已开启，配置完整，默认 DNS 正常）'
+CHECK_BLOCKED_LINE = '检查结果：1（已开启，防直连规则已核实：有上文列出的问题，流量或 DNS 可能不通，但不会直连）'
+CHECK_UNFINISHED = '检查结果：2（未能完成检查：{}；不能确认没有直连）'
+
+
+def guard_unchanged(condition):
+    """Whether the guard is in the condition status found it in once more: the record read and the table
+    listed again, as status reads them; anything that fails is no (2026-12-10, revision E, item 5)."""
+    try:
+        return guard_condition(load(), exists=guard_loaded()) == condition
+    except Exception:
+        return False
+
+
+def check():
+    """xq-proxyctl check (2026-12-10, revision E, item 5): status' verdict as one exit status for
+    a script (CHECK_*), under the control lock taken without waiting (main()). Every run says it in
+    one line '检查结果：N（…）' on stdout: its last, or followed only by what it means and what mends it
+    ('说明：', '处理：'); one that reaches no verdict, by the __main__ block (check_unfinished()).
+
+    The whole status runs, ON or OFF, and check goes by what status itself read: whether it found
+    ON (its own read of the ON marker, never one of check's) and the guard's condition. OFF is 3,
+    in either of two lines, by whether status listed anything: an OFF that did not complete may
+    still block traffic, and status OFF sends no packet (no DNS or upstream probe). ON is 0 or 1
+    only for a guard verified as the one on record (GUARD_VERIFIED), and only once it is found so
+    again after status (guard_unchanged()); 0 only for 'full' with status 0; everything else is 2,
+    an ON whose condition status could not name included. A guard altered is not necessarily one
+    that lets traffic out directly, but what it lets out has not been verified: said on its own line.
+
+    Why 0 and 1 claim that nothing goes direct. An ON whose status is 0 has the guard 'full':
+    configuration_issues() names every other condition as an issue (missing, unknown, altered,
+    stale; blocking, an ON not completed; a record set aside). 'stale' is the table unchanged since
+    it was loaded (the digest on record), only not what this version generates: every version's
+    guard has its output chain at policy drop, ending in a reject, so it fails closed. 'blocking' is
+    the block-only form on record (guard_text(dns_active=False)): new DNS of every UID but the
+    core's, to port 53 and to the entry, rejected at raw priority, the output chain the full
+    guard's; netns-check.py shows both refused on a real kernel. An accept in another table is no
+    final verdict and cannot undo this table's drop, and a table of the name in another family is
+    not this one (guard_loaded()). The rules at 18400 and 18401 route the core's UID alone, which
+    the guard lets reach the host on record alone. An ON or OFF stopped half way has changed nft
+    before it saved the record of it: it leaves 'altered' or 'missing', 2, never a verified
+    condition the record does not describe.
+    """
+    outcome = {}
+    result = status(outcome)
+    enabled, condition = outcome.get('enabled'), outcome.get('condition')
+    if enabled is False:
+        print(CHECK_OFF_CLEAN if result == 0 else CHECK_OFF_LISTED)
+        return CHECK_OFF
+    if enabled and condition in GUARD_VERIFIED:
+        if guard_unchanged(condition):
+            if result == 0 and condition == 'full':
+                print(CHECK_HEALTHY_LINE)
+                return CHECK_HEALTHY
+            print(CHECK_BLOCKED_LINE)
+            return CHECK_BLOCKED
+        risk, remedy = CHECK_CHANGED
+    elif enabled and condition in CHECK_RISKS:
+        risk = CHECK_RISKS[condition]
+        remedy = CHECK_RECOVERY if outcome.get('recovery') else CHECK_REMEDIES[condition]
+    else:
+        risk, remedy = CHECK_UNVERIFIED
+    print(f'检查结果：2（{risk}）')
+    if risk == CHECK_RISKS['altered']:
+        print(ALTERED_NOTE)
+    print('处理：' + remedy)
+    return CHECK_EXPOSED
+
+
+def check_unfinished(exc):
+    """check's last line where it reached no verdict (2026-12-10, revision E, item 5): 2, no claim of
+    safety, with a short reason (the message's first clause, without its details in brackets when it
+    is long); the message on stderr says it in full."""
+    if isinstance(exc, NeedRoot):
+        reason = '需要 root 权限，请用 sudo 执行'
+    elif tuple(sys.argv[1:]) != ('check',):
+        reason = '参数不对：check 不接受其他参数'
+    else:
+        reason = (str(exc).strip().splitlines() or [''])[0].split('；')[0].strip() or type(exc).__name__
+        if len(reason) > 80:
+            reason = reason.split('（')[0].strip() or reason
+            reason = reason if len(reason) <= 80 else reason[:79] + '…'
+    return CHECK_UNFINISHED.format(reason)
 
 
 def root_only(info):
@@ -3057,13 +3381,15 @@ def private_dir():
 
 
 @contextlib.contextmanager
-def locked():
-    """One of on, off, status and boot-off at a time, and none that waits forever.
+def locked(wait=None):
+    """One of on, off, status, check and boot-off at a time, and none that waits forever.
 
     The directory and the lock in it are root's alone (private_dir()), and the lock is
-    opened without following a link. Another controller's hold is waited out for
-    LOCK_WAIT seconds at most.
+    opened without following a link. Another controller's hold is waited out for wait
+    seconds at most, LOCK_WAIT unless given: check gives 0, and never waits
+    (2026-12-10, revision E, item 5).
     """
+    wait = LOCK_WAIT if wait is None else wait
     private_dir()
     path = LOCK_DIR / 'lock'
     try:
@@ -3074,14 +3400,14 @@ def locked():
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or not root_only(info):
             raise RuntimeError(f'控制锁 {path} 不是 root 专用的普通文件（应为 root 所有、权限 0600）；拒绝执行')
-        deadline = time.monotonic() + LOCK_WAIT
+        deadline = time.monotonic() + wait
         while True:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise LockBusy(f'另一个 xq-proxyctl 正在执行：等待 {LOCK_WAIT} 秒后仍未拿到控制锁 {path}；'
+                    raise LockBusy(f'另一个 xq-proxyctl 正在执行：等待 {wait} 秒后仍未拿到控制锁 {path}；'
                                    '请等它结束后重试') from None
                 time.sleep(0.1)
         yield
@@ -3258,9 +3584,9 @@ def main():
     # Before anything else is read: the state and the lock are root's alone.
     if os.geteuid() != 0:
         raise NeedRoot(NEED_ROOT)
-    if argv not in (('on',), ('off',), ('status',), ('status', '--local'),
+    if argv not in (('on',), ('off',), ('status',), ('status', '--local'), ('status', '--upstream'), ('check',),
                     ('prepare',), ('attach',), ('boot-off',)):
-        raise RuntimeError('Usage: xq-proxyctl on|off|status [--local|--quick|--fingerprint]|fingerprint')
+        raise RuntimeError('Usage: xq-proxyctl on|off|status [--local|--upstream|--quick|--fingerprint]|check|fingerprint')
     # Before anything is read or changed: the namespace and the system this controller manages.
     fault = host_fault()
     if fault:
@@ -3272,11 +3598,23 @@ def main():
     if argv == ('attach',):
         attach()
         return
+    if argv == ('check',):
+        # Another controller's run is no failure, and check never waits for it: skipped, nothing
+        # read or run (2026-12-10, revision E, item 5).
+        with contextlib.ExitStack() as held:
+            try:
+                held.enter_context(locked(wait=0))
+            except LockBusy:
+                print(CHECK_BUSY)
+                return CHECK_SKIPPED
+            return check()
     with locked():
         if argv == ('boot-off',):
             return boot_off()
         if argv == ('status', '--local'):
             return status(local_only=True)
+        if argv == ('status', '--upstream'):
+            return status(upstream=True)
         return {'on': on, 'off': off, 'status': status}[argv[0]]()
 
 
@@ -3305,18 +3643,27 @@ def recovery_hint():
 
 
 if __name__ == '__main__':
+    # check exits with its own verdicts (CHECK_*); one it could not reach is 2, no claim of
+    # safety, never 1, and says so in its last line on stdout (check_unfinished()); printed
+    # on stderr and recorded as for any command (2026-12-10, revision E, item 5).
+    checking = sys.argv[1:2] == ['check']
+    failed = CHECK_EXPOSED if checking else 1
     try:
         sys.exit(main() or 0)
     except NeedRoot as exc:
         # An ordinary account's mistake, not a failure of the controller: no journal record,
         # and nothing of root's (the state directory) is looked at for a hint.
         print('xq-proxy: ' + str(exc), file=sys.stderr)
-        sys.exit(1)
+        if checking:
+            print(check_unfinished(exc))
+        sys.exit(failed)
     except NotHost as exc:
         # Nothing was read or changed, and nothing seen here describes the host: no hint.
         event('controller refused: ' + str(exc), syslog.LOG_WARNING)
         print('xq-proxy: ' + str(exc), file=sys.stderr)
-        sys.exit(1)
+        if checking:
+            print(check_unfinished(exc))
+        sys.exit(failed)
     except Exception as exc:
         if isinstance(exc, KeyError) and exc.args and exc.args[0] in ('uid', 'host', 'interface', 'port'):
             # A field of the state record the code reads is not there: say so, not just its name.
@@ -3328,8 +3675,11 @@ if __name__ == '__main__':
         print('xq-proxy: ' + str(exc), file=sys.stderr)
         # One that waited out another controller's hold changed nothing, and what is on record
         # is the other's to change: no hint is read from it. Unprivileged queries touch neither
-        # syslog nor root's state directory.
-        hint = None if unprivileged or isinstance(exc, LockBusy) else recovery_hint()
+        # syslog nor root's state directory. The hint is written for an ON or OFF that failed (the
+        # network not reverted): never after check, which changes nothing (2026-12-10, revision E, item 5).
+        hint = None if unprivileged or checking or isinstance(exc, LockBusy) else recovery_hint()
         if hint:
             print(hint, file=sys.stderr)
-        sys.exit(1)
+        if checking:
+            print(check_unfinished(exc))
+        sys.exit(failed)

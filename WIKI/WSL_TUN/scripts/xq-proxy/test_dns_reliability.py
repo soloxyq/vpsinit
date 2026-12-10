@@ -244,7 +244,7 @@ RESTARTED = '上一次 xq_proxyon 没有完成；核心随后已启动并附加�
 NO_RECORD = '没有本次核心启动的加载记录（核心不是由当前版本的服务单元启动的）'
 UNCONFIRMED = '核心的这次启动没有完成确认'
 NOT_RECORDED = '核心启动期间配置或二进制被修改，或核心不是由本版本服务单元启动；guard 保留，拒绝附加路由'
-NEED_ROOT = ('需要 root 权限：请用 sudo 执行（sudo /usr/local/sbin/xq-proxyctl on|off|status），'
+NEED_ROOT = ('需要 root 权限：请用 sudo 执行（sudo /usr/local/sbin/xq-proxyctl on|off|status|check），'
              '或在 Bash 中使用 xq_proxyon、xq_proxyoff、xq_proxystatus')
 INCOMPLETE_OFF = ('上一次关闭没有完成，本功能的残留配置仍在：请执行 xq_proxyoff（sudo xq-proxyctl off）完成清理；'
                   '要开启代理，请在它完成之后再执行 xq_proxyon。')
@@ -281,6 +281,42 @@ ZONE_KEEPS_ON = ('owned DNS mappings, routes and guard removed, but the DNS conn
                  + OFF_DONE + '; ')
 LOCK_BUSY = '另一个 xq-proxyctl 正在执行：等待 60 秒后仍未拿到控制锁 {}；请等它结束后重试'
 CONTROLLER_ID = 'controller ' + hashlib.sha256(CONTROLLER.read_bytes()).hexdigest()[:12]
+USAGE = 'Usage: xq-proxyctl on|off|status [--local|--upstream|--quick|--fingerprint]|check|fingerprint'
+# 2026-12-10 (revision E, item 5): what check says last, by its exit status.
+CHECK_OFF_CLEAN = '检查结果：3（代理为 OFF：不经代理，按设计直连）'
+CHECK_OFF_LISTED = '检查结果：3（代理为 OFF：不经代理；上文列出的问题可能让网络不通或让 xq_proxyon 被拒绝，请按上文处理）'
+CHECK_HEALTHY_LINE = '检查结果：0（已开启，配置完整，默认 DNS 正常）'
+CHECK_BLOCKED_LINE = '检查结果：1（已开启，防直连规则已核实：有上文列出的问题，流量或 DNS 可能不通，但不会直连）'
+CHECK_MISSING_LINE = '检查结果：2（防直连规则表缺失：DNS 和绑定物理网卡的程序可能正在直连）'
+CHECK_ALTERED_LINE = '检查结果：2（已加载的防直连规则与记录不一致：无法确认没有直连）'
+CHECK_UNVERIFIED_LINE = '检查结果：2（无法核实防直连规则：无法确认没有直连）'
+CHECK_CHANGED_LINE = '检查结果：2（检查期间防直连规则发生了变化或无法再次核实：无法确认没有直连）'
+CHECK_UNFINISHED = '检查结果：2（未能完成检查：{}；不能确认没有直连）'
+ALTERED_NOTE = ('说明：规则被改动不一定会直连（例如清空规则链后默认策略仍是丢弃；nft 升级改变列表格式也会显示为改动），'
+                '但改动后的规则未经核实，无法确认没有直连')
+REBUILD = '处理：执行 xq_proxyon 重建防直连规则，或执行 xq_proxyoff 恢复原网络'
+RELOAD = '处理：执行 xq_proxyon 重新加载防直连规则，或执行 xq_proxyoff 恢复原网络'
+RELOAD_AND_CHECK = RELOAD + '；然后再执行 sudo xq-proxyctl check 复查'
+FIND_OUT = '处理：先查明上面无法核实的原因（列出 nft 规则表的命令能否执行），再执行 sudo xq-proxyctl check 复查'
+FINISH_OFF = '处理：执行 xq_proxyoff 完成关闭（状态记录曾损坏，恢复尚未完成；xq_proxyon 会拒绝开启）'
+CHECK_BUSY = ('检查结果：4（已跳过：另一个 xq-proxyctl 正在执行，控制锁被占用；这不算失败，'
+              '请稍后再执行 sudo xq-proxyctl check）')
+# 2026-12-10 (revision E, item 18): the upstream probe past the core, and what its answer means. The
+# seconds a probe took, as a test's frozen clock (Clock()) has them.
+UPSTREAM = '上游 DoH 探测（以 xq-proxy 身份绕过核心，经 Karing 直接发出）：'
+UPSTREAM_OK = UPSTREAM + '成功（经 Karing 172.21.32.1:4066，cloudflare-dns.com（1.1.1.1:443）的 TLS 与 DoH 查询正常）'
+TOOK = '（用时 0.0 秒）'
+UNTOLD = '：无法判断上游'
+NOT_COMPARED = UPSTREAM + '未进行（默认 DNS 探测没有发出查询，无法对照）'
+RERUN = '默认 DNS 复测：'
+CORE_SUSPECT = ('判断：绕过核心、经 Karing 的同一 DoH 查询正常（用时 0.0 秒），默认 DNS 复测仍失败：故障多半在 WSL 内，'
+              '即代理核心（sing-box）或它的 DNS 接管（包括其他程序的 nft 规则）。可执行 sudo systemctl restart '
+              'xq-proxy.service 重启核心（防直连规则保持，重启期间断网而不直连，已有的代理连接会断开），然后执行 '
+              'xq_proxystatus 复查；xq_proxyon 不会重启仍在运行的核心')
+RECOVERED = '判断：复测时默认 DNS 已恢复：首次查询多半因上游慢或核心刚启动而超时；稍后执行 xq_proxystatus 复查'
+NOT_THE_CORE = '，而不是 WSL 内的代理核心'
+CORE_TO_KARING = ('ip','-N','-j','-4','route','get','172.21.32.1','uid','999','ipproto','tcp','dport','4066')
+TIMED_OUT = (False, '10.255.255.254: timed out')
 
 
 DELETE_DNS_NAT = ('nft', 'delete', 'chain', 'inet', 'xq_proxy', 'dns_nat_output')
@@ -613,6 +649,7 @@ class FakeKernel:
         self.connect_reply = b'\x05\x00\x00\x01' + bytes(4) + b'\x01\xbb'
         self.tls_error = None
         self.doh_reply = None
+        self.probe_clock = None         # time as the probes see it (a test's Clock); None: this process's own
         self.runuser_error = None       # (returncode, stderr): runuser fails before the probe runs
         self.handshakes = []            # one record per executed probe
         self.on_handshake = None
@@ -973,7 +1010,7 @@ class FakeKernel:
                    'sys': SimpleNamespace(stderr=stderr, exit=sys.exit)}
         if source.startswith('import os, socket, ssl, struct, sys, time\n'):
             attempt['doh'] = True
-            modules.update(struct=struct, time=time, os=SimpleNamespace(urandom=os.urandom),
+            modules.update(struct=struct, time=kernel.probe_clock or time, os=SimpleNamespace(urandom=os.urandom),
                            ssl=SimpleNamespace(create_default_context=Context, SSLEOFError=ssl.SSLEOFError,
                                                SSLError=ssl.SSLError))
 
@@ -4870,13 +4907,17 @@ class ControllerTests(unittest.TestCase):
         def broken(timeout=4):
             raise OSError('[Errno 2] No such file or directory')
         timed_out = (False, '10.255.255.254: timed out')
-        for label, setup, detail in (('probe timed out', lambda: setattr(self, 'probe_result', timed_out),
-                                      '10.255.255.254: timed out'),
-                                     ('resolver vanished during the probe', lambda: self.g.update(dns_probe=broken),
-                                      '[Errno 2] No such file or directory')):
+        # One record, with what the upstream probe past the core found (2026-12-10, revision E, item 18): its
+        # answer and the default DNS probed again; none where the default probe sent no query to compare with.
+        for label, setup, detail, upstream in (
+                ('probe timed out', lambda: setattr(self, 'probe_result', timed_out), '10.255.255.254: timed out',
+                 UPSTREAM_OK[len(UPSTREAM):] + TOOK + '；默认 DNS 复测：10.255.255.254: timed out'),
+                ('resolver vanished during the probe', lambda: self.g.update(dns_probe=broken),
+                 '[Errno 2] No such file or directory', NOT_COMPARED[len(UPSTREAM):])):
             with self.subTest(label):
                 self.reset()
                 setup()
+                self.g['time'] = Clock()
                 result, output = self.capture('status')
                 self.assertEqual(result, 1)
                 # The configuration itself is complete; only the default DNS path failed.
@@ -4885,7 +4926,9 @@ class ControllerTests(unittest.TestCase):
                 self.assertIn('默认 DNS 连通性：' + detail, output)
                 self.assertIn('配置完整，但默认 DNS 探测失败；请检查上游和服务日志。', output)
                 self.assertNotIn('建议执行', output)
-                self.assertEqual(self.syslog.records, [(syslog.LOG_WARNING, 'default DNS health probe failed: ' + detail)])
+                self.assertEqual(self.syslog.records, [(syslog.LOG_WARNING, 'default DNS health probe failed: ' + detail
+                                                        + '; upstream DoH probe as xq-proxy: ' + upstream)])
+                self.assertEqual(len(self.kernel.handshakes), 1 if upstream.startswith('成功') else 0)
 
     def test_wrong_rule_uid_and_table_return_nonzero(self):
         cases = (('-4', 18400, 'iif', 'eth0', 'TUN 返回路由规则'),
@@ -6477,7 +6520,7 @@ class ControllerTests(unittest.TestCase):
         for bad_argv in (['xq-proxyctl', 'status', '--probe'], ['xq-proxyctl', 'status --local']):
             code, out, err = self.run_entry(None, argv=bad_argv)
             self.assertEqual((code, out), (1, ''))
-            self.assertTrue(err.startswith('xq-proxy: Usage: xq-proxyctl on|off|status [--local|--quick|--fingerprint]|fingerprint\n'), err)
+            self.assertTrue(err.startswith('xq-proxy: ' + USAGE + '\n'), err)
         units = self.root/'units'
         units.mkdir()
         (units/'xq-proxy.service').write_text('[Unit]\n')
@@ -7206,6 +7249,1059 @@ class ControllerTests(unittest.TestCase):
                         result, output = self.capture('on')
                         self.assertEqual(result, 0, f'{how} {stopped_at}: {output}')
 
+    # ---- 2026-12-10 (revision E, item 5): xq-proxyctl check, the verdict as one exit status
+
+    def check_entry(self, *argv):
+        """xq-proxyctl check (or argv) as sudo runs it: the real main() and __main__ block, effective UID 0,
+        the real control lock."""
+        self.g['os'] = Euid(0)
+        return self.run_entry(None, argv=['xq-proxyctl', *(argv or ('check',))])
+
+    def verdict(self, output):
+        """check's own lines, from its result on: status' lines come before them."""
+        lines = output.splitlines()
+        starts = [index for index, line in enumerate(lines) if line.startswith('检查结果：')]
+        self.assertEqual(len(starts), 1, output)
+        return lines[starts[0]:]
+
+    def test_revision_e_check_says_3_for_off_after_a_status_that_sends_nothing(self):
+        """2026-12-10 (revision E, item 5): OFF is 3, after the whole status OFF, which sends no packet (no
+        default DNS or upstream probe) and changes nothing: one line for an OFF with nothing listed (direct
+        by design), another for one with something listed, never the first over residue."""
+        for label, residue, last in (('clean OFF', False, CHECK_OFF_CLEAN),
+                                     ('OFF with a rule of this feature left', True, CHECK_OFF_LISTED)):
+            with self.subTest(label):
+                self.reset()
+                self.make_off()
+                if residue:
+                    self.kernel.rules6.append({'priority': 18402, 'src': 'all', 'iif': 'lo', 'table': '20260'})
+                before = self.switch_state()
+                code, out, err = self.check_entry()
+                self.assertEqual((code, err), (3, ''), out)
+                self.assertEqual(self.verdict(out), [last])
+                self.assertIn('代理状态：OFF，但存在残留配置' if residue else '代理状态：已关闭（恢复原网络）', out)
+                self.assertEqual((self.probes, self.kernel.handshakes, self.syslog.records, self.mutations()),
+                                 ([], [], [], []))
+                self.assertFalse([call for call in self.kernel.calls if call[0] == 'runuser'])
+                self.assertEqual(self.switch_state(), before)
+
+    def test_revision_e_check_says_0_for_a_complete_and_healthy_on_alone(self):
+        """2026-12-10 (revision E, item 5): 0 exactly when status says 0 while ON, its default DNS probe
+        included: the whole status first, then the result; nothing changed, nothing recorded."""
+        code, out, err = self.check_entry()
+        self.assertEqual((code, err), (0, ''), out)
+        self.assertIn('代理状态：已开启（公网经代理；私网直连）', out)
+        self.assertIn('默认 DNS 连通性：' + PROBE_OK[1], out)
+        self.assertEqual(self.verdict(out), [CHECK_HEALTHY_LINE])
+        self.assertEqual((self.probes, self.kernel.handshakes, self.syslog.records), ([4], [], []))
+        self.assertEqual(self.mutations(), [])
+
+    def test_revision_e_check_says_1_while_a_verified_guard_keeps_traffic_from_going_direct(self):
+        """2026-12-10 (revision E, item 5): ON, the loaded guard verified as the one on record ('full', 'stale',
+        'blocking'), and something wrong besides: traffic or DNS may fail, but nothing goes direct. A default
+        DNS probe that fails is followed by the upstream probe (item 18) here as in status."""
+        def core_stopped():
+            self.kernel.core = False
+            self.kernel.tun_gone()
+        def vpn_ahead():
+            self.add_rules('-4', {'priority': 100, 'src': 'all', 'table': '51820'})
+            self.kernel.foreign_route_devices = {'51820': 'wg0'}
+        def default_dns_fails():
+            self.probe_result = TIMED_OUT
+            self.g['time'] = Clock()
+        cases = (('core stopped, its TUN gone', core_stopped, '检查异常：代理核心未运行'),
+                 ('default DNS fails', default_dns_fails, CORE_SUSPECT),
+                 ('block-only guard of an ON not completed', self.record_blocking_guard,
+                  'DNS 接管：暂停（防直连规则停在只阻断形态，新 DNS 被拒绝，不是直连）'),
+                 ('guard loaded by an earlier controller version',
+                  lambda: self.patch_state(guard_source=sha256('earlier')), '检查异常：' + STALE_GUARD),
+                 ('a rule of someone else\'s ahead of ours', vpn_ahead,
+                  '检查异常：内核选路不符：UID 65534 到公网 1.1.1.1，实际走 wg0（表 51820），应走 xq-tun（表 20260）'),
+                 ('boot reset unit disabled', lambda: self.kernel.boot_unit.update(UnitFileState='disabled'),
+                  '开机复位：异常 — xq-proxy-boot.service 未启用开机自启（UnitFileState=disabled）'))
+        for label, setup, said in cases:
+            with self.subTest(label):
+                self.reset()
+                setup()
+                code, out, err = self.check_entry()
+                self.assertEqual((code, err), (1, ''), out)
+                self.assertIn(said, out)
+                self.assertEqual(self.verdict(out), [CHECK_BLOCKED_LINE])
+                self.assertEqual(self.mutations(), [])
+
+    def test_revision_e_check_says_2_for_an_on_whose_guard_cannot_be_verified(self):
+        """2026-12-10 (revision E, item 5): ON with the guard gone, not what was loaded, or not to be listed:
+        no claim of safety, 2, with what is at risk and what mends it, as status advises. That changed rules
+        do not necessarily let traffic out directly is said on its own line."""
+        failure = (1, 'netlink: Error: cache initialization failed: Operation not permitted')
+        def accept_inserted():
+            # nft insert rule inet xq_proxy output oifname "eth0" accept: everything out by eth0, directly.
+            line = '        oifname "lo" counter accept\n'
+            self.assertIn(line, self.kernel.table)
+            self.kernel.table = self.kernel.table.replace(line, '        oifname "eth0" accept\n' + line, 1)
+        def public_in_the_private_set():
+            # nft add element inet xq_proxy lan_v4 { 1.1.1.1 }: one public address let out directly.
+            elements = 'elements = { 10.0.0.0/8,'
+            self.assertIn(elements, self.kernel.table)
+            self.kernel.table = self.kernel.table.replace(elements, 'elements = { 1.1.1.1, 10.0.0.0/8,', 1)
+        def stateless_listing_fails():
+            run = self.kernel.run
+            def failing(args, **kwargs):
+                if tuple(args) == ('/usr/sbin/nft', '--stateless', 'list', 'table', 'inet', 'xq_proxy'):
+                    raise RuntimeError('/usr/sbin/nft --stateless list table inet xq_proxy：35 秒内没有完成')
+                return run(args, **kwargs)
+            self.g['run'] = failing
+        cases = (('nft flush ruleset', lambda: self.lose_guard('table deleted'), [CHECK_MISSING_LINE, REBUILD]),
+                 ('nft flush chain', lambda: self.lose_guard('chain flushed'), [CHECK_ALTERED_LINE, ALTERED_NOTE, RELOAD]),
+                 ('an accept rule inserted', accept_inserted, [CHECK_ALTERED_LINE, ALTERED_NOTE, RELOAD]),
+                 ('a public address in the private set', public_in_the_private_set,
+                  [CHECK_ALTERED_LINE, ALTERED_NOTE, RELOAD]),
+                 ('nft cannot list its tables', lambda: setattr(self.kernel, 'tables_error', failure),
+                  [CHECK_UNVERIFIED_LINE, FIND_OUT]),
+                 ('the guard cannot be listed', stateless_listing_fails, [CHECK_UNVERIFIED_LINE, FIND_OUT]))
+        for label, damage, verdict in cases:
+            with self.subTest(label):
+                self.reset()
+                damage()
+                code, out, err = self.check_entry()
+                self.assertEqual((code, err), (2, ''), out)
+                self.assertIn('代理状态：ON，但配置异常', out)
+                self.assertEqual(self.verdict(out), verdict)
+                self.assertEqual((self.mutations(), self.kernel.handshakes, self.probes), ([], [], []))
+
+    def test_revision_e_check_says_2_over_a_record_set_aside_and_names_off_to_finish(self):
+        """2026-12-10 (revision E, item 5): the record an OFF over an unreadable state.json leaves names no
+        guard digest: whatever guard is loaded is not verified, 2; xq_proxyoff finishes it (ON refuses)."""
+        recovery = {'phase': 'disabling', 'unreadable_recovery': True, 'dns_zone': 20262, 'dns_mark': DNS_MARK,
+                    'dns_port': 40, 'dns_active': False, 'host': '172.21.32.1', 'interface': 'eth0'}
+        for label, guard, verdict in (('its guard still loaded', True, [CHECK_ALTERED_LINE, ALTERED_NOTE, FINISH_OFF]),
+                                      ('its guard gone', False, [CHECK_MISSING_LINE, FINISH_OFF])):
+            with self.subTest(label):
+                self.reset()
+                self.save(recovery)
+                if not guard:
+                    self.lose_guard('table deleted')
+                code, out, err = self.check_entry()
+                self.assertEqual((code, err), (2, ''), out)
+                self.assertIn('检查异常：状态记录曾因损坏改名留存，上一次 xq_proxyoff 尚未完成清理。请执行 xq_proxyoff 完成关闭', out)
+                self.assertIn('建议执行：xq_proxyoff 完成关闭恢复普通网络', out)
+                self.assertEqual(self.verdict(out), verdict)
+
+    def test_revision_e_check_never_says_0_or_1_without_the_guard_verified(self):
+        """2026-12-10 (revision E, item 5), the invariant above all: whatever status returns, 0 and 1 only for
+        a guard verified as the one on record ('full', 'stale', 'blocking'), 0 only for 'full' with status 0;
+        any other condition, one status could not name or one this version does not know, is 2."""
+        verified = {'full', 'stale', 'blocking'}
+        for condition in ('full', 'stale', 'blocking', 'missing', 'altered', 'unknown', None, 'something new'):
+            for result in (0, 1):
+                for recovery in (False, True):
+                    with self.subTest(condition=condition, status=result, recovery=recovery):
+                        def status(outcome=None, local_only=False, **kwargs):
+                            self.assertEqual((local_only, kwargs), (False, {}))     # the whole status
+                            outcome.update(enabled=True, condition=condition, recovery=recovery)
+                            return result
+                        self.g['status'] = status
+                        # The guard found again as status found it (any of these conditions).
+                        self.g['guard_unchanged'] = lambda found: found == condition
+                        code, out = self.capture('check')
+                        expected = 0 if (condition, result) == ('full', 0) else 1 if condition in verified else 2
+                        self.assertEqual(code, expected, out)
+                        self.assertTrue(self.verdict(out)[0].startswith(f'检查结果：{expected}（'), out)
+        # The real status tells check whether it found ON and the condition it found.
+        outcome = {}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.original['status'](outcome), 0)
+        self.assertEqual((outcome['enabled'], outcome['condition'], outcome['recovery']), (True, 'full', False))
+
+    def test_revision_e_check_is_skipped_at_once_while_another_controller_holds_the_lock(self):
+        """2026-12-10 (revision E, item 5): another controller's run (on, off, status, boot-off or check) is no
+        failure, and check never waits for it: 4 at once, one line, nothing read, run or recorded. Its own
+        run holds the lock as every other command's does."""
+        clock = Clock()
+        self.g['time'] = clock
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.as_root('status'), 0)     # the lock, as any command before leaves it
+        lock = self.lock_dir/'lock'
+        def waited(*_):
+            raise AssertionError('check waited for the lock')
+        signal.signal(signal.SIGALRM, waited)
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.SIG_DFL)
+        self.addCleanup(signal.alarm, 0)
+        signal.alarm(20)
+        with open(lock, 'rb') as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            for label, prepare in (('ON', lambda: None), ('OFF', self.make_off)):
+                prepare()
+                self.kernel.calls.clear()
+                self.probes.clear()
+                self.syslog.records.clear()
+                clock.slept, before = [], self.switch_state()
+                code, out, err = self.check_entry()
+                self.assertEqual((code, out, err), (4, CHECK_BUSY + '\n', ''), label)
+                self.assertEqual((self.kernel.calls, clock.slept, self.probes, self.syslog.records),
+                                 ([], [], [], []), label)
+                self.assertEqual(self.switch_state(), before, label)
+        signal.alarm(0)
+        # Its own run: another controller's try for the lock fails while check runs.
+        self.reset()
+        tried = []
+        def status(outcome=None, **kwargs):
+            with open(self.lock_dir/'lock', 'rb') as another:
+                try:
+                    fcntl.flock(another, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    tried.append('free')
+                except BlockingIOError:
+                    tried.append('held')
+            outcome.update(enabled=True, condition='full', recovery=False)
+            return 0
+        self.g['status'] = status
+        code, out, err = self.check_entry()
+        self.assertEqual((code, out, err, tried), (0, CHECK_HEALTHY_LINE + '\n', '', ['held']))
+
+    def test_revision_e_check_says_2_when_it_cannot_complete(self):
+        """2026-12-10 (revision E, item 5): a check that reaches no verdict makes no claim of safety: 2, never 1,
+        with what any command prints on stderr and records then (an ordinary account: the one message, nothing
+        looked at or recorded; outside the host's namespace: refused, recorded; arguments check does not take;
+        a failure on the way: recorded), and its own last line on stdout, with a short reason. No hint for an
+        ON or OFF that failed: check changed nothing. Every other command keeps 1, and the hint, for the same."""
+        with self.subTest('an ordinary account'):
+            def looked_at(*args, **kwargs):
+                raise AssertionError('the controller looked at root\'s state')
+            self.g.update(os=Euid(1000), ENABLED=SimpleNamespace(exists=looked_at), load=looked_at)
+            self.kernel.calls.clear()
+            for argv in (['check'], ['check', '--now']):
+                code, out, err = self.run_entry(None, argv=['xq-proxyctl', *argv])
+                self.assertEqual((code, out, err), (2, CHECK_UNFINISHED.format('需要 root 权限，请用 sudo 执行') + '\n',
+                                                    'xq-proxy: ' + NEED_ROOT + '\n'), argv)
+            code, out, err = self.run_entry(None, argv=['xq-proxyctl', 'status'])
+            self.assertEqual((code, out, err), (1, '', 'xq-proxy: ' + NEED_ROOT + '\n'))
+            self.assertEqual((self.syslog.records, self.kernel.calls), ([], []))
+        with self.subTest('another network namespace'):
+            self.reset()
+            other = self.host/'other-net'
+            other.write_text('')
+            (self.host/'self-net').unlink()
+            (self.host/'self-net').symlink_to(other)
+            said = '当前不在宿主（PID 1）的网络命名空间中：这里的规则和路由不是开关和记录所描述的；拒绝执行'
+            code, out, err = self.check_entry()
+            self.assertEqual((code, out, err), (2, CHECK_UNFINISHED.format(said.split('；')[0]) + '\n',
+                                                'xq-proxy: ' + said + '\n'))
+            self.assertEqual((self.syslog.records, self.kernel.calls),
+                             ([(syslog.LOG_WARNING, 'controller refused: ' + said)], []))
+        with self.subTest('arguments check does not take'):
+            self.reset()
+            for argv in (['check', 'extra'], ['check', '--upstream'], ['check', '--local']):
+                code, out, err = self.check_entry(*argv)
+                self.assertEqual((code, out), (2, CHECK_UNFINISHED.format('参数不对：check 不接受其他参数') + '\n'), argv)
+                self.assertTrue(err.startswith('xq-proxy: ' + USAGE + '\n'), err)
+            # check is the command itself, never an argument of another: that one's usage error, 1, no
+            # result line.
+            code, out, err = self.check_entry('status', 'check')
+            self.assertEqual((code, out), (1, ''), err)
+            self.assertTrue(err.startswith('xq-proxy: ' + USAGE + '\n'), err)
+            self.assertEqual(self.g['UNPRIVILEGED_ARGS'],
+                             (('fingerprint',), ('status', '--fingerprint'), ('status', '--quick')))
+        with self.subTest('a state record that cannot be read'):
+            self.reset()
+            self.statefile.write_text('{"phase": "act')
+            code, out, err = self.check_entry()
+            self.assertEqual(code, 2, err)
+            self.assertTrue(err.startswith(f'xq-proxy: 状态记录 {self.statefile} 无法读取（'), err)
+            self.assertEqual(err.count('\n'), 1, err)       # the message alone: no hint
+            # Its first clause, without the details in brackets: short enough for one line.
+            reason = f'状态记录 {self.statefile} 无法读取'
+            self.assertEqual(out, CHECK_UNFINISHED.format(reason if len(reason) <= 80 else reason[:79] + '…') + '\n')
+            self.assertEqual([priority for priority, _ in self.syslog.records], [syslog.LOG_ERR])
+            self.assertTrue(self.syslog.records[0][1].startswith('controller failed: 状态记录 '), self.syslog.records)
+        for command, failed, hint in (('check', 2, ''), ('status', 1, OFF_HINT + '\n')):
+            with self.subTest('a failure on the way', command=command):
+                self.reset()
+                def broken(*args, **kwargs):
+                    raise RuntimeError('simulated failure')
+                self.g['configuration_issues'] = broken
+                code, out, err = self.check_entry(command)
+                self.assertEqual((code, err), (failed, 'xq-proxy: simulated failure\n' + hint), out)
+                self.assertEqual(out.endswith(CHECK_UNFINISHED.format('simulated failure') + '\n'), command == 'check')
+                self.assertEqual(self.syslog.records, [(syslog.LOG_ERR, 'controller failed: simulated failure')])
+
+    # ---- 2026-12-10 (revision E, item 18): the upstream probe, past the core
+
+    def test_revision_e_a_failed_default_dns_probe_is_followed_by_the_same_query_past_the_core(self):
+        """2026-12-10 (revision E, item 18): an ON complete whose default DNS probe fails runs the core's DNS
+        path (DOH_PROBE) as the core account straight to Karing, once the kernel is seen to route it there
+        directly. It answers, and the default DNS probed once more still fails, the core running as the same
+        process: the core is the suspect, and the remedy restarts it fail-closed. The exit status stays 1,
+        and one journal record carries all three probes."""
+        self.probe_result = TIMED_OUT
+        self.g['time'] = Clock()
+        result, output = self.capture('status')
+        self.assertEqual(result, 1, output)
+        lines = output.splitlines()
+        failed = lines.index('配置完整，但默认 DNS 探测失败；请检查上游和服务日志。')
+        self.assertEqual(lines[failed + 1:], [UPSTREAM_OK + TOOK, RERUN + TIMED_OUT[1], CORE_SUSPECT])
+        (attempt,) = self.kernel.handshakes
+        self.assert_doh_attempt(attempt)
+        self.assertEqual(self.probes, [4, 4])
+        # The core account's route to Karing, asked again right before the probe: by eth0, in main.
+        self.assertEqual(self.kernel.calls[self.handshake_index() - 1], CORE_TO_KARING)
+        self.assertEqual(self.syslog.records, [(syslog.LOG_WARNING, 'default DNS health probe failed: 10.255.255.254: '
+                                                'timed out; upstream DoH probe as xq-proxy: ' + UPSTREAM_OK[len(UPSTREAM):]
+                                                + TOOK + '；默认 DNS 复测：10.255.255.254: timed out')])
+        self.assertEqual(self.mutations(), [])
+
+    def test_revision_e_each_upstream_stage_that_fails_points_at_karing_or_its_node(self):
+        """2026-12-10 (revision E, item 18): the upstream probe fails where Karing or its node fails, in a first
+        ON's words for the stage and the seconds it took, with what that means: not the WSL core. One that
+        cannot run as the core account says so, and that it tells nothing of the upstream, with no verdict.
+        The exit status is 1 either way, and the record says what failed."""
+        target = 'cloudflare-dns.com（1.1.1.1:443）'
+        cases = (('Karing not listening', {'karing_connect_error': ConnectionRefusedError(111, 'Connection refused')},
+                  KARING_FAILED + REFUSED,
+                  '判断：Windows 上的 Karing 没有响应（未运行，或端口 4066 不通）：故障多半在 Karing' + NOT_THE_CORE),
+                 ('not a SOCKS5 server', {'karing_reply': b'HT'}, KARING_FAILED + 'unexpected SOCKS5 reply 4854',
+                  '判断：端口 4066 上的不是无认证的 SOCKS5 服务：故障多半在 Karing 的设置' + NOT_THE_CORE),
+                 ('CONNECT refused', {'connect_reply': b'\x05\x05\x00\x01' + bytes(6)},
+                  'Karing 172.21.32.1:4066 没有接受到 ' + target + ' 的代理连接：SOCKS5 CONNECT reply code 5',
+                  '判断：Karing 没有接受到 DoH 服务器的代理连接：故障多半在 Karing 或它的节点' + NOT_THE_CORE),
+                 ('TLS reset by a dead node', {'tls_error': ConnectionResetError(104, 'Connection reset by peer')},
+                  '经 Karing 与 ' + target + ' 的 TLS 失败（节点不可用、订阅失效或被拦截）：'
+                  'ConnectionResetError: [Errno 104] Connection reset by peer',
+                  '判断：经 Karing 的 TLS 失败：故障多半在 Karing 当前的节点或订阅（节点不可用、订阅失效或被拦截）' + NOT_THE_CORE),
+                 ('no DoH answer', {'doh_reply': lambda query: b'HTTP/1.1 502 Bad Gateway\r\n\r\n'},
+                  '经 Karing 向 ' + target + ' 的 DoH 查询没有得到应答：DoH HTTP status HTTP/1.1 502 Bad Gateway',
+                  '判断：经 Karing 连上了 DoH 服务器，但没有得到 DNS 应答：故障多半在节点或 DoH 服务' + NOT_THE_CORE),
+                 ('runuser fails', {'runuser_error': (1, 'runuser: cannot set groups: Operation not permitted\n')},
+                  '无法以 xq-proxy 身份执行 Karing 握手检查：runuser: cannot set groups: Operation not permitted', None))
+        for label, upstream, found, verdict in cases:
+            with self.subTest(label):
+                self.reset()
+                self.probe_result = TIMED_OUT
+                self.g['time'] = Clock()
+                vars(self.kernel).update(upstream)
+                result, output = self.capture('status')
+                self.assertEqual(result, 1, output)
+                lines = output.splitlines()
+                failed = lines.index('配置完整，但默认 DNS 探测失败；请检查上游和服务日志。')
+                shown = found + (TOOK if verdict else UNTOLD)
+                self.assertEqual(lines[failed + 1:], [UPSTREAM + shown, *([verdict] if verdict else [])])
+                self.assertEqual(self.syslog.records, [(syslog.LOG_WARNING, 'default DNS health probe failed: '
+                                                        '10.255.255.254: timed out; upstream DoH probe as xq-proxy: ' + shown)])
+                self.assertEqual(self.mutations(), [])
+
+    def test_revision_e_the_upstream_probe_never_goes_through_the_core(self):
+        """2026-12-10 (revision E, item 18): the probe runs only while the kernel routes the core account's
+        connection to Karing directly (eth0, main), never into the TUN of a core that may be the fault, and
+        only as that account: otherwise no runuser at all, and status says why it did not probe."""
+        diverted = {'priority': 300, 'src': 'all', 'uid_start': 999, 'uid_end': 999, 'table': '20260'}
+        with self.subTest('diverted into the TUN between the checks and the probe'):
+            # path_issues() asks the same route: only a change after it meets the probe's own check.
+            def probe_then_divert(timeout=4):
+                self.add_rules('-4', diverted)
+                return (False, '10.255.255.254: timed out')
+            self.g['dns_probe'] = probe_then_divert
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            said = ('未探测：核心账号 xq-proxy（UID 999）到 Karing 172.21.32.1:4066 的选路不是直连：'
+                    '实际走 xq-tun（表 20260），应走 eth0（表 main）')
+            self.assertEqual(output.splitlines()[-1], UPSTREAM + said)
+            self.assertEqual(self.syslog.records, [(syslog.LOG_WARNING, 'default DNS health probe failed: '
+                                                    '10.255.255.254: timed out; upstream DoH probe as xq-proxy: ' + said)])
+            self.assertEqual(self.kernel.handshakes, [])
+            self.assertFalse([call for call in self.kernel.calls if call[0] == 'runuser'])
+        with self.subTest('by the physical interface, but from someone else\'s table'):
+            # The interface alone is not the premise: a route of another table may lead anywhere by it.
+            self.reset()
+            self.add_rules('-4', {'priority': 300, 'src': 'all', 'uid_start': 999, 'uid_end': 999, 'table': '77'})
+            self.kernel.foreign_route_devices = {'77': 'eth0'}
+            result, output = self.capture('status', upstream=True)
+            self.assertEqual(result, 1, output)
+            self.assertEqual(output.splitlines()[-1], UPSTREAM + '未探测：核心账号 xq-proxy（UID 999）到 Karing '
+                             '172.21.32.1:4066 的选路不是直连：实际走 eth0（表 77），应走 eth0（表 main）')
+            self.assertEqual(self.kernel.handshakes, [])
+            self.assertFalse([call for call in self.kernel.calls if call[0] == 'runuser'])
+        with self.subTest('a route that cannot be looked up'):
+            self.reset()
+            self.kernel.route_get_error = (2, 'RTNETLINK answers: Operation not permitted')
+            result, output = self.capture('status', upstream=True)
+            self.assertEqual(result, 1, output)
+            self.assertEqual(output.splitlines()[-1], UPSTREAM + '未探测：核心账号 xq-proxy（UID 999）到 Karing '
+                             '172.21.32.1:4066 的选路无法核实（RTNETLINK answers: Operation not permitted）')
+            self.assertEqual(self.kernel.handshakes, [])
+        with self.subTest('the core account gone'):
+            self.reset()
+            def no_user(_):
+                raise KeyError('xq-proxy')
+            self.g['pwd'] = SimpleNamespace(getpwnam=no_user)
+            self.probe_result = (False, '10.255.255.254: timed out')
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertEqual(output.splitlines()[-1], UPSTREAM + '未探测：专用账号 xq-proxy 不存在')
+            self.assertEqual(self.kernel.handshakes, [])
+        with self.subTest('no Karing on record, or no gateway while OFF'):
+            self.reset()
+            self.assertEqual(self.g['upstream_probe']({}, True), (None, '未探测：状态记录中没有 Karing 的地址和网卡'))
+            self.kernel.main_routes = [{'dst': '172.21.32.0/20', 'dev': 'eth0'}]
+            self.assertEqual(self.g['upstream_probe'](self.state, False),
+                             (None, '未探测：无法确定 Karing 的地址（No physical IPv4 default gateway）'))
+            self.assertEqual((self.kernel.handshakes, self.mutations()), ([], []))
+
+    def test_revision_e_status_upstream_runs_the_probe_once_whatever_else_status_finds(self):
+        """2026-12-10 (revision E, item 18): status --upstream runs the upstream probe ON or OFF, with or without
+        issues, once (the one after a failed default DNS probe is that one), and fails when it fails or cannot
+        run; the verdict on the core follows a failed default DNS probe alone, and so does the record. OFF
+        probes the Karing an ON would take: the gateway now, not the one on record."""
+        with self.subTest('ON, healthy'):
+            self.g['time'] = Clock()
+            result, output = self.capture('status', upstream=True)
+            self.assertEqual(result, 0, output)
+            self.assertEqual(output.splitlines()[-2:], ['默认 DNS 连通性：' + PROBE_OK[1], UPSTREAM_OK + TOOK])
+            self.assertEqual((len(self.kernel.handshakes), self.probes, self.syslog.records), (1, [4], []))
+        with self.subTest('ON, healthy, but the node is dead'):
+            self.reset()
+            self.g['time'] = Clock()
+            self.kernel.tls_error = ConnectionResetError(104, 'Connection reset by peer')
+            result, output = self.capture('status', upstream=True)
+            self.assertEqual(result, 1, output)
+            self.assertEqual(output.splitlines()[-1], UPSTREAM + '经 Karing 与 cloudflare-dns.com（1.1.1.1:443） 的 TLS 失败'
+                             '（节点不可用、订阅失效或被拦截）：ConnectionResetError: [Errno 104] Connection reset by peer' + TOOK)
+            self.assertNotIn('判断：', output)
+            self.assertEqual(self.syslog.records, [])
+        with self.subTest('ON, default DNS failing: one probe, not two'):
+            self.reset()
+            self.g['time'] = Clock()
+            self.probe_result = TIMED_OUT
+            result, output = self.capture('status', upstream=True)
+            self.assertEqual(result, 1, output)
+            self.assertEqual(output.splitlines()[-3:], [UPSTREAM_OK + TOOK, RERUN + TIMED_OUT[1], CORE_SUSPECT])
+            self.assertEqual((len(self.kernel.handshakes), len(self.syslog.records)), (1, 1))
+        with self.subTest('ON with issues: probed all the same'):
+            self.reset()
+            self.g['time'] = Clock()
+            self.kernel.core = False
+            self.kernel.tun_gone()
+            result, output = self.capture('status', upstream=True)
+            self.assertEqual(result, 1, output)
+            self.assertEqual(output.splitlines()[-2:], [NOT_PROBED, UPSTREAM_OK + TOOK])
+            self.assertEqual((len(self.kernel.handshakes), self.probes, self.syslog.records), (1, [], []))
+        with self.subTest('OFF: the Karing an ON would take now'):
+            self.reset()
+            self.g['time'] = Clock()
+            self.make_off()
+            self.kernel.main_routes = [{'dst': 'default', 'gateway': '172.21.48.1', 'dev': 'eth0'},
+                                       {'dst': '172.21.48.0/20', 'dev': 'eth0'}]
+            result, output = self.capture('status', upstream=True)
+            self.assertEqual(result, 0, output)
+            self.assertIn('原代理 IP：172.21.32.1', output)
+            self.assertEqual(output.splitlines()[-1], UPSTREAM_OK.replace('172.21.32.1', '172.21.48.1') + TOOK)
+            (attempt,) = self.kernel.handshakes
+            self.assertEqual(attempt['address'], ('172.21.48.1', 4066))
+            self.assertIn(('ip','-N','-j','-4','route','get','172.21.48.1','uid','999','ipproto','tcp','dport','4066'),
+                          self.kernel.calls)
+            self.assertEqual((self.probes, self.syslog.records, self.mutations()), ([], [], []))
+        with self.subTest('OFF, Karing not running'):
+            self.reset()
+            self.g['time'] = Clock()
+            self.make_off()
+            self.kernel.karing_connect_error = ConnectionRefusedError(111, 'Connection refused')
+            result, output = self.capture('status', upstream=True)
+            self.assertEqual(result, 1, output)
+            self.assertIn('代理状态：已关闭（恢复原网络）', output)
+            self.assertEqual(output.splitlines()[-1], UPSTREAM + KARING_FAILED + REFUSED + TOOK)
+        with self.subTest('as the command runs it'):
+            self.reset()
+            self.g['time'] = Clock()
+            code, out, err = self.check_entry('status', '--upstream')
+            self.assertEqual((code, err), (0, ''), out)
+            self.assertEqual(out.splitlines()[-1], UPSTREAM_OK + TOOK)
+            for argv in (['status', '--upstream', '--local'], ['status', '--local', '--upstream'],
+                         ['status', '--upstream=1']):
+                code, out, err = self.check_entry(*argv)
+                self.assertEqual((code, out), (1, ''), argv)
+                self.assertTrue(err.startswith('xq-proxy: ' + USAGE + '\n'), err)
+
+    def test_revision_e_local_and_quick_status_never_run_the_upstream_probe(self):
+        """2026-12-10 (revision E, item 18): status --local reads this host alone and status --quick is the
+        ordinary account's: neither sends a packet, so neither runs the upstream probe that the whole status
+        runs here (control), whatever fails."""
+        self.probe_result = (False, '10.255.255.254: timed out')
+        result, output = self.capture('status')
+        self.assertEqual((result, len(self.kernel.handshakes)), (1, 1), output)
+        self.assertIn(UPSTREAM_OK, output)
+        self.reset()
+        self.probe_result = (False, '10.255.255.254: timed out')
+        result, output = self.capture('status', local_only=True)
+        self.assertEqual(result, 0, output)
+        self.g['os'] = Euid(0)
+        code, out, err = self.run_entry(None, argv=['xq-proxyctl', 'status', '--local'])
+        self.assertEqual((code, err), (0, ''), out)
+        self.g['os'] = Euid(1000)
+        code, quick, err = self.run_entry(None, argv=['xq-proxyctl', 'status', '--quick'])
+        self.assertEqual(code, 0, quick + err)
+        for text in (output, out, quick):
+            self.assertNotIn(UPSTREAM, text)
+        self.assertEqual((self.probes, self.kernel.handshakes, self.syslog.records), ([], [], []))
+        self.assertFalse([call for call in self.kernel.calls if call[0] == 'runuser'])
+
+    def test_revision_e_on_runs_the_upstream_probe_when_its_own_status_finds_dns_failing(self):
+        """2026-12-10 (revision E, item 18): the status ON ends with is the whole status: a default DNS probe
+        that fails there is followed by the upstream probe (STATUS_PROBE_LIMIT, 4 s, at most) and, once it
+        answers, the default DNS probe again (4 s at most), and ON's own result and record are as before (1,
+        guard retained)."""
+        self.probe_result = TIMED_OUT
+        self.g['time'] = Clock()
+        result, output = self.capture('on')
+        self.assertEqual(result, 1, output)
+        self.assertEqual(output.splitlines()[-3:], [UPSTREAM_OK + TOOK, RERUN + TIMED_OUT[1], CORE_SUSPECT])
+        # ON's own greeting to Karing first (preflight), then the probe past the core.
+        self.assertEqual([attempt.get('doh', False) for attempt in self.kernel.handshakes], [False, True])
+        self.assertEqual(self.syslog.records[-2:], [
+            (syslog.LOG_WARNING, 'default DNS health probe failed: 10.255.255.254: timed out; upstream DoH probe as '
+                                 'xq-proxy: ' + UPSTREAM_OK[len(UPSTREAM):] + TOOK + '；默认 DNS 复测：10.255.255.254: timed out'),
+            (syslog.LOG_WARNING, 'on completed: health check failed; direct-traffic guard retained; ' + CONTROLLER_ID)])
+        self.assertTrue(self.kernel.guard)
+
+    # ---- 2026-12-10 (revision E, item 20 follow-up): a TUN of someone else's, beside a core known stopped
+
+    def test_revision_e_off_status_names_a_tun_of_someone_elses_only_beside_a_core_known_stopped(self):
+        """2026-12-10 (revision E, item 20 follow-up): status OFF names a device of the TUN's name as what keeps
+        ON from starting only when the core is known to be stopped: not when its state cannot be queried (that
+        is named, and nothing is claimed of the device), nor while it is starting or stopping."""
+        foreign = ('检查异常：已有名为 xq-tun 的网络接口，而代理核心没有运行：它不是本功能的；xq_proxyon 会因此拒绝启用。'
+                   '请先查明是哪个程序创建了它（ip -d link show xq-tun）')
+        bus = (1, 'Failed to connect to bus: Host is down')
+        cases = (('core state cannot be queried', lambda: setattr(self.kernel, 'core_state_error', bus), False),
+                 ('core deactivating',
+                  lambda: setattr(self.kernel, 'core_active_state', ('deactivating', 'stop-sigterm')), False),
+                 ('core activating',
+                  lambda: setattr(self.kernel, 'core_active_state', ('activating', 'auto-restart')), False),
+                 ('core inactive', lambda: None, True),
+                 ('core failed', lambda: setattr(self.kernel, 'core_active_state', ('failed', 'failed')), True))
+        for label, setup, named in cases:
+            with self.subTest(label):
+                self.reset()
+                self.make_off()
+                self.kernel.foreign_links = ['xq-tun']
+                setup()
+                result, output = self.capture('status')
+                self.assertEqual(result, 1, output)
+                self.assertEqual(foreign in output, named, output)
+
+
+    # ---- 2026-12-10 (revision E, items 5 and 18): after the spec critique
+
+    def default_dns_answers(self, *answers):
+        """dns_probe as status calls it: each call takes the next of answers, an (answered, detail) pair, an
+        exception it raises, or a function whose answer it gives (a change made while it probes)."""
+        answers = iter(answers)
+        def probe(timeout=4):
+            self.probes.append(timeout)
+            answer = next(answers)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer() if callable(answer) else answer
+        self.g['dns_probe'] = probe
+
+    def doh_limits(self):
+        """The limit in seconds of each DoH probe run as the core account, as its source sets its deadline."""
+        return [int(re.search(r'^deadline = time\.monotonic\(\) \+ (\d+)$', call[7], re.M).group(1))
+                for call in self.kernel.calls if call[0] == 'runuser' and 'deadline = ' in call[7]]
+
+    def runuser_bounds(self):
+        """The bound run() was given for each command run as the core account (none listed: run()'s default)."""
+        return [timeout for call, timeout in self.kernel.timeouts if call[0] == 'runuser']
+
+    def off_not_completed(self):
+        """An OFF killed after the core stopped, where the first rule would go: the ON marker gone, the
+        block-only guard and every rule of this feature left (traffic blocked, not direct)."""
+        self.interrupt_at(('ip','-4','rule','del','pref','18388','iif','lo','ipproto','udp','dport','53','lookup','20260'))
+        with self.assertRaises(Interrupted):
+            self.capture('off')
+        self.assertFalse(self.enabled.exists())
+        self.assertTrue(self.kernel.guard)
+        self.syslog.records.clear()
+
+    def test_revision_e_fix_no_upstream_probe_after_a_default_dns_probe_that_sent_no_query(self):
+        """2026-12-10 (revision E, item 18, after the spec critique): the upstream probe is compared only with a
+        default DNS probe that sent a query and got no good answer. One that found no IPv4 server to ask, or
+        could not read the resolver, has nothing to be compared with: no runuser, said so, in the one record;
+        no verdict, and the exit status is 1 all the same. status --upstream then runs the probe on its own, as
+        a first ON's preflight runs it (DOH_LIMIT)."""
+        def ipv6_only():
+            # resolv.conf rewritten between status' checks of it and the probe: no IPv4 server left to ask.
+            self.set_resolver(b'nameserver 2001:db8::53\n')
+            return self.original['dns_probe'](timeout=4)
+        def no_time():
+            # Its time spent before a first server could be asked: no query went out either.
+            return self.original['dns_probe'](timeout=0)
+        cases = (('no IPv4 server left to ask', ipv6_only, '默认 resolver 没有 IPv4 DNS（IPv6 仍按策略阻断）'),
+                 ('no time left to ask a first server', no_time, '默认 DNS 探测超时'),
+                 ('resolver not to be read', FileNotFoundError(2, 'No such file or directory'),
+                  '[Errno 2] No such file or directory'),
+                 ('resolver not to be parsed', ValueError('invalid nameserver line'), 'invalid nameserver line'))
+        for label, answer, detail in cases:
+            with self.subTest(label):
+                self.reset()
+                self.default_dns_answers(answer)
+                result, output = self.capture('status')
+                self.assertEqual(result, 1, output)
+                lines = output.splitlines()
+                failed = lines.index('配置完整，但默认 DNS 探测失败；请检查上游和服务日志。')
+                self.assertEqual(lines[failed - 1:], ['默认 DNS 连通性：' + detail, lines[failed], NOT_COMPARED])
+                self.assertEqual(self.syslog.records, [(syslog.LOG_WARNING, 'default DNS health probe failed: ' + detail
+                                                        + '; upstream DoH probe as xq-proxy: ' + NOT_COMPARED[len(UPSTREAM):])])
+                self.assertFalse([call for call in self.kernel.calls if call[0] == 'runuser'])
+                self.assertEqual((self.probes, self.kernel.handshakes, self.mutations()), ([4], [], []))
+        with self.subTest('asked for with --upstream: on its own, as a first ON\'s preflight'):
+            self.reset()
+            self.g['time'] = Clock()
+            self.default_dns_answers(ipv6_only)
+            result, output = self.capture('status', upstream=True)
+            self.assertEqual(result, 1, output)
+            self.assertEqual(output.splitlines()[-2:], [NOT_COMPARED, UPSTREAM_OK + TOOK])
+            self.assertNotIn('判断：', output)
+            self.assertEqual((self.probes, self.doh_limits(), self.runuser_bounds()), ([4], [8], [18]))
+
+    def test_revision_e_fix_an_upstream_slower_than_the_default_dns_budget_is_no_verdict_on_the_core(self):
+        """2026-12-10 (revision E, item 18, after the spec critique): status' upstream probe has the default DNS
+        probe's budget (STATUS_PROBE_LIMIT, 4 s; run() 10 s more): an upstream that answers only after 5 s fails
+        there, at the stage it was in, with the seconds it took, and the core is not blamed. A first ON's
+        preflight keeps DOH_LIMIT (8 s) and run()'s own bound: the same upstream passes it."""
+        def slow_upstream():
+            clock = Clock()
+            def slow(query):
+                clock.now += 5
+                answer = query[:2] + struct.pack('!HHHHH', 0x8180, 1, 1, 0, 0) + query[12:]
+                answer += b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x01\x2c\x00\x04\x60\x07\x80\xc6'
+                return b'HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n\r\n' + answer
+            self.g['time'] = clock
+            vars(self.kernel).update(probe_clock=clock, doh_reply=slow)
+        slow_upstream()
+        self.probe_result = TIMED_OUT
+        result, output = self.capture('status')
+        self.assertEqual(result, 1, output)
+        lines = output.splitlines()
+        failed = lines.index('配置完整，但默认 DNS 探测失败；请检查上游和服务日志。')
+        self.assertEqual(lines[failed + 1:], [
+            UPSTREAM + '经 Karing 向 cloudflare-dns.com（1.1.1.1:443） 的 DoH 查询没有得到应答：TimeoutError: timed out'
+            '（用时 5.0 秒）',
+            '判断：经 Karing 连上了 DoH 服务器，但没有得到 DNS 应答：故障多半在节点或 DoH 服务' + NOT_THE_CORE])
+        self.assertNotIn('故障多半在 WSL 内', output)
+        self.assertEqual((self.probes, self.doh_limits(), self.runuser_bounds()), ([4], [4], [14]))
+        # The same upstream, for a first ON from a clean OFF: within the preflight's 8 s.
+        self.reset()
+        self.make_off()
+        slow_upstream()
+        result, output = self.capture('on')
+        self.assertEqual(result, 0, output)
+        self.assertEqual((self.doh_limits(), self.runuser_bounds()), ([8], []))
+        self.assertNotIn(UPSTREAM, output)
+
+    def test_revision_e_fix_a_default_dns_that_answers_when_probed_again_is_no_verdict_on_the_core(self):
+        """2026-12-10 (revision E, items 5 and 18, after the spec critique): the upstream answered, and the
+        default DNS probed once more (within the same 4 s) answers now: the first query most likely timed out
+        on a slow upstream or a core just started. No verdict on the core; the exit status stays 1 (the first
+        probe failed), check says 1, and the one record carries both default DNS probes. A first ON, whose
+        core has just started and is slow on its first DoH, ends so too."""
+        recovered = [UPSTREAM_OK + TOOK, RERUN + PROBE_OK[1], RECOVERED]
+        record = (syslog.LOG_WARNING, 'default DNS health probe failed: 10.255.255.254: timed out; upstream DoH probe '
+                  'as xq-proxy: ' + UPSTREAM_OK[len(UPSTREAM):] + TOOK + '；默认 DNS 复测：' + PROBE_OK[1])
+        for label in ('status', 'check', 'a first ON'):
+            with self.subTest(label):
+                self.reset()
+                if label == 'a first ON':
+                    self.make_off()
+                self.g['time'] = Clock()
+                self.default_dns_answers(TIMED_OUT, PROBE_OK)
+                if label == 'check':
+                    result, output, err = self.check_entry()
+                    self.assertEqual(err, '')
+                    self.assertEqual(self.verdict(output), [CHECK_BLOCKED_LINE])
+                    output = output[:output.index('检查结果：')]
+                else:
+                    result, output = self.capture('on' if label == 'a first ON' else 'status')
+                self.assertEqual(result, 1, output)
+                self.assertEqual(output.splitlines()[-3:], recovered)
+                self.assertNotIn('故障多半在 WSL 内', output)
+                self.assertEqual(self.probes, [4, 4])
+                self.assertIn(record, self.syslog.records)
+
+    def test_revision_e_fix_no_verdict_on_a_core_that_was_not_one_process_through_the_probes(self):
+        """2026-12-10 (revision E, item 18, after the spec critique): the fault is put in the core only for one
+        active as the same process (MainPID) before the first default DNS probe and after the second. A core
+        restarted or stopped in between, or one whose state cannot be read before or after, gets no verdict:
+        said, with xq_proxystatus again later. Nor does a default DNS probed again that sent no query."""
+        bus = (1, 'Failed to connect to bus: Host is down')
+        unverified = '判断：无法核实探测期间代理核心是否退出或重启（{}），无法判断；稍后执行 xq_proxystatus 复查'
+        def no_main_pid():
+            run = self.kernel.run
+            def shown(args, **kwargs):
+                result = run(args, **kwargs)
+                if tuple(args[1:]) == QUICK_CORE_SHOW[1:]:
+                    result.stdout = ''.join(line + '\n' for line in result.stdout.splitlines()
+                                            if not line.startswith('MainPID='))
+                return result
+            self.g['run'] = shown
+        restarted = '判断：探测期间代理核心退出或重启了（MainPID 4242 → 4243），无法判断；稍后执行 xq_proxystatus 复查'
+        def restart():
+            self.kernel.main_pid = str(int(self.kernel.main_pid) + 1)
+        def stop():
+            self.kernel.core = False
+        def unreadable(first):
+            shows = []
+            def answer(args, data):
+                if args == QUICK_CORE_SHOW:
+                    shows.append(args)
+                    self.kernel.core_state_error = bus if (len(shows) == 1) == first else None
+            self.kernel.on_call = answer
+        cases = (('restarted during the first default DNS probe', 'first', restart, restarted),
+                 ('restarted while the default DNS is probed again', 'rerun', restart, restarted),
+                 ('restarted during the upstream probe', 'handshake', restart, restarted),
+                 ('stopped while the default DNS is probed again', 'rerun', stop,
+                  '判断：探测期间代理核心退出或重启了（MainPID 4242 → 0（inactive）），无法判断；稍后执行 xq_proxystatus 复查'),
+                 ('its state not to be read before', 'before', lambda: unreadable(True),
+                  '判断：无法核实探测期间代理核心是否退出或重启（无法查询 xq-proxy.service：Failed to connect to bus: '
+                  'Host is down），无法判断；稍后执行 xq_proxystatus 复查'),
+                 ('its state not to be read after', 'before', lambda: unreadable(False),
+                  '判断：无法核实探测期间代理核心是否退出或重启（无法查询 xq-proxy.service：Failed to connect to bus: '
+                  'Host is down），无法判断；稍后执行 xq_proxystatus 复查'),
+                 ('its MainPID not shown', 'before', no_main_pid,
+                  unverified.format('systemctl show xq-proxy.service 缺少 ActiveState 或 MainPID')))
+        for label, when, change, verdict in cases:
+            with self.subTest(label):
+                self.reset()
+                self.g['time'] = Clock()
+                if when == 'first':
+                    # The core read before this probe, as the likeliest cause of its failure: crashed, and
+                    # restarted by systemd while it ran.
+                    self.default_dns_answers(lambda: (change(), TIMED_OUT)[1], TIMED_OUT)
+                elif when == 'rerun':
+                    self.default_dns_answers(TIMED_OUT, lambda: (change(), TIMED_OUT)[1])
+                else:
+                    self.probe_result = TIMED_OUT
+                    if when == 'handshake':
+                        self.kernel.on_handshake = change
+                    else:
+                        change()
+                result, output = self.capture('status')
+                self.assertEqual(result, 1, output)
+                self.assertEqual(output.splitlines()[-3:], [UPSTREAM_OK + TOOK, RERUN + TIMED_OUT[1], verdict])
+                self.assertNotIn('故障多半在 WSL 内', output)
+                self.assertEqual(self.mutations(), [])
+        with self.subTest('the default DNS probed again sends no query'):
+            self.reset()
+            self.g['time'] = Clock()
+            self.default_dns_answers(TIMED_OUT, FileNotFoundError(2, 'No such file or directory'))
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertEqual(output.splitlines()[-3:], [UPSTREAM_OK + TOOK, RERUN + '[Errno 2] No such file or directory',
+                                                        '判断：默认 DNS 复测没有发出查询，无法对照；稍后执行 xq_proxystatus 复查'])
+        with self.subTest('a core seen the same, but not running as one'):
+            # States status never probes in (it names them first), as core_verdict() judges them all the same.
+            for same in (('deactivating', '4242'), ('active', '0')):
+                self.assertTrue(self.g['core_verdict'](1.0, (same, None), (same, None)).startswith(
+                    '探测期间代理核心退出或重启了（MainPID '), same)
+            self.assertTrue(self.g['core_verdict'](1.0, (('active', '4242'), None), (('active', '4242'), None)).startswith(
+                '绕过核心、经 Karing 的同一 DoH 查询正常（用时 1.0 秒）'))
+
+    def test_revision_e_fix_an_upstream_probe_that_did_not_run_to_its_end_tells_nothing_of_the_upstream(self):
+        """2026-12-10 (revision E, item 18, after the spec critique): run() bounds status' probe at its limit and
+        10 s more (14 s after a failed default DNS probe, 18 s for status --upstream on its own), never at its
+        default 35 s; a first ON's preflight keeps run()'s own bound. A probe that does not end in time, cannot
+        be started, or ends in an exit status of no stage (runuser, the interpreter) tells nothing of the
+        upstream: said so, with no verdict, and status --upstream fails."""
+        def stuck():
+            run = self.kernel.run
+            def bounded(args, **kwargs):
+                if args[0] == '/usr/sbin/runuser':
+                    raise RuntimeError(' '.join(args) + f'：{kwargs.get("timeout", 35)} 秒内没有完成')
+                return run(args, **kwargs)
+            self.g['run'] = bounded
+        def not_started():
+            run = self.kernel.run
+            def missing(args, **kwargs):
+                if args[0] == '/usr/sbin/runuser':
+                    raise FileNotFoundError(2, 'No such file or directory', '/usr/sbin/runuser')
+                return run(args, **kwargs)
+            self.g['run'] = missing
+        failed = '以 xq-proxy 身份运行探测失败（'
+        traceback_text = 'Traceback (most recent call last):\n  File "<string>", line 1\nSyntaxError: invalid syntax\n'
+        cases = (('run() gives up on it', stuck, (failed + '14 秒内没有完成）', failed + '18 秒内没有完成）')),
+                 ('runuser cannot be started', not_started,
+                  (failed + "[Errno 2] No such file or directory: '/usr/sbin/runuser'）",) * 2),
+                 ('runuser refuses', lambda: setattr(self.kernel, 'runuser_error',
+                                                     (1, 'runuser: cannot set groups: Operation not permitted\n')),
+                  ('无法以 xq-proxy 身份执行 Karing 握手检查：runuser: cannot set groups: Operation not permitted',) * 2),
+                 ('the interpreter fails', lambda: setattr(self.kernel, 'runuser_error', (1, traceback_text)),
+                  ('无法以 xq-proxy 身份执行 Karing 握手检查：Traceback (most recent call last): |   File "<string>", '
+                   'line 1 | SyntaxError: invalid syntax',) * 2),
+                 ('an exit status of no stage', lambda: setattr(self.kernel, 'runuser_error', (2, '')),
+                  ('无法以 xq-proxy 身份执行 Karing 握手检查：exit 2',) * 2))
+        for label, setup, (after_failure, on_its_own) in cases:
+            with self.subTest(label, when='after a failed default DNS probe'):
+                self.reset()
+                setup()
+                self.probe_result = TIMED_OUT
+                result, output = self.capture('status')
+                self.assertEqual(result, 1, output)
+                self.assertEqual(output.splitlines()[-1], UPSTREAM + after_failure + UNTOLD)
+                self.assertNotIn('判断：', output)
+                self.assertEqual(self.syslog.records, [(syslog.LOG_WARNING, 'default DNS health probe failed: 10.255.255.254: '
+                                                        'timed out; upstream DoH probe as xq-proxy: ' + after_failure + UNTOLD)])
+            with self.subTest(label, when='status --upstream'):
+                self.reset()
+                setup()
+                result, output = self.capture('status', upstream=True)
+                self.assertEqual(result, 1, output)
+                self.assertEqual(output.splitlines()[-2:], ['默认 DNS 连通性：' + PROBE_OK[1], UPSTREAM + on_its_own + UNTOLD])
+                self.assertNotIn('判断：', output)
+        with self.subTest('the bounds run() is given'):
+            def given():
+                # What run() is called with for a probe as the core account: its arguments past the command.
+                calls, run = [], self.kernel.run
+                def recorded(args, **kwargs):
+                    if args[0] == '/usr/sbin/runuser':
+                        calls.append(kwargs)
+                    return run(args, **kwargs)
+                self.g['run'] = recorded
+                return calls
+            self.reset()
+            calls = given()
+            self.probe_result = TIMED_OUT
+            self.capture('status')
+            self.assertEqual((self.doh_limits(), self.runuser_bounds(), calls), ([4], [14], [{'check': False, 'timeout': 14}]))
+            self.reset()
+            calls = given()
+            self.capture('status', upstream=True)
+            self.assertEqual((self.doh_limits(), self.runuser_bounds(), calls), ([8], [18], [{'check': False, 'timeout': 18}]))
+            # A first ON's preflight: run()'s own bound, as before.
+            self.reset()
+            self.make_off()
+            calls = given()
+            self.assertEqual(self.capture('on')[0], 0)
+            self.assertEqual((self.doh_limits(), self.runuser_bounds(), calls), ([8], [], [{'check': False}]))
+
+    def test_revision_e_fix_status_upstream_never_probes_past_rules_of_this_feature_it_cannot_vouch_for(self):
+        """2026-12-10 (revision E, item 18, after the spec critique): this feature's own rules must not be what
+        stops the probe. ON, it runs past a guard verified as the one on record, or none at all; OFF, only
+        with no guard of this feature loaded. Otherwise no runuser: said so, and status --upstream fails."""
+        unverified = UPSTREAM + '未探测：本机防直连规则未经核实，探测可能被它拦下'
+        left = UPSTREAM + '未探测：OFF 状态仍加载着防直连规则或无法核实，探测可能被它拦下'
+        failure = (1, 'netlink: Error: cache initialization failed: Operation not permitted')
+        def off_unlisted():
+            self.make_off()
+            self.kernel.tables_error = failure
+        cases = (('ON, the guard\'s output chain flushed', lambda: self.lose_guard('chain flushed'), unverified),
+                 ('ON, nft cannot list its tables', lambda: setattr(self.kernel, 'tables_error', failure), unverified),
+                 ('OFF, the guard of an OFF that did not complete', self.off_not_completed, left),
+                 ('OFF, nft cannot list its tables', off_unlisted, left))
+        for label, setup, said in cases:
+            with self.subTest(label):
+                self.reset()
+                setup()
+                self.kernel.calls.clear()
+                result, output = self.capture('status', upstream=True)
+                self.assertEqual(result, 1, output)
+                self.assertEqual(output.splitlines()[-1], said)
+                self.assertFalse([call for call in self.kernel.calls if call[0] == 'runuser'])
+                self.assertEqual((self.kernel.handshakes, self.syslog.records), ([], []))
+        with self.subTest('ON, the guard table gone: nothing of this feature in the way'):
+            self.reset()
+            self.g['time'] = Clock()
+            self.lose_guard('table deleted')
+            result, output = self.capture('status', upstream=True)
+            self.assertEqual(result, 1, output)
+            self.assertEqual(output.splitlines()[-1], UPSTREAM_OK + TOOK)
+
+    def test_revision_e_fix_check_never_calls_an_off_that_did_not_complete_direct_by_design(self):
+        """2026-12-10 (revision E, item 5, after the spec critique): an OFF stopped after the core (the ON marker
+        gone, the block-only guard and the rules left: traffic blocked, not direct) is 3 with the line that
+        points at what status listed, never the clean OFF's; an OFF as the installer leaves it is the clean
+        one. Neither sends a packet or changes anything."""
+        self.off_not_completed()
+        self.kernel.calls.clear()
+        before = self.switch_state()
+        code, out, err = self.check_entry()
+        self.assertEqual((code, err), (3, ''), out)
+        self.assertIn('代理状态：OFF，但存在残留配置', out)
+        self.assertIn('建议执行：xq_proxyoff 清理残留配置', out)
+        self.assertEqual(self.verdict(out), [CHECK_OFF_LISTED])
+        self.assertNotIn(CHECK_OFF_CLEAN, out)
+        self.assertEqual((self.probes, self.kernel.handshakes, self.mutations(), self.syslog.records), ([], [], [], []))
+        self.assertEqual(self.switch_state(), before)
+        with self.subTest('as the installer leaves it'):
+            self.reset()
+            self.fresh_install()
+            code, out, err = self.check_entry()
+            self.assertEqual((code, err), (3, ''), out)
+            self.assertEqual(self.verdict(out), [CHECK_OFF_CLEAN])
+            self.assertEqual((self.probes, self.kernel.handshakes, self.mutations()), ([], [], []))
+
+    def test_revision_e_fix_check_goes_by_what_status_itself_read(self):
+        """2026-12-10 (revision E, item 5, after the spec critique): check goes by what status read, never by a
+        read of its own. The ON marker removed after check started, before status read it: status' OFF, 3, by
+        what it listed (never 0, nor a verdict on a guard status did not judge as ON's). Whatever status
+        returns: 0 only where it read ON and the guard 'full'; where it read OFF, 3; where it said neither, 2."""
+        real = self.g['status']
+        def marker_gone(outcome=None, **kwargs):
+            self.enabled.unlink()
+            return real(outcome, **kwargs)
+        self.g['status'] = marker_gone
+        code, out, err = self.check_entry()
+        self.assertEqual((code, err), (3, ''), out)
+        self.assertIn('代理状态：OFF，但存在残留配置', out)
+        self.assertEqual(self.verdict(out), [CHECK_OFF_LISTED])
+        rows = ((None, 'full', 0, [CHECK_UNVERIFIED_LINE, FIND_OUT]),
+                (None, None, 1, [CHECK_UNVERIFIED_LINE, FIND_OUT]),
+                (None, 'missing', 1, [CHECK_UNVERIFIED_LINE, FIND_OUT]),
+                (False, 'full', 0, [CHECK_OFF_CLEAN]),
+                (False, None, 0, [CHECK_OFF_CLEAN]),
+                (False, None, 1, [CHECK_OFF_LISTED]),
+                (True, None, 0, [CHECK_UNVERIFIED_LINE, FIND_OUT]),
+                (True, 'full', 0, [CHECK_HEALTHY_LINE]))
+        for enabled, condition, result, verdict in rows:
+            with self.subTest(enabled=enabled, condition=condition, status=result):
+                self.reset()
+                def status(outcome=None, **kwargs):
+                    outcome.update(condition=condition, recovery=False)
+                    if enabled is not None:
+                        outcome['enabled'] = enabled
+                    return result
+                self.g['status'] = status
+                code, out = self.capture('check')
+                self.assertEqual(self.verdict(out), verdict)
+                self.assertEqual(code, int(verdict[0][len('检查结果：')]))
+
+    def test_revision_e_fix_check_says_2_for_a_guard_that_changed_while_it_checked(self):
+        """2026-12-10 (revision E, item 5, after the spec critique): the guard status found verified is found so
+        once more before 0 or 1. Deleted, flushed or reloaded meanwhile, or not to be listed or read again:
+        2, never 0 or 1, with what mends it and to check again."""
+        failure = (1, 'netlink: Error: cache initialization failed: Operation not permitted')
+        def right_before_the_probe(change):
+            # After the last command status runs before its default DNS probe.
+            def hook(args, data):
+                if args == QUICK_CORE_SHOW:
+                    self.kernel.after_call = None
+                    change()
+            self.kernel.after_call = hook
+        def reloaded():
+            # Someone else's nft -f of the table: the same rules and one more, as loaded, not on record.
+            self.kernel.table = self.kernel.table.replace('        oifname "lo" counter accept\n',
+                                                          '        oifname "lo" counter accept\n'
+                                                          '        meta l4proto icmp counter accept\n', 1)
+        def during_upstream(change):
+            self.probe_result = TIMED_OUT
+            self.kernel.on_handshake = change
+        cases = (('table deleted right before the default DNS probe',
+                  lambda: right_before_the_probe(lambda: self.lose_guard('table deleted'))),
+                 ('output chain flushed during the default DNS probe',
+                  lambda: self.default_dns_answers(lambda: (self.lose_guard('chain flushed'), PROBE_OK)[1])),
+                 ('the table reloaded by someone else', lambda: right_before_the_probe(reloaded)),
+                 ('nft cannot list its tables any more',
+                  lambda: self.default_dns_answers(lambda: (setattr(self.kernel, 'tables_error', failure), PROBE_OK)[1])),
+                 ('the record not to be read any more',
+                  lambda: self.default_dns_answers(lambda: (self.statefile.write_text('{"phase": "act'), PROBE_OK)[1])),
+                 ('table deleted during the upstream probe, the default DNS failing',
+                  lambda: during_upstream(lambda: self.lose_guard('table deleted'))))
+        for label, setup in cases:
+            with self.subTest(label):
+                self.reset()
+                self.g['time'] = Clock()
+                setup()
+                code, out, err = self.check_entry()
+                self.assertEqual((code, err), (2, ''), out)
+                self.assertEqual(self.verdict(out), [CHECK_CHANGED_LINE, RELOAD_AND_CHECK])
+                self.assertEqual(self.mutations(), [])
+
+    def test_revision_e_fix_every_check_ends_with_its_result_line(self):
+        """2026-12-10 (revision E, item 5, after the spec critique): whatever check ends in, its own lines on
+        stdout end it, from its result on: '检查结果：N（…）' with N its exit status, the only such line, then
+        what it means and what mends it, if anything. A check that reaches no verdict ends with its result
+        line: every way it can fail (an ordinary account, another namespace, arguments it does not take, an
+        error on the way, a state record without a field); stderr says the failure in full. So does a
+        check skipped."""
+        def core_stopped():
+            self.kernel.core = False
+            self.kernel.tun_gone()
+        def other_namespace():
+            other = self.host/'other-net'
+            other.write_text('')
+            (self.host/'self-net').unlink()
+            (self.host/'self-net').symlink_to(other)
+        def failing(exc):
+            def raising(*args, **kwargs):
+                raise exc
+            self.g['configuration_issues'] = raising
+        configuration_issues = self.g['configuration_issues']
+        unfinished = '检查结果：2（未能完成检查：'
+        cases = (('healthy ON', None, ('check',), '检查结果：0（'),
+                 ('ON, the core stopped', core_stopped, ('check',), '检查结果：1（'),
+                 ('ON, the guard flushed', lambda: self.lose_guard('chain flushed'), ('check',), '检查结果：2（'),
+                 ('clean OFF', self.make_off, ('check',), '检查结果：3（'),
+                 ('another namespace', other_namespace, ('check',), unfinished + '当前不在宿主（PID 1）的网络命名空间中'),
+                 ('arguments it does not take', None, ('check', 'now'), unfinished + '参数不对'),
+                 ('an error on the way', lambda: failing(RuntimeError('simulated failure')), ('check',),
+                  unfinished + 'simulated failure；'),
+                 ('a state record without a field', lambda: failing(KeyError('uid')), ('check',),
+                  unfinished + '状态记录 '))
+        for label, setup, argv, start in cases:
+            with self.subTest(label):
+                self.reset()
+                self.g['configuration_issues'] = configuration_issues
+                if setup:
+                    setup()
+                code, out, err = self.check_entry(*argv)
+                result, *rest = self.verdict(out)
+                self.assertTrue(result.startswith(start) and result.endswith('）'), out + err)
+                self.assertEqual(code, int(result[len('检查结果：')]), out + err)
+                self.assertTrue(all(line.startswith(('说明：', '处理：')) for line in rest), rest)
+                if start.startswith(unfinished):
+                    self.assertEqual(rest, [])
+                    self.assertTrue(result.endswith('；不能确认没有直连）') and len(result) <= 120, result)
+                    self.assertTrue(err.startswith('xq-proxy: '), err)
+        self.g['configuration_issues'] = configuration_issues
+        with self.subTest('an ordinary account'):
+            self.reset()
+            self.g['os'] = Euid(1000)
+            code, out, err = self.run_entry(None, argv=['xq-proxyctl', 'check'])
+            self.assertEqual((code, out, err), (2, unfinished + '需要 root 权限，请用 sudo 执行；不能确认没有直连）\n',
+                                                'xq-proxy: ' + NEED_ROOT + '\n'))
+        with self.subTest('skipped: another controller holds the lock'):
+            self.reset()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.as_root('status'), 0)
+            with open(self.lock_dir/'lock', 'rb') as other:
+                fcntl.flock(other, fcntl.LOCK_EX)
+                code, out, err = self.check_entry()
+            self.assertEqual((code, out, err), (4, CHECK_BUSY + '\n', ''))
+
+    def test_revision_e_fix_check_that_fails_gives_no_hint_written_for_a_failed_on_or_off(self):
+        """2026-12-10 (revision E, item 5, after the spec critique): the hint after a failure says what an ON or
+        OFF that failed left (the network not reverted, the guard missing, an OFF to finish). check changes
+        nothing, and gives none: on stderr the message alone, recorded as before, then its result line.
+        status, failing the same way, still gives it."""
+        missing = ('防直连规则表缺失：DNS 和绑定物理网卡的程序可能正在直连。'
+                   '请执行 sudo xq-proxyctl on 重建，或执行 sudo xq-proxyctl off 恢复原网络。')
+        originals = {name: self.g[name] for name in ('configuration_issues', 'zone_issues')}
+        def raising(*args, **kwargs):
+            raise RuntimeError('simulated failure')
+        cases = (('ON, its guard loaded', None, 'configuration_issues', OFF_HINT),
+                 ('ON, its guard table gone', lambda: self.lose_guard('table deleted'), 'configuration_issues', missing),
+                 ('an OFF that did not complete', self.off_not_completed, 'zone_issues', INCOMPLETE_OFF))
+        for label, setup, broken, hint in cases:
+            for command in ('check', 'status'):
+                with self.subTest(label, command=command):
+                    self.reset()
+                    self.g.update(originals)
+                    if setup:
+                        setup()
+                    self.g[broken] = raising
+                    code, out, err = self.check_entry(command)
+                    if command == 'check':
+                        self.assertEqual((code, err), (2, 'xq-proxy: simulated failure\n'), out)
+                        self.assertEqual(out.splitlines()[-1], CHECK_UNFINISHED.format('simulated failure'))
+                    else:
+                        self.assertEqual((code, err), (1, 'xq-proxy: simulated failure\n' + hint + '\n'), out)
+                    self.assertEqual(self.syslog.records, [(syslog.LOG_ERR, 'controller failed: simulated failure')])
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

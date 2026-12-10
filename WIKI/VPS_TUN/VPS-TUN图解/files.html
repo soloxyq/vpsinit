@@ -277,7 +277,7 @@ footer code { font-family: var(--mono); font-size: .92em; }
             </li>
             <li><span class="dir">xq-tun/</span>
               <ul>
-                <li><div class="row"><span class="nm">sing-box.json</span><span class="b new">新增</span><span class="md">房间</span></div><span class="ds">房间核心的配置</span></li>
+                <li><div class="row"><span class="nm">sing-box.json</span><span class="b new">新增</span><span class="md">房间</span></div><span class="ds">房间核心的配置（12-10 放开普通 UDP）</span></li>
                 <li><div class="row"><span class="nm">settings.json</span><span class="b new">新增</span><span class="md">房间</span></div><span class="ds">用户 xuqian、上游 .34:4066</span></li>
                 <li><div class="row"><span class="nm">managed-by</span><span class="b new">新增</span><span class="md">房间</span></div><span class="ds">归属标记</span></li>
               </ul>
@@ -297,7 +297,7 @@ footer code { font-family: var(--mono); font-size: .92em; }
             <li><span class="dir">sbin/</span>
               <ul>
                 <li><div class="row"><span class="nm">xq-user-proxyctl</span><span class="b new">新增</span><span class="md">用户级</span></div><span class="ds">开关：on / off / status</span></li>
-                <li><div class="row"><span class="nm">xq-tunctl</span><span class="b new">新增</span><span class="md">房间</span></div><span class="ds">建房、启停、进房</span></li>
+                <li><div class="row"><span class="nm">xq-tunctl</span><span class="b new">新增</span><span class="md">房间</span></div><span class="ds">建房、启停、进房（12-10 改两行说明文字）</span></li>
               </ul>
             </li>
             <li><span class="dir">bin/</span>
@@ -366,7 +366,7 @@ footer code { font-family: var(--mono); font-size: .92em; }
             </li>
             <li><span class="dir">backups/</span>
               <ul>
-                <li><div class="row"><span class="nm">xq-*/（14 个目录）</span><span class="b bak">备份</span></div><span class="ds">每次安装、更新前的快照，见下方时间线</span></li>
+                <li><div class="row"><span class="nm">xq-*/（15 个目录）</span><span class="b bak">备份</span></div><span class="ds">每次安装、更新前的快照，见下方时间线</span></li>
                 <li><div class="row"><span class="nm">xq-user-proxyctl-before-*（9 个文件）</span><span class="b bak">备份</span><span class="md">用户级</span></div><span class="ds">11-15 晚上起每次单独替换控制器前的旧控制器（7 个），以及 11-15 重载规则前后的规则表（2 个 .nft-*.txt），见下方时间线</span></li>
               </ul>
             </li>
@@ -374,7 +374,7 @@ footer code { font-family: var(--mono); font-size: .92em; }
         </section>
 
       </div>
-      <figcaption>「用户级」指 <code>xq_proxyon</code>，「房间」指 <code>xq_tun run</code>。当前用户级控制器为 2026-12-10 版（指纹 <code>6b50f9964b3a</code>，12-10 03:04 部署，同时换了核心配置），服务定义为 2026-12-09 版（12-10 01:08 部署），共用的 <code>xq-tun.bash</code> 为 12-06 修订；11-15 升级之后的每次替换和备份见下方时间线。房间模式自己的控制器与服务没有被这些用户级更新改动。</figcaption>
+      <figcaption>「用户级」指 <code>xq_proxyon</code>，「房间」指 <code>xq_tun run</code>。当前用户级控制器为 2026-12-10 版（指纹 <code>6b50f9964b3a</code>，12-10 03:04 部署，同时换了核心配置），服务定义为 2026-12-09 版（12-10 01:08 部署），共用的 <code>xq-tun.bash</code> 为 12-06 修订；11-15 升级之后的每次替换和备份见下方时间线。房间模式自己的控制器与服务没有被这些用户级更新改动；它的控制器和核心配置在 12-10 05:54 另行更新（放开普通 UDP），服务定义没有动。</figcaption>
     </figure>
   </section>
 
@@ -567,6 +567,10 @@ footer code { font-family: var(--mono); font-size: .92em; }
               <div class="ev"><b>部署 12-10 版（控制器 <code class="inline">6b50f9964b3a</code> 与核心配置）</b>
                 <ul class="chips"><li>xq-user-proxyctl</li><li>sing-box.json</li><li>不经 OFF</li><li>核心重启约 1 秒</li><li>普通 UDP 经上游</li></ul>
                 <p class="bk">备份 xq-user-tun-before-20261210udp-20261210-030357</p></div></li>
+            <li><time>05:54</time><span class="rail" aria-hidden="true"></span>
+              <div class="ev"><b>房间模式放开普通 UDP（控制器 <code class="inline">20adf5d2d765</code> 与核心配置）</b>
+                <ul class="chips"><li>xq-tunctl</li><li>/etc/xq-tun/sing-box.json</li><li>房间里没有程序</li><li>核心重启 0.2 秒</li><li>普通 UDP 经上游</li></ul>
+                <p class="bk">备份 xq-tun-before-20261210udp-20261210-055433</p></div></li>
           </ol>
         </section>
       </div>

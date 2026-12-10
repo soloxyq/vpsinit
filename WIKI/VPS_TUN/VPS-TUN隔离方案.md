@@ -65,16 +65,18 @@ sing-box `1.14.0` 起支持 TUN 的 `netns` 字段，能把接口及自动路由
 
 - IPv4 TCP 经 SOCKS5；忽略代理环境变量的应用也会进入 TUN。
 - DNS 的 UDP/TCP 53 请求由 TUN 接收，再经 SOCKS5 上的 DoH 查询，不使用宿主解析器。
-- 普通 UDP 首期明确拒绝；DNS 的 UDP 请求按上一条处理。需要 QUIC/STUN 等协议时，先验证上游 UDP，再启用。2026-12-10：上游的 UDP 验证通过，仓库里的配置和控制器已改为转发普通 UDP（尚未部署到 Mico-system），见[安装包说明](scripts/xq-tun/README.md#普通-udp)。
+- 普通 UDP 首期明确拒绝；DNS 的 UDP 请求按上一条处理。需要 QUIC/STUN 等协议时，先验证上游 UDP，再启用。2026-12-10：上游的 UDP 验证通过，配置和控制器已改为转发普通 UDP，同日部署到 Mico-system，见[安装包说明](scripts/xq-tun/README.md#普通-udp)和[部署记录](VPS-TUN部署记录.md#2026-12-10普通-udp-经上游转发)。
 - IPv6 公网流量明确阻断，不调整宿主 IPv6 配置。
 - 不保证 ICMP/ping 可用；SOCKS5 不是任意 IP 协议隧道。用 HTTPS 与 DNS 验收。
 - “代理端口可用”只证明已测试请求能够转发；上游是否对所有目标采用全代理策略，仍由 `192.168.5.34` 上的服务配置决定。
 
 SOCKS 出站可通过 `network: "tcp"` 限定首期传输；后续只有在 SOCKS5 UDP ASSOCIATE 和实际数据回包都成功后才开放普通 UDP。不能把 UDP ASSOCIATE 成功等同于端到端可用，也不能未经上游支持就开启 `udp_over_tcp`。[SOCKS 出站](https://sing-box.sagernet.org/configuration/outbound/socks/)、[UDP over TCP](https://sing-box.sagernet.org/configuration/shared/udp-over-tcp/)
 
+2026-12-10 这两项都测通过，出站的 `network` 限定随之去掉；没有开启 `udp_over_tcp`。
+
 ## 核心配置
 
-已安装到 `/etc/xq-tun/sing-box.json`。此配置按 `1.14.4` 编写，已通过该版本实际二进制的 `sing-box check` 和宿主 TUN 验收。
+已安装到 `/etc/xq-tun/sing-box.json`。此配置按 `1.14.4` 编写，已通过该版本实际二进制的 `sing-box check` 和宿主 TUN 验收。下面是 2026-12-10 起的内容（普通 UDP 经上游转发）。
 
 ```json
 {
@@ -121,8 +123,7 @@ SOCKS 出站可通过 `network: "tcp"` 限定首期传输；后续只有在 SOCK
       "tag": "upstream",
       "server": "192.168.5.34",
       "server_port": 4066,
-      "version": "5",
-      "network": "tcp"
+      "version": "5"
     }
   ],
   "route": {
@@ -133,7 +134,7 @@ SOCKS 出站可通过 `network: "tcp"` 限定首期传输；后续只有在 SOCK
         "action": "hijack-dns"
       },
       {
-        "network": ["udp", "icmp"],
+        "network": ["icmp"],
         "action": "reject"
       }
     ],
@@ -142,7 +143,7 @@ SOCKS 出站可通过 `network: "tcp"` 限定首期传输；后续只有在 SOCK
 }
 ```
 
-DNS 规则排在 UDP 拒绝规则之前。DoH 地址直接使用 IP，TLS 校验名称单独设置，`detour` 明确指向代理；不需要宿主 DNS 做启动解析。[HTTPS DNS 配置](https://sing-box.sagernet.org/configuration/dns/server/https/)、[Dial Fields](https://sing-box.sagernet.org/configuration/shared/dial/)
+DNS 规则排在最前：发往 53 端口的 UDP 先被接管，不会当作普通 UDP 交给上游。第二条规则只拒绝 ICMP；2026-12-10 之前它还拒绝普通 UDP，上游出站也限定为 `"network": "tcp"`。DoH 地址直接使用 IP，TLS 校验名称单独设置，`detour` 明确指向代理；不需要宿主 DNS 做启动解析。[HTTPS DNS 配置](https://sing-box.sagernet.org/configuration/dns/server/https/)、[Dial Fields](https://sing-box.sagernet.org/configuration/shared/dial/)
 
 `dns_mode: "disabled"` 关闭自动原生 DNS 配置；DNS 接管由显式规则和应用的专属 resolver 文件完成。核心服务必须留在宿主网络，不能再给整个服务设置 `NetworkNamespacePath=/run/netns/xq-tun`，否则它将失去通往上游的宿主链路。只有 TUN inbound 填 `netns`，SOCKS outbound 不填此字段。
 
@@ -203,7 +204,7 @@ exit               从独立 shell 返回原父 shell
 | namespace 检查 | 应用与宿主的 `/proc/self/ns/net` 不同；应用只看到 `lo` 和 TUN，UID 为 `1006`、无有效管理能力 |
 | 强制忽略环境代理的 HTTPS | 在隔离环境运行 `curl --disable --proxy '' --noproxy '*' https://api.ipify.org` 成功，经上游出站 |
 | DNS UDP/TCP 与 libc 解析 | `dig`、`dig +tcp`、`getent ahostsv4` 成功；应用 resolver 指向 `172.30.255.2`，核心 DNS 经 DoH/SOCKS |
-| IPv6 / 普通 UDP / ICMP | 首期按设计失败；没有经物理接口直连的回退 |
+| IPv6 / 普通 UDP / ICMP | 首期按设计失败；没有经物理接口直连的回退。2026-12-10 起普通 UDP 经上游转发 |
 | 停止核心 | 已存在的隔离 shell 内 HTTPS、DNS 均失败；普通宿主 SSH 和容器不受影响 |
 | 核心恢复 | 同一命名空间中的新连接恢复，不需要把应用搬回宿主网络 |
 | 上游故障 | 连接失败且无 direct fallback；测试范围只限本功能，不关闭其他人的代理服务 |

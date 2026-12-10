@@ -106,8 +106,46 @@ xq_tun start
 
 以上测试记录的是当时的子 shell 开关，不能作为现在同名函数的操作说明。当前执行 `source ~/.bashrc` 会加载用户级开关；独立环境的现行入口见[独立模式说明](scripts/xq-tun/README.md)。
 
+## 2026-12-10：普通 UDP 经上游转发
+
+按用户 2026-12-10 的要求，房间模式与用户级模式同步：房间里的普通公网 UDP 由核心经上游的 SOCKS5 UDP 转发，此前由配置拒绝。改动是核心配置两处和控制器两行说明文字，见[安装包说明](scripts/xq-tun/README.md#普通-udp)。命名空间、guard、两个服务单元、入口 `xq_tun` 和 sing-box 二进制都没有动。
+
+部署没有用安装器，只替换两个文件并重启房间的核心（服务器时间 05:54）：
+
+1. 核对前提：安装着的控制器和配置与仓库里改动前的版本逐字节相同；`xq-tun.service` 为 `active`，`MainPID` 是 `2460344`（2026-11-13 22:01 启动），`NRestarts=0`；房间里没有程序（`ip netns pids xq-tun` 为空），重启核心不会打断谁；控制器 `check` 返回 0；房间用的 sing-box 1.14.4 对新配置执行 `sing-box check` 通过。
+2. 改动前在房间里探测一遍（经控制器的 `run`，以 xuqian 身份）：域名解析和 HTTPS 正常，出口 `<代理出口 IP>`；发往两个 STUN 服务器、NTP 和 `208.67.222.222:5353` 的 UDP 都得到 `ECONNREFUSED`；发往 `172.30.255.2:53` 和 `8.8.8.8:53` 的 DNS 查询有应答（由核心接管）。
+3. 备份到 `/var/backups/xq-tun-before-20261210udp-20261210-055433/`（两个原文件、`SHA256SUMS`、替换前服务的 `MainPID` 和 `NRestarts`），回读校验通过。
+4. 两个文件各自先写到目标目录里的临时文件名，核对摘要（配置再过一次 `sing-box check`）之后改名，先配置、后控制器（05:54:34）。
+5. 新控制器的 `restart` 返回 0。服务日志里 systemd 的记录：05:54:34.372 `Stopping`，05:54:34.502 `Stopped`，05:54:34.524 `Starting`，05:54:34.602 `Started`。核心 `MainPID` `2460344` → `2530853`，`NRestarts=0`。
+6. 核对（05:54:36–05:54:49）：两个文件的 SHA256、属主和权限；`check`、`status` 返回 0，`status` 的上游一行以 `(TCP and UDP)` 结尾；命名空间（inode）、`xq-tun-netns.service` 的状态、guard 的规则文本（`nft --stateless list table inet xq_tun_guard`）、房间里的网卡名和两个 resolver 文件与部署前相同；宿主的 nft 规则集、IPv4 和 IPv6 的策略规则与路由和部署前相同；用户级的 `xq-user-proxy.service` 没有动（`MainPID` 仍是 `2068376`）。
+7. 部署后在房间里重复同一组探测：域名解析和 HTTPS 正常，出口不变；Cloudflare 和 Google 的 STUN 服务器看到的来源都是 `<代理出口 IP>`，与 HTTPS 出口相同；NTP（`time.cloudflare.com:123`）有应答，与本机时间相差 0.1 秒；发往 `208.67.222.222:5353` 的 DNS 查询（不是 53 端口，按普通 UDP 转发）有应答；发往 `172.30.255.2:53` 和 `8.8.8.8:53` 的查询仍由核心接管，1 ms 内应答；发往一个没有服务的公网 UDP 端口，等满 6 秒超时，不再是 `ECONNREFUSED`。
+8. 按[安装包说明](scripts/xq-tun/README.md#普通-udp)写给读者的办法再查一遍（05:56，经 `xq_tun run`，脚本从标准输入读入）：打印的“UDP 出口”与 `xq_tun run curl --disable --noproxy '*' https://icanhazip.com` 的结果相同；`xq_tun status` 和 `xq_tun check` 返回 0。
+
+| 文件 | 替换前 SHA256 | 替换后 SHA256 |
+| --- | --- | --- |
+| `/usr/local/sbin/xq-tunctl` | `93b5c5a413b47b9a78ca67b0e94d2eec6669f42d341813544ae10f8517bbb255`（16883 字节） | `20adf5d2d76572faf9cc12b06ef30d0ace537a99c3c75ca2ee33b62fe6e5a79b`（16891 字节） |
+| `/etc/xq-tun/sing-box.json` | `dc8746251d697e08e822fc0c38641c78943affcc505ffc145f7c749101563867`（2026-11-13 安装，1024 字节） | `7208d3fc7fb28cb89e998c1bbd1185dac5d33a4e695df49594feaec054724688`（995 字节） |
+
+从 `Stopping` 到 `Started` 是 0.23 秒，当时房间里没有程序。05:54:00 至 05:56:47 的服务日志里，核心有 3 行 `ERROR`，都是 `connection download closed … endpoint not connected`（TCP 连接关闭时的记录，用户级的核心也有同样的），没有关于 UDP 的。`/var/backups` 下名字以 `xq-` 开头的备份目录现在是 15 个。
+
+没有做的：
+
+- 没有重跑安装时的自动验收 `verify.py`。它拿 2026-11-13 安装时保存的宿主基线比对，此后宿主上装了用户级模式，基线已经不适用；它也不涉及普通 UDP。
+- 停核心断网这次没有在真机上重做：房间和 guard 没有改，2026-11-13 的验收测过 TCP 和 DNS；普通 UDP 在无特权命名空间里按房间的布局测过，核心停止后 UDP 和 TCP 都是 `ENETUNREACH`。
+- 上游的 UDP 转发中途失效时已有 UDP 会话的表现、房间里的程序自己提供 UDP 服务的情形没有测。
+- 下面的回退命令没有在真机上执行过；部署脚本里自动换回的分支只用替身控制器演练过。
+
+回退（先退出房间里的程序；放回两个文件后由旧控制器重启核心，回退后房间里的普通 UDP 重新被拒绝）：
+
+```bash
+B=/var/backups/xq-tun-before-20261210udp-20261210-055433
+sudo install -o root -g root -m 0600 "$B/sing-box.json" /etc/xq-tun/sing-box.json
+sudo install -o root -g root -m 0755 "$B/xq-tunctl" /usr/local/sbin/xq-tunctl
+xq_tun restart
+```
+
 ## 尚未覆盖的测试
 
-首期普通 UDP 和 ICMP由配置拒绝，尚未做独立数据验收；上游 UDP 能力也未确认。没有模拟上游服务器故障、执行整机重启或单独测试各 Docker 容器的业务请求。已确认的是 Docker 相关宿主 nftables 和路由保持原状。
+ICMP 由配置拒绝，没有做独立数据验收；普通 UDP 自 2026-12-10 起经上游转发，验收见上一节。没有模拟上游服务器故障、执行整机重启或单独测试各 Docker 容器的业务请求。已确认的是 Docker 相关宿主 nftables 和路由保持原状。
 
 若需要开机启动，可在完成业务使用确认后执行 `sudo systemctl enable xq-tun.service`。完整停用与移除步骤见 [安装包 README](scripts/xq-tun/README.md#检查与移除)；不要清空全机路由或防火墙。

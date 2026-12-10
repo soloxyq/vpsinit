@@ -19,9 +19,9 @@
 | [WSL 全流量代理脚本说明](scripts/xq-proxy/README.md) | 此目录镜像的是 2026-12-10 修订 F 的控制器（`2286fa54…`，2026-12-10 15:47 起运行于 `workpcchris`；修订 E 为 `b326a0d8…`，没有单独部署；修订 D 为 `51cacb56…`，2026-12-09 19:06 至 2026-12-10 15:47 运行于 `workpcchris`；修订 C 为 `072373a8…`，修订 B 为 `a77a5d89…`）、两个 unit（`xq-proxy.service` `db2771ef…`）、`proxy.bash`（`1a42807a…`）和隔离测试，与 WSL_TUN 中的同名文件逐字节相同；原 WSL 机器 2026-11-29 00:33 起运行 2026-11-28 修订，此前运行 2026-11-27 修订（2026-11-28 02:18 用 WSL_TUN 的 `upgrade.py` 从 2026-11-14 版升级到那一版，当天 03:23 完成验收）；DNS 透明接管、conntrack 清理、依赖与隔离测试入口；新 WSL 安装以 [WSL_TUN 脚本](../WSL_TUN/scripts/xq-proxy/README.md) 和 [从零复现指南](../WSL_TUN/WSL-从零复现指南.md) 为准，已装过的机器用 WSL_TUN 的 `upgrade.py` 原地升级 |
 | [WSL 全流量代理方案](WSL-全流量代理方案.md) | 部署前方案和前置检查记录；当前状态以部署记录为准 |
 | [VPS 复现指南](VPS-复现指南.md) | 在另一台 Ubuntu/Debian VPS 上按顺序复现；已经排除 WSL 专用步骤 |
-| [Mico-system TUN 部署记录](VPS-TUN部署记录.md) | 独立命名空间的历史部署记录；当前快捷函数已升级为 xuqian 全部宿主会话开关 |
+| [Mico-system TUN 部署记录](VPS-TUN部署记录.md) | 独立命名空间的历史部署记录；当前快捷函数已升级为 xuqian 全部宿主会话开关。2026-12-10 普通 UDP 经上游转发的部署、验收和回退命令 |
 | [Mico-system TUN 隔离方案](VPS-TUN隔离方案.md) | 本机 `192.168.5.173` 使用 `192.168.5.34:4066` 的独立命名空间架构与实施设计 |
-| [Mico-system TUN 安装包](scripts/xq-tun/README.md) | 已部署版本的安装器、控制器、自动验收及日常操作；开机自启未开启 |
+| [Mico-system TUN 安装包](scripts/xq-tun/README.md) | 已部署版本的安装器、控制器、自动验收及日常操作；开机自启未开启。2026-12-10 起房间里的普通 UDP 经上游转发 |
 | [WSL 代理函数最终版](scripts/xq-proxy-wsl.bash) | 2026-12-05 修订 B 的 TUN 开关，与 `scripts/xq-proxy/proxy.bash` 相同（`1a42807a…`，`workpcchris` 2026-12-05 起使用）；原 WSL 机器的 `~/.config/xq/proxy.bash` 2026-11-29 起是 2026-11-28 版（`b581cc3e…`，由 `.bashrc` 加载；此前是 2026-11-14 版）；需配套 Linux 控制脚本与服务，见部署记录 |
 
 在另一台 VPS 上安装用户级 TUN，请先阅读 **用户级 TUN 一键部署**。复现其余开发环境时阅读 **VPS 复现指南**；需要复现 Codex、Context7 配置时，再参照当天操作记录。`scripts/xq-user-proxy` 和 `scripts/xq-tun` 保留本机历史部署，不是新机器的一键安装入口；其中 `scripts/xq-user-proxy` 自 2026-11-15 起停止维护：Mico-system 已在当天原地升级为 `scripts/xq-user-tun` 的版本，该目录只保留升级前的记录和升级脚本。

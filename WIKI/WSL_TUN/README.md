@@ -20,12 +20,12 @@
 | --- | --- |
 | [WSL 从零复现指南](WSL-从零复现指南.md) | 新 WSL 的获取材料、前置检查、安装下载、用户及服务安装、ON/OFF、DNS 接管和完整重启验收；第 12 节是已装过本方案的机器用 `upgrade.py` 升级的步骤 |
 | [WSL 开发工具配置](WSL-开发工具配置.md) | 可选 Linux Node/npx、uvx、Codex、Claude Code、登录和 MCP 配置；2026-12-09 起不再把 Windows PATH 并入 WSL（`appendWindowsPath=false`，冷启动已核对生效） |
-| [WSL 全流量代理脚本说明](scripts/xq-proxy/README.md) | 配套文件清单、各版本的区别与部署状态（本目录为 2026-12-10 修订 E，尚未部署；`workpcchris` 2026-12-09 19:06 起运行修订 D 并通过验收；原机器 2026-11-29 起运行 2026-11-28 修订）、本地 DNS 透明接管、ON/OFF 顺序、conntrack 清理、依赖、检查命令、原地升级、测试入口、nftables 清空时的保证范围与已知限制 |
+| [WSL 全流量代理脚本说明](scripts/xq-proxy/README.md) | 配套文件清单、各版本的区别与部署状态（本目录为 2026-12-10 修订 F，包含同日的修订 E，都尚未部署；`workpcchris` 2026-12-09 19:06 起运行修订 D 并通过验收；原机器 2026-11-29 起运行 2026-11-28 修订）、本地 DNS 透明接管、ON/OFF 顺序、conntrack 清理、依赖、检查命令、原地升级、测试入口、nftables 清空时的保证范围与已知限制 |
 | [首次安装器](scripts/xq-proxy/install.py) | `--check` 只读检查，检查和安装都需 `sudo`；首次安装后保持 OFF；发现已有部署的任何痕迹（含 `/run/xq-proxyctl` 和旧锁）就拒绝，已装过的机器改用 `upgrade.py` |
 | [原地升级工具](scripts/xq-proxy/upgrade.py) | 给已经装过本方案的机器：`--check` 只读打印计划；`--install` 只在干净的 OFF 下备份、原子替换并验证，失败自动恢复；`--rollback <备份目录>` 放回备份。都需 `sudo`，从不执行 ON/OFF、不启停服务 |
 | [核心下载校验器](scripts/xq-proxy/download-core.py) | 通过指定 Karing 代理下载固定版本 amd64 包并校验 SHA256，不安装 |
 | [UDP 出口诊断](scripts/xq-proxy/check-udp.py) | 普通 UDP 的 STUN 出口查询，供新机 ON 状态验收使用，不修改网络 |
-| [离线回归测试](scripts/xq-proxy/test_dns_reliability.py) | 临时文件和模拟命令层的控制器回归测试，含干净 OFF 预检、修复式开启、DNS 入口 40 与迁移、黑洞路由、核心连接标记、核心启动记录、私网直连的规则、`status` 退出码、`check` 与上游探测（修订 E）和调用卫生；无需 root、不联网 |
+| [离线回归测试](scripts/xq-proxy/test_dns_reliability.py) | 临时文件和模拟命令层的控制器回归测试，含干净 OFF 预检、修复式开启、DNS 入口 40、黑洞路由、核心连接标记、核心启动记录、私网直连的规则、`status` 退出码、`check` 与上游探测（修订 E）和调用卫生；无需 root、不联网 |
 | [隔离命名空间测试](scripts/xq-proxy/tests/netns-check.py) | 只在新建的临时网络命名空间中运行：`sudo unshare --net` 跑全部组，无特权的 `unshare --user --map-root-user --net` 跑不需要多个真实 UID 的组；验证 DNS 接管与特权入口、映射清理、防直连规则、常驻黑洞和核心连接收尾，2026-11-28 修订起还有私网直连、Windows 发起的连接、类 Docker 网桥、物理网卡上的 IPv6 和源路由；不改宿主路由和 resolver。2026-11-28 修订的测试只建 veth、网桥和 TUN，驱动没有内建或加载时拒绝运行；之前的版本每次启动后首次运行可能留下未启用的 `dummy0`（见指南第 7 节；原机器上的 `dummy0` 已随 2026-11-29 00:44 的虚拟机重启消失） |
 | [升级工具测试](scripts/xq-proxy/tests/test_upgrade.py) | `upgrade.py` 的离线演练：临时根目录和模拟命令层，无需 root、不联网；`--netns` 在新建的临时网络命名空间中用真实的 `ip`、`nft`、`conntrack` 核对残留检查、安装与回滚 |
 | [安装器测试](scripts/xq-proxy/tests/test_install.py) | `install.py` 写入的离线演练：重放同账号进程用符号链接、替换目录等手段与 root 安装竞争的情形，确认家目录以外不被改动；无需 root |

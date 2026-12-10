@@ -56,10 +56,9 @@ its unit gives it; a test process that has dropped root has no capability, so as
 the namespace's ip_unprivileged_port_start is lowered only while such a process binds
 the entry, and put back at once (rootless, uid 0 holds the capability in its own
 namespace). The privileged-entry group shows the port refused to a process without the
-capability, both ways; the entry-migration group moves real mappings off the old,
-unprivileged entry 127.0.0.1:1053 as ON does. The block-only group has the kernel leave in
-the DNS zone, through a real TUN, the one flow of this feature that no mark or entry tells:
-an orphaned TCP query's last ACK under the block-only guard (uid 0 is the core, both modes).
+capability, both ways. The block-only group has the kernel leave in the DNS zone, through a
+real TUN, the one flow of this feature that no mark or entry tells: an orphaned TCP query's
+last ACK under the block-only guard (uid 0 is the core, both modes).
 """
 import contextlib
 import errno
@@ -477,20 +476,6 @@ s.close()
 print(json.dumps({'reply':reply.decode()}),flush=True)
 '''
 
-# The old entry 127.0.0.1:1053, which any user may hold: it answers like the old core and
-# reports every datagram it receives.
-OLD_ENTRY = r'''
-import json,os,socket,sys
-uid,port=int(sys.argv[1]),int(sys.argv[2])
-if uid != os.getuid(): os.setgroups([]); os.setgid(uid); os.setuid(uid)
-udp=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); udp.bind(('127.0.0.1',port))
-print(json.dumps({'ready':True}),flush=True)
-while True:
-    data,peer=udp.recvfrom(4096)
-    udp.sendto(b'old-entry:'+data,peer)
-    print(json.dumps({'got':data.decode()}),flush=True)
-'''
-
 # TCP and UDP on the IPv6 wildcard, dual-stack: IPv4 to any local address on the port reaches it.
 DUAL_STACK = r'''
 import json,os,socket,sys
@@ -697,6 +682,8 @@ def main():
             'ENABLED': base / 'state' / 'enabled',
             'RESOLV': base / 'etc' / 'resolv.conf',
             'CONF': base / 'etc' / 'sing-box.json',
+            # WSL's generated file, which resolv.conf links to; by this name the controllers before this
+            # revision also read it, as the WSL resolver to migrate back to (2026-12-10, revision F).
             'WSL_RESOLV': base / 'wsl' / 'resolv.conf',
             'RUNTIME': base / 'run' / 'xq-proxy-enabled',
             # The control lock's directory, and with it the core start record (core_record_path()).
@@ -747,7 +734,6 @@ def main():
         mapping_cleanup(ctl)
         block_only_leftover(ctl)
         privileged_entry(ctl, full)
-        entry_migration(ctl, scope, events, full)
         lan_direct(ctl, scope, full)
         path_verification(ctl, scope, full)
         windows_initiated(ctl, scope, full)
@@ -1074,8 +1060,8 @@ def fresh():
 def lifecycle(ctl, scope, events, full):
     """Routing and guard lifecycle against the real kernel, the Windows host outside LAN_V4: this
     feature's rules as the kernel lists them, each the controller's own; ON, ON again, OFF and a
-    clean ON; the rule at 18402 of the controllers before 2026-11-28, refused by attach's own step
-    and replaced by ON's, ours first (its commands recorded); the resident blackhole; DNS and the
+    clean ON; the rule at 18402 of the controllers before 2026-11-28, someone else's: refused by
+    ON's and attach's steps and by a clean ON, left by OFF; the resident blackhole; DNS and the
     private ranges by routing; the attach wait on a real TUN, TUN loss, attach refusals; attach as
     the core unit runs it, with the core start record; OFF route removal; the reverse-path check;
     and a refused repair ON. Leaves the namespace fresh again."""
@@ -1117,68 +1103,67 @@ def lifecycle(ctl, scope, events, full):
         assert routing() == (([], []), ([], [])) and ctl['off_residue'](core=False, guard=False, s=state) == []
         ctl['install_routes'](state)
         assert routing() == held, 'a clean ON after OFF did not put back the same rules and routes'
-        # The rule at 18402 of the controllers before 2026-11-28, for every input device. attach's own
-        # step (install_routes without replacing, as attach_routes runs it for attach) refuses it and
-        # changes nothing. ON's (install_routes as on() runs it), recorded command by command through
-        # the test's run, adds this one's first, which the kernel lists behind the old one, and then
-        # deletes the old one by its own selector, which takes the first rule it matches.
+        # The rule at 18402 of the controllers before 2026-11-28, for every input device, is someone else's
+        # in either family, as any other rule at a reserved priority (2026-12-10, revision F). In place of
+        # this feature's: ON's step (install_routes, under the lock) and attach's (without replacing) refuse
+        # it and change nothing. Ahead of this feature's rule at 18402 or behind it: OFF's step
+        # (remove_routes) deletes this feature's rules past it, by the selector that names the input device,
+        # which never takes it, and leaves it. Alone: a clean ON (planned_state) refuses it before any change,
+        # as a reserved priority in use.
         old = ('pref', '18402', 'lookup', '20260')
+        new = ('pref', '18402', 'iif', 'lo', 'lookup', '20260')
         for family in ('-4', '-6'):
-            run([IP, family, 'rule', 'del', 'pref', '18402', 'iif', 'lo', 'lookup', '20260'])
+            run([IP, family, 'rule', 'del', *new])
             run([IP, family, 'rule', 'add', *old])
-        before = routing()
-        assert [ctl['legacy_rule'](r) and ctl['owned_rule'](r, state, family) for family in ('-4', '-6')
-                for r in ctl['rules'](family) if r.get('priority') == 18402] == [True, True]
-        refused(lambda: ctl['install_routes'](state, replace_legacy=False),
-                '策略路由优先级 18402（-4）上仍是上一版本的规则（不限入口设备）；guard 保留，拒绝附加路由。'
-                '请执行 xq_proxyon 替换它', 'attach over the old rule at 18402')
-        assert routing() == before, 'a refused attach changed routing'
-        commands, between, inner = [], {}, scope['run']
-
-        def recorded(args, **kwargs):
-            commands.append(list(args))
-            result = inner(args, **kwargs)
-            if list(args[2:6]) == ['rule', 'add', 'pref', '18402']:
-                between[args[1]] = [r for r in json.loads(run([IP, '-N', '-j', args[1], 'rule', 'show']))
-                                    if r['priority'] == 18402]
-            return result
-
-        scope['run'] = recorded
-        try:
+        assert [ctl['owned_rule'](r, state, family) for family in ('-4', '-6')
+                for r in ctl['rules'](family) if r.get('priority') == 18402] == [False, False]
+        for named, mended in (('-4', None), ('-6', '-4')):
+            if mended:
+                run([IP, mended, 'rule', 'del', *old])
+                run([IP, mended, 'rule', 'add', *new])
+            before = routing()
+            for label, step in (('ON', lambda: ctl['install_routes'](state)),
+                                ('attach', lambda: ctl['install_routes'](state, replace_legacy=False))):
+                refused(step, f'策略路由优先级 18402（{named}）已有不属于本功能或被改动的规则；guard 保留，拒绝覆盖',
+                        f'{label} over the old rule at 18402 ({named})')
+                assert routing() == before, f'a refused {label} changed routing'
+        legacy = {'priority': 18402, 'src': 'all', 'table': '20260'}
+        for ahead in (True, False):
+            for family in ('-4', '-6'):
+                while [r for r in ours(family)[0] if r['priority'] == 18402]:
+                    run([IP, family, 'rule', 'del', 'pref', '18402'])
             ctl['install_routes'](state)
-        finally:
-            scope['run'] = inner
-        assert routing() == held, routing()
-        for family in ('-4', '-6'):
-            changes = [command[3:] for command in commands if command[1:3] == [family, 'rule']]
-            assert changes == [['add', 'pref', '18402', 'iif', 'lo', 'lookup', '20260'],
-                               ['del', 'pref', '18402', 'lookup', '20260']], (family, changes)
-            assert between[family] == [{'priority': 18402, 'src': 'all', 'table': '20260'},
-                                       {'priority': 18402, 'src': 'all', 'iif': 'lo', 'table': '20260'}], between
-        # The old one behind this one's: its selector would take this one's first, so ON refuses; OFF
-        # removes both. Ahead of it (an ON stopped between its add and its delete): ON deletes it alone.
-        run([IP, '-4', 'rule', 'add', *old])
-        before = routing()
-        refused(lambda: ctl['install_routes'](state),
-                '策略路由优先级 18402（-4）上，上一版本的规则排在本功能的规则之后，无法只删除它；guard 保留，'
-                '拒绝覆盖。请执行 xq_proxyoff 删除两者，再执行 xq_proxyon', 'ON with the old rule behind this one\'s')
-        assert routing() == before, 'a refused ON changed routing'
-        ctl['remove_routes'](state)
+            assert routing() == held, routing()
+            for family in ('-4', '-6'):
+                run([IP, family, 'rule', 'del', *new])
+                for selector in ((old, new) if ahead else (new, old)):
+                    run([IP, family, 'rule', 'add', *selector])
+            pair = [legacy, {'priority': 18402, 'src': 'all', 'iif': 'lo', 'table': '20260'}]
+            listed = [[r for r in ours(family)[0] if r['priority'] == 18402] for family in ('-4', '-6')]
+            assert listed == [pair if ahead else pair[::-1]] * 2, (ahead, listed)
+            ctl['remove_routes'](state)
+            assert routing() == (([legacy], []), ([legacy], [])), (ahead, routing())
+            assert ctl['off_residue'](core=False, guard=False, s=state) == []
+            ctl['remove_routes'](state)
+            assert routing() == (([legacy], []), ([legacy], [])), 'a repeated removal changed routing'
+        for named, reserved in (('-4', '18388–18395, 18400–18402'), ('-6', '18388–18392, 18402')):
+            before = routing()
+            refused(lambda: ctl['planned_state']({}, False),
+                    f'Reserved policy routing priority is already in use ({named}: 18402; reserved: {reserved})',
+                    f'a clean ON over the old rule at 18402 ({named})')
+            assert routing() == before, 'a refused clean ON changed routing'
+            run([IP, named, 'rule', 'del', *old])
         assert routing() == (([], []), ([], [])), routing()
-        ctl['install_routes'](state)
-        run([IP, '-4', 'rule', 'del', 'pref', '18402', 'iif', 'lo', 'lookup', '20260'])
-        run([IP, '-4', 'rule', 'add', *old])
-        run([IP, '-4', 'rule', 'add', 'pref', '18402', 'iif', 'lo', 'lookup', '20260'])
         ctl['install_routes'](state)
         assert routing() == held, routing()
         print('PASS: ON puts in exactly this feature\'s rules (DNS, private ranges, TUN return, core UID, iif lo to '
               'table 20260; IPv6: DNS refused, private ranges, iif lo), each listed as the controller owns it (main '
               'as 254, no length for 255.255.255.255, the IPv6 DNS action as 7); ON again changes nothing, OFF '
-              'leaves nothing, a clean ON puts back the same; the old rule at 18402 is refused by attach\'s own '
-              'step (install_routes without replacing), which changes nothing, and replaced by ON\'s: per family '
-              'ours added first (listed behind the old one), then the old one deleted by its own selector, leaving '
-              'exactly the wanted rules; behind ours ON refuses it, changing nothing, and OFF removes both; ahead '
-              'of ours ON deletes it alone', flush=True)
+              'leaves nothing, a clean ON puts back the same; the rule at 18402 of the controllers before '
+              '2026-11-28 (every input device) is someone else\'s in either family: in place of ours, ON\'s and '
+              'attach\'s steps refuse it, naming its family, and change nothing; ahead of ours or behind it, OFF '
+              'deletes this feature\'s rules past it and leaves it, again on a repeat; alone, a clean ON refuses '
+              'it as a reserved priority in use, naming its family, and changes nothing', flush=True)
         # Before any TUN: an application's IPv4 ends in the blackhole (EINVAL), not in the main table.
         assert route_errno(PUBLIC, uid=app) == errno.EINVAL, route_errno(PUBLIC, uid=app)
         assert route_get(PUBLIC, uid=route_core)[1]['dev'] == 'test-wan'
@@ -1427,12 +1412,11 @@ def lifecycle(ctl, scope, events, full):
         assert routing() == (([], []), ([], []))
         # Someone else's rule ahead of ours at the same priority (only by hand: ON never adds ours
         # behind one). The kernel deletes the first rule a selector matches, and whatever the selector
-        # does not name (an input device for the old rule at 18402, a mark) matches any.
+        # does not name (a mark) matches any.
         lan_rule = ['18390', 'iif', 'lo', 'to', '10.0.0.0/8', 'lookup', 'main']
         for theirs_rule, ours_rule, completes in (
                 (['18402', 'from', '192.0.2.0/24', 'lookup', 'main'], ['18402', 'iif', 'lo', 'lookup', '20260'], True),
                 (['18402', 'iif', 'test-wan', 'lookup', '20260'], ['18402', 'iif', 'lo', 'lookup', '20260'], True),
-                (['18402', 'iif', 'test-wan', 'lookup', '20260'], ['18402', 'lookup', '20260'], False),
                 (['18402', 'fwmark', '0x1', 'iif', 'lo', 'lookup', '20260'], ['18402', 'iif', 'lo', 'lookup', '20260'],
                  False),
                 (['18390', 'iif', 'test-wan', 'to', '10.0.0.0/8', 'lookup', 'main'], lan_rule, True),
@@ -1454,8 +1438,7 @@ def lifecycle(ctl, scope, events, full):
         print('PASS: OFF route removal deletes exactly this feature\'s rules, TUN route, blackhole and IPv6 '
               'unreachable, keeps someone else\'s rules and routes at the same priorities and table (DNS and '
               'private-range priorities included; ahead of ours too: deleted past one its selector skips, another '
-              'input device, kept with ours behind one it matches, a mark, or for the old rule any device), and '
-              'repeats without error', flush=True)
+              'input device, kept with ours behind one it matches, a mark), and repeats without error', flush=True)
         tuns.pop().close()
 
         # A repair ON over a lost guard: the block-only guard first, and a refusal leaves it.
@@ -2357,7 +2340,7 @@ def tcp_segment(source, sport, destination, dport, seq, ack, flags):
 
 def block_only_leftover(ctl):
     """The one flow of the DNS zone that neither mark nor entry tells, made by the real kernel. Under
-    the block-only guard (an ON repairing a lost guard, an entry move), the last ACK of a TCP query
+    the block-only guard (an ON repairing a lost guard), the last ACK of a TCP query
     to port 53 whose socket has closed (an orphan: no socket UID) is classified into the zone by
     dns_zone_output's th dport 53 rule, neither translated nor marked, and let out through the TUN:
     an unmarked flow with neither entry in its tuples, which the controllers before this revision
@@ -2476,92 +2459,6 @@ def privileged_entry(ctl, full):
         set_sysctl('ipv4/ip_unprivileged_port_start', PORT_START['value'])
     fresh()
 
-
-def entry_migration(ctl, scope, events, full):
-    """A connected UDP socket's DNS mapping made by an older controller's guard leads to the old
-    entry 127.0.0.1:1053, which any user can listen on. Loading the new guard over it still sends
-    that socket's queries there (the control). leave_old_entry() loads the block-only guard,
-    under which new DNS is rejected, and shows every mapping gone; the new full guard then sends
-    the same socket to the new entry, and the old one hears nothing more. Rootless, as in the
-    DNS entry group, the core UID on record is unmapped and the one rule that drops answers from
-    other UIDs' sockets is taken out of each guard."""
-    port = ctl['DNS_PORT']
-    core = CORE_UID if full else NOBODY
-    server, client = (CORE_UID, APP_UID) if full else (0, 0)
-    state = {'uid': core, 'host': HOST, 'interface': 'test-wan', 'port': 4066}
-    original = scope['guard_text']
-
-    def guard_text(s, dns_active=True):
-        text = original(s, dns_active)
-        return text if full else without(text, f'th sport {port} meta skuid != {core} counter drop')
-
-    def older(text):
-        """The same guard as a controller before the move wrote it: its entry at 1053."""
-        for word in ('sport {} ', 'dport {} ', '@th,240,16 {} ', '127.0.0.1:{}\n'):
-            assert word.format(port) in text, word
-            text = text.replace(word.format(port), word.format(LEGACY_PORT))
-        return text
-
-    def heard(timeout=0.5):
-        """What the old entry received since it was last asked."""
-        got = []
-        while select.select([listener.stdout], [], [], timeout)[0]:
-            got.append(read_line(listener)['got'])
-            timeout = 0.2
-        return got
-
-    run([IP, 'link', 'set', 'lo', 'up'])
-    run([IP, 'address', 'add', WSL_DNS + '/32', 'dev', 'lo'])
-    children, persistent = [], None
-    scope['guard_text'] = guard_text
-    try:
-        listener = started(OLD_ENTRY, server, LEGACY_PORT)
-        children.extend([listener, echo(server, '127.0.0.1', port, 'new-entry')])
-        old = older(guard_text(state))
-        load_guard(old)
-        persistent = PersistentProbe(client, WSL_DNS, WSL_DNS)
-        expect(persistent.query(), 'old-entry', 'a mapping of the older guard')
-        assert heard() == ['query']
-        # Control: the new full guard loaded over the old mapping, without the move.
-        load_guard(guard_text(state))
-        persistent.query()
-        assert heard() == ['query'], 'control: the new guard alone ended the old mapping'
-        assert [line for line in ctl['dns_mappings']() if f' sport={LEGACY_PORT} ' in line]
-        load_guard(old)
-        expect(persistent.query(), 'old-entry', 'the older guard again')
-        assert heard() == ['query']
-        # As ON does it: recorded by the older controller (zone and mark, no entry), then moved.
-        record = dict(state, dns_zone=ctl['DNS_ZONE'], dns_mark=ctl['DNS_MARK'], phase='active')
-        assert ctl['entry_moved'](record) and ctl['recorded_entry'](record) == LEGACY_PORT
-        events.clear()
-        ctl['leave_old_entry'](record, LEGACY_PORT)
-        assert ctl['dns_mappings']() == [], ctl['dns_mappings']()
-        assert 'dns_nat_output' not in chains() and (record['dns_active'], record['phase']) == (False, 'starting')
-        assert events == [(syslog.LOG_INFO, f'DNS entry moves from 127.0.0.1:{LEGACY_PORT} to 127.0.0.1:{port}: '
-                                            'block-only guard loaded, mappings to the old entry are deleted')], events
-        expect(persistent.query(), None, 'new DNS under the block-only guard of the move')
-        persistent.drain_rejection()
-        ctl['install_guard'](record)
-        assert record['dns_port'] == port and not ctl['entry_moved'](record)
-        expect(persistent.query(), 'new-entry', 'the same socket after the move')
-        assert heard() == [], 'the old entry still heard a query after the move'
-        mappings = ctl['dns_mappings']()
-        assert mappings and all(f' sport={port} ' in line for line in mappings), mappings
-        print(f'PASS: a connected UDP socket\'s mapping to the old entry {LEGACY_PORT} still sends its queries '
-              'there with the new guard loaded over it (control); leave_old_entry() rejects new DNS under the '
-              f'block-only guard and shows every mapping gone, and the full guard then sends the same socket '
-              f'to the entry {port}, the old one hearing nothing more', flush=True)
-    finally:
-        scope['guard_text'] = original
-        if persistent is not None:
-            persistent.close()
-        stopped(children)
-        run([NFT, 'delete', 'table', 'inet', TABLE], check=False)
-        run([IP, 'address', 'del', WSL_DNS + '/32', 'dev', 'lo'], check=False)
-        forget(('--zone', '20262'), ('--mark', f'{ctl["CORE_MARK"]:#x}/{ctl["CORE_MARK"]:#x}'),
-               ('-s', '127.0.0.1', '-d', WSL_DNS), ('-s', WSL_DNS, '-d', WSL_DNS))
-        scope['STATEFILE'].unlink(missing_ok=True)
-    fresh()
 
 def lan_direct(ctl, scope, full):
     """Decision 2 against the real kernel, in the realistic topology, with the TUN and with it gone:

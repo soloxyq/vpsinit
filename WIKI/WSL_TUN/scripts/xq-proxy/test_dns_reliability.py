@@ -73,7 +73,6 @@ UNCHANGED = '；未改变网络'
 KARING_FAILED = 'Karing 172.21.32.1:4066 SOCKS5 握手失败：'
 REFUSED = 'ConnectionRefusedError: [Errno 111] Connection refused'
 OFF_HINT = '未自动回退直连。恢复原网络请执行 sudo xq-proxyctl off。'
-BAD_BASELINE = '原 DNS 备份无效，且无法核实 WSL 原 DNS；保留保护规则，拒绝误恢复 TUN DNS'
 # Read-only probes by which ON decides whether it starts from a clean OFF (conntrack,
 # when it is installed, is also asked for leftover DNS mappings).
 RESIDUE_PROBES = [('systemctl','show','--property=ActiveState','--property=SubState','xq-proxy.service'),
@@ -158,7 +157,12 @@ RULES6 = [LOCAL_RULE,
           {'priority': 18402, 'src': 'all', 'iif': 'lo', 'table': '20260'},
           MAIN_RULE]
 # Rule 18402 of every controller before 2026-11-28, the same in both families: for every input device.
+# Someone else's now: ON refuses it, OFF leaves it (2026-12-10, revision F).
 LEGACY_RULE = {'priority': 18402, 'src': 'all', 'table': '20260'}
+# What the controllers before 2026-11-14 wrote at the head of resolv.conf while ON, beside nameserver
+# 172.30.255.2. install.py and upgrade.py refuse it; the controller takes it for any resolver and no
+# longer defines it (2026-12-10, revision F).
+LEGACY_HEADER = '# Managed by xq-proxy while ON; OFF restores the original.'
 RESERVED4 = (18388, 18389, 18390, 18391, 18392, 18393, 18394, 18395, 18400, 18401, 18402)
 RESERVED6 = (18388, 18389, 18390, 18391, 18392, 18402)
 # The experiment the fake kernel's rules are checked against (test_the_fake_kernel_keeps_rules_as_the_kernel):
@@ -220,8 +224,6 @@ OBSERVED_DELETES = (
     (['-4 pref 18390 iif lo to 10.0.0.0/8 fwmark 1 lookup main', '-4 pref 18390 iif lo to 10.0.0.0/8 lookup main'],
      '-4 pref 18390 iif lo to 10.0.0.0/8 lookup main', 0,
      [{'priority': 18390, 'src': 'all', 'dst': '10.0.0.0', 'dstlen': 8, 'iif': 'lo', 'table': '254'}]))
-# The entry of every controller before the one that records it.
-LEGACY_ENTRY = ZONE_ENTRY.replace('sport=40 ', 'sport=1053 ')
 THRESHOLD_FAULT = ('net.ipv4.ip_unprivileged_port_start 为 {}：普通用户可以绑定 DNS 入口 127.0.0.1:40，'
                    '无法保证入口只属于代理核心；请把它恢复为大于 40 的值（内核默认 1024）')
 UNIT_FAULT = ('xq-proxy.service 的 {} 没有 CAP_NET_BIND_SERVICE：代理核心无法监听 DNS 入口 127.0.0.1:40。'
@@ -234,10 +236,6 @@ NOT_RELOADED = 'xq-proxy.service 的单元文件已改动、尚未重新载入�
 FOURTH_ONLY = ('默认 resolver 缺少 IPv4 DNS：glibc 只使用前 3 个 nameserver，它们都是被阻断的 IPv6，'
                '后面的 IPv4 不会被查询')
 GLIBC_DEFAULT_NOTE = 'glibc 在 {} 中没有找到可用的 nameserver，使用默认的 127.0.0.1；它的查询同样被接管'
-MOVE_PENDING = ('DNS 入口已改为 127.0.0.1:40，记录中的 DNS 映射仍可能指向旧入口 127.0.0.1:1053'
-                '（任何用户都能监听的端口）；请执行 xq_proxyon 迁移')
-MOVE_EVENT = ('DNS entry moves from 127.0.0.1:1053 to 127.0.0.1:40: block-only guard loaded, '
-              'mappings to the old entry are deleted')
 NOT_COMPLETE = PENDING + '代理核心没有启动完成，或还没有附加路由。请执行 xq_proxyon 继续，或执行 xq_proxyoff 关闭'
 # An ON that did not complete, whose core has since started with its routes attached (attach confirmed it).
 RESTARTED = '上一次 xq_proxyon 没有完成；核心随后已启动并附加路由（systemd 自动重启，或该次开启在确认后被中断）。请执行 xq_proxyon 完成开启'
@@ -1319,7 +1317,7 @@ class ControllerTests(unittest.TestCase):
         self.core_binary.parent.mkdir()
         self.conntrack = self.root/'bin'/'conntrack'
         self.good = {'kind':'symlink','target':str(self.wsl)}
-        self.managed = (self.g['DNS_HEADER']+'\nnameserver 172.30.255.2\noptions timeout:2 attempts:2\n').encode()
+        self.managed = (LEGACY_HEADER+'\nnameserver 172.30.255.2\noptions timeout:2 attempts:2\n').encode()
         self.reset()
 
     def reset(self):
@@ -1377,6 +1375,8 @@ class ControllerTests(unittest.TestCase):
         # gateway() and the SOCKS5 preflight are the controller's own: the fake kernel
         # answers their commands and runs the handshake probe against a simulated port.
         self.g.update(STATE=self.state_dir, ENABLED=self.enabled, STATEFILE=self.statefile,
+                      # WSL_RESOLV is read only by the controllers before this revision, should these tests
+                      # run one: they took it for the WSL resolver to migrate back to (2026-12-10, revision F).
                       RESOLV=self.resolv, WSL_RESOLV=self.wsl, CONF=self.config,
                       CORE=self.core_binary, CONNTRACK=str(self.conntrack), SYSCTL=self.sysctl,
                       PROC=self.kernel.proc, NETNS=self.host/'self-net', PID1=self.host/'1',
@@ -1651,24 +1651,18 @@ class ControllerTests(unittest.TestCase):
         self.g['socket'] = network
         return self.original['dns_probe'](timeout=timeout), network
 
-    # Resolver snapshot, restore and recovery: unchanged by the DNS redesign.
+    # The resolver a first ON records (resolver_snapshot()), and those it refuses to go on over
+    # (safe_snapshot()). Nothing restores it any more (2026-12-10, revision F).
 
-    def test_regular_snapshot_roundtrip_preserves_bytes_and_mode(self):
+    def test_regular_file_snapshot_is_accepted(self):
         snapshot = self.file_snapshot(b'# original\nsearch example.test\nnameserver 9.9.9.9\n')
         self.assertTrue(self.g['safe_snapshot'](snapshot))
-        self.g['restore_resolver'](snapshot)
-        self.assertEqual(self.resolv.read_bytes(),base64.b64decode(snapshot['data']))
-        self.assertEqual(stat.S_IMODE(self.resolv.stat().st_mode),0o640)
 
-    def test_relative_symlink_roundtrip_preserves_literal(self):
+    def test_relative_symlink_snapshot_is_accepted(self):
         target = self.resolv.parent/'dns'/'original'
         target.parent.mkdir()
         target.write_text('nameserver 9.9.9.9\n')
-        snapshot = {'kind':'symlink','target':'dns/original'}
-        self.assertTrue(self.g['safe_snapshot'](snapshot))
-        self.g['restore_resolver'](snapshot)
-        self.assertEqual(os.readlink(self.resolv),'dns/original')
-        self.assertEqual(self.resolv.read_text(),target.read_text())
+        self.assertTrue(self.g['safe_snapshot']({'kind':'symlink','target':'dns/original'}))
 
     def test_self_and_indirect_self_links_rejected(self):
         self.assertFalse(self.g['safe_snapshot']({'kind':'symlink','target':'resolv.conf'}))
@@ -1679,49 +1673,27 @@ class ControllerTests(unittest.TestCase):
         parent_alias.symlink_to(self.resolv.parent)
         self.assertFalse(self.g['safe_snapshot']({'kind':'symlink','target':str(parent_alias/'resolv.conf')}))
 
-    def test_loop_dangling_and_managed_symlink_targets_rejected(self):
+    def test_loop_dangling_and_unreadable_symlink_targets_rejected(self):
         first, second = self.resolv.parent/'first', self.resolv.parent/'second'
         first.symlink_to('second'); second.symlink_to('first')
         for target in ('first','does-not-exist'):
             with self.subTest(target=target):
                 self.assertFalse(self.g['safe_snapshot']({'kind':'symlink','target':target}))
-        poisoned = self.resolv.parent/'poisoned'
-        poisoned.write_bytes(self.managed)
-        self.assertFalse(self.g['safe_snapshot']({'kind':'symlink','target':'poisoned'}))
+        # A regular file at the end of the links that cannot be read is refused as well, as while its
+        # content was read for the legacy TUN resolver (2026-12-10, revision F).
+        (self.resolv.parent/'kept').write_text('nameserver 9.9.9.9\n')
+        self.assertTrue(self.g['safe_snapshot']({'kind':'symlink','target':'kept'}))
+        with mock.patch.object(Path, 'read_bytes', side_effect=PermissionError(errno.EACCES, 'Permission denied')):
+            self.assertFalse(self.g['safe_snapshot']({'kind':'symlink','target':'kept'}))
 
-    def test_managed_detection_is_exact_for_nameserver(self):
-        self.assertTrue(self.g['managed_dns'](b'nameserver 172.30.255.2 # old TUN\n'))
-        self.assertTrue(self.g['managed_dns']((self.g['DNS_HEADER']+'\nnameserver 9.9.9.9\n').encode()))
-        self.assertFalse(self.g['managed_dns'](b'nameserver 172.30.255.20\n'))
-        self.assertFalse(self.g['managed_dns'](b'# nameserver 172.30.255.2\nnameserver 9.9.9.9\n'))
-        self.assertFalse(self.g['safe_snapshot'](self.file_snapshot(self.managed)))
-
-    def test_absent_original_restores_absence(self):
-        snapshot = {'kind':'absent'}
-        self.assertTrue(self.g['safe_snapshot'](snapshot))
-        self.g['restore_resolver'](snapshot)
-        self.assertFalse(os.path.lexists(self.resolv))
+    def test_absent_original_is_accepted(self):
+        self.assertTrue(self.g['safe_snapshot']({'kind':'absent'}))
 
     def test_malformed_snapshot_rejected(self):
         for value in (None,{}, {'kind':'unknown'}, {'kind':'file','data':'%%%','mode':0o644},
                       {'kind':'file','data':'','mode':-1}, {'kind':'symlink','target':''}):
             with self.subTest(value=value):
                 self.assertFalse(self.g['safe_snapshot'](value))
-
-    def test_recovery_prefers_saved_baseline(self):
-        snapshot = self.file_snapshot()
-        self.assertEqual(self.g['recovery_snapshot']({'resolver_before':snapshot}),snapshot)
-
-    def test_recovery_uses_verified_wsl_fallback(self):
-        result = self.g['recovery_snapshot']({'resolver_before':self.file_snapshot(self.managed)})
-        self.assertEqual(result,self.good)
-
-    def test_invalid_wsl_fallback_raises_without_guessing(self):
-        for data in (self.managed,b'nameserver not-an-ip\n',b'# no DNS servers\n'):
-            with self.subTest(data=data):
-                self.wsl.write_bytes(data)
-                with self.assertRaises(RuntimeError):
-                    self.g['recovery_snapshot']({'resolver_before':self.file_snapshot(self.managed)})
 
     # Guard: DNS interception rules.
 
@@ -1826,16 +1798,6 @@ class ControllerTests(unittest.TestCase):
 
     # ON.
 
-    def test_fresh_on_does_not_capture_own_dns(self):
-        self.make_off()
-        self.set_resolver(self.managed)  # stale resolver written by the earlier controller
-        self.g['status'] = lambda: 0
-        self.capture('on')
-        saved = json.loads(self.statefile.read_text())['resolver_before']
-        self.assertEqual(saved,self.good)
-        # The legacy resolver is migrated back once; ON never points it at the TUN.
-        self.assertEqual(os.readlink(self.resolv),str(self.wsl))
-
     def test_fresh_on_honors_changed_nonmanaged_dns(self):
         self.make_off()
         changed = b'# edited by user while OFF\nnameserver 9.9.9.9\n'
@@ -1847,20 +1809,6 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(saved,self.file_snapshot(changed))
         # WSL and the user keep ownership: ON leaves the file itself untouched.
         self.assertEqual(self.resolver_identity(),before)
-
-    def test_fresh_on_bad_recovery_does_not_enable_guard_or_marker(self):
-        self.make_off()
-        self.set_resolver(self.managed)
-        self.state['resolver_before'] = self.file_snapshot(self.managed)
-        self.save(self.state)
-        self.wsl.write_bytes(self.managed)
-        with self.assertRaisesRegex(RuntimeError, '原 DNS 备份无效'):
-            self.capture('on')
-        self.assertFalse(self.enabled.exists())
-        self.assertFalse(self.runtime.exists())
-        self.assertFalse(self.kernel.guard)
-        self.assertEqual(self.kernel.loads,[])
-        self.assertEqual(self.resolv.read_bytes(),self.managed)
 
     def test_fresh_on_intercepts_dns_without_writing_resolver(self):
         self.make_off()
@@ -1919,10 +1867,7 @@ class ControllerTests(unittest.TestCase):
                          [(syslog.LOG_INFO, 'on completed: configuration and default DNS healthy; ' + CONTROLLER_ID)])
 
     def test_on_restarts_core_unless_running_version_is_verified(self):
-        digests = {'running_config_digest': sha256(self.config.read_bytes()),
-                   'running_core_digest': sha256(self.core_binary.read_bytes())}
-        cases = (('controller upgrade: no record of the start, only the old digests',
-                  lambda: (self.record.unlink(), self.patch_state(**digests))),
+        cases = (('controller upgrade: no record of the start', self.record.unlink),
                  ('sing-box binary replaced', lambda: self.core_binary.write_bytes(b'upgraded sing-box\n')),
                  ('core started before the current config', lambda: self.write_record(config_digest='0'*64)),
                  ('record of an earlier start', lambda: self.write_record(invocation=invocation(0))),
@@ -1938,19 +1883,6 @@ class ControllerTests(unittest.TestCase):
                                                       'config_digest': sha256(self.config.read_bytes()),
                                                       'core_digest': sha256(self.core_binary.read_bytes()),
                                                       'loaded': True})
-                # What the controllers before the record kept goes with the first save.
-                self.assertFalse(set(digests) & set(self.load_state()))
-
-    def test_on_migrates_legacy_tun_resolver_once(self):
-        # Upgraded while ON from the controller that rewrote resolv.conf on attach.
-        self.set_resolver(self.managed)
-        result, output = self.capture('on')
-        self.assertEqual(result, 0, output)
-        self.assertEqual(os.readlink(self.resolv), str(self.wsl))
-        migrated = self.resolver_identity()
-        result, output = self.capture('on')
-        self.assertEqual(result, 0, output)
-        self.assertEqual(self.resolver_identity(), migrated)
 
     def test_on_refuses_foreign_conntrack_mark_or_zone_rules(self):
         self.make_off()
@@ -2145,9 +2077,8 @@ class ControllerTests(unittest.TestCase):
                              (syslog.LOG_INFO, 'off completed: owned DNS mappings, routes and guard removed' + OFF_DONE + '; ' + CONTROLLER_ID))
             result, output = self.capture('on')
             self.assertEqual(result, 0, output)
-        # Where the block-only guard is loaded while ON: a repair over a lost guard, and an entry move.
-        for label, prepare in (('a repair ON', lambda: self.lose_guard('table deleted')),
-                               ('an entry move', self.older_controllers_on)):
+        # Where the block-only guard is loaded while ON: a repair over a lost guard.
+        for label, prepare in (('a repair ON', lambda: self.lose_guard('table deleted')),):
             with self.subTest(label + ' whose block-only stage leaves one completes, healthy'):
                 self.reset()
                 prepare()
@@ -2581,8 +2512,7 @@ class ControllerTests(unittest.TestCase):
             self.patch_state(phase='disabling')
         def core_left():
             self.kernel.core = self.kernel.link_up = True
-        cases = (('guard table', guard_left), ('running core', core_left),
-                 ('legacy TUN resolver', lambda: self.set_resolver(self.managed)))
+        cases = (('guard table', guard_left), ('running core', core_left))
         for label, residue in cases:
             for karing_up in (False, True):
                 with self.subTest(residue=label, karing_up=karing_up):
@@ -2592,7 +2522,7 @@ class ControllerTests(unittest.TestCase):
                     # status and ON share one definition of residue.
                     result, output = self.capture('status')
                     self.assertEqual(result, 1)
-                    self.assertIn('检查异常：OFF 状态仍有代理核心、防火墙或 TUN DNS 残留', output)
+                    self.assertIn('检查异常：OFF 状态仍有代理核心或防火墙残留', output)
                     core, resolver = self.kernel.core, self.resolver_identity()
                     seen = []
                     self.kernel.on_handshake = lambda: seen.append(
@@ -2617,8 +2547,8 @@ class ControllerTests(unittest.TestCase):
                     self.assertIn('dns_nat_output', chains(self.kernel.table))
 
     def test_on_over_route_residue_is_refused_without_touching_protection(self):
-        # Rule 18402 as this version adds it, and as the controllers before 2026-11-28 did.
-        for family, left in (('rules4', RULES4[11]), ('rules6', LEGACY_RULE)):
+        # Rule 18402 as this version adds it, in either family.
+        for family, left in (('rules4', RULES4[11]), ('rules6', RULES6[6])):
             for guarded in (False, True):
                 with self.subTest(family=family, guarded=guarded):
                     self.reset()
@@ -2649,9 +2579,9 @@ class ControllerTests(unittest.TestCase):
                 # refusal as it always was, word for word, with this feature's own beside them too.
                 ('a rule of someone else at a reserved priority', [{'priority': 18402, 'src': 'all', 'table': '254'}], [],
                  'Reserved policy routing priority is already in use (-4: 18402; reserved: 18388–18395, 18400–18402)'),
-                ('ours and someone else\'s', [LEGACY_RULE, {'priority': 18401, 'src': 'all', 'table': '254'}], [],
+                ('ours and someone else\'s', [RULES4[11], {'priority': 18401, 'src': 'all', 'table': '254'}], [],
                  'Reserved policy routing priority is already in use (-4: 18401; reserved: 18388–18395, 18400–18402)'),
-                ('a route of someone else in the table', [LEGACY_RULE],
+                ('a route of someone else in the table', [RULES4[11]],
                  [BLACKHOLE_ROUTE, {'dst': '192.0.2.0/24', 'dev': 'eth0', 'scope': 'link', 'flags': []}],
                  'Reserved routing table is already in use'),
                 # This feature's own route alone is an OFF that has not completed as well.
@@ -2760,26 +2690,23 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(self.kernel.guard)
         state = self.load_state()
         recorded = tuple(state.get(key) for key in ('dns_zone', 'dns_mark', 'dns_port'))
-        # Nothing of an entry move: no mapping of this record leads anywhere but 127.0.0.1:40.
         result, output = self.capture('status')
         self.assertEqual(result, 1)
         self.assertIn('检查异常：防直连规则表缺失', output)
-        self.assertNotIn('1053', output)
-        # A repair ON that a listener on the entry refuses: the block-only guard, and still no move.
+        # A repair ON that a listener on the entry refuses: the block-only guard, the entry still on record.
         self.kernel.listen(FOREIGN_LISTENER, FOREIGN_HOLDER)
         with self.assertRaises(RuntimeError) as caught:
             self.capture('on')
         self.assertEqual(str(caught.exception), PENDING + PORT_TAKEN + '。' + BLOCKING + BLOCKING_WAYS)
-        result, output = self.capture('status')
-        self.assertNotIn(MOVE_PENDING, output)
-        self.assertNotIn('1053', output)
         self.assertEqual(self.load_state().get('dns_port'), 40)
         # Once the listener has gone, ON completes.
         self.kernel.foreign_listeners.clear()
         result, output = self.capture('on')
         self.assertEqual(result, 0, output)
         self.assertEqual(self.load_state()['dns_port'], 40)
-        # Because the first record named this feature's zone, mark and its own entry.
+        # Because the first record named this feature's zone, mark and its own entry. Nothing reads the
+        # entry back any more, but the controllers a rollback returns to (2026-11-27 to revision E) do: a
+        # record without it they take for one whose mappings lead to 127.0.0.1:1053 (2026-12-10, revision F).
         self.assertEqual(recorded, (20262, DNS_MARK, 40))
 
     def test_a_repeated_on_stopped_before_the_guard_of_a_new_endpoint_keeps_the_old_record(self):
@@ -3049,17 +2976,6 @@ class ControllerTests(unittest.TestCase):
                                  'ExecStart=/usr/bin/sing-box run -c stdin',
                                  f'ExecStartPost=+{installed["INSTALLED"]} attach'])
         self.assertEqual(installed['INSTALLED'], '/usr/local/sbin/xq-proxyctl')
-
-    def test_the_state_keeps_nothing_of_the_running_core(self):
-        # A state file of the controllers before the record: their digests go with the next save, also
-        # where the core is kept.
-        self.patch_state(running_config_digest=sha256(self.config.read_bytes()),
-                         running_core_digest=sha256(self.core_binary.read_bytes()))
-        pid = self.kernel.main_pid
-        result, output = self.capture('on')
-        self.assertEqual(result, 0, output)
-        self.assertEqual(self.kernel.main_pid, pid)
-        self.assertFalse({'running_config_digest', 'running_core_digest'} & set(self.load_state()))
 
     # Guard lost while ON: the block-only guard goes back before anything that may refuse.
 
@@ -3523,10 +3439,6 @@ class ControllerTests(unittest.TestCase):
 
     def test_repair_on_restores_rules_and_routes_in_place(self):
         drop_rule = self.drop_rule
-        def legacy():
-            # What the controllers before 2026-11-28 added at 18402, in both families.
-            self.replace_rule('-4', 18402, dict(LEGACY_RULE))
-            self.replace_rule('-6', 18402, dict(LEGACY_RULE))
         cases = (
             ('blackhole deleted', lambda: self.kernel.routes4.remove(BLACKHOLE_ROUTE),
              'IPv4 黑洞回退路由缺失（TUN 消失后 IPv4 不再失败关闭）', [BLACKHOLE_REPLACE]),
@@ -3551,12 +3463,6 @@ class ControllerTests(unittest.TestCase):
              [('ip','-4','rule','add','pref','18395','iif','lo','to','255.255.255.255/32','lookup','main')]),
             ('IPv6 private range deleted', lambda: drop_rule('-6', 18391), 'IPv6 私网直连路由规则（fe80::/10）缺失或不匹配',
              [('ip','-6','rule','add','pref','18391','iif','lo','to','fe80::/10','lookup','main')]),
-            # Upgraded while ON: the rule before 2026-11-28 is replaced in place, ours added first.
-            ('the 18402 rules before 2026-11-28', legacy, 'IPv4 TUN 路由规则缺失或不匹配',
-             [('ip','-4','rule','add','pref','18402','iif','lo','lookup','20260'),
-              ('ip','-4','rule','del','pref','18402','lookup','20260'),
-              ('ip','-6','rule','add','pref','18402','iif','lo','lookup','20260'),
-              ('ip','-6','rule','del','pref','18402','lookup','20260')]),
             ('table 20260 flushed', lambda: (self.kernel.routes4.clear(), self.kernel.routes6.clear()),
              'IPv4 黑洞回退路由缺失（TUN 消失后 IPv4 不再失败关闭）',
              [BLACKHOLE_REPLACE, ('ip','-6','route','replace','unreachable','default','metric','1024','table','20260'),
@@ -3679,7 +3585,7 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual((result.returncode, result.stderr), (2, 'RTNETLINK answers: File exists'))
 
     def test_the_rules_are_recognised_as_ip_shows_them(self):
-        owned, legacy, wanted = self.g['owned_rule'], self.g['legacy_rule'], self.g['wanted_rule']
+        owned, wanted = self.g['owned_rule'], self.g['wanted_rule']
         s = self.state
         for family, rules in (('-4', RULES4), ('-6', RULES6)):
             ours = [rule for rule in rules if rule['priority'] not in (0, 32766, 32767)]
@@ -3688,7 +3594,6 @@ class ControllerTests(unittest.TestCase):
                 with self.subTest(family=family, rule=rule):
                     self.assertTrue(owned(rule, s, family))
                     self.assertTrue(wanted(rule, s, family))
-                    self.assertFalse(legacy(rule))
                     # Its selector names exactly what the rule is, and deletes nothing else (kernel_rule()).
                     words = self.g['rule_selector'](rule, family)
                     self.assertEqual(kernel_rule(family, ['pref', str(rule['priority']), *words]), rule)
@@ -3705,12 +3610,10 @@ class ControllerTests(unittest.TestCase):
                                      'table': '254'})):
             with self.subTest(family=family, rule=rule):
                 self.assertTrue(owned(rule, s, family))
-        # The rule at 18402 before 2026-11-28: ours (OFF deletes it), but not the one this version wants.
-        self.assertTrue(owned(LEGACY_RULE, s, '-4') and owned(LEGACY_RULE, s, '-6') and legacy(LEGACY_RULE))
-        self.assertFalse(wanted(LEGACY_RULE, s, '-4'))
-        self.assertEqual(self.g['rule_selector'](LEGACY_RULE, '-4'), ('lookup', '20260'))
-        # Someone else's: by shape, at our priorities.
+        # Someone else's: by shape, at our priorities. The rule at 18402 before 2026-11-28, for every input
+        # device, as well, in both families (2026-12-10, revision F).
         for family, rule in (
+                ('-4', LEGACY_RULE), ('-6', LEGACY_RULE),
                 ('-4', {'priority': 18402, 'src': 'all', 'iif': 'eth0', 'table': '20260'}),
                 ('-4', {'priority': 18402, 'src': 'all', 'iif': 'lo', 'table': '254'}),
                 ('-4', {'priority': 18388, 'src': 'all', 'iif': 'lo', 'ipproto': 'ipproto-6', 'dport': 53, 'table': '20260'}),
@@ -3728,64 +3631,86 @@ class ControllerTests(unittest.TestCase):
             with self.subTest(family=family, foreign=rule):
                 self.assertFalse(owned(rule, s, family))
 
-    def test_on_replaces_the_rule_before_2026_11_28_and_attach_never_does(self):
-        def legacy(*order):
-            for family in ('-4', '-6'):
-                self.replace_rule(family, 18402, *[dict(LEGACY_RULE) if rule is LEGACY_RULE else dict(rule)
-                                                   for rule in order])
-        new4 = RULES4[11]
-        with self.subTest('attach, without the lock, refuses it and changes nothing'):
-            # Upgraded while ON; systemd restarts the core before xq_proxyon ran.
-            legacy(LEGACY_RULE)
-            self.started()
-            self.kernel.calls.clear()
-            with self.assertRaises(RuntimeError) as caught:
-                self.attach()
-            self.assertEqual(str(caught.exception), '策略路由优先级 18402（-4）上仍是上一版本的规则（不限入口设备）；'
-                                                    'guard 保留，拒绝附加路由。请执行 xq_proxyon 替换它')
-            self.assertEqual(self.mutations(), [])
-            self.assertNotIn(TUN_ROUTE, self.kernel.routes4)
-            self.assertIs(self.read_record()['loaded'], False)
-        with self.subTest('ON adds ours first, then deletes it by its own selector'):
-            self.reset()
-            legacy(LEGACY_RULE)
-            self.kernel.calls.clear()
-            result, output = self.capture('on')
-            self.assertEqual(result, 0, output)
-            changes = [call for call in self.mutations() if call[2:3] == ('rule',)]
-            self.assertEqual(changes, [('ip','-4','rule','add','pref','18402','iif','lo','lookup','20260'),
-                                       ('ip','-4','rule','del','pref','18402','lookup','20260'),
-                                       ('ip','-6','rule','add','pref','18402','iif','lo','lookup','20260'),
-                                       ('ip','-6','rule','del','pref','18402','lookup','20260')])
-            self.assertEqual((self.kernel.rules4, self.kernel.rules6), (RULES4, RULES6))
-        with self.subTest('an ON stopped between the two: the next one deletes what is left'):
-            self.reset()
-            legacy(LEGACY_RULE, new4)
-            self.kernel.calls.clear()
-            result, output = self.capture('on')
-            self.assertEqual(result, 0, output)
-            self.assertEqual([call for call in self.mutations() if call[2:3] == ('rule',)],
-                             [('ip','-4','rule','del','pref','18402','lookup','20260'),
-                              ('ip','-6','rule','del','pref','18402','lookup','20260')])
-            self.assertEqual((self.kernel.rules4, self.kernel.rules6), (RULES4, RULES6))
-        with self.subTest('behind ours its selector would take ours: refused, nothing changed'):
-            self.reset()
-            legacy(new4, LEGACY_RULE)
-            rules = copy.deepcopy((self.kernel.rules4, self.kernel.rules6))
-            self.kernel.calls.clear()
-            with self.assertRaises(RuntimeError) as caught:
-                self.capture('on')
-            self.assertEqual(str(caught.exception), '策略路由优先级 18402（-4）上，上一版本的规则排在本功能的规则之后，'
-                                                    '无法只删除它；guard 保留，拒绝覆盖。请执行 xq_proxyoff 删除两者，'
-                                                    '再执行 xq_proxyon')
-            self.assertEqual((self.kernel.rules4, self.kernel.rules6), rules)
-            self.assertTrue(self.kernel.guard)
-            # As it says: OFF deletes both, and ON starts again.
-            result, output = self.capture('off')
-            self.assertEqual(result, 0, output)
-            result, output = self.capture('on')
-            self.assertEqual(result, 0, output)
-            self.assertEqual((self.kernel.rules4, self.kernel.rules6), (RULES4, RULES6))
+    def test_the_rule_before_2026_11_28_is_someone_elses(self):
+        # Rule 18402 for every input device, as the controllers before 2026-11-28 added it in both families,
+        # is someone else's, as any other rule at a reserved priority: a clean ON refuses it before any change,
+        # a repeated ON and attach refuse it with the guard kept, and OFF and boot-off leave it and complete.
+        # Nothing of this feature replaces or deletes it any more (2026-12-10, revision F).
+        reserved = {'-4': '18388–18395, 18400–18402', '-6': '18388–18392, 18402'}
+        refused = '策略路由优先级 18402（{}）已有不属于本功能或被改动的规则；guard 保留，拒绝覆盖'
+        missing = {'-4': 'IPv4 TUN 路由规则缺失或不匹配', '-6': 'IPv6 阻断路由规则缺失或不匹配'}
+        for family in ('-4', '-6'):
+            listed = lambda: self.kernel.rules4 if family == '-4' else self.kernel.rules6
+            with self.subTest('a clean ON refuses it and changes nothing', family=family):
+                self.reset()
+                self.make_off()
+                self.add_rules(family, LEGACY_RULE)
+                self.assert_clean_on_refused(f'Reserved policy routing priority is already in use ({family}: 18402; '
+                                             f'reserved: {reserved[family]})')
+                self.assertEqual(self.kernel.handshakes, [])
+            with self.subTest('a repeated ON refuses it, its guard kept', family=family):
+                self.reset()
+                self.replace_rule(family, 18402, dict(LEGACY_RULE))
+                pid = self.kernel.main_pid
+                self.kernel.calls.clear()
+                with self.assertRaises(RuntimeError) as caught:
+                    self.capture('on')
+                self.assertEqual(str(caught.exception), refused.format(family))
+                self.assertEqual([call for call in self.mutations() if call[2:3] == ('rule',)], [])
+                self.assertEqual([rule for rule in listed() if rule['priority'] == 18402], [LEGACY_RULE])
+                self.assertTrue(self.kernel.guard)
+                self.assertIn('dns_nat_output', chains(self.kernel.table))
+                self.assertEqual(self.kernel.main_pid, pid)
+                self.assertTrue(self.enabled.exists())
+                result, output = self.capture('status')
+                self.assertEqual(result, 1)
+                self.assertIn('检查异常：' + missing[family], output)
+            with self.subTest('attach, without the lock, refuses it and changes nothing', family=family):
+                self.reset()
+                self.replace_rule(family, 18402, dict(LEGACY_RULE))
+                self.started()
+                self.kernel.calls.clear()
+                with self.assertRaises(RuntimeError) as caught:
+                    self.attach()
+                self.assertEqual(str(caught.exception), refused.format(family))
+                self.assertEqual(self.mutations(), [])
+                self.assertNotIn(TUN_ROUTE, self.kernel.routes4)
+                self.assertIs(self.read_record()['loaded'], False)
+            for ahead in (True, False):
+                with self.subTest('beside ours, a repeated ON refuses it and changes nothing', family=family,
+                                  ahead=ahead):
+                    # Two rules at one priority, whichever comes first: neither replaced nor deleted.
+                    self.reset()
+                    ours = dict(RULES4[11] if family == '-4' else RULES6[6])
+                    pair = (dict(LEGACY_RULE), ours)
+                    self.replace_rule(family, 18402, *(pair if ahead else pair[::-1]))
+                    rules = copy.deepcopy((self.kernel.rules4, self.kernel.rules6))
+                    pid = self.kernel.main_pid
+                    with self.assertRaises(RuntimeError) as caught:
+                        self.capture('on')
+                    self.assertEqual(str(caught.exception), refused.format(family))
+                    self.assertEqual((self.kernel.rules4, self.kernel.rules6), rules)
+                    self.assertTrue(self.kernel.guard)
+                    self.assertEqual(self.kernel.main_pid, pid)
+        for label, switch_off in (('off', lambda: self.capture('off')[0]),
+                                  ('boot-off', lambda: self.boot_off_as_systemd()[0])):
+            with self.subTest(label + ' leaves it in both families and completes'):
+                self.reset()
+                for family in ('-4', '-6'):
+                    self.replace_rule(family, 18402, dict(LEGACY_RULE))
+                self.kernel.calls.clear()
+                self.assertEqual(switch_off(), 0)
+                self.assertEqual([rule for rule in self.kernel.rules4 if rule['priority'] in RESERVED4], [LEGACY_RULE])
+                self.assertEqual([rule for rule in self.kernel.rules6 if rule['priority'] in RESERVED6], [LEGACY_RULE])
+                self.assertFalse([call for call in self.kernel.calls if call[2:6] == ('rule','del','pref','18402')])
+                # Every rule of this feature's but the two it left in their place (17 of a healthy ON).
+                done = (label + ' completed: owned DNS mappings, routes and guard removed (15 rules, 2 routes, '
+                        'guard table deleted, core stopped); ' + CONTROLLER_ID)
+                self.assertEqual(self.syslog.records[-1], (syslog.LOG_INFO, done))
+                self.g['os'] = self.original['os']
+                result, output = self.capture('status')
+                self.assertEqual(result, 0, output)
+                self.assertIn('代理状态：已关闭（恢复原网络）', output)
 
     def test_a_rule_that_is_not_ours_after_the_change_refuses(self):
         # What ON has changed is listed again and has to be exactly this feature's rules: here someone else
@@ -3930,30 +3855,21 @@ class ControllerTests(unittest.TestCase):
 
     # OFF and boot-off.
 
-    def test_off_restores_stale_managed_dns_without_marker_or_guard(self):
-        self.make_off()
-        self.set_resolver(self.managed)
-        result, output = self.capture('off')
-        self.assertEqual(result,0,output)
-        self.assertTrue(self.resolv.is_symlink())
-        self.assertEqual(os.readlink(self.resolv),str(self.wsl))
-
     def test_repeated_off_preserves_user_dns(self):
         self.make_off()
-        self.set_resolver(self.managed)
-        self.capture('off')
         edited = b'nameserver 9.9.9.9\nsearch my.example\n'
         self.set_resolver(edited)
-        result, output = self.capture('off')
-        self.assertEqual(result,0,output)
-        self.assertEqual(self.resolv.read_bytes(),edited)
-        self.assertFalse(self.resolv.is_symlink())
+        for _ in range(2):
+            result, output = self.capture('off')
+            self.assertEqual(result,0,output)
+            self.assertEqual(self.resolv.read_bytes(),edited)
+            self.assertFalse(self.resolv.is_symlink())
 
     def test_route_only_off_cleanup_preserves_nonmanaged_dns(self):
         self.make_off()
         edited = b'nameserver 9.9.9.9\nsearch changed.example\n'
         self.set_resolver(edited)
-        self.add_rules('-4', LEGACY_RULE)
+        self.add_rules('-4', RULES4[11])
         self.kernel.routes4 = [{'dst':'default','dev':'xq-tun'}]
         result, output = self.capture('off')
         self.assertEqual(result,0,output)
@@ -3961,22 +3877,6 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(any(r.get('priority')==18402 for r in self.kernel.rules4))
         # Nothing was translated since the last clean OFF: the mappings are only listed, and none deleted.
         self.assertEqual({call[1] for call in self.conntrack_calls()}, {'-L'})
-
-    def test_off_invalid_restore_retains_running_core_and_guard(self):
-        self.state['resolver_before'] = self.file_snapshot(self.managed)
-        self.save(self.state)
-        self.wsl.write_bytes(self.managed)
-        with self.assertRaisesRegex(RuntimeError, '原 DNS 备份无效'):
-            self.capture('off')
-        self.assertTrue(self.enabled.exists())
-        self.assertTrue(self.kernel.core)
-        self.assertTrue(self.kernel.guard)
-        self.assertNotIn(('systemctl','stop','xq-proxy.service'),self.kernel.calls)
-        self.assertNotIn(('nft','delete','table','inet','xq_proxy'),self.kernel.calls)
-        # The DNS shutdown stage has not started either.
-        self.assertEqual(self.kernel.loads,[])
-        self.assertEqual(self.conntrack_calls(),[])
-        self.assertEqual(self.load_state()['phase'],'active')
 
     def test_off_stops_new_dns_before_core_and_removes_owned_mappings(self):
         observed = []
@@ -4285,6 +4185,29 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(result, 0, output)
         self.assertEqual(self.conntrack_calls(), [])
 
+    def test_off_over_a_guard_loaded_while_off_cleans_up_as_after_an_on(self):
+        # The record says OFF and there is no ON marker, yet this feature's guard is loaded (a ruleset saved
+        # while ON and restored, say): OFF and boot-off take it for what an ON left. Without conntrack they
+        # refuse before any change, as after an ON; with it they delete the guard and complete. Without the
+        # marker only the guard makes this a cleanup now; the legacy TUN resolver no longer does (2026-12-10,
+        # revision F).
+        for from_boot in (False, True):
+            with self.subTest(boot=from_boot):
+                self.reset()
+                table = self.kernel.table
+                self.make_off()
+                self.kernel.guard, self.kernel.table = True, table
+                self.conntrack.chmod(0o644)
+                before = self.world()
+                with self.assertRaisesRegex(RuntimeError, re.escape(NEED_CONNTRACK)):
+                    self.capture('off', from_boot=from_boot)
+                self.assertEqual(self.world(), before)
+                self.conntrack.chmod(0o755)
+                result, output = self.capture('off', from_boot=from_boot)
+                self.assertEqual(result, 0, output)
+                self.assertIn('代理状态：已关闭（恢复原网络）', output)
+                self.assertFalse(self.kernel.guard)
+
     def test_off_and_boot_off_on_a_kernel_booted_without_ipv6(self):
         # ipv6.disable=1: no IPv6 sysctls at all, and ip cannot list an IPv6 rule or route.
         self.make_off()
@@ -4406,17 +4329,16 @@ class ControllerTests(unittest.TestCase):
         for label, order in (('the rule before 2026-11-28 ahead of ours', (LEGACY_RULE, ours)),
                              ('the rule before 2026-11-28 behind ours', (ours, LEGACY_RULE))):
             with self.subTest(label):
-                # An ON that replaced it stopped between its add and its delete: both are ours, and
-                # ours goes first, by the selector that names its device; that one last.
+                # Someone else's now: ours goes by the selector that names its device, which never takes
+                # that one (OBSERVED_DELETES), and that one stays (2026-12-10, revision F).
                 self.reset()
                 self.replace_rule('-4', 18402, *map(dict, order))
                 self.kernel.calls.clear()
                 result, output = self.capture('off')
                 self.assertEqual(result, 0, output)
-                self.assertFalse([r for r in self.kernel.rules4 if r['priority'] == 18402])
-                deletes = [call for call in self.kernel.calls if call[:5] == ('ip','-4','rule','del','pref')]
-                self.assertEqual(deletes[-2:], [('ip','-4','rule','del','pref','18402','iif','lo','lookup','20260'),
-                                                ('ip','-4','rule','del','pref','18402','lookup','20260')])
+                self.assertEqual([r for r in self.kernel.rules4 if r['priority'] == 18402], [LEGACY_RULE])
+                deletes = [call for call in self.kernel.calls if call[:6] == ('ip','-4','rule','del','pref','18402')]
+                self.assertEqual(deletes, [('ip','-4','rule','del','pref','18402','iif','lo','lookup','20260')])
 
     def test_a_failed_delete_is_reported_and_a_repeated_off_finishes(self):
         error = 'RTNETLINK answers: Operation not permitted'
@@ -4502,18 +4424,13 @@ class ControllerTests(unittest.TestCase):
             result, output = self.capture('status')
             self.assertEqual(result, 0, output)
 
-    # Resolver baseline: only a real migration of the legacy TUN resolver depends on it.
+    # Resolver baseline: a first ON records it, and nothing reads it back since revision F
+    # (2026-12-10), which no longer migrates the legacy TUN resolver.
 
     def obsolete_cases(self):
         return (('WSL no longer generates its resolver', None, None),
                 ('both written by the old controller', self.file_snapshot(self.managed), self.managed),
                 ('malformed baseline, WSL file without nameserver', {'kind': 'lost'}, b'# no DNS servers\n'))
-
-    def unrecoverable_legacy_resolver(self):
-        """resolv.conf still is the old TUN resolver and nothing verifiable can replace it."""
-        self.set_resolver(self.managed)
-        self.patch_state(resolver_before=self.file_snapshot(self.managed))
-        self.wsl.write_bytes(self.managed)
 
     def test_off_and_boot_off_ignore_obsolete_baseline_of_unmanaged_resolver(self):
         for label, baseline, fallback in self.obsolete_cases():
@@ -4560,19 +4477,6 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(self.resolver_identity(), before)
                 self.assertTrue(self.kernel.guard)
                 self.assertNotIn(('systemctl','restart','xq-proxy.service'), self.kernel.calls)
-                # The dead baseline is replaced by the resolver actually in use.
-                saved = self.load_state()['resolver_before']
-                self.assertEqual(saved, self.g['resolver_snapshot']())
-                self.assertTrue(self.g['safe_snapshot'](saved))
-
-    def test_repeated_on_repairs_baseline_from_verified_wsl_file_as_before(self):
-        # Unchanged order of preference: a usable saved baseline, else WSL's verified file.
-        self.set_resolver(b'# regenerated as a regular file\nnameserver 10.255.255.254\n')
-        self.patch_state(resolver_before={'kind': 'lost'})
-        result, output = self.capture('on')
-        self.assertEqual(result, 0, output)
-        self.assertEqual(self.load_state()['resolver_before'], self.good)
-        self.assertFalse(self.resolv.is_symlink())
 
     def test_repeated_on_leaves_baseline_alone_when_nothing_usable_exists(self):
         # No baseline, no WSL file and a resolver that links to nothing: glibc asks its
@@ -4589,6 +4493,16 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(self.enabled.exists())
         self.assertEqual(self.load_state()['resolver_before'], {'kind': 'lost'})
 
+    def test_a_repeated_on_keeps_the_baseline_of_the_first(self):
+        # Only a first ON records the resolver it finds; a repeated ON leaves the record's baseline as it is,
+        # whatever resolver is in use now, and nothing reads it back (2026-12-10, revision F).
+        recorded = self.load_state()['resolver_before']
+        self.set_resolver(b'# rewritten while ON\nnameserver 10.255.255.254\n')
+        result, output = self.capture('on')
+        self.assertEqual(result, 0, output)
+        self.assertNotIn('检查异常', output)
+        self.assertEqual(self.load_state()['resolver_before'], recorded)
+
     def test_first_on_ignores_obsolete_baseline_of_unmanaged_resolver(self):
         for label, baseline, fallback in self.obsolete_cases():
             with self.subTest(label):
@@ -4601,41 +4515,56 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(self.resolver_identity(), before)
                 self.assertEqual(self.load_state()['resolver_before'], self.g['resolver_snapshot']())
 
-    def test_legacy_resolver_without_safe_baseline_is_never_replaced(self):
-        with self.subTest('repeated ON keeps the guard it re-applied first'):
-            self.unrecoverable_legacy_resolver()
-            with self.assertRaisesRegex(RuntimeError, re.escape(BAD_BASELINE)):
-                self.capture('on')
-            self.assertEqual(self.resolv.read_bytes(), self.managed)
-            self.assertEqual(self.mutations(), [('nft','-f','-')])
-            self.assertIn('dns_nat_output', chains(self.kernel.table))
-            self.assertTrue(self.enabled.exists())
-            self.assertTrue(self.kernel.core)
-            self.assertEqual(self.kernel.handshakes, [])
-        for from_boot in (False, True):
-            with self.subTest('OFF refuses before any change', boot=from_boot):
-                self.reset()
-                self.unrecoverable_legacy_resolver()
-                before = self.world()
-                with self.assertRaisesRegex(RuntimeError, re.escape(BAD_BASELINE)):
-                    self.capture('off', from_boot=from_boot)
-                self.assertEqual(self.world(), before)
-                self.assertEqual(self.mutations(), [])
-                self.assertEqual(self.syslog.records, [])
-
-    def test_legacy_resolver_migrates_through_verified_wsl_fallback(self):
-        # The saved baseline is unusable, but WSL's own file can be verified: migration still works.
-        for label, action, arguments in (('repeated ON', 'on', {}), ('OFF', 'off', {}),
-                                         ('boot-off', 'off', {'from_boot': True})):
+    def test_the_legacy_tun_resolver_is_taken_for_any_resolver(self):
+        # What the controllers before 2026-11-14 wrote into resolv.conf while ON (their header and nameserver
+        # 172.30.255.2), which install.py and upgrade.py refuse: the controller neither recognises nor migrates
+        # it any more (2026-12-10, revision F). It is a resolver as any other, read as glibc reads it: ON takes
+        # its IPv4 server over, status names nothing of it, and OFF, which never touches resolv.conf, leaves it.
+        (self.resolv.parent/'legacy').write_bytes(self.managed)
+        for label, put in (('a regular file', lambda: self.set_resolver(self.managed)),
+                           ('a link to one', lambda: (self.resolv.unlink(), self.resolv.symlink_to('legacy')))):
             with self.subTest(label):
+                self.reset()
+                self.make_off()
+                put()
+                before = self.resolver_identity()
+                snapshot = self.g['resolver_snapshot']()
+                self.assertTrue(self.g['safe_snapshot'](snapshot))
+                for action in ('status', 'on', 'status', 'on', 'off', 'status'):
+                    result, output = self.capture(action)
+                    self.assertEqual(result, 0, action + '\n' + output)
+                    self.assertNotIn('检查异常', output)
+                    self.assertEqual(self.resolver_identity(), before, action)
+                self.assertIn('代理状态：已关闭（恢复原网络）', output)
+                # The first ON recorded it as it was; nothing restored or replaced it since.
+                self.assertEqual(self.load_state()['resolver_before'], snapshot)
+        for from_boot in (False, True):
+            with self.subTest('at a clean OFF, OFF needs nothing, not even conntrack', boot=from_boot):
+                # Nothing of this feature to clean: the resolver's content makes no cleanup of OFF's.
+                self.reset()
+                self.make_off()
+                self.set_resolver(self.managed)
+                self.conntrack.chmod(0o644)
+                self.kernel.calls.clear()
+                before = self.resolver_identity()
+                result, output = self.capture('off', from_boot=from_boot)
+                self.assertEqual(result, 0, output)
+                self.assertIn('代理状态：已关闭（恢复原网络）', output)
+                self.assertEqual(self.conntrack_calls(), [])
+                self.assertEqual(self.load_state()['phase'], 'off')
+                self.assertEqual(self.resolver_identity(), before)
+        for from_boot in (False, True):
+            with self.subTest('OFF without a usable baseline or the WSL file completes, leaving it', boot=from_boot):
                 self.reset()
                 self.set_resolver(self.managed)
                 self.patch_state(resolver_before=self.file_snapshot(self.managed))
-                result, output = self.capture(action, **arguments)
+                self.wsl.unlink()
+                before = self.resolver_identity()
+                result, output = self.capture('off', from_boot=from_boot)
                 self.assertEqual(result, 0, output)
-                self.assertEqual(os.readlink(self.resolv), str(self.wsl))
-                self.assertEqual(self.load_state()['resolver_before'], self.good)
-                self.assertEqual(self.enabled.exists(), action == 'on')
+                self.assertIn('代理状态：已关闭（恢复原网络）', output)
+                self.assertEqual(self.resolver_identity(), before)
+                self.assertFalse(self.kernel.guard)
 
     # status.
 
@@ -4655,7 +4584,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual((self.resolver_identity(), self.statefile.read_bytes()),before)
         self.assertEqual(self.syslog.records,[])
 
-    def test_status_reports_baseline_only_with_legacy_resolver(self):
+    def test_status_never_reports_the_baseline(self):
         def issues(output):
             return [line for line in output.splitlines() if line.startswith('检查异常：')]
         for label, baseline, fallback in self.obsolete_cases():
@@ -4667,18 +4596,6 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(issues(output), [])
                 self.assertIn(CHECK_OK, output)
                 self.assertEqual(self.probes, [4])
-        legacy = '检查异常：仍残留旧版 TUN resolver；需要迁移回原 DNS'
-        for label, baseline, expected in (('unusable', self.file_snapshot(self.managed), [legacy, '检查异常：原 DNS 恢复备份不可用']),
-                                          ('usable', self.good, [legacy])):
-            with self.subTest('ON, legacy resolver', baseline=label):
-                self.reset()
-                self.set_resolver(self.managed)
-                self.patch_state(resolver_before=baseline)
-                result, output = self.capture('status')
-                self.assertEqual(result, 1)
-                self.assertIn('代理状态：ON，但配置异常', output)
-                self.assertEqual(issues(output), expected)
-                self.assertIn(NOT_PROBED, output)
         with self.subTest('OFF, unmanaged resolver, obsolete baseline'):
             self.reset()
             self.make_off()
@@ -4851,15 +4768,6 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(result, (True, '成功（默认 DNS 127.0.0.1，example.com A）'))
         self.assertEqual([server for server, _ in network.sent], [('127.0.0.1', 53)])
 
-    def test_legacy_tun_resolver_status_returns_nonzero(self):
-        for data in (b'nameserver 172.30.255.2\nnameserver 9.9.9.9\n', self.managed,
-                     (self.g['DNS_HEADER']+'\nnameserver 9.9.9.9\n').encode()):
-            with self.subTest(data=data):
-                self.set_resolver(data)
-                result, output = self.capture('status')
-                self.assertEqual(result,1)
-                self.assertIn('检查异常：仍残留旧版 TUN resolver；需要迁移回原 DNS',output)
-
     def test_dns_takeover_drift_is_reported(self):
         def edit_guard():
             self.kernel.table += '# edited by hand\n'
@@ -4959,7 +4867,7 @@ class ControllerTests(unittest.TestCase):
                 self.assertIn('检查异常：' + label + '缺失或不匹配', output)
                 self.assertEqual(output.count('缺失或不匹配'), 1, output)
         with self.subTest('the rule before 2026-11-28 at 18402'):
-            # Ours to replace (xq_proxyon), but not the one this version wants.
+            # Someone else's now, in place of ours (2026-12-10, revision F).
             self.reset()
             self.replace_rule('-4', 18402, dict(LEGACY_RULE))
             result, output = self.capture('status')
@@ -5023,16 +4931,6 @@ class ControllerTests(unittest.TestCase):
         result, output = self.capture('status')
         self.assertEqual(result,1)
         self.assertIn('IPv6 不可达路由',output)
-
-    def test_off_with_dns_residue_is_not_reported_clean(self):
-        self.make_off()
-        self.set_resolver(self.managed)
-        result, output = self.capture('status')
-        self.assertEqual(result,1)
-        self.assertIn('OFF，但存在残留配置',output)
-        self.assertIn('检查异常：OFF 状态仍有代理核心、防火墙或 TUN DNS 残留',output)
-        self.assertNotIn('DNS 接管',output)
-        self.assertEqual(self.probes,[])
 
     # Default DNS probe (status), against a fake resolver network.
 
@@ -5485,9 +5383,9 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual((code, out, err), (1, '', 'xq-proxy: ' + KARING_FAILED + REFUSED + UNCHANGED + '\n'))
         self.assertEqual(self.g['recovery_hint'](), None)
         # Beside a rule of this feature's it is: OFF is the way on.
-        self.add_rules('-4', LEGACY_RULE)
+        self.add_rules('-4', RULES4[11])
         self.assertEqual(self.g['recovery_hint'](), INCOMPLETE_OFF)
-        self.kernel.rules4.remove(LEGACY_RULE)
+        self.kernel.rules4.remove(RULES4[11])
         self.kernel.karing_connect_error = None
         result, output = self.capture('on')
         self.assertEqual(result, 0, output)
@@ -5550,151 +5448,68 @@ class ControllerTests(unittest.TestCase):
             result, output = self.capture('on')
             self.assertEqual(result, 0, output)
 
-    # The entry moved: from 1053, which every controller before used and none recorded, to 40.
+    def test_a_record_without_its_entry_is_read_as_any_other(self):
+        # A record without dns_port, as the controllers before 2026-11-27 left one, whose mappings led to their
+        # entry 127.0.0.1:1053: nothing reads the entry back or moves it any more (2026-12-10, revision F).
+        # status names no entry to be moved, and a guard of another version translates to this entry; a
+        # repeated ON loads no block-only stage, keeps the running core, and its full guard records the entry
+        # again, for the controllers a rollback returns to (install_guard()).
+        for label, stale in (('the guard on record', False), ('a guard of another version', True)):
+            with self.subTest(label):
+                self.reset()
+                del self.state['dns_port']
+                if stale:
+                    self.state['guard_source'] = sha256('earlier')
+                self.save(self.state)
+                result, output = self.capture('status')
+                self.assertEqual(result, 1 if stale else 0, output)
+                self.assertEqual([line for line in output.splitlines() if line.startswith('检查异常：')],
+                                 ['检查异常：' + STALE_GUARD] if stale else [])
+                self.assertEqual([line for line in output.splitlines() if line.startswith('DNS 接管：')], [DNS_TAKEOVER])
+                pid = self.kernel.main_pid
+                # Its mappings, to either entry, are the running core's flows and OFF's to delete: the ON
+                # deletes none (the entry move before revision F deleted every one first).
+                mappings = [ZONE_ENTRY.replace('sport=40 ', 'sport=1053 ').format(mark=DNS_MARK),
+                            ZONE_ENTRY.format(mark=DNS_MARK)]
+                self.kernel.zone_entries = list(mappings)
+                result, output = self.capture('on')
+                self.assertEqual(result, 0, output)
+                self.assertTrue(self.kernel.loads)
+                self.assertTrue(all('dns_nat_output' in chains(text) for text in self.kernel.loads))
+                self.assertNotIn(RESTART, self.kernel.calls)
+                self.assertEqual(self.kernel.main_pid, pid)
+                self.assertEqual(self.kernel.zone_entries, mappings)
+                self.assertEqual([call for call in self.conntrack_calls() if '-D' in call], [])
+                self.assertEqual(self.load_state()['dns_port'], 40)
 
-    def older_controllers_on(self, mappings=2):
-        """A healthy ON as the controllers before the move left it: their guard loaded and on
-        record without a source digest, a core on 127.0.0.1:1053, mappings to it, no entry recorded;
-        their three rules, their running digests and no record of the core's start."""
-        old = self.kernel.table
-        for word in ('sport 40 ', 'dport 40 ', '@th,240,16 40 '):
-            old = old.replace(word, word.replace('40', '1053'))
-        old = old.replace('127.0.0.1:40\n', '127.0.0.1:1053\n')
-        self.assertEqual(old.count('1053'), 8)
-        self.kernel.table = old
-        config = json.loads(self.config.read_text())
-        for inbound in config['inbounds']:
-            if inbound.get('listen_port') == 40:
-                inbound['listen_port'] = 1053
-        self.config.write_text(json.dumps(config, indent=2) + '\n')
-        self.state.update(guard_digest=sha256(old), running_config_digest=sha256(self.config.read_bytes()),
-                          running_core_digest=sha256(self.core_binary.read_bytes()))
-        for key in ('guard_source', 'dns_port'):
-            del self.state[key]
-        self.save(self.state)
-        self.record.unlink()
-        self.kernel.rules4 = [dict(rule) for rule in RULES4 if rule['priority'] not in (*RESERVED4[:8], 18402)]
-        self.add_rules('-4', LEGACY_RULE)
-        self.kernel.rules6 = [dict(LOCAL_RULE), dict(LEGACY_RULE), dict(MAIN_RULE)]
-        # ss is asked for port 40: the old core is not there.
-        self.kernel.listening = {'-t': False, '-u': False}
-        attach = self.kernel.on_restart
-        def new_core():
-            self.kernel.listening = {'-t': True, '-u': True}
-            attach()
-        self.kernel.on_restart = new_core
-        self.kernel.zone_entries = [LEGACY_ENTRY.format(mark=DNS_MARK)] * mappings
-
-    def assert_moved_before_the_full_guard(self, loads=0):
-        """The first load is the block-only form, the mappings are gone before the next (the full one)."""
-        self.assertNotIn('dns_nat_output', chains(self.kernel.loads[loads]))
-        self.assertIn('dns_nat_output', chains(self.kernel.loads[loads + 1]))
-        self.assertIn('th dport 53 ct mark set ct mark | 0x2000000 dnat ip to 127.0.0.1:40\n', self.kernel.loads[loads + 1])
-        nft = [index for index, call in enumerate(self.kernel.calls) if call == ('nft','-f','-')]
-        deletes = [index for index, call in enumerate(self.kernel.calls)
-                   if call[1:] == CONNTRACK_DELETE and index > nft[loads]]
-        self.assertTrue(deletes)
-        self.assertTrue(all(index < nft[loads + 1] for index in deletes), (nft, deletes))
-        self.assertEqual([entry for entry in self.kernel.zone_entries if 'sport=1053' in entry], [])
-
-    def test_status_names_an_entry_still_to_be_moved(self):
-        self.older_controllers_on()
-        result, output = self.capture('status')
-        self.assertEqual(result, 1, output)
-        self.assertIn('检查异常：' + MOVE_PENDING, output)
-        self.assertIn('检查异常：' + STALE_GUARD, output)
-        # The loaded guard of the controllers before translates to their entry, and status says so.
-        self.assertIn('DNS 接管：应用 IPv4 TCP/UDP 53 → 127.0.0.1:1053 → 代理 DoH；WSL 继续管理 resolver', output)
-
-    def test_on_moves_the_mappings_off_the_old_entry_before_the_new_guard(self):
-        self.older_controllers_on()
-        pid = self.kernel.main_pid
-        result, output = self.capture('on')
+    def test_a_record_set_aside_names_this_entry(self):
+        # The recovery record of an OFF over a state.json that cannot be read names this entry, and so does
+        # the record that OFF completes: nothing here reads it back, but the controllers a rollback returns
+        # to (from 2026-11-27 to revision E) take a record without it for one whose mappings lead to
+        # 127.0.0.1:1053 (set_aside_state(), 2026-12-10, revision F).
+        self.statefile.write_text('{"uid": 999,')
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.g['set_aside_state'](ValueError('state.json 不是有效的 JSON'))
+        self.assertEqual(self.load_state()['dns_port'], 40)
+        with contextlib.redirect_stderr(io.StringIO()):
+            result, output = self.capture('off')
         self.assertEqual(result, 0, output)
-        self.assert_moved_before_the_full_guard()
-        state = self.load_state()
-        self.assertEqual((state['dns_port'], state['phase'], state['dns_active']), (40, 'active', True))
-        # The core is started again on the new entry, although it was running; the move alone says so.
-        self.assertEqual(self.kernel.calls.count(RESTART), 1)
-        endpoint = (state['host'], state['interface'], state['uid'])
-        self.assertEqual(self.g['core_faults'](state, endpoint), [])
-        self.assertEqual(self.g['core_faults'](state, endpoint, 1053), ['DNS 入口已从 127.0.0.1:1053 改为 127.0.0.1:40'])
-        self.assertNotEqual(self.kernel.main_pid, pid)
-        self.assertIn((syslog.LOG_INFO, MOVE_EVENT), self.syslog.records)
-        self.assertNotIn(MOVE_PENDING, output)
-        # Upgraded while ON in one xq_proxyon: this version's rules in place of the older ones, the
-        # start of the new core recorded and confirmed, nothing of the older digests left.
-        self.assertEqual((self.kernel.rules4, self.kernel.rules6), (RULES4, RULES6))
-        self.assertEqual((self.read_record()['invocation'], self.read_record()['loaded']), (self.kernel.invocation, True))
-        self.assertFalse({'running_config_digest', 'running_core_digest'} & set(state))
-
-    def test_an_older_controllers_off_residue_is_moved_once_the_checks_have_passed(self):
-        self.older_controllers_on()
-        # Its OFF stopped after the routes: no ON marker, its guard and mappings left.
-        self.enabled.unlink()
-        self.runtime.unlink()
-        self.kernel.core = False
-        self.kernel.tun_gone()
-        self.kernel.forget_routes()
-        self.patch_state(phase='disabling')
-        with self.subTest('a check refuses: nothing is loaded'):
-            self.kernel.main_routes.append({'dst': '172.30.255.0/30', 'dev': 'eth9'})
-            with self.assertRaisesRegex(RuntimeError, 'TUN subnet overlaps an existing route'):
-                self.capture('on')
-            self.assertEqual(self.kernel.loads, [])
-            self.assertEqual(len(self.kernel.zone_entries), 2)
-            self.kernel.main_routes.pop()
-        result, output = self.capture('on')
-        self.assertEqual(result, 0, output)
-        self.assert_moved_before_the_full_guard()
         self.assertEqual(self.load_state()['dns_port'], 40)
 
-    def test_a_move_that_cannot_delete_stays_block_only_and_both_ways_finish_it(self):
-        for way in ('on', 'off', 'boot-off'):
-            with self.subTest(way):
-                self.reset()
-                self.older_controllers_on()
-                self.kernel.delete_error = (1, 'conntrack v1.4.8 (conntrack-tools): Operation failed: Operation not permitted')
-                with self.assertRaises(RuntimeError) as caught:
-                    self.capture('on')
-                message = str(caught.exception)
-                self.assertTrue(message.startswith(PENDING + '清理本功能 DNS conntrack 失败：删除 3 次后仍有 2 条映射；guard 保留：'),
-                                message)
-                self.assertTrue(message.endswith('。' + BLOCKING + BLOCKING_WAYS), message)
-                self.assertEqual(len(self.kernel.loads), 1)
-                self.assertNotIn('dns_nat_output', chains(self.kernel.table))
-                self.assertNotIn(RESTART, self.kernel.calls)
-                state = self.load_state()
-                self.assertEqual((state['dns_active'], state['phase'], 'dns_port' in state), (False, 'starting', False))
-                result, output = self.capture('status')
-                self.assertEqual(result, 1, output)
-                self.assertIn('检查异常：' + PENDING + BLOCKING + '。请执行 xq_proxyon 继续，或执行 xq_proxyoff 关闭', output)
-                self.assertIn('检查异常：' + MOVE_PENDING, output)
-                self.kernel.delete_error = None
-                if way == 'on':
-                    result, output = self.capture('on')
-                    self.assertEqual(result, 0, output)
-                    self.assert_moved_before_the_full_guard(loads=1)
-                    self.assertEqual(self.load_state()['dns_port'], 40)
-                else:
-                    result, output = self.capture('off', from_boot=way == 'boot-off')
-                    self.assertEqual(result, 0, output)
-                    self.assertEqual(self.kernel.zone_entries, [])
-                    self.assertFalse(self.kernel.guard)
-
     def test_off_and_boot_off_delete_mappings_to_either_entry(self):
+        # A mapping to the entry of the controllers before 2026-11-27 (127.0.0.1:1053) is this feature's by its
+        # zone and mark as well: OFF deletes every mapping of them, whichever entry it leads to.
+        old_entry = ZONE_ENTRY.replace('sport=40 ', 'sport=1053 ')
+        self.assertNotEqual(old_entry, ZONE_ENTRY)
         for from_boot in (False, True):
-            for label, older in (('recorded by an older controller', True), ('recorded by this one', False)):
-                with self.subTest(label, boot=from_boot):
-                    self.reset()
-                    if older:
-                        self.older_controllers_on(mappings=1)
-                    self.kernel.zone_entries = [LEGACY_ENTRY.format(mark=DNS_MARK), ZONE_ENTRY.format(mark=DNS_MARK)]
-                    result, output = self.capture('off', from_boot=from_boot)
-                    self.assertEqual(result, 0, output)
-                    self.assertEqual(self.kernel.zone_entries, [])
-                    self.assertFalse(self.kernel.guard)
-                    self.assertEqual(self.load_state()['phase'], 'off')
+            with self.subTest(boot=from_boot):
+                self.reset()
+                self.kernel.zone_entries = [old_entry.format(mark=DNS_MARK), ZONE_ENTRY.format(mark=DNS_MARK)]
+                result, output = self.capture('off', from_boot=from_boot)
+                self.assertEqual(result, 0, output)
+                self.assertEqual(self.kernel.zone_entries, [])
+                self.assertFalse(self.kernel.guard)
+                self.assertEqual(self.load_state()['phase'], 'off')
 
     # status: what an ON that has not completed, and its runtime marker, look like; exit codes.
 
@@ -5947,6 +5762,28 @@ class ControllerTests(unittest.TestCase):
                            (self.managed, stale), (b'# Managed by xq-proxy\nnameserver 9.9.9.9\n', stale)):
             with self.subTest(resolver=data):
                 self.assertEqual(installer['resolver_issue'](scope, data), said)
+
+    def test_installer_finds_the_stale_resolver_by_the_loose_reading_as_well(self):
+        # The controller recognised the resolver of the controllers before 2026-11-14 by its every
+        # nameserver word, read loosely, as well as by what glibc asks; install.py does both itself since
+        # (2026-12-10, revision F), with the same results.
+        installer = self.installer()
+        scope = installer['controller_scope'](CONTROLLER.read_bytes())
+        stale = 'Stale XQ TUN DNS found. Restore the original resolver with the previous setup before installing.'
+        for data in (b' nameserver 172.30.255.2\n', b'nameserver 172.30.255.2\r\n', b'nameserver 172.30.255.2#x\n',
+                     b'nameserver\t172.30.255.2\n', b'nameserver 9.9.9.9\nnameserver 172.30.255.2 extra\n',
+                     b'nameserver 1.1.1.1\nnameserver 1.0.0.1\nnameserver 8.8.8.8\nnameserver 172.30.255.2\n',
+                     b'nameserver 9.9.9.9 # Managed by xq-proxy\n', b'# Managed by xq-proxy'):
+            with self.subTest(stale=data):
+                self.assertEqual(installer['resolver_issue'](scope, data), stale)
+        # A comment, another address that starts the same, or the TUN's own address: none of them is it.
+        for data in (b'nameserver 172.30.255.20\n', b'#nameserver 172.30.255.2\nnameserver 9.9.9.9\n',
+                     b'; nameserver 172.30.255.2\nnameserver 9.9.9.9\n', b'nameserver 172.30.255.1\n',
+                     b'# Managed by someone\nnameserver 9.9.9.9\n'):
+            with self.subTest(not_stale=data):
+                self.assertIsNone(installer['resolver_issue'](scope, data))
+        loose = installer['stale_nameservers'](b' nameserver a #b\r\nnameserver\nx nameserver c\nnameserver d e\n')
+        self.assertEqual(loose, ['a', 'd'])
 
     def test_installer_counts_every_trace_of_a_deployment_as_a_conflict(self):
         installer = self.installer()
@@ -6368,6 +6205,37 @@ class ControllerTests(unittest.TestCase):
                 else:
                     (rule,) = [rule for rule in self.kernel.rules4 if rule['priority'] == 18401]
                     self.assertEqual((rule['uid_start'], rule['uid_end']), (1002, 1002))
+
+    def test_attach_never_replaces_the_rule_of_a_core_account_made_again(self):
+        # The account xq-proxy now has UID 1001; rule 18401 still names 999, and the record keeps 999 among
+        # the UIDs to replace. Only ON, under the lock, replaces that rule: attach, without it, refuses and
+        # changes nothing, and the next ON replaces it. That is all install_routes()'s replace_legacy still
+        # decides (2026-12-10, revision F).
+        old = {'priority': 18401, 'src': 'all', 'uid_start': 999, 'uid_end': 999, 'table': '254'}
+        self.g['pwd'] = SimpleNamespace(getpwnam=lambda _: SimpleNamespace(pw_uid=1001))
+        self.kernel.core = self.kernel.link_up = False
+        self.kernel.listener_uid = 1001
+        self.kernel.karing_connect_error = ConnectionRefusedError(111, 'Connection refused')
+        self.assertEqual(self.run_entry('on')[0], 1)
+        self.kernel.karing_connect_error = None
+        state = self.load_state()
+        self.assertEqual((state['uid'], state['replaced_uids']), (1001, [999]))
+        self.assertIn(old, self.kernel.rules4)
+        # systemd starts the core again on its own, as 1001: attach comes before any ON.
+        self.started()
+        self.kernel.calls.clear()
+        with self.assertRaises(RuntimeError) as caught:
+            self.attach()
+        self.assertEqual(str(caught.exception), '策略路由优先级 18401（-4）已有不属于本功能或被改动的规则；guard 保留，拒绝覆盖')
+        self.assertEqual(self.mutations(), [])
+        self.assertIn(old, self.kernel.rules4)
+        self.assertIs(self.read_record()['loaded'], False)
+        self.assertEqual(self.load_state()['replaced_uids'], [999])
+        result, output = self.capture('on')
+        self.assertEqual(result, 0, output)
+        (rule,) = [rule for rule in self.kernel.rules4 if rule['priority'] == 18401]
+        self.assertEqual((rule['uid_start'], rule['uid_end']), (1001, 1001))
+        self.assertNotIn('replaced_uids', self.load_state())
 
     def test_clean_on_refuses_a_device_of_the_tuns_name(self):
         self.make_off()

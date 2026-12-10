@@ -2,14 +2,18 @@
 
 本目录是 [WSL 从零复现指南](../../WSL-从零复现指南.md) 使用的全部程序副本，对应 WSL 中的 `xq-proxy.service`，作用于当前 WSL 网络命名空间中的全部普通程序。它与 VPS 方案中的用户级 `xq-user-proxy`、独立命名空间 `xq-tun` 不同，不能混用服务或控制器。
 
-本目录当前为 **2026-12-10 修订 E**（下表首四行：只改控制器，`xq-proxy.service`、`proxy.bash` 和启动复位单元与修订 D 相同；`upgrade.py` 的发布表和测试同时修改，见下文“2026-12-10 修订 E”），已通过离线、命名空间（含 root）、变异测试与独立代理审查，尚未部署。修订 D（控制器和 `xq-proxy.service` 改动；`upgrade.py`、`install.py` 和测试同时修改，见下文“2026-12-09 修订 D”）通过离线、命名空间（含 root）、变异测试与独立代理审查后，2026-12-09 19:06（+08:00）由用户在 `workpcchris` 用 `upgrade.py --install` 从修订 C 原地升级（替换控制器与 `xq-proxy.service` 并 `daemon-reload`，备份 `/var/backups/xq-proxy-before-upgrade-20261209T110647Z-41fd7157`），OFF 13 条、ON 22 条 PASS，实测 `SIGHUP` 后核心拒绝重载（`reload service: decode config at stdin`）、PID 不变、路由仍在，ON 状态下重启 WSL（虚拟机冷启动）后 `boot-off` 由修订 D 复位为 OFF（`controller 51cacb56db50`），见[部署记录](../../WSL-全流量代理部署记录.md)。修订 C（只改控制器；`upgrade.py` 和 `tests/host-accept.py` 同时修改，见下文“2026-12-09 修订 C”）于同日 15:55 部署到 `workpcchris`（备份 `/var/backups/xq-proxy-before-upgrade-20261209T075525Z-2ef8a013`）并运行至 19:06，OFF 13 条、ON 22 条 PASS，冷启动 `boot-off`（`controller 072373a8e6c1`）与 root 命名空间测试均通过。修订 B 为 2026-12-05 修订（在 2026-12-04 修订 A 基础上补齐损坏状态跨中断可重入恢复、systemd 状态精确查询与过渡态识别、下次开机复位单元独立自检、普通用户免密码 `--fingerprint`/`--quick` 查询与 `upgrade.py --list` 备份清点）。2026-12-04 修订 A 已在 `workpcchris` 完成离线/隔离测试、原地升级、回滚演练、再升级、`host-accept.py` 与 ON 态冷启动 `boot-off` 复位验收，见 [部署记录](../../WSL-全流量代理部署记录.md) 与 [从零复现指南](../../WSL-从零复现指南.md) 第 9、12 节。更早的 2026-11-28 修订曾于 2026-11-29 00:33 由用户在自己的终端从干净的 OFF 用 `upgrade.py` 部署到原机器（America/Los_Angeles 时间），00:33–00:46 完成验收；2026-11-27 修订在原机器上从 2026-11-28 02:18:37 运行到 2026-11-29 00:33（备份 `/var/backups/xq-proxy-before-upgrade-20261129T083305Z-75ff7da9/`），2026-11-14 版本运行至 2026-11-28 02:18:37，2026-11-15 修订从未部署：
+本目录当前为 **2026-12-10 修订 F**（下表首四行：只改控制器，`xq-proxy.service`、`proxy.bash` 和启动复位单元与修订 D 相同；`install.py`、`upgrade.py` 的发布表和测试同时修改，见下文“2026-12-10 修订 F”）：在同日的修订 E（`check` 命令和上游探测，见下文“2026-12-10 修订 E”）之上删掉 2026-11-28 之前的迁移代码。修订 E、F 都已通过离线、命名空间（含 root）、变异测试与独立代理审查，都尚未部署；从修订 D 可以直接升级到修订 F。修订 D（控制器和 `xq-proxy.service` 改动；`upgrade.py`、`install.py` 和测试同时修改，见下文“2026-12-09 修订 D”）通过离线、命名空间（含 root）、变异测试与独立代理审查后，2026-12-09 19:06（+08:00）由用户在 `workpcchris` 用 `upgrade.py --install` 从修订 C 原地升级（替换控制器与 `xq-proxy.service` 并 `daemon-reload`，备份 `/var/backups/xq-proxy-before-upgrade-20261209T110647Z-41fd7157`），OFF 13 条、ON 22 条 PASS，实测 `SIGHUP` 后核心拒绝重载（`reload service: decode config at stdin`）、PID 不变、路由仍在，ON 状态下重启 WSL（虚拟机冷启动）后 `boot-off` 由修订 D 复位为 OFF（`controller 51cacb56db50`），见[部署记录](../../WSL-全流量代理部署记录.md)。修订 C（只改控制器；`upgrade.py` 和 `tests/host-accept.py` 同时修改，见下文“2026-12-09 修订 C”）于同日 15:55 部署到 `workpcchris`（备份 `/var/backups/xq-proxy-before-upgrade-20261209T075525Z-2ef8a013`）并运行至 19:06，OFF 13 条、ON 22 条 PASS，冷启动 `boot-off`（`controller 072373a8e6c1`）与 root 命名空间测试均通过。修订 B 为 2026-12-05 修订（在 2026-12-04 修订 A 基础上补齐损坏状态跨中断可重入恢复、systemd 状态精确查询与过渡态识别、下次开机复位单元独立自检、普通用户免密码 `--fingerprint`/`--quick` 查询与 `upgrade.py --list` 备份清点）。2026-12-04 修订 A 已在 `workpcchris` 完成离线/隔离测试、原地升级、回滚演练、再升级、`host-accept.py` 与 ON 态冷启动 `boot-off` 复位验收，见 [部署记录](../../WSL-全流量代理部署记录.md) 与 [从零复现指南](../../WSL-从零复现指南.md) 第 9、12 节。更早的 2026-11-28 修订曾于 2026-11-29 00:33 由用户在自己的终端从干净的 OFF 用 `upgrade.py` 部署到原机器（America/Los_Angeles 时间），00:33–00:46 完成验收；2026-11-27 修订在原机器上从 2026-11-28 02:18:37 运行到 2026-11-29 00:33（备份 `/var/backups/xq-proxy-before-upgrade-20261129T083305Z-75ff7da9/`），2026-11-14 版本运行至 2026-11-28 02:18:37，2026-11-15 修订从未部署：
 
 | 版本 | 文件 | SHA256 | 状态 |
 | --- | --- | --- | --- |
-| 2026-12-10 修订 E（本目录） | `xq-proxyctl` | `b326a0d8d087cba04af7036d57c6803bf348769b5a6889ce0c610928c29d968f` | 尚未部署；修订 E：`check` 命令，退出码 0–4（第 5 条）；默认 DNS 探测失败时以核心账号绕过核心、经 Karing 探测上游并复测，`status --upstream`（第 18 条）；OFF 状态只在核心确定已停止时报告同名 `xq-tun`（第 20 条后续） |
-| 2026-12-10 修订 E（本目录） | `xq-proxy.service` | 与修订 D 相同 | 不变 |
-| 2026-12-10 修订 E（本目录） | `proxy.bash` | 与 2026-12-05 相同 | 不变 |
-| 2026-12-10 修订 E（本目录） | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变 |
+| 2026-12-10 修订 F（本目录） | `xq-proxyctl` | `2286fa54b7c1151040aa4abb5abd48150db2792ab3b18e9fc9b179a4d71fa66d` | 尚未部署；修订 F：在修订 E 之上删掉 2026-11-28 之前的迁移代码（旧版 TUN resolver 的恢复、DNS 入口 1053 → 40 的迁移、旧形态 `18402` 的替换），只在不受支持的手工状态下行为不同 |
+| 2026-12-10 修订 F（本目录） | `xq-proxy.service` | 与修订 D 相同 | 不变 |
+| 2026-12-10 修订 F（本目录） | `proxy.bash` | 与 2026-12-05 相同 | 不变 |
+| 2026-12-10 修订 F（本目录） | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变 |
+| 2026-12-10 修订 E | `xq-proxyctl` | `b326a0d8d087cba04af7036d57c6803bf348769b5a6889ce0c610928c29d968f` | 尚未部署，改动都在修订 F 中；修订 E：`check` 命令，退出码 0–4（第 5 条）；默认 DNS 探测失败时以核心账号绕过核心、经 Karing 探测上游并复测，`status --upstream`（第 18 条）；OFF 状态只在核心确定已停止时报告同名 `xq-tun`（第 20 条后续） |
+| 2026-12-10 修订 E | `xq-proxy.service` | 与修订 D 相同 | 不变 |
+| 2026-12-10 修订 E | `proxy.bash` | 与 2026-12-05 相同 | 不变 |
+| 2026-12-10 修订 E | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变 |
 | 2026-12-09 修订 D（本目录） | `xq-proxyctl` | `51cacb56db500d114e9b97d72b052b5972b6aab75be17d5c1d58de864e0d5712` | `workpcchris` 2026-12-09 19:06 起运行，验收通过；修订 D：DoH 预检改发 `POST`（第 22 条）；配置中重复的键算偏离（第 23 条）；OFF 状态分清“存在残留”和“无法核实”（第 20 条）、报告挡住开启的 `xq-tun` 接口（第 20 条），`--quick` 不把 VPN 等别人的路由算作残留（第 20 条）；第 23 条和第 20 条这三项只由测试覆盖 |
 | 2026-12-09 修订 D（本目录） | `xq-proxy.service` | `db2771ef112ad6a1b4f54ca3ef74dc13cc2bd0fdf14edba84823f9592ff19bab` | `workpcchris` 2026-12-09 19:06 起运行，验收通过；修订 D：`StandardInput=file:/etc/xq-proxy/sing-box.json`、`ExecStart=/usr/bin/sing-box run -c stdin`，`SIGHUP` 不再让核心重建 TUN（第 17 条） |
 | 2026-12-09 修订 D（本目录） | `proxy.bash` | 与 2026-12-05 相同 | 不变 |
@@ -90,6 +94,43 @@
 截至 03:23 的验收，宿主上还没有观察过：虚拟机冷启动后的 `boot-off`（这次重启保留了虚拟机）、`eth0` 自己的 IPv6 RS/MLD 计入最后一条 reject、入口回包规则真正丢包、ON 期间从 Windows 经 WSL IP 访问 WSL 内的服务（2026-11-27 修订中会失败，2026-11-28 修订放行）。前两项当天下午观察到了：虚拟机在 16:26:32 和 16:27:09 两次冷启动（第一次只运行约 28 秒），两次 `boot-off` 都由 2026-11-27 控制器正常完成；冷启动之前最后一个事件是 03:20:15 的 ON，所以第一次正是内核干净、ON 标记仍在的 `boot-off`。用户 16:28:21 执行 `xq_proxyon`，核心重启，之后只读的状态检查健康、返回 0。`eth0` 的 RS 见“防直连规则”。第四项 2026-11-29 在 2026-11-28 修订下观察到了，见上文 2026-11-28 修订的验证状态。只由测试覆盖的部分见“测试”。
 
 原机器此前验收过的是 2026-11-14 版本：隔离测试，以及宿主 DNS、HTTPS、重复开关、核心停止和 resolver 重建模拟验收，详见部署记录。2026-11-27 只读核对：原机器四个已安装文件与上表的 2026-11-14 值逐字节相同，只有 `xq-proxy-boot.service` 启用；部署后已有三次完整的发行版启动（2026-11-15 06:21、2026-11-27 16:10 和 19:58），每次 `xq-proxy-boot.service` 都在用户会话之前完成 `boot-off`、复位为 OFF，之后手动 ON 都记录 `on completed: configuration and default DNS healthy`。指南第 9 节要求的 OFF 时联网检查和第二终端检查没有记录，所以只能说“完整启动后 boot-off 复位为 OFF、随后手动 ON 正常，已观察三次”，那一版的重启验收没有完成；新机器仍须完整执行第 9 节。旧版控制器在 ON 时改写 `/etc/resolv.conf`，已被替换；不要用旧归档或 2026-11-13 的迁移包覆盖本目录。
+
+## 2026-12-10 修订 F
+
+出自 [TUN 方案对比](../../../TUN方案对比.md) WSL 清单“可选”中的一项：删掉 2026-11-28 之前的迁移代码。用户 2026-12-10 的要求（原话）：“删掉 2026-11-28 之前的历史迁移代码（约 200–300 行：旧 172.30.255.2 resolver 恢复、1053 → 40 端口迁移、旧 18402 替换）：行为不变的纯减负重构”。在同日的修订 E 之上做，修订 E 的改动都在其中；受管文件中只有控制器改动（3685 行减为 3509 行：删 259 行、加 83 行），`install.py` 同时修改（见下），`xq-proxy.service`、`proxy.bash` 和启动复位单元与修订 D 相同，`upgrade.py --install` 只替换控制器，不需要 `daemon-reload`。尚未部署；从修订 D 可以直接升级到修订 F。
+
+删掉的：
+
+- 旧版 TUN resolver（`nameserver 172.30.255.2` 或旧管理标记，只有 2026-11-14 之前的控制器写过）的识别、迁移和恢复：`recovery_snapshot`、`refreshed_baseline`、`restore_resolver`、`current_dns_managed`、`managed_dns`、`nameservers`、`WSL_RESOLV`、`TUN_DNS`、`DNS_HEADER`，ON、OFF 和 `status` 中用到它们的分支，以及 `仍残留旧版 TUN resolver；需要迁移回原 DNS`、`原 DNS 恢复备份不可用`、`原 DNS 备份无效，且无法核实 WSL 原 DNS；保留保护规则，拒绝误恢复 TUN DNS`、`拒绝恢复无效或指向 TUN 自身的 DNS 备份` 四条消息。
+- DNS 入口从 `127.0.0.1:1053` 迁到 `40`：`recorded_entry`、`entry_moved`、`entry_move_pending`、`leave_old_entry` 和 `moved_from` 参数，`status` 的 `DNS 入口已改为 127.0.0.1:40，记录中的 DNS 映射仍可能指向旧入口 127.0.0.1:1053…；请执行 xq_proxyon 迁移`，ON 的迁移步骤和 journal 事件 `DNS entry moves from 127.0.0.1:1053 to 127.0.0.1:40: …`，以及重复 ON 重启核心的原因 `DNS 入口已从 127.0.0.1:1053 改为 127.0.0.1:40`。
+- 旧形态的 `18402`（2026-11-27 及更早的 `lookup 20260`，不限入接口）：`legacy_rule`、`rule_selector` 和 `owned_rule` 中把它认作本功能规则的分支、ON 的替换、`attach` 的专门拒绝和两条消息（`…上仍是上一版本的规则（不限入口设备）…`、`…上一版本的规则排在本功能的规则之后，无法只删除它…`），以及 OFF 删除规则的第二遍。
+- `save()` 去掉 2026-11-27 修订运行版本摘要（`running_config_digest`、`running_core_digest`）的一步：没有任何代码读它们。从更早的版本升级后、第一次 ON 之前，状态文件因此保留这两项，第一次 ON 写下新记录后与修订 E 相同。
+
+保留的，为了行为不变和回滚：
+
+- 首次 ON 对悬空、循环或指向自身的 resolv.conf 链接的拒绝（`当前 DNS 无法安全备份，拒绝开启代理…`），以及首次 ON 写下的 `resolver_before`（形状不变，没有代码读它）。
+- 每份新记录照旧写 `dns_port=40`（`set_aside_state`、`install_guard` 和首次 ON 三处）：回滚到修订 E、D 或 2026-11-28 修订时，它们会把没有 `dns_port` 的记录当作指向 1053、要迁移。
+- `ENTRIES` 中的 1053：zone `20262` 中以 `127.0.0.1:1053` 为源或目的的连接仍算本功能的，与 `upgrade.py` 的 `zone_kind()` 一致。
+- `install_routes()` 的 `replace_legacy` 参数：它还决定是否替换上一个核心 UID 的 `18401`，`attach` 照旧什么都不替换。
+- `install.py` 对旧版 TUN resolver 的拒绝：它原来借用控制器的 `TUN_DNS`、`DNS_HEADER`、`nameservers()`、`managed_dns()`，现在这几项在 `install.py` 自己里（`STALE_HEADER`、`STALE_TUN_DNS`、`stale_nameservers()`），结果逐字节相同。`upgrade.py` 本来就有自己的检查，不变。
+
+行为只在不受支持的手工状态下不同。`install.py` 只做首次安装；`upgrade.py` 只在严格干净的 OFF 下升级，拒绝旧版 TUN resolver、`18400`–`18402` 上的任何规则和 zone `20262` 中的任何连接；所以按指南安装或升级的机器走不到下面这些情形，它们只来自在 ON 状态下手工把 2026-11-27 及更早的控制器换成新版本，或手工改动：
+
+- 旧形态的 `18402`（`ip rule show` 显示为 `18402: from all lookup 20260`，没有 `iif lo`）算别人的规则。干净 ON 拒绝：`Reserved policy routing priority is already in use (-4: 18402; reserved: 18388–18395, 18400–18402)`（IPv6 为 `-6: 18402; reserved: 18388–18392, 18402`）。已是 ON 时的 ON 和 `attach` 拒绝：`策略路由优先级 18402（-4）已有不属于本功能或被改动的规则；guard 保留，拒绝覆盖`。OFF 和 `boot-off` 保留它、照常完成；OFF 状态的 `status` 不把它算作残留；ON 状态下 `status` 报 `IPv4 TUN 路由规则缺失或不匹配`（IPv6 为 `IPv6 阻断路由规则缺失或不匹配`），无论本功能的 `18402` 是否也在。确认是这种旧规则后手工删除：`sudo ip -4 rule del pref 18402 lookup 20260`、`sudo ip -6 rule del pref 18402 lookup 20260`（带 `iif lo` 的是本功能现在的规则，由 OFF 删除）。
+- resolv.conf 中的 `nameserver 172.30.255.2` 或旧管理标记按普通 resolver 对待：首次 ON 不迁移也不拒绝，接管其中的 IPv4 nameserver；`status` 不报；OFF 不碰 resolv.conf。手工遇到时，先把 `/etc/resolv.conf` 恢复成 WSL 的链接（指向 `/mnt/wsl/resolv.conf`）。
+- 没有 `dns_port` 的记录（2026-11-14、2026-11-15 版本写下的）照常读：不再报待迁移，下一次 ON 也不迁移。仍指向 1053 的已连接 UDP 映射保留到 OFF 删除它们或连接跟踪过期：在此之前，这些 socket 的查询发往 `127.0.0.1:1053`（非特权端口，同机任何用户都能监听），不是直连。
+- OFF 状态残留的那句改为 `OFF 状态仍有代理核心或防火墙残留`（修订 E 及以前为 `…代理核心、防火墙或 TUN DNS 残留`）。
+
+“行为不变”的证据（2026-12-10，`workpcchris`，由 Claude Code 运行；没有运行已安装的控制器，root 的命名空间测试经 `sudo` 在新建的网络命名空间中运行）：
+
+- 测试：离线和命名空间测试见“测试”。删去的 25 个用例构造 2026-11-28 之前的状态、断言迁移或调用删掉的函数，其中仍走到现有路径的按现在的形态改写；把旧 `18402` 当作本功能残留的用例改用现在形态的规则；新增两组钉住上面两项有意的变化：旧 `18402` 在两个族上的干净 ON、重复 ON、`attach`、OFF、`boot-off`，旧版 TUN resolver 在首次 ON、`status`、OFF。命名空间测试去掉入口迁移一组和旧 `18402` 一段，另在真实内核上核对：有 `18402 lookup 20260`（IPv4 和 IPv6）时 ON 拒绝，OFF 保留它。修订 F 的测试对修订 E 的控制器运行，只有钉住这些有意变化的用例失败。
+- 差分：修订 E 的测试模块分别驱动修订 E 和修订 F 的控制器，记下每个用例发出的命令、写下的文件、输出、journal 和退出码，按约定的规范化比较（沙箱路径、控制器哈希前缀、临时文件名、留存文件的时间戳、`resolver_before`、相邻且相同的 `ip -N -j <族> rule show` 合并、OFF 残留那句的新写法）。按在修订 E 上走到了哪些迁移代码分三类：没有走到的 152 个用例中 150 个相同，另两个，一个经 `install.py` 读修订 F 删掉的名字，一个是按第 N 条命令注入故障的扫描（修订 E 的 OFF 删完规则后为旧 `18402` 再列一次规则，修订 F 少了这个注入点，按注入的命令对齐后相同）；只走到重复 ON 刷新原 resolver 基线的 26 个中 23 个相同，另 3 个是同类的扫描、直接调用删掉的函数、断言基线被刷新（刷新只改 `resolver_before`，没有代码读它；保留下来的用例走到它 24 次，都没有改变记录）；构造 2026-11-28 之前状态的 37 个按预期不同。80 种 resolv.conf 形态下 ON、OFF、`status` 的结果在规范化后都相同。
+- 中断扫描：让每条改动命令失败或在它之后中断，比较之后的输出、记录、journal 和后续命令，按场景、注入方式、命令序号和命令本身对齐：ON、OFF 和 `boot-off` 694 处，从 2026-11-14、2026-11-27、修订 D 升级后和全新安装后 1070 处，开机复位 1290 处，规范化之后都没有差异（修订 F 保留旧记录中的 `running_*` 两项，单独核对过方向）。同一比较对一个故意改错删除计数的修订 F 报出 694 处中的 638 处差异。
+- 回滚：修订 F 写下的 6 种记录（干净 ON 完成；ON 在装上第一份防直连规则之前、之后被中断；OFF、`boot-off` 收敛；损坏记录留存后收敛）交给修订 E、修订 D 和 2026-11-28 修订的控制器：没有入口迁移，没有旧 resolver 的提示，干净 OFF 的 `status` 为 0，首次 ON 走干净路径。
+- `upgrade.py` 演练（临时根目录）：从已登记的 8 个发布版（2026-11-14 至修订 D）各按 5 种顺序升级到修订 F，检查、安装、验收、回滚到原版本再升级，40 种的结果与升级到修订 E 相同，差别只在其中 6 种的状态文件：从 2026-11-14、2026-11-15、2026-11-27 升级、第一次 ON 之前就 OFF 或冷启动时，修订 F 保留旧记录中的 `running_*` 两项；另用最终的 `upgrade.py` 演练从修订 E 升级到修订 F，5 种顺序与从修订 D 升级相同。
+- 变异测试：对修订 F 的改动做 52 个变异，47 个被测试发现；3 个等价：重复 ON 在记录没有 `dns_port` 时另行重启核心（两种写法，这之前 `install_guard()` 总已写回 40），以及 `save()` 再去掉 `running_*`（没有代码读它们）；另 2 个起初没被发现：重复 ON 又删掉记录没有 `dns_port` 时的映射、干净 OFF 下旧版 TUN resolver 让 OFF 要求 conntrack，补成断言后都被发现。脚本和结果在 `/home/wsl/xq-verify/revf-mut/`。
+
+部署：与修订 E 相同（见上文“2026-12-10 修订 E”的部署步骤），`--check` 应只替换控制器（`51cacb56…` → `2286fa54…`），冷启动后应记 `boot-off completed: … controller 2286fa54b7c1`。
 
 ## 2026-12-10 修订 E
 
@@ -288,13 +329,13 @@ xq-proxy: 当前不在宿主（PID 1）的网络命名空间中：这里的规�
 
 旧实现开启代理时把 `/etc/resolv.conf` 写成 TUN DNS `172.30.255.2`，但 WSL 新建会话可能将其重新链接到 WSL DNS（如 `10.255.255.254`）。后者走 loopback，命中防直连规则中“非 TUN DNS 拒绝”一条，于是核心仍运行、网站却无法解析。这就是原机器 2026-11-14 的断网原因。
 
-当前版本保留 WSL 自动 DNS 和原 resolver 链接：attach 和核心重启不再写该文件，正常 ON/OFF 也不改动它，ON 前后它保持 WSL 原样。原机器在 2026-11-14 版本 ON 期间三次由 WSL 重新创建了 `/etc/resolv.conf` 链接（2026-11-27 16:22:59、20:41:19，以及 2026-11-28 升级之前的 02:17:57，都仍指向 `/mnt/wsl/resolv.conf`），第一次之后 16:23:40 的 `status` 仍为健康（依据链接的修改时间和当时的 `status` 输出）；2026-11-28 发行版重启时 WSL 又在 03:18:57 重建了一次。2026-11-27 修订的 ON 没有改动它：02:18:44 的 ON 之后链接时间仍是 02:17:57，03:19:54 和 03:20:15 的 ON 之后仍是 03:18:57。ON 时：
+当前版本保留 WSL 自动 DNS 和原 resolver 链接：attach 和核心重启不再写该文件，ON/OFF 也不改动它（修订 E 及以前只在迁移旧版 TUN resolver 时写它，修订 F 起从不写），ON 前后它保持 WSL 原样。原机器在 2026-11-14 版本 ON 期间三次由 WSL 重新创建了 `/etc/resolv.conf` 链接（2026-11-27 16:22:59、20:41:19，以及 2026-11-28 升级之前的 02:17:57，都仍指向 `/mnt/wsl/resolv.conf`），第一次之后 16:23:40 的 `status` 仍为健康（依据链接的修改时间和当时的 `status` 输出）；2026-11-28 发行版重启时 WSL 又在 03:18:57 重建了一次。2026-11-27 修订的 ON 没有改动它：02:18:44 的 ON 之后链接时间仍是 02:17:57，03:19:54 和 03:20:15 的 ON 之后仍是 03:18:57。ON 时：
 
 1. `inet xq_proxy` 表的 `dns_zone_output` 链（`raw` 优先级，早于连接跟踪）先丢弃源为 `127.0.0.1:40`、socket 却不属于核心 UID 的 TCP/UDP 包，再把入口发出的其余包放入专用 conntrack zone `20262`；核心 UID 的包到此返回；其余所有 IPv4 TCP/UDP 53 的包，包括内核替已关闭 socket 发出、没有 socket 属主的收尾包，都放入 zone `20262`；非核心 socket 直接访问 `127.0.0.1:40` 的也放入该 zone。
 2. `dns_nat_output` 链只处理 zone `20262` 中非核心连接的原方向：设置标记位 `0x02000000`，目的端口 53 的 DNAT 到 `127.0.0.1:40`（直接访问入口的只设标记）。
 3. sing-box 的 `dns-in` 入站（`direct`，TCP/UDP，只监听 `127.0.0.1:40`）把查询交给 DNS 模块，经 Karing SOCKS5 向 `1.1.1.1:443`（TLS 名称 `cloudflare-dns.com`）发起 DoH，策略为 `ipv4_only`。
 4. 回复经反向 NAT 还原为原 DNS 服务器地址，应用看到的仍是 resolver 中那个服务器的回答。`output` 链在拒绝不经 TUN 的 53 端口流量之前，先单独放行本功能识别的 DNS 回复（经 `lo`、源为 `127.0.0.1:40`、在 zone `20262` 中、带本功能标记、应答方向），兼容客户端源端口为 53 的情况。
-5. 没有被改写、却进入 TUN 的端口 53 查询由 TUN 入站继续接管（`hijack-dns`，经代理 DoH 应答）：核心 UID 自己的查询（策略规则 `18388`、`18389` 排在 `18401` 之前），防直连规则表丢失时由这两条规则送进 TUN 的查询，以及其他网络命名空间发往 TUN 子网（例如 `172.30.255.2`）的查询。2026-11-28 修订起其余转发的流量不再进入 TUN。`172.30.255.2` 只作为 TUN 内地址和旧版残留的识别标记。
+5. 没有被改写、却进入 TUN 的端口 53 查询由 TUN 入站继续接管（`hijack-dns`，经代理 DoH 应答）：核心 UID 自己的查询（策略规则 `18388`、`18389` 排在 `18401` 之前），防直连规则表丢失时由这两条规则送进 TUN 的查询，以及其他网络命名空间发往 TUN 子网（例如 `172.30.255.2`）的查询。2026-11-28 修订起其余转发的流量不再进入 TUN。`172.30.255.2` 只作为 TUN 内地址（修订 F 起控制器不再用它识别旧版残留，只有 `install.py` 和 `upgrade.py` 还这样识别）。
 
 专用核心 UID 不参与应用 DNS 改写，也没有任意直连权限：它的 socket 只能到达 Karing，私网地址也不例外。IPv6 DNS 不接管：本机发出的 IPv6 TCP/UDP 53 由策略规则 `18388`、`18389` 直接判为不可达（`ENETUNREACH`，绑定了设备的也一样），防直连规则第 2 条另外拒绝一切不经 TUN 的 53 端口包。IPv6 只有私网范围按主表直连，其余不可达；`xq-tun` 上的 IPv6 关闭。核心未运行或入口没有监听时，应用 DNS 立即失败：内核替缺少的监听发出的 RST 和 ICMP 端口不可达没有 socket 属主，不被第一条丢弃，TCP 和 UDP 查询都马上被拒绝，不会等到超时，也不会回落到 WSL 原 DNS（TUN 不在时，发往非本机地址的查询在路由这一步就止于黑洞，`EINVAL`）。只存在于 Windows hosts 文件或内网 DNS 的名称在 ON 时不能解析；发往 systemd-resolved stub `127.0.0.53` 的查询同样被接管（见“已知限制”）。
 
@@ -317,22 +358,19 @@ xq-proxy: 当前不在宿主（PID 1）的网络命名空间中：这里的规�
 
 监听归属：控制器用 `ss -H -l -n -e -t -u sport = :40`（不带 `-p`）列出端口 40 上的全部 TCP/UDP socket，按固定列读出 socket 的 UID 和 inode，再扫描 `/proc/<pid>/fd` 找出持有这些 inode 的进程；`ss` 行尾的 cgroup 路径等由进程自己决定的文本一概不读。只有 `xq-proxy.service` 的 MainPID 是唯一持有者、且 UID 等于状态文件记录的核心 UID 时，socket 才算核心的。其余都是外来的：别的地址、IPv6 双栈通配绑定，以及本机没有任何进程持有的 socket（共享网络命名空间的另一个发行版的 socket，或只在消息中传递的 socket，显示为“看不到的进程”）。有外来监听时，`status` 报 `DNS 入口端口 40 上有不属于代理核心的监听：<协议> <地址> 由 <进程>（pid <N>）以 uid <N> 监听`，ON 以 `DNS 端口 40 已被其他进程占用，拒绝启用：…` 拒绝，`attach` 拒绝附加路由。
 
-从 1053 迁移：2026-11-14、2026-11-15 版本的状态文件不记录 `dns_port`，它们产生的映射都指向 `127.0.0.1:1053`。状态记录了本功能的 zone 和标记、却没有 `dns_port=40` 时，`status` 报 `DNS 入口已改为 127.0.0.1:40，记录中的 DNS 映射仍可能指向旧入口 127.0.0.1:1053（任何用户都能监听的端口）；请执行 xq_proxyon 迁移`。下一次 ON 先装上并记录只阻断规则（新 DNS 被拒绝，不产生映射），阶段记为 `starting`，journal 记 `DNS entry moves from 127.0.0.1:1053 to 127.0.0.1:40: block-only guard loaded, mappings to the old entry are deleted`，删除本功能的全部映射并重新列出确认，然后才装完整规则，并在新入口上重启核心。已有 ON 标记时这一步在重新装回完整规则之前，没有 ON 标记（OFF 带残留）时在只读检查通过之后。迁移期间（只阻断规则装上到核心重启完成的几秒）DNS 失败；迁移被拒或中断时停在只阻断形态，已有 ON 标记时 `status` 显示“开启尚未完成”。按 `upgrade.py` 的流程在干净的 OFF 下升级时没有映射需要迁移，第一次 ON 走干净路径，第一次存盘就记下 `dns_port=40`；2026-11-28 原机器即如此（状态文件 `dns_port` 为 40、阶段 `active`，journal 没有入口迁移的记录），迁移这条路没有在宿主上走过。
+从 1053 迁移：2026-11-14、2026-11-15 版本的状态文件不记录 `dns_port`，它们产生的映射都指向 `127.0.0.1:1053`。修订 E 及以前的控制器读到这样的记录时报 `DNS 入口已改为 127.0.0.1:40，记录中的 DNS 映射仍可能指向旧入口 127.0.0.1:1053（任何用户都能监听的端口）；请执行 xq_proxyon 迁移`，下一次 ON 先装只阻断规则、删掉这些映射，再换入口并重启核心。修订 F 删掉了这条路：按 `upgrade.py` 的流程在干净的 OFF 下升级时没有映射需要迁移，第一次 ON 走干净路径、第一次存盘就记下 `dns_port=40`（2026-11-28 原机器即如此，状态文件 `dns_port` 为 40，journal 没有入口迁移的记录），迁移从没有在宿主上走过。在 ON 状态下手工替换 2026-11-14、2026-11-15 的控制器时的后果见“已知限制”。修订 F 仍在每份新记录中写 `dns_port=40`，回滚到更早的控制器时它们不会把记录当作待迁移；zone `20262` 中以 `127.0.0.1:1053` 为源或目的的连接仍算本功能的（见“conntrack 清理与 zone 归属”）。
 
 ### 按 glibc 的读法判断 resolver
 
 ON 的 resolver 预检、`status` 和默认 DNS 探测都按 glibc 2.39 读 `/etc/resolv.conf`：关键字必须在行首；一行在 NUL 处结束；字段只以空格或制表符分隔；只取前 3 个 nameserver；IPv4 地址按整个字段解析（CRLF 文件的 CR 会使它作废），IPv6 地址可带 `%scope`；`options` 中以 `rotate` 开头的选项算作 rotate。glibc 打不开该文件（不存在、是目录、无权限、链接循环等）或没有接受任何 nameserver 时，查询默认的 `127.0.0.1`，ON 同样接管它。
 
-ON 要求 glibc 会查询的 nameserver 中至少有一个 IPv4（IPv4 映射的 IPv6 地址按 IPv4 算），否则报 `默认 resolver 缺少 IPv4 DNS（IPv6 仍按策略阻断）`；可用的 IPv4 只排在第 3 个之后时，报 `默认 resolver 缺少 IPv4 DNS：glibc 只使用前 3 个 nameserver，它们都是被阻断的 IPv6，后面的 IPv4 不会被查询`。只影响效率的情况只在 `status` 中输出 `提示：` 行，见“检查”。识别旧版 TUN resolver 仍用宽松读法：带旧版管理标记，或任一 nameserver 为 `172.30.255.2`。
+ON 要求 glibc 会查询的 nameserver 中至少有一个 IPv4（IPv4 映射的 IPv6 地址按 IPv4 算），否则报 `默认 resolver 缺少 IPv4 DNS（IPv6 仍按策略阻断）`；可用的 IPv4 只排在第 3 个之后时，报 `默认 resolver 缺少 IPv4 DNS：glibc 只使用前 3 个 nameserver，它们都是被阻断的 IPv6，后面的 IPv4 不会被查询`。只影响效率的情况只在 `status` 中输出 `提示：` 行，见“检查”。`install.py` 和 `upgrade.py` 识别旧版 TUN resolver 时用宽松读法：带旧版管理标记，或任一 nameserver 为 `172.30.255.2`；修订 F 起控制器不再识别它（见下）。
 
-### 旧版 TUN resolver 的迁移
+### 旧版 TUN resolver（修订 F 起不再迁移）
 
-只有迁移旧版残留时才写 resolver：若 `/etc/resolv.conf` 仍带旧版管理标记或 `nameserver 172.30.255.2`，ON 恢复一次已校验的原 resolver，OFF 也只在这种情况下恢复。首次 ON 仍会保存原 resolver 作为恢复基线，并拒绝把本功能自己的 DNS 当作原 DNS。
+2026-11-14 之前的控制器在 ON 时把 `/etc/resolv.conf` 写成带管理标记的 `nameserver 172.30.255.2`。修订 E 及以前的控制器把这样的文件当作旧版残留：ON 时的状态检查报 `仍残留旧版 TUN resolver；需要迁移回原 DNS`，ON 恢复一次已校验的原 resolver（首次 ON 保存的基线，或 WSL 原始的 `/mnt/wsl/resolv.conf`），OFF 也只在这种情况下恢复；两者都核实不了时报 `原 DNS 备份无效，且无法核实 WSL 原 DNS；保留保护规则，拒绝误恢复 TUN DNS`，防直连规则保留。
 
-这份基线只用于上述迁移：
-
-- resolver 不是旧版残留时，控制器不会改写它，基线是否可用也就不影响 ON、重复 ON、OFF 和 `boot-off`，状态检查不把失效的基线报告为异常。重复 ON 遇到失效的基线时，按“WSL 原始 `/mnt/wsl/resolv.conf`（经校验）→ 当前正在使用的 resolver”的顺序换成能核实的一份；都不可用就保持不动。
-- resolver 仍是旧版残留时照旧从严：已保存的基线和 WSL 原始文件都无法核实，就报 `原 DNS 备份无效，且无法核实 WSL 原 DNS；保留保护规则，拒绝误恢复 TUN DNS`，不恢复错误的 DNS，防直连规则保留；ON 时的状态检查会同时报告 `仍残留旧版 TUN resolver；需要迁移回原 DNS` 和 `原 DNS 恢复备份不可用`。
+修订 F 删掉了这条路：控制器从不写 resolv.conf，也不识别旧版残留，这样的文件按普通 resolver 对待（首次 ON 接管其中的 IPv4 nameserver，`status` 不报，OFF 不碰它）。`install.py` 和 `upgrade.py` 仍然拒绝它，按指南安装或升级的机器上不会有；手工遇到时，先把 `/etc/resolv.conf` 恢复成 WSL 的链接（指向 `/mnt/wsl/resolv.conf`）再开关代理。首次 ON 仍把原 resolver 记为 `resolver_before`（没有代码读它，留着是为了记录的形状不变），并照旧拒绝悬空、循环或指向自身的链接：`当前 DNS 无法安全备份，拒绝开启代理…`。
 
 ## 防直连规则
 
@@ -402,7 +440,7 @@ table inet xq_proxy {
     }
 ```
 
-只阻断形态（`dns_active=False`）用于 OFF 的关闭阶段、修复式开启和入口迁移：没有 `dns_nat_output` 链，`dns_zone_output` 最前面多两条拒绝，两个集合、`core_mark` 和 `output` 与完整形态相同：
+只阻断形态（`dns_active=False`）用于 OFF 的关闭阶段和修复式开启（修订 E 及以前还用于入口迁移）：没有 `dns_nat_output` 链，`dns_zone_output` 最前面多两条拒绝，两个集合、`core_mark` 和 `output` 与完整形态相同：
 
 ```text
       chain dns_zone_output {
@@ -481,7 +519,7 @@ table inet xq_proxy {
 | `stale` | 摘要相符，但不是本版本按记录生成的（升级后尚未重载，或旧状态文件没有 `guard_source`） | `已加载的防直连规则不是本版本控制器生成的规则（升级后尚未重新加载）；防直连仍然有效，请执行 xq_proxyon 重新加载` | 放行 | 就地重载 |
 | `full` | 本版本的完整形态 | 正常 | 放行 | — |
 
-`stale` 从不阻塞 OFF 和 `boot-off`。只是规则来源不同时，再次 ON 就地重载、不重启健康的核心；从 2026-11-14/15 版本在 ON 状态下直接替换控制器时，入口迁移和配置变化都会让核心重启，这条路不推荐，见“升级已有安装”。
+`stale` 从不阻塞 OFF 和 `boot-off`。只是规则来源不同时，再次 ON 就地重载、不重启健康的核心。在 ON 状态下直接替换控制器不受支持：修订 F 起，从 2026-11-27 及更早的版本这样替换后，旧形态的 `18402` 算别人的规则、ON 被拒绝，指向 1053 的映射也不再迁移；先 OFF，再按“升级已有安装”用 `upgrade.py`。
 
 ## 路由
 
@@ -494,10 +532,10 @@ table inet xq_proxy {
 | IPv4 | `18390`–`18395` | `iif lo to <范围> lookup main`，依次为 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16`、`224.0.0.0/4`、`255.255.255.255/32` | 本机发往私网、链路本地、组播和广播地址的流量查主表，从物理网卡直连 |
 | IPv4 | `18400` | `iif xq-tun lookup main` | 不变：从 TUN 进来的包查主表；`18402` 带 `iif lo` 之后没有这条也会查到主表，为兼容保留，无害 |
 | IPv4 | `18401` | `uidrange <核心 UID>-<核心 UID> lookup main` | 不变：核心经主表从物理网卡到 Karing |
-| IPv4 | `18402` | `iif lo lookup 20260` | 本机发出的其余流量查表 `20260`；2026-11-27 及更早的修订为 `lookup 20260`，不限入接口 |
+| IPv4 | `18402` | `iif lo lookup 20260` | 本机发出的其余流量查表 `20260`；2026-11-27 及更早的修订为 `lookup 20260`，不限入接口，修订 F 起算别人的规则 |
 | IPv6 | `18388`、`18389` | `iif lo ipproto udp dport 53 unreachable`、`iif lo ipproto tcp dport 53 unreachable` | 本机发出的 IPv6 DNS 不可达（`ENETUNREACH`），绑定了设备的也一样 |
 | IPv6 | `18390`–`18392` | `iif lo to <范围> lookup main`，依次为 `fc00::/7`、`fe80::/10`、`ff00::/8` | 与 IPv4 的私网规则相同（同 VPS 方案）；IPv6 组播和链路本地地址本来就由 local 表和绑定设备的查询处理，`fc00::/7` 靠这条规则 |
-| IPv6 | `18402` | `iif lo lookup 20260` | 同 IPv4；表 `20260` 的 IPv6 只有不可达默认路由。2026-11-27 及更早的修订为 `lookup 20260` |
+| IPv6 | `18402` | `iif lo lookup 20260` | 同 IPv4；表 `20260` 的 IPv6 只有不可达默认路由。2026-11-27 及更早的修订为 `lookup 20260`，修订 F 起算别人的规则 |
 
 local 表的规则排在这些规则之前，loopback、本机地址和 `10.255.255.254` 仍走 local 路由。顺序决定结果：DNS 规则在私网规则之前，发往私网 resolver 的 DNS 也进表 `20260`；私网规则在 `18401` 之前，核心发往私网的流量同样查主表（防直连规则只让它的 socket 到 Karing），它的 53 端口流量进自己的 TUN。
 
@@ -505,14 +543,13 @@ local 表的规则排在这些规则之前，loopback、本机地址和 `10.255.
 
 保留优先级：IPv4 `18388`–`18395`、`18400`–`18402`，IPv6 `18388`–`18392`、`18402`（IPv6 不再保留 `18400`、`18401`：没有哪个修订在那里加过 IPv6 规则）。从 OFF 开启时，这些优先级上有别人的规则即拒绝，例如 `Reserved policy routing priority is already in use (-4: 18390; reserved: 18388–18395, 18400–18402)`；只有本功能自己的规则时，说明上一次 OFF 没有完成（见“ON 与 OFF 的顺序”）。
 
-旧的 `18402`：2026-11-27 及更早的修订加的 `lookup 20260`（不限入接口）仍算本功能的规则。
+旧的 `18402`：2026-11-27 及更早的修订加的 `lookup 20260`（不限入接口）。修订 E 及以前把它算作本功能的规则：ON 替换它，`attach` 遇到它就拒绝，OFF 和 `boot-off` 最后删除它。修订 F 起它是别人的规则：
 
-- ON（持锁）替换它：先加新规则，再按旧规则自己的选择器删掉它。内核把新规则排在同一优先级已有规则之后，删除时取第一条匹配的，所以这个优先级始终有规则。
-- `attach` 不持锁，不替换任何规则；遇到旧规则即拒绝：`策略路由优先级 18402（-4）上仍是上一版本的规则（不限入口设备）；guard 保留，拒绝附加路由。请执行 xq_proxyon 替换它`。
-- 旧规则排在新规则之后时，它的选择器也匹配排在前面的新规则，无法只删它：ON 拒绝，`…上一版本的规则排在本功能的规则之后，无法只删除它；guard 保留，拒绝覆盖。请执行 xq_proxyoff 删除两者，再执行 xq_proxyon`。旧规则在前（ON 在加和删之间中断）时，ON 只删旧规则。
-- OFF 和 `boot-off` 最后删它，按删掉其他规则之后重新列出的结果。`status` 把它报告为 `IPv4 TUN 路由规则缺失或不匹配`（IPv6 为 `IPv6 阻断路由规则缺失或不匹配`）。
+- 干净 ON 拒绝，不改动任何东西：`Reserved policy routing priority is already in use (-4: 18402; reserved: 18388–18395, 18400–18402)`（IPv6 为 `-6: 18402; reserved: 18388–18392, 18402`）。
+- 已是 ON 时的 ON 和 `attach` 拒绝，防直连规则保留：`策略路由优先级 18402（-4）已有不属于本功能或被改动的规则；guard 保留，拒绝覆盖`。
+- OFF 和 `boot-off` 保留它，照常完成；OFF 状态的 `status` 不把它算作残留。ON 状态下 `status` 报 `IPv4 TUN 路由规则缺失或不匹配`（IPv6 为 `IPv6 阻断路由规则缺失或不匹配`），无论本功能的 `18402` 是否也在。
 
-按 `upgrade.py` 的流程从干净的 OFF 升级时内核中没有旧规则，这些路径只在 ON 状态下直接替换控制器时才会走到。
+按 `upgrade.py` 的流程从干净的 OFF 升级时内核中没有它（`upgrade.py` 拒绝 `18400`–`18402` 上的任何规则），只有在 ON 状态下手工把旧控制器换成新版本才会留下。确认是这种旧规则（`ip -4 rule show` 显示为 `18402: from all lookup 20260`，没有 `iif lo`）后手工删除：`sudo ip -4 rule del pref 18402 lookup 20260`、`sudo ip -6 rule del pref 18402 lookup 20260`。
 
 表 `20260`：
 
@@ -530,7 +567,7 @@ local 表的规则排在这些规则之前，loopback、本机地址和 `10.255.
 - 只在记录中的完整形态规则已加载时附加路由（`full` 或 `stale`）；`missing`、`altered`、`blocking` 都拒绝。
 - 最多等约 5 秒，直到 `xq-tun` 恰好只有 `172.30.255.1/30` 且已启用（UP）；第一次查到设备就写 `net.ipv6.conf.xq-tun.disable_ipv6=1`，只关这一个网卡的 IPv6。这一步排在入口和规则的检查之后；原机器核对过的两次核心启动后，最后一条 reject 都有 1 个按大小和计数推断为 `xq-tun` 路由器请求的包，可见这一步晚于核心启用 TUN（推断，没有抓包），见“防直连规则”。2026-11-28 修订由防直连规则第 5 条丢弃这个包，不再计入最后一条 reject。超时时说明缺的是哪一项。
 - 碰路由之前再核对一次 ON 标记，OFF 已开始时报 `关闭操作已开始，拒绝附加路由`。
-- 补齐缺少的规则和常驻路由，只在没有可用的 TUN 路由时添加它；不再清空表 `20260`，也不替换任何规则（遇到旧的 `18402` 即拒绝）。然后等待核心在 `127.0.0.1:40` 上的 TCP/UDP 监听（约 3 秒内），期间出现外来监听即拒绝；最后把记录标为已确认。它不写 `state.json`。
+- 补齐缺少的规则和常驻路由，只在没有可用的 TUN 路由时添加它；不再清空表 `20260`，也不替换任何规则。然后等待核心在 `127.0.0.1:40` 上的 TCP/UDP 监听（约 3 秒内），期间出现外来监听即拒绝；最后把记录标为已确认。它不写 `state.json`。
 
 添加规则时，保留优先级上只要不是恰好一条本功能的规则就拒绝：`策略路由优先级 <N>（-4）已有不属于本功能或被改动的规则；guard 保留，拒绝覆盖`；核心 UID 变化时只替换本功能自己的旧 `18401`。2026-11-28 修订先判定所有优先级、再做第一处改动，任何拒绝都不改动规则；改动之后重新列出，每个优先级必须恰好是要的那条规则，否则报 `策略路由优先级 <N>（<族>）改动后不是本功能的规则；guard 保留`。OFF 只删本功能自己的规则（按完整选择器）和表 `20260` 中本功能的路由，删完重新列出核对；别人在同一优先级或同一张表里的规则和路由保留。内核按选择器删掉第一条匹配的规则，所以排在本功能规则之前、选择器也能匹配的别人的规则存在时，不误删别人的：本功能的规则保留，OFF 报错并说明要先移走那条规则。删除失败时报 `本功能的 -4 策略路由删除失败；guard 保留：…` 或 `路由表 20260 中本功能的 -4 路由删除失败；guard 保留：…`。
 
@@ -538,13 +575,13 @@ local 表的规则排在这些规则之前，loopback、本机地址和 `10.255.
 
 ## ON 与 OFF 的顺序
 
-ON 先判断起点。没有 ON 标记，并且没有本功能的任何残留——核心未运行、没有 `inet xq_proxy` 表、resolver 不是旧版 TUN resolver、保留优先级（见“路由”）上没有本功能的规则、表 `20260` 中没有本功能的路由、zone `20262` 中没有本功能的 DNS 映射——才算干净的 OFF。这与 OFF 状态下 `status` 报告残留用的是同一个判定，只是遗留的运行期标记 `/run/xq-proxy-enabled` 不妨碍走干净路径。其余情况（已是 ON，或 OFF 但有残留）都按“先保护”的顺序处理。
+ON 先判断起点。没有 ON 标记，并且没有本功能的任何残留——核心未运行、没有 `inet xq_proxy` 表、保留优先级（见“路由”）上没有本功能的规则、表 `20260` 中没有本功能的路由、zone `20262` 中没有本功能的 DNS 映射——才算干净的 OFF。这与 OFF 状态下 `status` 报告残留用的是同一个判定，只是遗留的运行期标记 `/run/xq-proxy-enabled` 不妨碍走干净路径。其余情况（已是 ON，或 OFF 但有残留）都按“先保护”的顺序处理。
 
 从干净的 OFF 开启（先证明，后改动）：
 
 1. 只读检查依赖和 DNS 接管资源：`/usr/sbin/conntrack` 可执行；其他 nft 表没有使用 conntrack mark/zone；zone `20262` 中没有别人的连接；端口 `40` 上没有任何监听（此时没有核心，任何 socket 都算外来）。
 2. 入口和单元前提：`ip_unprivileged_port_start` 大于 40；systemd 已加载的 `xq-proxy.service` 带 `CAP_NET_BIND_SERVICE`，以特权（`+`）执行 `prepare` 和 `attach`，`NeedDaemonReload=no`。
-3. resolver 预检：按 glibc 的读法有可接管的 IPv4 DNS，且不是旧版 TUN resolver。
+3. resolver 预检：按 glibc 的读法有可接管的 IPv4 DNS（修订 E 及以前还要求不是旧版 TUN resolver）。
 4. 只读检查路由资源和账号：有物理默认网关；保留优先级和表 `20260` 上没有别人的对象；TUN 子网 `172.30.255.0/30` 未被占用；原 resolver 能安全备份；专用账号 `xq-proxy` 存在；没有名为 `xq-tun` 的网络接口（此时没有核心，同名接口是别人的，核心建不了自己的 TUN；2026-12-04 修订 A 起）。
 5. 以 `xq-proxy` 用户经 Karing 走一遍核心 DNS 的路径（`DOH_PROBE`，2026-12-04 修订 A 起；之前只做 SOCKS5 握手），全程不超过 8 秒：无认证 SOCKS5 握手；`CONNECT 1.1.1.1:443`，按地址类型读完应答；以 `cloudflare-dns.com` 校验证书完成 TLS；发一次 DoH 查询（2026-12-09 修订 D 起为 `POST /dns-query`，与核心相同；之前为 `GET`），应答须是这次查询的 DNS 应答。四步失败分别报 `Karing <网关>:4066 SOCKS5 握手失败：…`、`Karing <网关>:4066 没有接受到 cloudflare-dns.com（1.1.1.1:443）的代理连接：…`、`经 Karing 与 cloudflare-dns.com（1.1.1.1:443）的 TLS 失败（节点不可用、订阅失效或被拦截）：…`、`经 Karing 向 cloudflare-dns.com（1.1.1.1:443）的 DoH 查询没有得到应答：…`。此时还没有防直连规则，这些连接只到 Windows 网关。
 6. 生成核心配置，写成 `/etc/xq-proxy/` 中的临时候选文件（该目录不存在时用系统临时目录）交给 `sing-box check`，随后删除候选文件；已安装的 `sing-box.json` 此时不动。
@@ -571,28 +608,27 @@ xq-proxy: Karing 172.21.32.1:4066 SOCKS5 握手失败：ConnectionRefusedError: 
    ```
 
    否则这次执行不改动任何东西，原样报出原因：已有 ON 标记时附带 `未自动回退直连…` 的提示，没有 ON 标记时通常附带 `上一次关闭没有完成…` 的提示。
-3. 映射仍指向旧入口 1053 时迁移（见“DNS 接管”）：已有 ON 标记时在第 4 步之前，没有 ON 标记时在第 4 步的检查通过之后。
-4. 已是 ON 时重新装回已保存的完整规则和运行期标记。没有 ON 标记时检查保留优先级、表 `20260` 和 TUN 子网：上面有别人的规则或路由，以 `Reserved policy routing priority is already in use (<族>: <优先级>; reserved: <范围>)` 或 `Reserved routing table is already in use` 拒绝；只有本功能自己的规则和路由，说明上一次 OFF 没有完成，拒绝并给出出路（条数随残留而变；2026-11-28 修订起规则全在时为 `-4 11 条、-6 6 条`），不改动任何东西：
+3. 已是 ON 时重新装回已保存的完整规则和运行期标记。没有 ON 标记时检查保留优先级、表 `20260` 和 TUN 子网：上面有别人的规则或路由，以 `Reserved policy routing priority is already in use (<族>: <优先级>; reserved: <范围>)` 或 `Reserved routing table is already in use` 拒绝；只有本功能自己的规则和路由，说明上一次 OFF 没有完成，拒绝并给出出路（条数随残留而变；2026-11-28 修订起规则全在时为 `-4 11 条、-6 6 条`），不改动任何东西：
 
    ```text
    xq-proxy: 上一次 xq_proxyoff 没有完成：本功能的策略路由（-4 11 条、-6 6 条）和路由表 20260 中的路由（-4 1 条、-6 1 条）还在；请先执行 xq_proxyoff，再执行 xq_proxyon
    上一次关闭没有完成，本功能的残留配置仍在：请执行 xq_proxyoff（sudo xq-proxyctl off）完成清理；要开启代理，请在它完成之后再执行 xq_proxyon。
    ```
 
-5. 写入 ON 标记，按当前网关、网卡和核心 UID 安装完整规则（这些有变化时，新端点在新规则装好之后才写入状态），再以 `xq-proxy` 用户做 SOCKS5 握手。握手失败时报 `Karing <网关>:4066 SOCKS5 握手失败：…`，并提示 `未自动回退直连。恢复原网络请执行 sudo xq-proxyctl off。`；ON 标记和防直连规则保留，运行中的核心和路由不动。
-6. 生成新配置，先写成候选文件交给 `sing-box check`，通过之后才替换 `/etc/xq-proxy/sing-box.json`（2026-12-04 修订 A 起；之前先写入再校验，被拒绝的配置会留在磁盘上）；resolver 仍是旧版残留时恢复一次原 resolver；补齐缺少的策略规则和常驻路由，旧的 `18402` 在这一步替换（见“路由”）。
-7. 启动核心前先 `systemctl reset-failed`，清掉此前失败留下的状态（2026-12-04 修订 A 起单元没有启动次数上限：`StartLimitIntervalSec=0`，`Restart=always` 按 `RestartSteps`、`RestartMaxDelaySec` 自行退避；更早的单元有上限）。没有 ON 标记时总是启动核心；已是 ON 时只在需要时重启：核心未运行；DNS 入口迁移；上游、网卡或代理用户变化；TUN 不存在、未启用或地址不符；入口 40 的 TCP/UDP 监听不完整；运行中的核心没有这次启动的已确认记录，或记录的配置、核心二进制摘要与磁盘上的不符（2026-11-27 修订按状态文件中的运行版本摘要判断）。重启时先把阶段记为 `starting`，再像干净路径那样删除旧记录、重启并核对记录。否则就地附加 TUN 路由、记下阶段 `active`，保持同一核心进程（2026-11-28 原机器上 2026-11-27 修订的重复 ON 即如此：MainPID 不变，journal 只有 `on completed`，没有 `attach completed`）。防直连规则、策略规则、路由和 resolver 的问题都在不重启核心的情况下修好：重启会断开全部经代理的连接，却修不好它们。
-8. 输出状态并探测默认 DNS；配置不完整或探测失败时返回 1，防直连规则保留。
+4. 写入 ON 标记，按当前网关、网卡和核心 UID 安装完整规则（这些有变化时，新端点在新规则装好之后才写入状态），再以 `xq-proxy` 用户做 SOCKS5 握手。握手失败时报 `Karing <网关>:4066 SOCKS5 握手失败：…`，并提示 `未自动回退直连。恢复原网络请执行 sudo xq-proxyctl off。`；ON 标记和防直连规则保留，运行中的核心和路由不动。
+5. 生成新配置，先写成候选文件交给 `sing-box check`，通过之后才替换 `/etc/xq-proxy/sing-box.json`（2026-12-04 修订 A 起；之前先写入再校验，被拒绝的配置会留在磁盘上）；补齐缺少的策略规则和常驻路由。
+6. 启动核心前先 `systemctl reset-failed`，清掉此前失败留下的状态（2026-12-04 修订 A 起单元没有启动次数上限：`StartLimitIntervalSec=0`，`Restart=always` 按 `RestartSteps`、`RestartMaxDelaySec` 自行退避；更早的单元有上限）。没有 ON 标记时总是启动核心；已是 ON 时只在需要时重启：核心未运行；上游、网卡或代理用户变化；TUN 不存在、未启用或地址不符；入口 40 的 TCP/UDP 监听不完整；运行中的核心没有这次启动的已确认记录，或记录的配置、核心二进制摘要与磁盘上的不符（2026-11-27 修订按状态文件中的运行版本摘要判断）。重启时先把阶段记为 `starting`，再像干净路径那样删除旧记录、重启并核对记录。否则就地附加 TUN 路由、记下阶段 `active`，保持同一核心进程（2026-11-28 原机器上 2026-11-27 修订的重复 ON 即如此：MainPID 不变，journal 只有 `on completed`，没有 `attach completed`）。防直连规则、策略规则、路由和 resolver 的问题都在不重启核心的情况下修好：重启会断开全部经代理的连接，却修不好它们。
+7. 输出状态并探测默认 DNS；配置不完整或探测失败时返回 1，防直连规则保留。
 
-这条路径上的失败不会撤除已有的保护；需要普通网络时明确执行 OFF。ON 完成后 journal 记 `on completed: configuration and default DNS healthy; controller <控制器 sha256 的前 12 位>`（修订 E 为 `b326a0d8d087`，修订 D 为 `51cacb56db50`，修订 C 为 `072373a8e6c1`，修订 B 为 `a77a5d894e08`，修订 A 为 `6b45c3c2b2e1`，2026-11-28 修订为 `a744affb0ad6`，2026-11-27 修订为 `13d565953691`），检查失败时为 `on completed: health check failed; direct-traffic guard retained; controller …`（WARNING）。
+这条路径上的失败不会撤除已有的保护；需要普通网络时明确执行 OFF。ON 完成后 journal 记 `on completed: configuration and default DNS healthy; controller <控制器 sha256 的前 12 位>`（修订 F 为 `2286fa54b7c1`，修订 E 为 `b326a0d8d087`，修订 D 为 `51cacb56db50`，修订 C 为 `072373a8e6c1`，修订 B 为 `a77a5d894e08`，修订 A 为 `6b45c3c2b2e1`，2026-11-28 修订为 `a744affb0ad6`，2026-11-27 修订为 `13d565953691`），检查失败时为 `on completed: health check failed; direct-traffic guard retained; controller …`（WARNING）。
 
 OFF（包括启动时的 `boot-off`）：
 
-1. 需要清理映射时，先确认 conntrack 可用；resolver 仍是旧版残留时，还要确认原 resolver 备份或 WSL 原始 `/mnt/wsl/resolv.conf` 可验证。任一不满足即报错，不做任何改动。resolver 不是旧版残留时不会被改写，失效的旧备份不影响 OFF。
+1. 需要清理映射时，先确认 conntrack 可用，不可用即报错，不做任何改动。OFF 从不改写 resolv.conf（修订 E 及以前在 resolver 仍是旧版残留时恢复原 resolver，见“DNS 接管”）。
 2. 把防直连规则换成只阻断形态（关闭阶段）：在连接跟踪之前拒绝新的应用 DNS，去掉 DNS NAT 链，不再产生新映射。
 3. 删除 ON 标记（阶段 `disabling`），再停止核心；systemd 不会在 OFF 期间重新拉起它（`prepare` 没有 ON 标记时拒绝启动核心）。核心停止后删除核心启动记录，删不掉也不影响 OFF。
 4. 用 `conntrack -D -f ipv4 --zone 20262 --mark 0x2000000/0x2000000` 删除本功能的全部 DNS 映射（无论指向 40 还是旧入口 1053），以重新列出的结果为准。已连接的 UDP socket 因此在 OFF 后改用 WSL 原 DNS，再次 ON 时重新被接管。
-5. 只删除本功能自己的策略规则和表 `20260` 中的路由（含黑洞），删完重新列出核对；旧的 `18402`（不限入接口）最后删，按删掉其他规则之后重新列出的结果。仅当 resolver 仍是旧版残留时恢复原 resolver。
+5. 只删除本功能自己的策略规则和表 `20260` 中的路由（含黑洞），删完重新列出核对；旧形态的 `18402`（不限入接口）修订 F 起算别人的规则，保留（修订 E 及以前最后删它）。
 6. 删除 `inet xq_proxy` 表。此后查询直接发往 WSL 原 DNS。
 7. 删除 zone `20262` 中本功能留下的其他连接，同样以重新列出为准。
 8. 删除运行期标记，阶段记为 `off`，输出状态。
@@ -628,7 +664,7 @@ OFF 不再停止 `xq-proxy-boot.service`（2026-11-14、2026-11-15 版本的 OFF
 - `prepare`（`ExecStartPre=+`，以 root 运行，在核心读取配置之前）：没有 ON 标记时报 `代理开关为 OFF（没有 ON 标记）；拒绝启动核心`；没有 systemd 的 `$INVOCATION_ID` 时报 `没有 systemd 的 $INVOCATION_ID：prepare 只由 xq-proxy.service 的 ExecStartPre 执行；拒绝启动核心`；配置或二进制读不了时报 `代理核心配置或二进制不可检查（…）；拒绝启动核心`。拒绝时核心不启动。否则写下这次启动的 `$INVOCATION_ID`、配置和核心二进制的摘要，`loaded` 为 `false`。它只读写文件，不运行命令。
 - `attach`（`ExecStartPost=+`）只认这次启动的记录：`invocation` 等于自己的 `$INVOCATION_ID`、`loaded` 为 `false`、两个摘要与磁盘上的相同，否则报 `核心启动期间配置或二进制被修改，或核心不是由本版本服务单元启动；guard 保留，拒绝附加路由`。记录与控制锁一样，不跟随符号链接打开，只接受 root 专用的普通文件，否则报 `核心启动记录 /run/xq-proxyctl/core.json 不是 root 专用的普通文件（应为 root 所有、权限 0600）` 或 `…无法读取（…）`。路由附加好、入口在监听之后，`attach` 把 `loaded` 改为 `true`（确认）。
 - ON 在重启核心之前删除上一次的记录；`systemctl restart` 返回之后，要看到记录已确认、且 `invocation` 等于 systemd 现在显示的 `InvocationID`，才记下阶段 `active`。否则报 `systemctl restart xq-proxy.service 已返回，但<原因>；guard 保留`，阶段停在 `starting`，原因为 `没有本次核心启动的加载记录（核心不是由当前版本的服务单元启动的）`、`核心的这次启动没有完成确认`，或记录、`InvocationID` 读不了的说明（`无法读取 xq-proxy.service 的 InvocationID：…`）。先删记录，是因为条件 `ConditionPathExists=/var/lib/xq-proxy/enabled` 不满足时 `systemctl restart` 什么也没启动也返回 0，而 systemd 在单元停止后仍显示上一次的 `InvocationID`、条件不满足时也不换新的：留着上一次的记录，这样的重启就会被当成成功。这次 `systemctl restart` 最多等 45 秒（停止 10 秒、`prepare` 和 `attach` 各 15 秒，再留余量），比等控制锁的 60 秒短。
-- `status` 和修复式开启按同一份记录判断运行中的核心加载的是不是磁盘上的配置和二进制：没有这次启动的已确认记录时报上面两种原因之一，摘要不同时报 `当前核心尚未加载最新配置` 或 `代理核心二进制已变化，需要重启加载`。2026-11-27 修订的 `attach` 把运行版本摘要（`running_config_digest`、`running_core_digest`）写进 `state.json`；2026-11-28 修订每次保存状态时去掉这两项，不再读它们。
+- `status` 和修复式开启按同一份记录判断运行中的核心加载的是不是磁盘上的配置和二进制：没有这次启动的已确认记录时报上面两种原因之一，摘要不同时报 `当前核心尚未加载最新配置` 或 `代理核心二进制已变化，需要重启加载`。2026-11-27 修订的 `attach` 把运行版本摘要（`running_config_digest`、`running_core_digest`）写进 `state.json`；2026-11-28 修订至修订 E 每次保存状态时去掉这两项，不再读它们；修订 F 起也不再去掉（没有任何代码读或写它们）。
 - OFF 在核心停止之后删除记录，删不掉也无妨：每次检查都把记录与 systemd 现在这次启动绑定，下一次启动会替换它。
 
 行为变化：2026-11-27 修订的 `attach` 自己记下阶段 `active`，所以一次失败的 ON 之后，systemd 按 `Restart=on-failure` 自动重启的核心一旦附加了路由，那次 ON 就算完成了。2026-11-28 修订只有 ON 自己能完成 ON：自动重启的核心照样附加路由、确认记录，阶段却仍是 `starting`，`status` 报 `上一次 xq_proxyon 没有完成；核心随后已启动并附加路由（systemd 自动重启，或该次开启在确认后被中断）。请执行 xq_proxyon 完成开启`，返回 1。这时执行 `xq_proxyon`，核心若已运行这份配置，就不重启、就地完成。
@@ -686,7 +722,7 @@ zone `20262` 只在状态文件记下 `dns_zone=20262` 和 `dns_mark=0x02000000`
 | 项目 | 说明 |
 | --- | --- |
 | `/etc/xq-proxy/sing-box.json` | 每次 ON 按当前网关和网卡重新生成，含 `tun-in` 和 DNS 入口 `dns-in`（`127.0.0.1:40`）；不含密钥 |
-| `/var/lib/xq-proxy/state.json` | 仅 root 可读（目录 0700、文件 0600）：原 resolver 基线、上游端点与核心 UID、规则摘要与来源（`guard_digest`、`guard_source`、`dns_active`）、阶段（`starting`、`repairing`、`active`、`disabling`、`off`）、DNS zone/标记归属和映射指向的入口（`dns_port`）；2026-11-27 修订还记运行版本摘要，2026-11-28 修订保存时去掉 |
+| `/var/lib/xq-proxy/state.json` | 仅 root 可读（目录 0700、文件 0600）：原 resolver 基线、上游端点与核心 UID、规则摘要与来源（`guard_digest`、`guard_source`、`dns_active`）、阶段（`starting`、`repairing`、`active`、`disabling`、`off`）、DNS zone/标记归属和映射指向的入口（`dns_port`）；2026-11-27 修订还记运行版本摘要，2026-11-28 修订至修订 E 保存时去掉 |
 | `/var/lib/xq-proxy/enabled`、`/run/xq-proxy-enabled` | ON 标记与当前启动周期标记（后者 0644，供 `proxy.bash` 读取） |
 | `/run/xq-proxyctl/lock` | 控制锁，目录 0700、文件 0600，均属 root |
 | `/run/xq-proxyctl/core.json` | 核心启动记录（2026-11-28 修订），0600 root，由 `prepare` 写、`attach` 确认，ON 重启核心之前和 OFF 停止核心之后删除 |
@@ -704,24 +740,22 @@ ON 时按以下顺序检查，每个问题输出一行 `检查异常：…`：
 
 1. 开启是否完成：停在只阻断形态、修复没有完成，或阶段不是 `active`（核心没有启动完成或还没有附加路由），都以 `开启尚未完成（上一次 xq_proxyon 中断、失败或被拒绝）：` 开头。2026-11-28 修订中，阶段不是 `active`、而运行中的核心有 `attach` 确认过的这次启动记录时（systemd 自动重启，或那次 ON 在确认之后被中断），改报 `上一次 xq_proxyon 没有完成；核心随后已启动并附加路由（systemd 自动重启，或该次开启在确认后被中断）。请执行 xq_proxyon 完成开启`。
 2. DNS 入口和单元前提：端口门槛；已加载单元的 `CAP_NET_BIND_SERVICE`，以及（2026-11-28 修订起）以特权执行的 `prepare`、`attach` 和 `NeedDaemonReload=no`，缺哪项报哪项，例如 `xq-proxy.service 的单元文件已改动、尚未重新载入（NeedDaemonReload=yes）。请安装本版本的服务单元并执行 systemctl daemon-reload`。排在“核心未运行”之前，因为 `xq_proxyon` 修不好这些。
-3. 映射仍可能指向旧入口 1053（待迁移）。
-4. 核心运行。
-5. 防直连规则：表缺失、与记录的摘要不符、不是本版本生成（stale）。
-6. 运行期标记 `/run/xq-proxy-enabled`。
-7. TUN 接口存在且启用，它的 IPv6 已关闭。
-8. 策略规则（2026-11-28 修订起 17 条：IPv4 11 条、IPv6 6 条，每条单独报 `<名称>缺失或不匹配`，例如 `IPv4 私网直连路由规则（10.0.0.0/8）缺失或不匹配`；旧的 `18402` 报 `IPv4 TUN 路由规则缺失或不匹配`）、TUN 默认路由、IPv4 黑洞（缺失时报 `IPv4 黑洞回退路由缺失（TUN 消失后 IPv4 不再失败关闭）`）、IPv6 不可达路由。
-9. 物理网卡不是严格的反向路径过滤；2026-11-28 修订只在 Windows 宿主不在私网范围内时检查（见“路由”）。
-10. resolver：glibc 会查询的 nameserver 中有 IPv4，且不是旧版残留。
-11. DNS 入口：核心在 `127.0.0.1:40` 上完整监听 TCP 和 UDP，没有外来监听。
-12. conntrack 可执行。
-13. zone `20262` 中没有会让下一次 ON 拒绝的连接。
-14. 核心配置与预期一致，运行中的核心已加载当前配置和二进制（2026-11-28 修订按核心启动记录判断，见“ON 与 OFF 的顺序”）。
-15. resolver 仍是旧版残留时的原 DNS 恢复备份。
-16. Windows 网关和网卡与记录一致；不一致时报 `代理上游与当前 Windows 网关或网卡不一致`，需要再次 `xq_proxyon`。
+3. 核心运行。
+4. 防直连规则：表缺失、与记录的摘要不符、不是本版本生成（stale）。
+5. 运行期标记 `/run/xq-proxy-enabled`。
+6. TUN 接口存在且启用，它的 IPv6 已关闭。
+7. 策略规则（2026-11-28 修订起 17 条：IPv4 11 条、IPv6 6 条，每条单独报 `<名称>缺失或不匹配`，例如 `IPv4 私网直连路由规则（10.0.0.0/8）缺失或不匹配`；旧的 `18402` 报 `IPv4 TUN 路由规则缺失或不匹配`）、TUN 默认路由、IPv4 黑洞（缺失时报 `IPv4 黑洞回退路由缺失（TUN 消失后 IPv4 不再失败关闭）`）、IPv6 不可达路由。
+8. 物理网卡不是严格的反向路径过滤；2026-11-28 修订只在 Windows 宿主不在私网范围内时检查（见“路由”）。
+9. resolver：glibc 会查询的 nameserver 中有 IPv4。
+10. DNS 入口：核心在 `127.0.0.1:40` 上完整监听 TCP 和 UDP，没有外来监听。
+11. conntrack 可执行。
+12. zone `20262` 中没有会让下一次 ON 拒绝的连接。
+13. 核心配置与预期一致，运行中的核心已加载当前配置和二进制（2026-11-28 修订按核心启动记录判断，见“ON 与 OFF 的顺序”）。
+14. Windows 网关和网卡与记录一致；不一致时报 `代理上游与当前 Windows 网关或网卡不一致`，需要再次 `xq_proxyon`。
 
 全部通过后，再按 glibc 的顺序用 UDP 向会被查询的 IPv4 DNS 查询 `example.com` 的 A 记录，总计最多 4 秒。查询发出了却失败时，修订 E 起再以核心账号绕过核心、经 Karing 探测上游，上游正常时复测一次，见“2026-12-10 修订 E”。
 
-OFF 时只检查本功能的残留（规则、路由和映射带计数）：`OFF 状态仍有代理核心、防火墙或 TUN DNS 残留`、运行期标记、`OFF 状态仍有 N 条 -4 策略路由残留`、`OFF 状态仍有路由表 20260 的 N 条 -4 路由残留`、`OFF 状态仍有 N 条本功能 DNS 映射`，以及无法列出这些对象的情况。有残留时显示 `OFF，但存在残留配置` 并建议 `xq_proxyoff`；没有残留、但 zone `20262` 中有别人的连接时显示 `OFF，但开启会被拒绝`；都没有时显示 `已关闭（恢复原网络）`。退出码见“使用”。
+OFF 时只检查本功能的残留（规则、路由和映射带计数）：`OFF 状态仍有代理核心或防火墙残留`（修订 E 及以前为 `…代理核心、防火墙或 TUN DNS 残留`）、运行期标记、`OFF 状态仍有 N 条 -4 策略路由残留`、`OFF 状态仍有路由表 20260 的 N 条 -4 路由残留`、`OFF 状态仍有 N 条本功能 DNS 映射`，以及无法列出这些对象的情况。有残留时显示 `OFF，但存在残留配置` 并建议 `xq_proxyoff`；没有残留、但 zone `20262` 中有别人的连接时显示 `OFF，但开启会被拒绝`；都没有时显示 `已关闭（恢复原网络）`。退出码见“使用”。
 
 正常 ON 的关键输出如下，默认 DNS 地址取自目标机的 `/etc/resolv.conf`：
 
@@ -738,7 +772,7 @@ DNS 接管：应用 IPv4 TCP/UDP 53 → 127.0.0.1:40 → 代理 DoH；WSL 继续
 | 已加载的规则 | `DNS 接管：` 之后的文字 |
 | --- | --- |
 | 本版本的完整形态 | `应用 IPv4 TCP/UDP 53 → 127.0.0.1:40 → 代理 DoH；WSL 继续管理 resolver` |
-| 其他版本生成的规则（stale） | 同上，端口为记录中的入口（例如 `1053`） |
+| 其他版本生成的规则（stale） | 同上（修订 E 及以前，端口为记录中的入口，例如 `1053`） |
 | 只阻断形态 | `暂停（防直连规则停在只阻断形态，新 DNS 被拒绝，不是直连）` |
 | 表缺失 | `无（防直连规则表缺失，DNS 可能正在直连）` |
 | 与记录不符，且没有 `dns_nat_output` 链 | `未生效（…新 DNS 不会被改写到 127.0.0.1:40）` |
@@ -766,7 +800,7 @@ systemctl show xq-proxy.service --property=AmbientCapabilities,CapabilityBoundin
 sudo cat /run/xq-proxyctl/core.json    # 2026-11-28 修订：核心启动记录
 ```
 
-`xq-proxyctl` 标签记录启停结果（`attach completed: TUN routes and local DNS TCP/UDP 40 ready; resolver unchanged`，以及上文的 `on completed: …`、`off completed: …`、`boot-off completed: …`）、修复式开启、入口迁移、`boot-off refused: …`、默认 DNS 探测失败（修订 E 起同一条记录带上游探测和复测的结果）、控制器异常，以及 systemd 运行 `boot-off` 时的状态输出；核心的连接日志仍在服务 journal 中。除普通用户运行外，控制器的每次失败都记一条 `controller failed: …`，内容与终端报错相同，例如 `controller failed: Karing 172.21.32.1:4066 SOCKS5 握手失败：…；未改变网络`；不在宿主网络命名空间中的拒绝记为 WARNING `controller refused: …`（见“使用”）。
+`xq-proxyctl` 标签记录启停结果（`attach completed: TUN routes and local DNS TCP/UDP 40 ready; resolver unchanged`，以及上文的 `on completed: …`、`off completed: …`、`boot-off completed: …`）、修复式开启、`boot-off refused: …`、默认 DNS 探测失败（修订 E 起同一条记录带上游探测和复测的结果）、控制器异常，以及 systemd 运行 `boot-off` 时的状态输出；核心的连接日志仍在服务 journal 中。除普通用户运行外，控制器的每次失败都记一条 `controller failed: …`，内容与终端报错相同，例如 `controller failed: Karing 172.21.32.1:4066 SOCKS5 握手失败：…；未改变网络`；不在宿主网络命名空间中的拒绝记为 WARNING `controller refused: …`（见“使用”）。
 
 ## 首次安装器
 
@@ -823,7 +857,7 @@ sudo python3 -I upgrade.py --rollback /var/backups/xq-proxy-before-upgrade-<UTC>
 
 - 宿主：WSL2 内核、PID 1 是 systemd、与 PID 1 在同一个网络命名空间，否则报 `当前不在宿主（PID 1）的网络命名空间中：这里看到的开关、规则和路由不代表宿主；拒绝`。
 - 源文件：四个受管文件和 `install.py` 都与 `WSL_TUN/SHA256SUMS` 一致（先在 `WSL_TUN` 执行 `sha256sum -c SHA256SUMS`）；源 `xq-proxy-boot.service` 是每次启动无条件恢复 OFF 的版本；2026-11-28 修订起，源 `xq-proxy.service` 的 `ExecStartPre=`、`ExecStartPost=` 必须各只设一次，为 `+/usr/local/sbin/xq-proxyctl prepare` 和 `+/usr/local/sbin/xq-proxyctl attach`，否则报 `源 xq-proxy.service 不是以 root 执行 prepare 和 attach 的版本（…）`。
-- 已安装文件：每个都必须是已登记的发布版（`upgrade.py` 的 `RELEASES`，包括 2026-11-14、2026-11-15、2026-11-27、2026-11-28 和修订 A 至 E 的值，每次发布新修订时补登记），或已与源相同；其他内容视为本地修改，拒绝覆盖并给出 `diff -u` 命令。root 的文件必须属 root、只有 root 可写，`proxy.bash` 必须属该账号、组可写只允许其主组，都不能有 setuid、setgid、sticky 位，所在目录不经符号链接到达。缺少已安装文件同样拒绝（首次安装请用 `install.py`）。
+- 已安装文件：每个都必须是已登记的发布版（`upgrade.py` 的 `RELEASES`，包括 2026-11-14、2026-11-15、2026-11-27、2026-11-28 和修订 A 至 F 的值，每次发布新修订时补登记），或已与源相同；其他内容视为本地修改，拒绝覆盖并给出 `diff -u` 命令。root 的文件必须属 root、只有 root 可写，`proxy.bash` 必须属该账号、组可写只允许其主组，都不能有 setuid、setgid、sticky 位，所在目录不经符号链接到达。缺少已安装文件同样拒绝（首次安装请用 `install.py`）。
 - 核心与账号：`/usr/bin/sing-box` 属 root，是官方 1.14.4（含 `with_gvisor`）；`xq-proxy` 账号存在且 UID 不是 0。
 - systemd：两个单元都已加载、来自 `/etc/systemd/system`、没有 drop-in；`xq-proxy-boot.service` 已启用，`xq-proxy.service` 没有设为自动启动。
 - `/var/backups` 可用来存放备份。
@@ -849,7 +883,7 @@ sudo python3 -I upgrade.py --rollback /var/backups/xq-proxy-before-upgrade-<UTC>
 1. `xq_proxyon`：应返回 0 并显示公网出口 IP。
 2. `xq_proxystatus`：应返回 0，已开启，没有“检查异常”行，默认 DNS 探测成功。
 3. `systemctl show -p MainPID --value xq-proxy.service` 记下核心 PID，再执行一次 `xq_proxyon`，PID 应不变。
-4. 保持 ON（不要先 `xq_proxyoff`），在 Windows PowerShell 执行 `wsl --terminate <发行版名>` 完整重启发行版（或 `wsl --shutdown` 冷启动 WSL 虚拟机），重新进入后先不要 ON：`xq_proxystatus` 应为 OFF，`sudo journalctl -b -t xq-proxyctl --no-pager` 中应有一条 `boot-off completed: … controller <新控制器 sha256 的前 12 位>`（前缀见“ON 与 OFF 的顺序”：修订 E 为 `controller b326a0d8d087`，修订 D 为 `controller 51cacb56db50`，修订 C 为 `controller 072373a8e6c1`）。
+4. 保持 ON（不要先 `xq_proxyoff`），在 Windows PowerShell 执行 `wsl --terminate <发行版名>` 完整重启发行版（或 `wsl --shutdown` 冷启动 WSL 虚拟机），重新进入后先不要 ON：`xq_proxystatus` 应为 OFF，`sudo journalctl -b -t xq-proxyctl --no-pager` 中应有一条 `boot-off completed: … controller <新控制器 sha256 的前 12 位>`（前缀见“ON 与 OFF 的顺序”：修订 F 为 `controller 2286fa54b7c1`，修订 E 为 `controller b326a0d8d087`，修订 D 为 `controller 51cacb56db50`，修订 C 为 `controller 072373a8e6c1`）。
 5. `xq_proxyon`，然后 `xq_proxystatus`：应返回 0，已开启，默认 DNS 探测成功。
 6. `xq_proxyoff`，然后 `xq_proxystatus`：已关闭，没有残留。
 
@@ -897,17 +931,19 @@ xq_proxyon                                            # 改动网络：新控制
 
 以下命令在本目录运行，需要 Python 3.11 以上（测试用到 `enterContext`；在 3.10 上 `test_upgrade.py`、`test_install.py` 大量报错，2026-12-07 核对）。只有带 `sudo` 的两条以 root 运行；所有网络对象只建在新建的一次性网络命名空间中，不改动宿主网络，在宿主的网络命名空间中运行会被拒绝。
 
-| 套件 | 命令 | 结果（2026-12-10 修订 E；括号中为修订 D） |
+| 套件 | 命令 | 结果（2026-12-10 修订 F；括号中为修订 E） |
 | --- | --- | --- |
-| 控制器离线回归 | `python3 -I -B test_dns_reliability.py` | 215 项 OK（修订 D 189 项；新增第 5、18 条和第 20 条后续的 26 项） |
-| 升级工具离线演练 | `python3 -I -B tests/test_upgrade.py` | 102 项 OK（与修订 D 相同；发布表的两项登记修订 E） |
-| 安装器写入演练 | `python3 -I -B tests/test_install.py` | 28 项 OK（与修订 D 相同） |
+| 控制器离线回归 | `python3 -I -B test_dns_reliability.py` | 203 项 OK（修订 E 215 项：删去构造 2026-11-28 之前状态、断言迁移或调用删掉的函数的 25 项，新增 13 项，其中 2 项钉住有意的变化，其余按现在的形态覆盖删去的用例仍走到的路径和保留的代码；把旧 `18402` 当作本功能残留的用例就地改用现在形态的规则） |
+| 升级工具离线演练 | `python3 -I -B tests/test_upgrade.py` | 102 项 OK（与修订 E 相同；发布表的两项登记修订 E、F） |
+| 安装器写入演练 | `python3 -I -B tests/test_install.py` | 28 项 OK（与修订 E 相同；`install.py` 自带旧版 TUN resolver 的识别之后结果不变） |
 | `proxy.bash` 离线测试 | `python3 -I -B tests/test_proxy_bash.py` | 8 项 OK（含 `--local`、`--quick`、`--fingerprint` 分发校验） |
-| 宿主验收脚本离线测试 | `python3 -I -B tests/test_host_accept.py` | 61 项 OK（与修订 D 相同） |
-| 包级与路由，rootless | `unshare --user --map-root-user --net python3 -I -B tests/netns-check.py` | 40 条 PASS，1 条 SKIPPED（`exercise` 需要两个真实 UID），退出码 0（修订 D 39 条；新增 `check()` 对真实内核规则的判定 1 条） |
-| 包级与路由，root | `sudo unshare --net python3 -I -B tests/netns-check.py` | 48 条 PASS（全部组），0 条 SKIPPED，退出码 0（2026-12-10 由 Claude Code 以 `sudo` 运行；修订 D 47 条，新增同上 1 条） |
-| 升级工具对真实内核，rootless | `unshare --user --map-root-user --net python3 -I -B tests/test_upgrade.py --netns` | 7 项 OK，其中 1 项跳过（与 `/proc/1/ns/net` 的比较需要 root；与修订 D 相同） |
-| 升级工具对真实内核，root | `sudo unshare --net python3 -I -B tests/test_upgrade.py --netns` | 7 项 OK（修订 C，2026-12-09 由用户运行；修订 D、E 没有改它） |
+| 宿主验收脚本离线测试 | `python3 -I -B tests/test_host_accept.py` | 61 项 OK（与修订 E 相同） |
+| 包级与路由，rootless | `unshare --user --map-root-user --net python3 -I -B tests/netns-check.py` | 39 条 PASS，1 条 SKIPPED（`exercise` 需要两个真实 UID），退出码 0（修订 E 40 条；删去入口迁移 1 条，旧 `18402` 一段改为核对它算别人的规则） |
+| 包级与路由，root | `sudo unshare --net python3 -I -B tests/netns-check.py` | 47 条 PASS（全部组），0 条 SKIPPED，退出码 0（2026-12-10 由 Claude Code 以 `sudo` 运行；修订 E 48 条，删去同上 1 条） |
+| 升级工具对真实内核，rootless | `unshare --user --map-root-user --net python3 -I -B tests/test_upgrade.py --netns` | 7 项 OK，其中 1 项跳过（与 `/proc/1/ns/net` 的比较需要 root；与修订 E 相同） |
+| 升级工具对真实内核，root | `sudo unshare --net python3 -I -B tests/test_upgrade.py --netns` | 7 项 OK（修订 C，2026-12-09 由用户运行；修订 D、E、F 没有改它） |
+
+修订 F 的验证（2026-12-10）：见上文“2026-12-10 修订 F”中“行为不变”的证据。
 
 修订 E 的验证（2026-12-10，`workpcchris`，由 Claude Code 运行；root 的一行经 `sudo` 在新建的网络命名空间中运行，没有改动宿主网络，也没有运行已安装的控制器）：离线和命名空间测试见上表，新增的 26 项中，修复第一轮审查意见时补的 11 项在修复前的代码上失败。命名空间新增的一组在真实内核上核对 `check()` 的判定（rootless 和 root 都运行）：控制器装上并记录的防直连规则和它的只阻断形态都判 1，规则的计数器变化之后也是（摘要按不带状态的列表计算）；插入一条 accept 或往私网集合里加一个公网地址，判 2 并有 `说明：` 行，同时应用 UID 发往公网的数据报确实从物理网卡发出；清空 `output` 链也判 2、有 `说明：` 行，而数据报仍出不去（`policy drop`，即说明里的例子）；清空规则集判 2；OFF 判 3，其间没有默认 DNS 探测，也没有以核心账号运行任何东西，留下只阻断规则时为第二种结果行。变异测试：对最终控制器逐处改坏 64 处（`check()` 的判定边界、两次核实、`__main__` 的结果行、上游探测的发出条件、时限、复测与 MainPID 的判断、跳过条件），每处单独一份副本，全部有测试失败；脚本和结果在 `/home/wsl/xq-verify/reve-mut/`。审查：第一版实现经独立代理批评，3 条必须改（默认 DNS 探测没有发出查询时不对照；上游探测用与默认 DNS 相同的 4 秒并复测；卡住的核心用 `systemctl restart` 而不是 OFF 再 ON）、8 条应当改，除 1 条改由复测处理外都照做；最终实现又经一个没有看过它的代理对抗审查：没有必须改的问题，`check` 的 0 和 1 只在防直连规则两次核实为记录中的形态时给出，异常、竞态和没有完成的路径都是 2；它另做的 38 个变异中 33 个被测出，1 个等价，其余 4 个是测试缺口（第一次默认 DNS 探测期间核心被重启、选路前提中的“表 main”、时间用完而没有发出查询、`status check` 这类误用），补成子测试后都被测出（它的变异脚本和结果在 `/home/wsl/xq-verify/reve-mut/review/`）；它指出的 4 处文档不准确已改正，判断行在 WSL 系统时间不准或本机防火墙拦截时的措辞写进了上文的局限。宿主上没有运行：上游判断在真实故障下的表现、真实 systemd 的 MainPID 读数和 `check` 在真实 OFF 残留上的两种结果行，留待部署后由用户验收。
 
@@ -919,9 +955,9 @@ xq_proxyon                                            # 改动网络：新控制
 
 2026-11-27 修订的测试（历史记录）：每次运行之后核对宿主，网络接口仍是 `lo`、`eth0`、`xq-tun`、`dummy0`（`dummy0` 早于这些运行，见下文），策略规则不变（仍是当时已部署的 2026-11-27 修订的规则），仓库中没有 root 所有的文件。2026-11-27 修订的最终文件的结果：离线回归 145 项、升级演练 65 项、安装器演练 14 项 OK；`netns-check.py` rootless 22 组 PASS（连跑 3 次，5 个需要多个真实 UID 的 DNS 组跳过），root 27 组 PASS（连跑 2 次）。
 
-`test_dns_reliability.py` 只用临时文件和模拟命令层：模拟内核只应答控制器应发出的绝对路径命令，不运行任何进程；socket、子进程和 syslog 都被替换，不联网、不写 journal、不碰宿主配置。例外只有三类，都不改动宿主：导入隔离的用例真的运行 `/usr/bin/python3`，普通用户运行的用例以当前账号运行控制器（停在 root 检查），安装器的路由探针在无特权的临时命名空间里真实执行。第一个参数可以给出另一份控制器的路径。它覆盖 2026-11-15 的“先证明后改动”和旧 DNS 备份用例，以及 2026-11-27 的修复式开启、规则记录与来源、`attach` 的等待、常驻黑洞、只删自有规则和路由、核心健康时不重启、特权入口与监听归属（含伪造的进程名和 cgroup 路径）、入口迁移、以重新列出为准的删除、zone 归属与清扫、OFF 中断后的 ON、`boot-off` 的 `SystemState` 判定、完成事件的控制器标识、控制锁、glibc 读法、`status` 退出码、普通用户运行，以及命令环境：这类用例真的运行 `/usr/bin/python3`，证明当前目录和 `PYTHONPATH` 中的 `socket.py` 不会被导入。以 root 运行时，需要普通账号的个别用例跳过。2026-11-28 修订新增：`prepare` 的记录，`attach` 只为 `prepare` 记下的这次启动附加路由，ON 只在 `attach` 确认之后完成（记录读不了时也不完成），已加载单元以 root 执行 `prepare` 和 `attach`，只管理宿主网络命名空间，私网范围的提示，旧 `18402` 由 ON 替换、`attach` 从不替换，先判定所有规则再改动、改动后不是本功能的规则即拒绝，按 `ip` 的显示识别新规则，修复式开启在没有本次核心启动的加载记录时也重启核心。
+`test_dns_reliability.py` 只用临时文件和模拟命令层：模拟内核只应答控制器应发出的绝对路径命令，不运行任何进程；socket、子进程和 syslog 都被替换，不联网、不写 journal、不碰宿主配置。例外只有三类，都不改动宿主：导入隔离的用例真的运行 `/usr/bin/python3`，普通用户运行的用例以当前账号运行控制器（停在 root 检查），安装器的路由探针在无特权的临时命名空间里真实执行。第一个参数可以给出另一份控制器的路径。它覆盖 2026-11-15 的“先证明后改动”和旧 DNS 备份用例，以及 2026-11-27 的修复式开启、规则记录与来源、`attach` 的等待、常驻黑洞、只删自有规则和路由、核心健康时不重启、特权入口与监听归属（含伪造的进程名和 cgroup 路径）、入口迁移、以重新列出为准的删除、zone 归属与清扫、OFF 中断后的 ON、`boot-off` 的 `SystemState` 判定、完成事件的控制器标识、控制锁、glibc 读法、`status` 退出码、普通用户运行，以及命令环境：这类用例真的运行 `/usr/bin/python3`，证明当前目录和 `PYTHONPATH` 中的 `socket.py` 不会被导入。以 root 运行时，需要普通账号的个别用例跳过。2026-11-28 修订新增：`prepare` 的记录，`attach` 只为 `prepare` 记下的这次启动附加路由，ON 只在 `attach` 确认之后完成（记录读不了时也不完成），已加载单元以 root 执行 `prepare` 和 `attach`，只管理宿主网络命名空间，私网范围的提示，旧 `18402` 由 ON 替换、`attach` 从不替换，先判定所有规则再改动、改动后不是本功能的规则即拒绝，按 `ip` 的显示识别新规则，修复式开启在没有本次核心启动的加载记录时也重启核心。修订 F 删去入口迁移、旧 DNS 备份和旧 `18402` 替换的用例，新增旧 `18402` 算别人的规则、旧版 TUN resolver 按普通 resolver 对待的用例。
 
-`tests/netns-check.py` 拒绝在宿主网络命名空间或不是只有 `lo` 的命名空间中运行，开头打印所测控制器和自身的 sha256 以及运行模式。它把控制器的文件路径（状态、resolver、配置、运行期标记、锁目录）全部重定向到临时目录，systemctl 为替身（不启停任何单元），事件只记在内存。命名空间内用本目录控制器装真实规则和路由：控制器的 `on()` 只走到拒绝为止，`prepare()` 和 `attach()` 按核心单元运行它们的方式调用（含核心启动记录；替身 systemctl 显示的已加载单元以特权执行 `prepare`、`attach`，与本目录的单元相同），不启动核心，其余直接调用控制器的函数（装规则、加删路由、清理映射等）；控制器的 `main()` 和其中的宿主命名空间检查不在测试范围内。Windows 宿主（Karing）、局域网主机和容器的替身各在自己的命名空间里，经 veth 相连。2026-11-28 修订起只建 veth、网桥和 TUN 三种接口，建第一个接口之前核对三者的驱动都已内建（`modules.builtin`）或已加载（`/proc/modules`），并打印一行 `links: veth (built in), bridge (loaded), tun (loaded)` 之类的结果，否则拒绝：首次使用时自动加载的模块可能在初始命名空间里建出自己的设备（dummy 模块的 `dummy0`），以前的版本用 dummy 接口代替物理网卡，现在改用 veth。两种拓扑：Windows 宿主在私网范围外（`198.18.0.1/24`），只用于核心连接标记的规则和严格 `rp_filter` 这两项只在那里才起作用的内容；接近 WSL NAT 网络的拓扑，Windows 宿主为 `172.21.32.1/20`（另有地址 `172.21.32.9`），本端为 `172.21.40.2/20`，其后有局域网主机 `192.168.77.5` 和公网地址 `203.0.113.10`。每组通过输出一行 `PASS:`，覆盖：没有 TUN 时规则和常驻黑洞的路由结果（绑定物理网卡时内核按 on-link 发出）；`attach` 等待真实 TUN 的地址和启用、先关 IPv6（这一组的替身核心在建好 TUN 约 0.6 秒后才启用它；原机器上核心启用 TUN 早于 `attach` 关闭 IPv6，见“防直连规则”）；TUN 消失后黑洞和规则保留；`attach` 拒绝被清空的链、被删的表和只阻断规则；严格 `rp_filter`；OFF 只删本功能的规则和路由；清空规则集或链后的修复式开启；核心连接的收尾包、迟到数据报的 ICMP 和核心只能到达 Karing；TCP DNS 由任一端先关闭都不留 reject 和 LAST_ACK；入口回包只认核心 UID、无监听时立即拒绝；入口归属；映射清理和 zone 归属；只阻断形态留下的连接；特权入口；入口迁移；`attach` 按核心单元的方式运行时的核心启动记录，以及旧 `18402` 被 `attach` 拒绝、由 ON 替换。原来的转发组由下面的新组取代，新组都在接近 WSL 的拓扑中运行，都有去掉相应规则的对照组：
+`tests/netns-check.py` 拒绝在宿主网络命名空间或不是只有 `lo` 的命名空间中运行，开头打印所测控制器和自身的 sha256 以及运行模式。它把控制器的文件路径（状态、resolver、配置、运行期标记、锁目录）全部重定向到临时目录，systemctl 为替身（不启停任何单元），事件只记在内存。命名空间内用本目录控制器装真实规则和路由：控制器的 `on()` 只走到拒绝为止，`prepare()` 和 `attach()` 按核心单元运行它们的方式调用（含核心启动记录；替身 systemctl 显示的已加载单元以特权执行 `prepare`、`attach`，与本目录的单元相同），不启动核心，其余直接调用控制器的函数（装规则、加删路由、清理映射等）；控制器的 `main()` 和其中的宿主命名空间检查不在测试范围内。Windows 宿主（Karing）、局域网主机和容器的替身各在自己的命名空间里，经 veth 相连。2026-11-28 修订起只建 veth、网桥和 TUN 三种接口，建第一个接口之前核对三者的驱动都已内建（`modules.builtin`）或已加载（`/proc/modules`），并打印一行 `links: veth (built in), bridge (loaded), tun (loaded)` 之类的结果，否则拒绝：首次使用时自动加载的模块可能在初始命名空间里建出自己的设备（dummy 模块的 `dummy0`），以前的版本用 dummy 接口代替物理网卡，现在改用 veth。两种拓扑：Windows 宿主在私网范围外（`198.18.0.1/24`），只用于核心连接标记的规则和严格 `rp_filter` 这两项只在那里才起作用的内容；接近 WSL NAT 网络的拓扑，Windows 宿主为 `172.21.32.1/20`（另有地址 `172.21.32.9`），本端为 `172.21.40.2/20`，其后有局域网主机 `192.168.77.5` 和公网地址 `203.0.113.10`。每组通过输出一行 `PASS:`，覆盖：没有 TUN 时规则和常驻黑洞的路由结果（绑定物理网卡时内核按 on-link 发出）；`attach` 等待真实 TUN 的地址和启用、先关 IPv6（这一组的替身核心在建好 TUN 约 0.6 秒后才启用它；原机器上核心启用 TUN 早于 `attach` 关闭 IPv6，见“防直连规则”）；TUN 消失后黑洞和规则保留；`attach` 拒绝被清空的链、被删的表和只阻断规则；严格 `rp_filter`；OFF 只删本功能的规则和路由；清空规则集或链后的修复式开启；核心连接的收尾包、迟到数据报的 ICMP 和核心只能到达 Karing；TCP DNS 由任一端先关闭都不留 reject 和 LAST_ACK；入口回包只认核心 UID、无监听时立即拒绝；入口归属；映射清理和 zone 归属；只阻断形态留下的连接；特权入口；`attach` 按核心单元的方式运行时的核心启动记录，以及旧形态的 `18402` 算别人的规则（修订 F 起：ON 拒绝，OFF 保留；修订 E 及以前核对的是它被 `attach` 拒绝、由 ON 替换，另有入口迁移一组）。原来的转发组由下面的新组取代，新组都在接近 WSL 的拓扑中运行，都有去掉相应规则的对照组：
 
 - `lan_direct`：普通进程经物理网卡直达 Windows 宿主（两个地址）和局域网主机，不进 TUN；公网目的进 TUN，TUN 不在时止于黑洞（`EINVAL`），从不经物理网卡；核心的 socket 只到 Karing；发往私网 resolver 的 DNS 改写到入口应答，TUN 不在时由 DNS 规则送进黑洞；删除防直连规则表之后，这两条规则仍让 DNS 留在 TUN 或黑洞，对照组没有它们时 DNS 直达局域网主机。
 - `windows_initiated`：ON 时 Windows 宿主连接本端的服务，TUN 在与不在、`rp_filter` 宽松与严格：双向数据、任一端先关闭都不留 LAST_ACK 和重传、UDP 往返和 ICMP echo，没有 reject。对照组：没有无 socket 的私网放行时 Windows 一侧停在 LAST_ACK；没有私网规则时服务的 SYN-ACK 进 TUN，TUN 不在时 Windows 的 SYN 通不过反向路径检查。
@@ -984,7 +1020,7 @@ ON 期间本表被清空后的结果（2026-11-28 修订，按代码和 `tests/n
 - OFF 在删除 ON 标记之后失败时，状态显示 `OFF，但存在残留配置`，报错后附带“上一次关闭没有完成…请执行 xq_proxyoff…”的提示；排除原因后再次执行 OFF 会继续清理。本功能的策略规则或路由还在时，ON 会以“上一次 xq_proxyoff 没有完成”拒绝。
 - 入口端口只防普通用户：root 或带 `CAP_NET_BIND_SERVICE` 的进程仍可在核心停止的间隙监听 `127.0.0.1:40`，收到这段时间的应用 DNS 查询（它的回答会被丢弃）；之后 `status` 会报告，`attach` 拒绝附加路由，ON 拒绝。
 - `ip_unprivileged_port_start` ≤ 40 的系统（例如为 rootless 容器设为 0）不能再从 OFF 开启；已 ON 时只由 `status` 报告。
-- 迁移入口期间（只阻断规则装上到核心重启这几秒）DNS 会失败；迁移中断时防直连规则停在只阻断形态，DNS 在下一次 ON 或 OFF 完成之前持续失败，`status` 显示“开启尚未完成”（没有 ON 标记时显示 `OFF，但存在残留配置`）。
+- 不支持在 ON 状态下直接替换控制器。修订 F 起，从 2026-11-27 及更早的版本这样替换后：旧形态的 `18402` 算别人的规则，ON 被拒绝（`Reserved policy routing priority…`，或已是 ON 时的 `策略路由优先级 18402（-4）已有不属于本功能或被改动的规则…`），要手工删除它（见“路由”）；指向旧入口 1053 的已连接 UDP 映射不再迁移：在 OFF 删除它们或连接跟踪过期之前，这些 socket 的查询发往 `127.0.0.1:1053`（非特权端口，同机任何用户都能监听），不是直连。先 OFF，再用 `upgrade.py`。修订 E 及以前在这种情形下迁移入口、替换旧规则，迁移的几秒内 DNS 失败。
 - 发往 systemd-resolved stub `127.0.0.53:53` 的查询同样被接管到代理 DoH，得不到 resolved 的本地合成名称（`_gateway`、主机名返回 NXDOMAIN；`resolvectl query _gateway` 仍返回 `172.21.32.1`）。glibc 用 `hosts: files dns`，主机名由 `/etc/hosts` 解析，实际影响小。
 - 同一 WSL 虚拟机中的发行版共享网络命名空间。本发行版在 ON 时停止（例如 `wsl --terminate`）而虚拟机没有重启时，防直连规则、策略路由和表 `20260` 的路由留在内核中，直到本发行版下次启动时由 `boot-off` 清除（按规则推断）：2026-11-28 原机器的重启属于这种情形（`boot_id` 不变、`dummy0` 仍在，重新进入后为干净的 OFF；停止期间的内核状态没有列出；当时没有别的发行版在运行）。这期间其他发行版的网络会受这些规则影响，没有核实；原机器 `/mnt/wsl` 下只有 `resolv.conf`。
 - 核心启动时，内核可能在 `attach` 关闭 `xq-tun` 的 IPv6 之前已为它生成一个 IPv6 包（按大小和计数推断是 RS，没有抓包）。2026-11-28 修订由防直连规则第 5 条丢弃、单独计数，没有发出，不是泄漏；`eth0` 自己的 RS、NS 和 MLD 由第 19 条放行，与 OFF 时一样。2026-11-27 修订中这两类包都计入 `output` 链最后一条 reject：原机器核对过的两次核心启动各多计约 1 个，2026-11-28 虚拟机冷启动之后 `eth0` 的 RS 也计入了。见“防直连规则”。
@@ -1004,7 +1040,7 @@ ON 期间本表被清空后的结果（2026-11-28 修订，按代码和 `tests/n
 - 失败的 ON 之后，systemd 自动重启的核心不再完成那次 ON（2026-11-28 修订的行为变化，见“ON 与 OFF 的顺序”的“核心启动记录”）：即使它附加了路由，`status` 仍报开启没有完成、返回 1，需要再执行一次 `xq_proxyon`。
 - 2026-11-28 修订靠 systemd 的 `ExecStartPreEx`、`ExecStartPostEx` 属性确认 `prepare` 和 `attach` 以特权执行，只在 Ubuntu 24.04 的 systemd 255 上核对过；没有这两个属性的 systemd 上，控制器会报告单元没有以特权执行它们，任何 ON 都被拒绝。
 - NSS 和 systemd-resolved（Gemini 第 6 条，部分成立，影响低）：`status` 的 DNS 探测证明的是接管路径，不是 NSS 的解析路径；ON 和 OFF 也不清空任何 DNS 缓存。本机和指南要求的配置不受影响：resolv.conf 由 WSL 生成，`hosts: files dns`，没有 libnss-resolve，也没有 nscd。
-- resolver 的识别（Gemini 第 7 条，部分成立，影响低）：控制器只按字符串识别旧版 TUN resolver，`::ffff:172.30.255.2`、`172.30.65282`、`0xac1eff02` 这类写法不被识别，可能被当成原 DNS 基线；这是已说明的设计，`install.py` 拒绝它们，旧版写入器总会写下自己的文件头，WSL 生成的 resolv.conf 也从不这样写。glibc 读到的 IPv4 nameserver 只有 `255.255.255.255` 时也能通过预检：ON 完成，探测得到 `EACCES`，返回 1，防直连规则保留；WSL 同样不会生成这种文件。同一条中“`%scope` 条目让计数出错”不成立：glibc 2.39 保留这些条目（在隔离的命名空间中测试过）。
+- resolver 的识别（Gemini 第 7 条，部分成立，影响低）：修订 F 起控制器不再识别旧版 TUN resolver，只有 `install.py`（也认 `::ffff:` 形式）和 `upgrade.py` 按字符串识别并拒绝它；`172.30.65282`、`0xac1eff02` 这类写法不被识别（修订 E 及以前的控制器可能把它们当成原 DNS 基线），旧版写入器总会写下自己的文件头，WSL 生成的 resolv.conf 也从不这样写。glibc 读到的 IPv4 nameserver 只有 `255.255.255.255` 时也能通过预检：ON 完成，探测得到 `EACCES`，返回 1，防直连规则保留；WSL 同样不会生成这种文件。同一条中“`%scope` 条目让计数出错”不成立：glibc 2.39 保留这些条目（在隔离的命名空间中测试过）。
 - OFF 之后只要 zone `20262` 中还剩一条本功能的 DNS 映射，下一次 ON 就按修复的顺序（先保护）执行（Gemini 第 10 条后半，部分成立，影响低）：这是已说明的设计，正常使用中不会出现；在此之前 `status` 会显示 `OFF 状态仍有 1 条本功能 DNS 映射`。
 - 升级后到下一次完整启动之前：旧控制器的 OFF 已停止 `xq-proxy-boot.service`（原机器 2026-11-28 02:18:15 即如此，03:18:47 发行版重启时它由启动过程重新运行，离开了这个状态），若此时有人启动 `multi-user.target`（`systemctl isolate multi-user.target`、`systemctl default`），systemd 会再次启动它，新的 `boot-off` 因系统已在运行而拒绝，该单元变为 failed、系统显示 degraded，代理开关不变；但 `isolate`（`systemctl default` 也是 isolate）会同时停止不属于目标的单元，包括没有启用的 `xq-proxy.service`：代理为 ON 时核心随之停止，防直连规则和黑洞保留（失败关闭），`status` 显示 `ON，但配置异常`（含 `代理核心未运行`），需要再次 `xq_proxyon`（拒绝这一步只由离线测试覆盖，单元、核心和系统的状态按 systemd 的行为推断，宿主上没有演练）；2026-11-15 及更早的版本在这种情况下会悄悄关闭代理。
 - `check`（修订 E）的 0 和 1 只依据本功能自己的防直连规则（`inet xq_proxy` 表与记录一致）：其他 root 程序在别的表里改写包的标记或路由、换掉 `nft` 本身等不在核实范围内；1 也不说明网络可用，流量或 DNS 可能不通。退出码 2 既可能是规则缺失或被改动，也可能是检查本身没有完成，看 `检查结果：2（…）` 一行区分；被信号杀掉时没有这一行，调用者要按 2 处理。连续多次 4 应当告警。

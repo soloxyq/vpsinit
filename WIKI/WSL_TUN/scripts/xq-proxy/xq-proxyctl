@@ -87,9 +87,6 @@ UNREACHABLE = ('unreachable', 'default', 'metric', '1024')
 TUN_DEFAULT = ('default', 'dev', TUN)
 PORT = 4066
 SUBNET = ipaddress.ip_network('172.30.255.0/30')
-TUN_DNS = '172.30.255.2'
-DNS_HEADER = '# Managed by xq-proxy while ON; OFF restores the original.'
-WSL_RESOLV = Path('/mnt/wsl/resolv.conf')
 DNS_LISTEN = '127.0.0.1'
 # The core's DNS entry, where every non-core UID's IPv4 DNS is translated to. Binding it
 # needs CAP_NET_BIND_SERVICE, which the core unit gives the core and no other UID has, so no
@@ -97,8 +94,9 @@ DNS_LISTEN = '127.0.0.1'
 # IANA-unassigned and stays privileged under the usual ip_unprivileged_port_start tweaks
 # (80, 53); bindresvport() picks from 512-1023.
 DNS_PORT = 40
-# The entry of every controller before this one, which recorded none: an unprivileged port.
-# State that records no dns_port, but this feature's zone and mark, has its mappings lead there.
+# The entry of the controllers before 2026-11-27, which recorded none: an unprivileged port. It
+# is only ever one of the entries a flow of the DNS zone is told this feature's own by (ENTRIES),
+# as upgrade.py's zone_kind() tells it; no record is read for it (2026-12-10, revision F).
 LEGACY_DNS_PORT = 1053
 # A flow of the DNS zone with either entry as the source or destination of one of its tuples
 # is one this feature's rules made, marked or not: what the kernel sends from the entry for a
@@ -450,10 +448,6 @@ def set_aside_state(exc):
 
 
 def save(s):
-    # What the controllers before the core start record kept of the running core; the record
-    # (core_record_path()) has taken its place, and nothing reads these any more.
-    for key in ('running_config_digest', 'running_core_digest'):
-        s.pop(key, None)
     atomic(STATEFILE, json.dumps(s, indent=2) + '\n')
 
 
@@ -464,17 +458,6 @@ def resolver_snapshot():
         return {'kind': 'file', 'mode': stat.S_IMODE(RESOLV.stat().st_mode),
                 'data': base64.b64encode(RESOLV.read_bytes()).decode()}
     return {'kind': 'absent'}
-
-
-def nameservers(data):
-    """Every nameserver word, read loosely: what the legacy TUN resolver and WSL's own file are
-    recognised by. What glibc asks is resolver_config()'s reading, not this one."""
-    result = []
-    for line in data.decode(errors='replace').splitlines():
-        fields = line.split('#', 1)[0].split()
-        if len(fields) >= 2 and fields[0] == 'nameserver':
-            result.append(fields[1])
-    return result
 
 
 def parse_nameserver(token):
@@ -551,27 +534,21 @@ def shown(entry):
     return text + ('%' + scope.encode('unicode_escape').decode() if scope else '')
 
 
-def managed_dns(data):
-    return DNS_HEADER.encode() in data or TUN_DNS in nameservers(data)
-
-
-def current_dns_managed():
-    try:
-        return managed_dns(RESOLV.read_bytes())
-    except OSError:
-        return False
-
-
 def safe_snapshot(snapshot):
-    """Validate restorability without resolving through our own resolver entry."""
+    """Whether resolv.conf as resolver_snapshot() took it is one a first ON records and goes on
+    over (planned_state()): a regular file, a chain of links that ends in a regular file that can
+    be read and never leads back to resolv.conf itself, or none at all. Its content is not judged:
+    the legacy TUN resolver is recognised no more (2026-12-10, revision F)."""
     try:
         kind = snapshot['kind']
         if kind == 'absent':
             return True
         if kind == 'file':
             mode = snapshot['mode']
-            return (isinstance(mode, int) and 0 <= mode <= 0o7777
-                    and not managed_dns(base64.b64decode(snapshot['data'], validate=True)))
+            if not (isinstance(mode, int) and 0 <= mode <= 0o7777):
+                return False
+            base64.b64decode(snapshot['data'], validate=True)     # raises unless it is base64
+            return True
         if kind == 'symlink':
             literal = snapshot['target']
             if not isinstance(literal, str) or not literal:
@@ -588,62 +565,15 @@ def safe_snapshot(snapshot):
                     return False
                 seen.add(target)
                 if not target.is_symlink():
-                    return target.is_file() and not managed_dns(target.read_bytes())
+                    if not target.is_file():
+                        return False
+                    target.read_bytes()     # raises for one that cannot be read
+                    return True
                 link = Path(os.readlink(target))
                 target = link if link.is_absolute() else target.parent / link
         return False
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return False
-
-
-def recovery_snapshot(s):
-    saved = s.get('resolver_before')
-    if safe_snapshot(saved):
-        return saved
-    # Use only the verified WSL-provided file; never guess a public DNS resolver.
-    if WSL_RESOLV.is_file() and not WSL_RESOLV.is_symlink():
-        data = WSL_RESOLV.read_bytes()
-        servers = nameservers(data)
-        try:
-            valid_servers = bool(servers) and all(ipaddress.ip_address(x) for x in servers)
-        except ValueError:
-            valid_servers = False
-        if valid_servers and not managed_dns(data):
-            candidate = {'kind': 'symlink', 'target': str(WSL_RESOLV)}
-            if safe_snapshot(candidate):
-                return candidate
-    raise RuntimeError('原 DNS 备份无效，且无法核实 WSL 原 DNS；保留保护规则，拒绝误恢复 TUN DNS')
-
-
-def refreshed_baseline(s):
-    """Baseline for a resolver this controller does not manage; never a reason to fail."""
-    try:
-        return recovery_snapshot(s)
-    except (RuntimeError, OSError):
-        pass
-    # Nothing verifiable is saved: record the resolver actually in use, if that is safe.
-    try:
-        current = resolver_snapshot()
-    except OSError:
-        return None
-    return current if safe_snapshot(current) else None
-
-
-def restore_resolver(snapshot):
-    if not safe_snapshot(snapshot):
-        raise RuntimeError('拒绝恢复无效或指向 TUN 自身的 DNS 备份')
-    if snapshot['kind'] == 'symlink':
-        temp = RESOLV.parent / ('.xq-resolv-' + str(os.getpid()))
-        try:
-            os.symlink(snapshot['target'], temp)
-            os.replace(temp, RESOLV)
-        finally:
-            if os.path.lexists(temp):
-                temp.unlink()
-    elif snapshot['kind'] == 'file':
-        atomic(RESOLV, base64.b64decode(snapshot['data']), snapshot['mode'])
-    elif snapshot['kind'] == 'absent' and os.path.lexists(RESOLV):
-        RESOLV.unlink()
 
 
 def gateway():
@@ -790,8 +720,10 @@ def install_guard(s, dns_active=True):
     s.update(guard_digest=loaded, guard_source=guard_source(s, dns_active, loaded),
              dns_active=dns_active, dns_zone=DNS_ZONE, dns_mark=DNS_MARK)
     if dns_active:
-        # Only the full guard translates, so only it makes mappings, all to DNS_PORT. The
-        # block-only form leaves the record as it is: the mappings still lead where they did.
+        # Only the full guard translates, so only it makes mappings, all to DNS_PORT. Nothing
+        # here reads it back; it is for the controllers from 2026-11-27 to revision E, which take
+        # a record without it for one whose mappings lead to LEGACY_DNS_PORT and would move them
+        # after a rollback; so for set_aside_state() and planned_state() (2026-12-10, revision F).
         s['dns_port'] = DNS_PORT
 
 
@@ -1148,42 +1080,6 @@ def entry_taken(foreign):
     return f'DNS 入口端口 {DNS_PORT} 上有不属于代理核心的监听：' + '；'.join(foreign)
 
 
-def recorded_entry(s):
-    """The entry port the DNS mappings of the guard on record lead to: every controller
-    before this one recorded none, and translated to LEGACY_DNS_PORT."""
-    return s.get('dns_port', LEGACY_DNS_PORT)
-
-
-def entry_moved(s):
-    """Whether DNS mappings this feature may still hold lead elsewhere than DNS_PORT."""
-    owns = s.get('dns_zone') == DNS_ZONE and s.get('dns_mark') == DNS_MARK
-    return owns and recorded_entry(s) != DNS_PORT
-
-
-def entry_move_pending(s):
-    return (f'DNS 入口已改为 {DNS_LISTEN}:{DNS_PORT}，记录中的 DNS 映射仍可能指向旧入口 '
-            f'{DNS_LISTEN}:{recorded_entry(s)}（任何用户都能监听的端口）；请执行 xq_proxyon 迁移')
-
-
-def leave_old_entry(s, old):
-    """Before the full guard for DNS_PORT is loaded: no mapping may lead to the old entry, old.
-
-    A mapping leads to the entry of the guard that made it, which no rule sends to any more.
-    A program that keeps one socket for its queries stays tied to its mapping, and the old
-    entry is a port any user can listen on. As in off(), the mappings are deleted, and shown
-    to be gone, under the block-only guard, which makes none (new DNS is rejected); every one
-    of this feature's mappings goes, since none can be made for the new entry before its full
-    guard. The full guard and a core started again on the new entry follow; until then this
-    is an ON that is not complete.
-    """
-    install_guard(s, dns_active=False)
-    s['phase'] = 'starting'
-    save(s)
-    event(f'DNS entry moves from {DNS_LISTEN}:{old} to {DNS_LISTEN}:{DNS_PORT}: '
-          'block-only guard loaded, mappings to the old entry are deleted')
-    delete_dns_connections()
-
-
 def endpoint_fault():
     """Why the DNS entry cannot be guaranteed to belong to the core, or None (read-only)."""
     path = SYSCTL / 'ipv4' / 'ip_unprivileged_port_start'
@@ -1499,12 +1395,9 @@ def wanted_rules(s):
 
 def rule_selector(r, family='-4'):
     """The selector of this rule of ours, which deletes it and no rule with less: the words of
-    its form, from the constants, never from what ip lists but the UID of 18401. The rule at
-    18402 of the controllers before 2026-11-28 (legacy_rule) has a selector of its own."""
+    its form, from the constants, never from what ip lists but the UID of 18401."""
     if r['priority'] == PRIORITIES[1]:
         return ('uidrange', f"{r['uid_start']}-{r['uid_end']}", 'lookup', 'main')
-    if legacy_rule(r):
-        return ('lookup', TABLE)
     return rule_words(family, r['priority'])
 
 
@@ -1569,12 +1462,11 @@ def install_routes(s, previous_uid=None, replace_legacy=True):
     not in the main table; DNS ends there whatever its destination, and the private ranges
     keep main. The core keeps rule 18401, and loopback, this host's own addresses and
     10.255.255.254 keep the local table ahead of every rule. A reserved priority that holds
-    anything else than exactly our rule is refused, never overwritten. Only our own rules
-    are replaced: the one for a core UID that has since changed, and with replace_legacy
-    (ON, under the lock) the rule at 18402 of the controllers before 2026-11-28. Ours is
-    added first and that one deleted after, so the priority is never without a rule: the
-    kernel puts a new rule behind those of its priority, and a delete takes the first rule
-    its selector matches. attach, without the lock, replaces nothing and refuses it.
+    anything else than exactly our rule is refused, never overwritten. Only our own rule is
+    replaced, and only with replace_legacy (ON, under the lock): the one at 18401 for a core
+    UID that has since changed. attach, without the lock, replaces nothing. The rule at 18402
+    of the controllers before 2026-11-28, for every input device, is someone else's, refused
+    as any other (2026-12-10, revision F).
     Every rule is judged before the first rule is changed, so a refusal changes none.
     Whatever was changed is listed again, and has to be exactly the wanted rules.
     """
@@ -1590,21 +1482,11 @@ def install_routes(s, previous_uid=None, replace_legacy=True):
                 and any(owned_rule(found[0], {'uid': old}, family) for old in prior_uids)):
             steps.append((family, 'del', priority, rule_selector(found[0], family)))
             found = []
-        legacy = [r for r in found if legacy_rule(r)]
-        if legacy and not replace_legacy:
-            raise RuntimeError(f'策略路由优先级 {priority}（{family}）上仍是上一版本的规则（不限入口设备）；'
-                               'guard 保留，拒绝附加路由。请执行 xq_proxyon 替换它')
-        current = [r for r in found if not legacy_rule(r)]
-        if current and (len(current) != 1 or not wanted_rule(current[0], s, family)):
+        if found and (len(found) != 1 or not wanted_rule(found[0], s, family)):
             raise RuntimeError(f'策略路由优先级 {priority}（{family}）已有不属于本功能或被改动的规则；'
                                'guard 保留，拒绝覆盖')
-        if legacy and current and found.index(current[0]) < found.index(legacy[0]):
-            # Its selector matches ours as well: a delete would take ours, the first.
-            raise RuntimeError(f'策略路由优先级 {priority}（{family}）上，上一版本的规则排在本功能的规则之后，'
-                               '无法只删除它；guard 保留，拒绝覆盖。请执行 xq_proxyoff 删除两者，再执行 xq_proxyon')
-        if not current:
+        if not found:
             steps.append((family, 'add', priority, selector))
-        steps.extend((family, 'del', priority, rule_selector(rule, family)) for rule in legacy)
     for family, action, priority, words in steps:
         run([IP, family, 'rule', action, 'pref', str(priority), *words])
     for family in sorted({family for family, *_ in steps}):
@@ -1625,32 +1507,29 @@ def remove_routes(s):
     The kernel deletes the first rule a selector matches, taking whatever the selector
     leaves out as a wildcard; ON never puts a rule of ours behind someone else's of the
     same priority, and a rule of ours found behind one its selector also matches stays.
-    The rule at 18402 of the controllers before 2026-11-28 goes last, from a new listing:
-    its selector names no device, and would take ours with iif lo where that came first.
     Returns how many rules and routes it deleted, for OFF's completion event.
     """
     removed = [0, 0]
     for family in families():
         failed = ''
-        for legacy in (False, True):
-            listed, gone = rules(family), set()
-            for index, rule in enumerate(listed):
-                if not owned_rule(rule, s, family) or legacy_rule(rule) != legacy:
-                    continue
-                named = set(rule) - {'priority', 'src', 'iif_detached'}
-                if any(position not in gone and other.get('priority') == rule['priority']
-                       and all(str(other.get(key)) == str(rule.get(key)) for key in named)
-                       for position, other in enumerate(listed[:index])):
-                    failed = (f'优先级 {rule["priority"]} 上排在本功能规则之前的另一条规则也符合它的删除条件，'
-                              '删除会先删掉那一条；请先移走那条规则')
-                    continue
-                result = run([IP, family, 'rule', 'del', 'pref', str(rule['priority']),
-                              *rule_selector(rule, family)], check=False)
-                if result.returncode:
-                    failed = result.stderr.strip()
-                else:
-                    gone.add(index)
-                    removed[0] += 1
+        listed, gone = rules(family), set()
+        for index, rule in enumerate(listed):
+            if not owned_rule(rule, s, family):
+                continue
+            named = set(rule) - {'priority', 'src', 'iif_detached'}
+            if any(position not in gone and other.get('priority') == rule['priority']
+                   and all(str(other.get(key)) == str(rule.get(key)) for key in named)
+                   for position, other in enumerate(listed[:index])):
+                failed = (f'优先级 {rule["priority"]} 上排在本功能规则之前的另一条规则也符合它的删除条件，'
+                          '删除会先删掉那一条；请先移走那条规则')
+                continue
+            result = run([IP, family, 'rule', 'del', 'pref', str(rule['priority']),
+                          *rule_selector(rule, family)], check=False)
+            if result.returncode:
+                failed = result.stderr.strip()
+            else:
+                gone.add(index)
+                removed[0] += 1
         if any(owned_rule(r, s, family) for r in rules(family)):
             raise RuntimeError(f'本功能的 {family} 策略路由删除失败；guard 保留：' + failed)
         for route in [r for r in table_routes(family) if owned_route(r, family)]:
@@ -1967,16 +1846,17 @@ def interrupted_off(rules_left, routes_left):
             '请先执行 xq_proxyoff，再执行 xq_proxyon')
 
 
-def planned_state(s, was_on, moved_from=None):
+def planned_state(s, was_on):
     """Read-only: the state this ON will record, or the reason it cannot go on.
 
     Without an ON marker the record is a new one. From its first save, before any guard is
     loaded, it names this feature's zone and mark, so that OFF removes whatever mappings a
-    guard loaded from then on makes; and the entry they lead to, unless mappings left over
-    lead to another one (moved_from), which stays unrecorded until the full guard for this
-    entry is loaded. A reserved priority or TABLE holding anything that is not this
-    feature's is refused as always; this feature's own rules and routes there, without an
-    ON marker, are what an OFF that has not completed left: it is the way on, never this ON.
+    guard loaded from then on makes, and the entry they lead to. It keeps resolv.conf as it
+    was (resolver_before, the shape of every record before; nothing here reads it back), and
+    a resolv.conf it cannot keep so (safe_snapshot()) refuses this ON. A reserved priority or
+    TABLE holding anything that is not this feature's is refused as always; this feature's
+    own rules and routes there, without an ON marker, are what an OFF that has not completed
+    left: it is the way on, never this ON.
     """
     host, interface = gateway()
     if not was_on:
@@ -2002,26 +1882,12 @@ def planned_state(s, was_on, moved_from=None):
             dst = r.get('dst', 'default')
             if dst != 'default' and ipaddress.ip_network(dst, strict=False).overlaps(SUBNET):
                 raise RuntimeError('TUN subnet overlaps an existing route')
-        original_dns = recovery_snapshot(s) if current_dns_managed() else resolver_snapshot()
+        original_dns = resolver_snapshot()
         if not safe_snapshot(original_dns):
             raise RuntimeError('当前 DNS 无法安全备份，拒绝开启代理')
-        fresh = {'resolver_before': original_dns, 'activated_at': time.time(),
-                 'dns_zone': DNS_ZONE, 'dns_mark': DNS_MARK}
-        if moved_from is None:
-            # No mapping of this feature leads anywhere else (a clean OFF has none at all), so
-            # none of those this record will be kept for leads to an entry before this one.
-            fresh['dns_port'] = DNS_PORT
-        s = fresh
-    elif current_dns_managed():
-        # A real migration of the legacy TUN resolver needs a verified baseline:
-        # refuse rather than restore a wrong DNS. The guard is already re-applied.
-        s['resolver_before'] = recovery_snapshot(s)
-    else:
-        # A resolver that is not ours is never rewritten, so an obsolete baseline
-        # cannot block this ON; replace it only when something verifiable exists.
-        baseline = refreshed_baseline(s)
-        if baseline is not None:
-            s['resolver_before'] = baseline
+        # The entry is recorded although nothing here reads it back (install_guard()).
+        s = {'resolver_before': original_dns, 'activated_at': time.time(),
+             'dns_zone': DNS_ZONE, 'dns_mark': DNS_MARK, 'dns_port': DNS_PORT}
     try:
         account = pwd.getpwnam(USER)
     except KeyError:
@@ -2045,13 +1911,12 @@ def blocking_refusal(exc):
                         '处理好这一项之后请执行 xq_proxyon 继续，或执行 xq_proxyoff 关闭')
 
 
-def core_faults(s, previous_endpoint, moved_from=None):
+def core_faults(s, previous_endpoint):
     """Why the core has to be started again; none for a running core on this configuration.
 
-    The guard, rules, routes and the resolver are put right without it: a restart resets
-    every proxied connection and mends none of them. A core of an entry that has moved
-    (moved_from) is started again on the new one, and so is one that the record of its start
-    does not show to run what is on disk (record_issues()).
+    The guard, rules and routes are put right without it: a restart resets every proxied
+    connection and mends none of them. A core that the record of its start does not show to
+    run what is on disk (record_issues()) is started again.
     """
     faults = []
     active_state, sub_state = core_unit_state()
@@ -2060,8 +1925,6 @@ def core_faults(s, previous_endpoint, moved_from=None):
         faults.append('代理核心未运行')
     elif not active:
         faults.append(f'代理核心处于过渡状态 {active_state}（{sub_state}）')
-    if moved_from is not None:
-        faults.append(f'DNS 入口已从 {DNS_LISTEN}:{moved_from} 改为 {DNS_LISTEN}:{DNS_PORT}')
     if previous_endpoint != (s.get('host'), s.get('interface'), s.get('uid')):
         faults.append('代理上游、网卡或代理用户已变化')
     _, found, up = tun_link()
@@ -2100,7 +1963,6 @@ def on():
             clean = not off_residue(s=s, runtime=False, unknown='raise')
         except Exception as exc:
             raise refusal(exc) from exc
-    moved_from = None
     if clean:
         try:
             check_dns_reservations(s)
@@ -2159,24 +2021,12 @@ def on():
                 raise blocking_refusal(exc) from exc
             # The full guard on record is still loaded: nothing was changed.
             raise
-        # Recorded by a controller with another entry (an older one: its own entry,
-        # LEGACY_DNS_PORT, recorded by none): its mappings go before the full guard of this one.
-        moved_from = recorded_entry(s) if entry_moved(s) else None
         # On repeated ON, restore the saved guard before an operation that may fail or wait.
         if was_on:
-            if moved_from is not None:
-                try:
-                    leave_old_entry(s, moved_from)
-                except Exception as exc:
-                    raise blocking_refusal(exc) from exc
             install_guard(s)
             save(s)
             atomic(RUNTIME, 'on\n', 0o644)
-        s = planned_state(s, was_on, moved_from)
-        if not was_on and moved_from is not None:
-            # Without an ON marker the guard is changed only once the read-only checks of
-            # planned_state have passed, as before the move.
-            leave_old_entry(s, moved_from)
+        s = planned_state(s, was_on)
     if not was_on:
         # From the first change until attach has confirmed its core's start, this ON is not complete.
         s['phase'] = 'starting'
@@ -2215,17 +2065,13 @@ def on():
         # The clean path has had exactly this candidate approved before its first change.
         check_candidate_config(s)
     atomic(CONF, config_text(s), 0o644)
-    # During migration, put back the validated resolver baseline once. New
-    # sessions may replace this WSL symlink freely; DNS interception is in nft.
-    if current_dns_managed():
-        restore_resolver(s['resolver_before'])
     # Rules and the resident blackhole go in before any core starts: until the TUN route
     # exists, IPv4 of every UID but the core's ends there, not in the main table.
     install_routes(s, previous_uid=previous_endpoint[2])
     if s.pop('replaced_uids', None) is not None or s.pop('replaced_uid', None) is not None:
         # Rule 18401 is the new UID's alone now.
         save(s)
-    if not was_on or core_faults(s, previous_endpoint, moved_from):
+    if not was_on or core_faults(s, previous_endpoint):
         if was_on:
             # Not complete until attach has confirmed the new core's start (checked below).
             s['phase'] = 'starting'
@@ -2276,8 +2122,7 @@ def off(*, from_boot=False):
     except RuntimeError:
         core_was_active = None
     guard_exists = guard_loaded()
-    legacy_dns = current_dns_managed()
-    cleanup = ENABLED.exists() or guard_exists or legacy_dns
+    cleanup = ENABLED.exists() or guard_exists
     uses_dns_nat = s.get('dns_zone') == DNS_ZONE and s.get('dns_mark') == DNS_MARK
     clear_mappings = uses_dns_nat and (cleanup or s.get('phase') != 'off')
     if clear_mappings:
@@ -2288,10 +2133,6 @@ def off(*, from_boot=False):
             clear_mappings = bool(dns_mappings())
         except RuntimeError:
             pass    # the status below reports that they could not be listed
-    # Only the legacy TUN resolver is ever restored. Find its safe baseline before
-    # stopping a working core or removing protection; a resolver that is not ours
-    # is left alone, so an obsolete baseline must not block this OFF.
-    snapshot = recovery_snapshot(s) if legacy_dns else None
     # xq-proxy-boot.service is left as it is. Stopped, it would be started again by a start of
     # multi-user.target (isolate, systemctl default) in the middle of a later ON, and its
     # boot-off would end that ON; boot-off refuses outside a start of the system as well.
@@ -2311,15 +2152,11 @@ def off(*, from_boot=False):
     with contextlib.suppress(OSError):
         core_record_path().unlink()
     if clear_mappings:
-        # Every mapping of this feature's zone and mark, whichever entry it leads to: the
-        # current one, or the one a controller before an entry move recorded (or none).
+        # Every mapping of this feature's zone and mark, whichever entry it leads to.
         delete_dns_connections()
     # Only this feature's own rules and routes, the blackhole included; each one is
     # shown to be gone, or OFF stops here with the guard still loaded.
     removed = remove_routes(s)
-    if legacy_dns and current_dns_managed():
-        restore_resolver(snapshot)
-        s['resolver_before'] = snapshot
     if guard_exists:
         run([NFT, 'delete', 'table', 'inet', 'xq_proxy'])
     if uses_dns_nat and os.access(CONNTRACK, os.X_OK):
@@ -2411,8 +2248,8 @@ def owned_rule(r, s, family='-4'):
     traffic nor is ours to delete. Read as ip -N -j lists it: main as 254, the transport by
     its number (ipproto-17), the unreachable action as 7, and a destination of host length
     (255.255.255.255) without its length. While the TUN is gone ip marks our iif rule as
-    detached; it is still ours. At 18402 the rule of the controllers before 2026-11-28 is
-    ours as well (legacy_rule()): OFF deletes it, and ON replaces it.
+    detached; it is still ours. The rule at 18402 of the controllers before 2026-11-28, for
+    every input device, is not (2026-12-10, revision F): ON refuses it, OFF leaves it.
     """
     priority, table = r.get('priority'), str(r.get('table'))
     extra = set(r) - {'priority', 'src', 'table'}
@@ -2443,22 +2280,16 @@ def owned_rule(r, s, family='-4'):
         return (extra == {'uid_start', 'uid_end'} and r['uid_start'] == r['uid_end']
                 and (s.get('uid') is None or r['uid_start'] in recorded_uids(s))
                 and table in ('main', '254'))
-    # Any other device (or none known as this one) is someone else's.
-    return priority == PRIORITIES[2] and (not extra or (extra == {'iif'} and r['iif'] == 'lo')) and table == TABLE
-
-
-def legacy_rule(r):
-    """Rule 18402 as the controllers before 2026-11-28 added it, for every input device."""
-    return (r.get('priority') == PRIORITIES[2] and r.get('src', 'all') == 'all'
-            and not set(r) - {'priority', 'src', 'table'} and str(r.get('table')) == TABLE)
+    # Any other device, or none at all, is someone else's.
+    return priority == PRIORITIES[2] and extra == {'iif'} and r['iif'] == 'lo' and table == TABLE
 
 
 def wanted_rule(r, s, family='-4'):
-    """One of this feature's rules as this version wants it now: owned, not the one before 2026-11-28,
-    and at 18401 for the current core UID on record (never a replaced one)."""
+    """One of this feature's rules as this version wants it now: owned, and at 18401 for the
+    current core UID on record (never a replaced one)."""
     if family == '-4' and r.get('priority') == PRIORITIES[1] and s.get('uid') is not None:
         return owned_rule(r, s, family) and r.get('uid_start') == s['uid']
-    return owned_rule(r, s, family) and not legacy_rule(r)
+    return owned_rule(r, s, family)
 
 
 def rule_label(family, priority):
@@ -2483,8 +2314,8 @@ def route_issues(s):
             continue
         for priority in RULE_ORDER[family]:
             found = [r for r in listed if r.get('priority') == priority]
-            # The rule before 2026-11-28 at 18402 is ours, but not the one this version wants; so is
-            # an old core UID's at 18401 that an ON has not replaced yet (wanted_rule()).
+            # An old core UID's rule at 18401 that an ON has not replaced yet is ours, but not the
+            # one this version wants (wanted_rule()).
             if (len(found) != 1 or not wanted_rule(found[0], s, family)
                     or (priority == PRIORITIES[1] and s.get('uid') is None)):
                 issues.append(rule_label(family, priority) + '缺失或不匹配')
@@ -2603,7 +2434,7 @@ def deployment_issues():
 
 def resolver_issues():
     """The default resolver as ON needs it, read as glibc reads it: an IPv4 server among those
-    glibc asks (every IPv6 one is blocked), and not the legacy TUN resolver.
+    glibc asks (every IPv6 one is blocked).
 
     A resolv.conf glibc cannot open, or one in which it accepts no nameserver, has it ask
     GLIBC_DEFAULT, which ON takes over like any IPv4 server; only another read error is one.
@@ -2620,8 +2451,6 @@ def resolver_issues():
                               '它们都是被阻断的 IPv6，后面的 IPv4 不会被查询')
             else:
                 issues.append('默认 resolver 缺少 IPv4 DNS（IPv6 仍按策略阻断）')
-    if current_dns_managed():
-        issues.append('仍残留旧版 TUN resolver；需要迁移回原 DNS')
     return issues
 
 
@@ -2695,8 +2524,8 @@ def off_residue(*, core=None, core_transition=None, guard=None, s=None, runtime=
                 issues.append(str(exc))
     if core_transition:
         mark_confirmed(f'OFF 状态代理核心处于过渡状态 {core_transition}')
-    if core or guard or current_dns_managed():
-        mark_confirmed('OFF 状态仍有代理核心、防火墙或 TUN DNS 残留')
+    if core or guard:
+        mark_confirmed('OFF 状态仍有代理核心或防火墙残留')
     if runtime and os.path.lexists(RUNTIME):
         mark_confirmed(f'OFF 状态仍有运行期标记 {RUNTIME}（新开的 Bash 仍按 ON 清除代理环境变量）')
     for family in families():
@@ -2813,8 +2642,8 @@ def lan_notes(s):
 def configuration_issues(s, *, core=None, core_transition=None, core_error=None,
                          guard=None, condition=None, guard_error=None):
     """What keeps an ON from being complete and healthy, in this order: an ON that has not
-    completed, what keeps the DNS entry from being the core's alone, an entry still to be
-    moved, the core, the guard, the runtime marker, then the rest."""
+    completed, what keeps the DNS entry from being the core's alone, the core, the guard, the
+    runtime marker, then the rest."""
     issues = []
     if core is None and core_transition is None and core_error is None:
         try:
@@ -2852,8 +2681,6 @@ def configuration_issues(s, *, core=None, core_transition=None, core_error=None,
         issues.append(RESTARTED if restarted else PENDING + '代理核心没有启动完成，或还没有附加路由。' + CONTINUE)
     # Named before a core that is not running: xq_proxyon, the remedy for that, mends neither.
     issues.extend(entry_faults())
-    if entry_moved(s):
-        issues.append(entry_move_pending(s))
     if core_error:
         issues.append(core_error)
     elif core_transition:
@@ -2913,9 +2740,6 @@ def configuration_issues(s, *, core=None, core_transition=None, core_error=None,
             # What the running core loaded, by the record of its start; a stopped core is named above.
             if core:
                 issues.extend(record_issues(identity))
-    # The baseline is only ever used to migrate a legacy TUN resolver.
-    if current_dns_managed() and not safe_snapshot(s.get('resolver_before')):
-        issues.append('原 DNS 恢复备份不可用')
     try:
         host, interface = gateway()
         if s.get('host') != host or s.get('interface') != interface:
@@ -2933,7 +2757,7 @@ def loaded_chains():
     return set(re.findall(r'^\s*chain (\S+) \{', listing, re.M))
 
 
-def dns_takeover(s, condition):
+def dns_takeover(condition):
     """status' line on DNS: what the guard as it is loaded does with it, never the record alone.
 
     Only the guard on record (its digest) is known to be a form this or another controller
@@ -2944,9 +2768,9 @@ def dns_takeover(s, condition):
     if condition == 'unknown':
         return 'DNS 接管：未知（无法列出 nft 规则表）'
     if condition in ('full', 'stale'):
-        # A stale guard was generated by another controller version: its entry is the one on record.
-        port = DNS_PORT if condition == 'full' else recorded_entry(s)
-        return f'DNS 接管：应用 IPv4 TCP/UDP 53 → {DNS_LISTEN}:{port} → 代理 DoH；WSL 继续管理 resolver'
+        # A stale guard was generated by another controller version; every one since 2026-11-27
+        # translates to this entry, and one before is no longer told apart (2026-12-10, revision F).
+        return f'DNS 接管：应用 IPv4 TCP/UDP 53 → {DNS_LISTEN}:{DNS_PORT} → 代理 DoH；WSL 继续管理 resolver'
     if condition == 'missing':
         return 'DNS 接管：无（防直连规则表缺失，DNS 可能正在直连）'
     try:
@@ -3202,7 +3026,7 @@ def status(outcome=None, local_only=False, *, check_boot=True, upstream=False):
     print('代理端口：' + str(s.get('port', PORT)))
     if enabled:
         print('防直连：' + ('未知（无法列出 nft 规则表）' if guard is None else '已开启' if guard else '缺失'))
-        print(dns_takeover(s, condition))
+        print(dns_takeover(condition))
         print('配置检查：' + ('异常' if issues else 'DNS 入口、接管规则、路由和运行版本正常'))
         # How glibc reads resolv.conf: what costs a query a failed first try, what is never asked;
         # then what the private ranges mean for this host. Neither changes the exit status.

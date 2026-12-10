@@ -539,12 +539,30 @@ def default_gateway(routes):
     return str(ipaddress.IPv4Address(selected['gateway'])), selected['dev']
 
 
+# The resolver the controllers before 2026-11-14 wrote while ON: under their header, the TUN's far
+# address as the nameserver. The controller no longer recognises it; this check is its own, and finds
+# it as the controller did (stale_nameservers()) and as glibc reads it (2026-12-10, revision F).
+STALE_HEADER = b'# Managed by xq-proxy'
+STALE_TUN_DNS = '172.30.255.2'
+
+
+def stale_nameservers(data):
+    """Every nameserver word of resolv.conf data, read loosely as the controller read it until
+    revision F: each line up to its first '#', split at any whitespace. Not what glibc asks."""
+    result = []
+    for line in data.decode(errors='replace').splitlines():
+        fields = line.split('#', 1)[0].split()
+        if len(fields) >= 2 and fields[0] == 'nameserver':
+            result.append(fields[1])
+    return result
+
+
 def resolver_issue(scope, data):
     """What keeps the current resolver from being a normal OFF DNS that ON can take over,
     read as glibc reads it (the controller's own reading), or None."""
     found, _ = scope['resolver_config'](data)
-    if (b'# Managed by xq-proxy' in data or scope['managed_dns'](data)
-            or any(str(scope['taken_over'](address)) == scope['TUN_DNS'] for address, _ in found)):
+    if (STALE_HEADER in data or STALE_TUN_DNS in stale_nameservers(data)
+            or any(str(scope['taken_over'](address)) == STALE_TUN_DNS for address, _ in found)):
         return 'Stale XQ TUN DNS found. Restore the original resolver with the previous setup before installing.'
     used = found[:scope['MAXNS']]
     if not used:

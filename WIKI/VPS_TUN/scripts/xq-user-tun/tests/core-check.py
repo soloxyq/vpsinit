@@ -8,8 +8,8 @@ netns-check.py exercises the generated rules against listeners that stand in
 for the core, and against packets it writes into a TUN itself. This test runs
 the controller's own on/off/status/check and lets them start and stop the core
 itself, so it can observe what only a real core produces: DNS answered inside
-the TUN, answers that arrive after the owner has closed its socket, a core that
-is down while the guard stays, a core that still runs a configuration which
+the TUN, ordinary UDP carried to a far end and back, answers that arrive after
+the owner has closed its socket, a core that is down while the guard stays, a core that still runs a configuration which
 was edited on disk afterwards, connections a stopped core leaves behind, a core
 that is replaced while an owner program keeps asking.
 
@@ -75,6 +75,7 @@ PUBLIC = '203.0.113.53'      # not on this host: only the uplink or the TUN lead
 SEEDED, SEED_TAP, SEED_LOCAL = '203.0.113.81', 'xq-seed-tap', '198.18.2.2'
 V6_LOOPBACK = '::1'
 CORE_ANSWER, FORGED = '192.0.2.99', '192.0.2.66'
+FAR_ANSWER = '192.0.2.77'    # given only by the far end of the second uplink, to what the core carries there
 STAND_INS = {STUB: '192.0.2.53', HOST_LOCAL: '192.0.2.54', LAN: '192.0.2.55', '127.0.0.1': '192.0.2.56'}
 NAME = 'probe.xq-core-check.test'
 USAGE = 'sudo unshare --net python3 -I tests/core-check.py --core /path/to/sing-box'
@@ -645,6 +646,30 @@ class Outside:
                 ported = frame[23] in (socket.IPPROTO_TCP, socket.IPPROTO_UDP)
                 seen.append((frame[23], struct.unpack('>H', frame[transport:transport + 2])[0] if ported else None))
 
+    def answer(self, port, reply, finished):
+        """Until finished() is true, be the far end: read what the host sends to SEEDED by this
+        uplink, and answer the first UDP datagram for `port` with reply(its payload), from that port
+        to the datagram's source. Returns the source ports of the UDP datagrams for `port`."""
+        sources = []
+        while not finished():
+            if not select.select([self.fd], [], [], 0.05)[0]:
+                continue
+            try:
+                frame = os.read(self.fd, 4096)
+            except BlockingIOError:
+                continue
+            if frame[12:14] != b'\x08\x00' or socket.inet_ntoa(frame[30:34]) != SEEDED or frame[23] != socket.IPPROTO_UDP:
+                continue
+            transport = 14 + (frame[14] & 15) * 4
+            source, dest = struct.unpack('>HH', frame[transport:transport + 4])
+            if dest != port:
+                continue
+            if not sources:
+                payload = reply(frame[transport + 8:])
+                self.arrives(socket.IPPROTO_UDP, struct.pack('>HHHH', port, source, 8 + len(payload), 0) + payload)
+            sources.append(source)
+        return sources
+
     def close(self):
         os.close(self.fd)
 
@@ -695,9 +720,9 @@ def check_preseeded_flows(scope):
                 f'the owner flow ({mode}) from the seeded port was expected to stay unanswered: {result!r}'
             assert hits('from_tun', 'drop') > dropped, f'the scenario did not happen: no answer of the core ({mode}) was dropped'
             expect(probe(OWNER, SEEDED, mode, source=port + 1), CORE_ANSWER, f'owner DNS ({mode}) from another port')
-        # Any other port. Nobody answers such a flow in this namespace either way (public UDP is
-        # refused by the core, and its outbound, direct here, reaches no one: what root's socket
-        # sends for it is the core's own connection). What counts is where the owner's packets go.
+        # Any other port. Nobody answers such a flow here: the far end of this uplink, which is this
+        # test, stays silent, and what the core sends there for the owner (its outbound is direct in
+        # this test) comes from root's socket, the core's own. What counts is where the owner's packets go.
         for mode, port in (('udp', 47051), ('tcp', 47061)):
             seed(mode, 443, port)
             routed = count('tun_all')
@@ -719,6 +744,49 @@ def check_preseeded_flows(scope):
           'enters the TUN and nothing of it leaves by the uplink; the core\'s answer is dropped at the TUN entry, so '
           'that flow stays unanswered while the entry lives, a flow from another port is answered at once, and so is '
           'the same port once the entry is gone', flush=True)
+
+
+def check_ordinary_udp(scope):
+    """Ordinary UDP of the owner for a public address is carried by the core, both ways.
+
+    Until 2026-12-10 the core refused it. The far end of the second uplink is this test: it answers
+    the datagram that the core sends out for the owner (the core's outbound is direct here), and the
+    owner must receive that answer. So the datagram entered the TUN, the core carried it, and the
+    answer came back by the TUN as the reply of the owner's own flow. What leaves by the uplink comes
+    from a socket of the core: the owner's source port, taken from below the range the kernel assigns
+    from, is not seen there.
+    """
+    source, target = 20443, 443
+
+    def reply(query):
+        return (query[:2] + b'\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00' + query[12:]
+                + b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04' + socket.inet_aton(FAR_ANSWER))
+
+    outside, before = Outside(), stray()
+    try:
+        outside.sent(0.3)
+        routed = count('tun_all')
+        owner = subprocess.Popen([sys.executable, '-I', '-c', PROBE, str(OWNER), SEEDED, str(target), 'udp', str(source), NAME],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            sources = outside.answer(target, reply, lambda: owner.poll() is not None)
+            out, err = owner.communicate(timeout=5)
+        finally:
+            if owner.poll() is None:
+                owner.kill()
+        assert owner.returncode == 0, err
+        expect(json.loads(out), FAR_ANSWER, 'ordinary owner UDP to a public address, answered by the far end of the uplink')
+        assert count('tun_all') > routed, 'the owner datagram did not enter the TUN'
+        assert sources and source not in sources, \
+            f'what left by the uplink for port {target} was expected to come from the core\'s own socket: {sources}'
+        late = [item for item in outside.sent(0.5) if item[1] == source]
+        assert not late and stray() == before, f'owner packets left by an uplink: {late}, {stray() - before} on {WAN}'
+    finally:
+        outside.close()
+    owner_dns_works(scope, 'after the ordinary UDP flow')
+    print(f'PASS: ordinary owner UDP to a public address (port {target}) enters the TUN, the core carries it out '
+          f'from its own socket and the far end\'s answer reaches the owner; nothing of the owner\'s own leaves by an uplink',
+          flush=True)
 
 
 def check_bystanders(scope):
@@ -766,6 +834,9 @@ def check_core_down(scope, unit):
         result = probe(OWNER, address, mode)
         assert result['answer'] is None and result['error'] and (result['seconds'] < 0.5 or not at_once), \
             f'owner DNS to {address} ({mode}) with the core down: {result!r}'
+    result = probe(OWNER, PUBLIC, 'udp', port=443)          # ordinary UDP, which the core carries while it runs
+    assert result['answer'] is None and result['error'] and result['seconds'] < 0.5, \
+        f'ordinary owner UDP to {PUBLIC} with the core down: {result!r}'
     outcome = json.loads(run([sys.executable, '-I', '-c', BIND, str(OTHER), str(port)]))
     assert outcome == ['PermissionError'] * 4, outcome
     assert stray() == before, f'{stray() - before} owner packets left by the uplink while the core was down'
@@ -775,8 +846,8 @@ def check_core_down(scope, unit):
     call(scope, 'on')
     owner_dns_works(scope, 'after on() restarted the core')
     assert call(scope, 'status')[0] == 0
-    print(f'PASS: with the core killed nothing of the owner leaves by the uplink: DNS to the stub and UDP DNS '
-          f'to a public resolver fail at once, TCP to a public resolver is blackholed; another UID cannot bind '
+    print(f'PASS: with the core killed nothing of the owner leaves by the uplink: DNS to the stub, UDP DNS to a '
+          f'public resolver and ordinary UDP fail at once, TCP to a public resolver is blackholed; another UID cannot bind '
           f'port {port}; status says the core is down, and on() brings it back', flush=True)
 
 
@@ -928,6 +999,7 @@ def exercise(scope, unit):
     check_closed_sockets(scope, unit)
     check_forgotten_connection(scope)
     check_preseeded_flows(scope)
+    check_ordinary_udp(scope)
     check_bystanders(scope)
     check_core_down(scope, unit)
     check_forged_answers(scope, unit)

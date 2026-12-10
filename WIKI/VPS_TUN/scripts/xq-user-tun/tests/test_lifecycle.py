@@ -2764,7 +2764,7 @@ class LoadedConfigurationTests(Offline):
         self.call('check')
         code, text = self.status()
         self.assertEqual(code, 0, text)
-        self.assertIn(f'上游：SOCKS5 {new}（仅 TCP', text)
+        self.assertIn(f'上游：SOCKS5 {new}（TCP 和 UDP', text)
         self.assertNotIn('尚未加载', text)
         calls = len(self.kernel.calls)
         self.call('on')

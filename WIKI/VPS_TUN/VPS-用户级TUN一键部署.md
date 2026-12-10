@@ -61,6 +61,7 @@ curl --disable -sS --fail --max-time 30 --proxy "socks5://$UP" --noproxy '' --re
 - 安装器经上游从 GitHub 下载 sing-box（可用 `--archive` 免去）；默认安装的最后一步以目标用户身份访问 `https://api.ipify.org` 查询出口；`xq_proxyon` 先查 `https://icanhazip.com`，失败再查 `https://api.ipify.org`（有的线路会重置前往 `api.ipify.org` 的连接）。缺少的系统依赖由 apt 安装：安装器不把上游交给 apt，apt 按 `/etc/apt` 里的设置访问软件源，默认是直连。
 - 上游在公网时，这段 SOCKS5 没有认证也没有加密。应在上游一侧只放行本机的出口 IPv4，否则它就是公网上的开放代理；出口地址在安装前用 `curl --disable --proxy '' --noproxy '*' -4 https://api.ipify.org` 查询（这几个选项使 shell 里的代理环境变量和 `~/.curlrc` 不起作用），在 NAT 后面的机器上它与网卡上的地址不同。途经的网络能看到每条连接的目标 IP 和端口、TLS 的 SNI，以及所有未加密的内容。需要加密时，把上游放在隧道里的私网地址上，或使用本机 `127.0.0.1` 上的代理客户端。
 - 上游是本机 `127.0.0.1` 上的程序时，它不能以目标用户的身份运行。规则不为上游地址设例外，只按发包 socket 的 UID 选路：这个程序自己的出站连接也会进入 TUN，再由核心交回给它自己，目标用户的公网访问全部中断。由 root 或另一个用户运行则不受影响。这一条是按规则推断的，没有测试覆盖。
+- 目标用户的公网 UDP 由核心经上游的 SOCKS5 UDP 转发（UDP ASSOCIATE；2026-12-10 起，此前由核心拒绝）。安装器和控制器的探测都不涉及 UDP，上游不支持时安装和开启照常、TCP 不受影响：上游拒绝 UDP 转发请求时，程序立即得到“连接被拒绝”，与此前一样；上游接受请求却不转发时没有应答，程序等到自己的超时。两种情况都不会改从物理出口发出（2026-12-10 用真实核心在隔离命名空间里测得）。开启之后用[第 5 节的命令](#检查-udp)检查。
 
 ### 与已有网络配置共存
 
@@ -225,7 +226,7 @@ xq_proxyon && claude
 
 | 流量 | 行为 |
 | --- | --- |
-| 目标用户主动访问公网 IPv4 TCP | 经 TUN 和 SOCKS5 上游 |
+| 目标用户主动访问公网 IPv4 的 TCP 和 UDP（DNS 的 53 端口见下面几行） | 经 TUN 和 SOCKS5 上游；UDP 走上游的 SOCKS5 UDP 转发（2026-12-10 起，此前阻断） |
 | DNS（TCP/UDP 53）发往本机地址：`127.0.0.53` 等回环地址、`0.0.0.0`、配置在本机网卡上的非局域网地址 | 改送专用 DNS 入口 `127.0.0.1:40`，通过代理 DoH 查询 |
 | DNS 发往其他公网 IPv4 地址，例如 `1.1.1.1`、`8.8.8.8` | 不改写，与其他公网流量一样进入 TUN，由核心接管应答，通过代理 DoH 查询；查询不会到达该 DNS 服务器 |
 | DNS 发往 IPv4 直连范围内的地址（局域网 DNS） | 局域网例外：按宿主路由直连该服务器，**不经代理** |
@@ -233,18 +234,44 @@ xq_proxyon && claude
 | DNS 发往其他 IPv6 地址，包括 `::1` 和公网 IPv6 | 阻断 |
 | IPv4 私网、链路本地、多播/广播 | 直连；不强绑某块物理网卡 |
 | IPv6 ULA、链路本地、多播 | 直连；是否可达取决于宿主网络 |
-| 公网 UDP、ICMP/ping、IPv6 主动出站 | 阻断；本方案的核心配置只转发 TCP |
+| ICMP/ping、IPv6 主动出站 | 阻断；SOCKS5 不能承载 ICMP，本方案只转发 IPv4 |
 | root 和其他 UID 的普通新连接、DNS | 不按目标用户规则接管，仍到原服务器；访问专用 DNS 入口被拒绝 |
 
 直连例外是 IPv4 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16`、`224.0.0.0/4`、`255.255.255.255/32`，IPv6 `fc00::/7`、`fe80::/10`、`ff00::/8`。因此“防直连”指对受管公网流量的阻断策略，不代表封掉全部局域网通信。
 
 公网 ping 不通是预期策略，不能据此判断 Claude Code 或 HTTPS 代理失效。
 
+### 检查 UDP
+
+开启之后，以目标用户身份向一个公网 STUN 服务器发一次请求，它回答自己看到的来源地址：
+
+```bash
+python3 - <<'EOF'
+import os, socket, struct
+cookie = 0x2112A442
+request = struct.pack('!HHI', 1, 0, cookie) + os.urandom(12)
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as link:
+    link.settimeout(8)
+    link.connect(('stun.cloudflare.com', 3478))
+    link.send(request)
+    answer = link.recv(2048)
+assert answer[:2] == b'\x01\x01' and answer[4:20] == request[4:20], '不是这次请求的应答'
+at = 20
+while at + 4 <= len(answer):
+    kind, size = struct.unpack('!HH', answer[at:at + 4])
+    if kind == 0x0020 and answer[at + 5] == 1:
+        print('UDP 出口：' + socket.inet_ntoa(struct.pack('!I', struct.unpack('!I', answer[at + 8:at + 12])[0] ^ cookie)))
+    at += 4 + (size + 3) // 4 * 4
+EOF
+```
+
+打印的“UDP 出口”应与 `xq_proxyon` 报告的出口相同。`ConnectionRefusedError` 表示 UDP 被拒绝：核心用的还是 2026-12-10 之前的配置，或上游拒绝了 UDP 转发请求。超时表示请求发出去没有应答：上游不转发 UDP，或这个 STUN 服务器经该线路到不了，可把地址换成 `stun.l.google.com`、端口换成 `19302` 再试。这条命令只用普通 socket，不改任何设置。
+
 ### 远程登录和目标用户自己的服务
 
 - SSH 登录不受开关影响，包括开启期间新建的登录和 scp、sftp。SSH 连接由 root 的 sshd 接受，而规则只认目标用户自己创建的 socket：内核按创建 socket 的进程的身份判断，连接之后交给目标用户的进程使用并不改变它。这是按规则和内核的实现推断的，包内没有测试覆盖这种情形，也没有在公网机器上验证过；所以第一次开启时要留好退路，见[第 3 节](#只安装稍后开启)。
-- 以目标用户身份运行、供公网客户端访问的服务在开启期间不通：它的应答进入 TUN，到不了客户端（见[第 7 节](#没有-socket-的包)）。mosh 属于这种情况，目标用户自己启动的 sshd 也是。从局域网和本机访问这些服务不受影响。
-- `100.64.0.0/10`（运营商级 NAT 地址段，Tailscale 和部分云厂商的内网服务使用）不在直连范围内，按公网处理：目标用户访问这些地址的 TCP 被交给上游，通常到不了。
+- 以目标用户身份运行、供公网客户端访问的服务在开启期间不通：它的应答进入 TUN，到不了客户端（见[第 7 节](#没有-socket-的包)）。mosh 属于这种情况，目标用户自己启动的 sshd 也是。UDP 服务的应答自 2026-12-10 起不再被核心拒绝，而是被当作新的出站数据报经上游发出，客户端看到的来源是代理出口，同样对不上（按规则和核心的行为推断，没有单独测试）。从局域网和本机访问这些服务不受影响。
+- `100.64.0.0/10`（运营商级 NAT 地址段，Tailscale 和部分云厂商的内网服务使用）不在直连范围内，按公网处理：目标用户访问这些地址的 TCP 和 UDP 被交给上游，通常到不了。
 
 ### 默认 DNS 的实际路径
 
@@ -288,7 +315,7 @@ sudo /usr/local/sbin/xq-user-proxyctl off
 
 不要将 `systemctl stop xq-user-proxy.service` 当作 OFF：它只停止核心，仍会留下防直连保护和黑洞路由。
 
-核心停止期间，目标用户发往本机地址的 DNS（包括默认的 `127.0.0.53`）和发往公网 DNS 的 UDP 查询立即失败；发往公网 DNS 的 TCP 连接没有任何应答，一直等到程序自己的超时。都不会回退到系统 DNS，也不会从物理出口发出。
+核心停止期间，目标用户发往本机地址的 DNS（包括默认的 `127.0.0.53`）和发往公网 DNS 的 UDP 查询立即失败，发往公网的其他 UDP 也是；发往公网 DNS 的 TCP 连接没有任何应答，一直等到程序自己的超时。都不会回退到系统 DNS，也不会从物理出口发出。
 
 ### 修改上游或更新控制器之后
 
@@ -301,6 +328,7 @@ sudo /usr/local/sbin/xq-user-proxyctl off
 - 核心运行期间 `xq-utun` 被设为 down（例如有人执行了 `ip link set xq-utun down`）时，内核删掉经它的路由，目标用户的公网访问被阻断，不是直连：`check` 报“TUN 专用默认路由缺失”，`xq_proxyon` 等待之后报“仍未启用（UP）”。执行 `sudo ip link set xq-utun up` 再执行 `xq_proxyon`，核心不重启，已有的连接保留（2026-11-24 审查时用真实核心在隔离命名空间里测得）。
 - 磁盘上的配置与记录不一致时，`check` 返回非零，`xq_proxystatus` 显示运行中的核心实际使用的上游，并注明磁盘上的配置“尚未加载”。它不会把尚未生效的新上游显示成当前上游。
 - `xq_proxyon` 发现不一致时停止并重新启动核心，期间防直连规则和黑洞路由保留，目标用户的公网访问中断几秒，已有的公网连接需要重新建立。配置一致时 `xq_proxyon` 不重启核心。
+- 2026-12-10 起核心配置有两处不同（上游出站不再写 `"network": "tcp"`，拒绝规则只留 `icmp`），控制器只认新的写法。从更早的版本更新时，控制器和 `/etc/xq-user-proxy/sing-box.json` 要一起换：只换了其中一个时，`check`、`xq_proxystatus` 和 `xq_proxyon` 报“sing-box 上游配置与 settings.json 不一致”，核心下次启动也会被拒绝。两个文件都换好之后执行 `xq_proxyon`，它按上一条重启核心。
 - 没有这份记录的核心（不是由当前版本的服务单元启动的）同样按“无法确认”处理，`xq_proxyon` 会重启它。
 - 2026-12-06 起记录里还有 sing-box 二进制的 SHA256：升级 `/usr/local/lib/xq-user-proxy/bin/sing-box` 之后，`check` 和 `xq_proxystatus` 报告“在核心启动之后被替换，运行中的仍是替换前的程序”，`xq_proxyon` 重启核心换上新程序。2026-12-09 起，`xq_proxyon` 停掉运行中的核心之前先用 `sing-box check` 核对新程序，不通过就拒绝、旧核心照常运行，换回能通过的版本之后再执行 `xq_proxyon`。旧控制器写下的记录没有这一项，原地替换控制器后照常认可正在运行的核心，不会因此重启；那次启动所用的二进制无从得知，要到核心下次启动才开始核对。
 - 服务单元为 `Restart=always`（2026-12-06 起，此前为 `Restart=on-failure`）：核心自己退出时，即使退出码为 0 或是被 `SIGTERM` 结束，systemd 也会在 2 秒后重启它，期间防直连规则和黑洞路由保留；`xq_proxyoff` 用的 `systemctl stop` 不会触发重启，开关 OFF 后 `ConditionPathExists` 和 `prepare` 也不会让它启动，60 秒内 5 次启动失败后不再重试。2026-12-09 起核心从标准输入读配置（`StandardInput=file:`、`run -c stdin`）：`systemctl kill -s HUP` 或 `kill -HUP` 不会让它重载、重建 TUN（那样 `attach` 附加的路由不会回来，目标用户被黑洞挡住），它只记 `reload service: decode config at stdin`、照常运行。
@@ -434,7 +462,7 @@ firewalld、ufw 的重载行为没有核实，本文不作结论。
 
 ## 9. 已验证范围
 
-便携包已通过离线身份、安全与配置测试，以及 sing-box 1.14.4 的配置检查。隔离测试网络已验证 owner 专属 DNS/TUN 访问限制、root/其他 UID 的普通 DNS/TCP/UDP 保持可用，以及其他 UID 访问私有入口被拒绝。模拟 TUN 消失后，目标用户仍受黑洞路由阻断，root 原路由和 DNS 保持可用。
+便携包已通过离线身份、安全与配置测试，以及 sing-box 1.14.4 的配置检查。隔离测试网络已验证 owner 专属 DNS/TUN 访问限制、root/其他 UID 的普通 DNS/TCP/UDP 保持可用，以及其他 UID 访问私有入口被拒绝。目标用户的普通 UDP 经真实核心往返，核心停止时立即失败、不从物理出口发出（2026-12-10）。模拟 TUN 消失后，目标用户仍受黑洞路由阻断，root 原路由和 DNS 保持可用。
 
 每一批修改怎样验证、数字和依据是什么、哪些没有覆盖，按时间记在[验证记录](VPS-用户级TUN一键部署-验证记录.md)里（2026-11-25 从本节拆出）。没有验证过的主要有：
 

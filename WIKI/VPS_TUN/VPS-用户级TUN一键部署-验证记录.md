@@ -208,3 +208,30 @@ root 验收（2026-12-06，Mico-system，Ubuntu 22.04）：`sudo unshare --net p
 部署时（在 Mico-system 上由管理员执行）：替换控制器和服务单元需要 `systemctl daemon-reload`，单元的改动要到核心下次启动才生效；从干净的 OFF 替换、再 `xq_proxyon` 最简单。Mico-system 是 Ubuntu 22.04（systemd 249），支持 `StandardInput=file:`。部署后可核对：`sudo systemctl kill -s HUP xq-user-proxy.service` 之后核心 PID 不变，服务 journal 有 `reload service: decode config at stdin`，`xq_proxystatus` 仍返回 0。
 
 部署（2026-12-10，Mico-system，Ubuntu 22.04、systemd 249、内核 6.8）：部署前在本机重跑离线 147 + 16 项，以及 root 下的 `netns-check.py`（三身份 20 条 PASS）和 `core-check.py --core /usr/local/lib/xq-user-proxy/bin/sing-box`（12 项 PASS），本机早已加载 `dummy` 模块，没有在宿主留下 dummy 接口。01:08 从干净的 OFF 替换控制器和服务单元、`daemon-reload` 后开启：`on`、`check`、`status` 返回 0，核心 `MainPID` `2573772` → `1648180`。`systemctl kill -s HUP` 之后 `MainPID`、`NRestarts` 不变，journal 为 `reload service: decode config at stdin: unexpected end of JSON input`，表 `20261` 的路由仍在，`check` 返回 0。经过、备份和回退命令见[归档说明](scripts/xq-user-proxy/README.md#2026-12-10-部署-2026-12-09-版控制器与服务单元)。仍没有做的：`Restart=always` 的真实自动重启、换二进制修复路径的真机演练、第二台新 VPS 上的完整安装。
+
+## 2026-12-10 版：普通 UDP 经上游转发
+
+按用户 2026-12-10 的要求，照 Docker 和 WSL 的写法让目标用户的普通公网 UDP 经上游转发，即 [TUN 方案对比](../TUN方案对比.md) VPS 清单“可选”里的“公网 UDP”一条，没有做成安装选项。此前核心拒绝普通 UDP，原因不在安全：设计时上游的 UDP 没有验证过，当时写明要等 UDP ASSOCIATE 和实际数据回包都成功再开放。改动只有核心配置和控制器对它的核对；nft 规则文本、策略规则、路由和服务单元都不变（新旧控制器生成的完整规则和只阻断规则逐字节相同）。控制器 SHA256 `6b50f9964b3ac93858b439773a0910e7460edaa8b53e75378efda5b6cd70027a`，服务单元仍是 `ff31808e…`。
+
+- 核心配置两处：上游出站去掉 `"network": "tcp"`；拒绝规则由 `["udp", "icmp"]` 改为 `["icmp"]`。53 端口的两条接管规则仍排在最前，DNS 的路径不变。模板 `sing-box.template.json` 和控制器 `check_config()` 的期望值同步修改，控制器只认新的写法。
+- `status` 里说明上游和公网范围的三行，“仅 TCP”改为“TCP 和 UDP”。
+- `tests/core-check.py` 新增一项：测试自己充当第二条上联的远端，应答核心为目标用户发出的数据报；目标用户必须收到这份应答，上联上出现的数据报来自核心自己的 socket，目标用户的源端口不出现。“核心被杀”一项加上普通 UDP：立即失败，没有包从上联发出。
+
+放开的依据（2026-12-10，Mico-system，由 Claude Code 运行；测量脚本和结果不在仓库里）：
+- 上游：直接向它发 SOCKS5 UDP ASSOCIATE，经它给出的转发端口向两个公网 STUN 服务器各发 3 次请求，6 次都有应答（约 170 ms，首次约 510 ms），STUN 看到的来源与 HTTPS 出口相同。
+- 真实核心接真实上游：本机安装的 sing-box 1.14.4 以普通用户运行（回环上的 SOCKS 入站、同样的 SOCKS 出站，不建 TUN），同样 6 次全部成功，出口相同，核心没有告警。
+- 真实核心加 TUN（无特权网络命名空间，替身 SOCKS5）：旧配置下普通 UDP 立即 `ECONNREFUSED`；新配置下往返成功，替身收到的是 UDP 转发请求；发往 53 端口的 UDP 没有交给上游，仍按 DNS 接管；TCP 不变。上游拒绝 UDP ASSOCIATE 时程序立即得到 `ECONNREFUSED`，上游接受却不转发时超时，两种情况下 TCP 都正常。
+- 线上（改动前）：目标用户发往公网 3478、443 端口的 UDP 在 0 ms 得到 `ECONNREFUSED`；发往 `8.8.8.8:53` 的 UDP 查询有应答，说明“UDP 进 TUN、应答从 TUN 回来被守卫放行”的内核路径一直在用。
+
+验证（2026-12-10，Mico-system，Ubuntu 22.04、内核 6.8；root 的两项经 `sudo` 在新建的网络命名空间里运行）：
+- 离线：`tests/test_lifecycle.py` 147 项 OK（一项的预期文字随 `status` 改动），`tests/test_portable.py` 16 项 OK（`dist/` 部署包已重新生成）。
+- `sudo unshare --net python3 -I tests/netns-check.py`：2 次，三个真实身份，每次 20 条 PASS。
+- `sudo unshare --net python3 -I tests/core-check.py --core /usr/local/lib/xq-user-proxy/bin/sing-box`（真实 sing-box 1.14.4）：3 次，每次 13 项 PASS。改 `status` 那三行文字之前的控制器另跑过 `netns-check.py` 2 次、`core-check.py` 3 次，结果相同。每次运行前后线上核心的 PID 和 `NRestarts` 不变，宿主没有留下进程、目录或接口。
+- 对照：新的 `core-check.py` 配上一版的控制器和模板，前 5 项通过，在新增的一项失败（目标用户 0.0 秒得到 `ConnectionRefusedError`）。
+
+没有覆盖的：
+- “真实 TUN、真实核心、真实上游”连起来的整条链路要到部署之后才能测。`core-check.py` 里核心的出站换成了 `direct`，SOCKS5 出站的 UDP 是在上面“依据”的两项里单独测的。
+- 目标用户自己的 UDP 服务应答公网客户端时，应答会被核心当作新的出站数据报经上游发出：按规则和核心的行为推断，没有测试。
+- 上游的 UDP 转发中途失效时，已有 UDP 会话的表现没有测。
+
+部署：尚未部署到 Mico-system，那里仍运行 2026-12-09 版。从更早的版本更新时控制器和 `/etc/xq-user-proxy/sing-box.json` 要一起换，见[指南第 6 节](VPS-用户级TUN一键部署.md#修改上游或更新控制器之后)。

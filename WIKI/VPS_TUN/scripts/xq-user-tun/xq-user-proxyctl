@@ -171,7 +171,7 @@ def check_config():
     trusted(CONFIG)
     data = read_json(CONFIG)
     upstream = {'type': 'socks', 'tag': 'upstream', 'server': HOST,
-                'server_port': PORT, 'version': '5', 'network': 'tcp'}
+                'server_port': PORT, 'version': '5'}
     if not isinstance(data, dict) or data.get('outbounds') != [upstream]:
         raise RuntimeError('sing-box 上游配置与 settings.json 不一致')
     expected_inbounds = [
@@ -190,7 +190,7 @@ def check_config():
     expected_route = {
         'rules': [{'inbound': 'uid-dns', 'action': 'hijack-dns'},
                   {'inbound': 'uid-tun', 'port': 53, 'action': 'hijack-dns'},
-                  {'network': ['udp', 'icmp'], 'action': 'reject'}],
+                  {'network': ['icmp'], 'action': 'reject'}],
         'final': 'upstream',
     }
     if (data.get('inbounds') != expected_inbounds or data.get('dns') != expected_dns
@@ -1354,10 +1354,10 @@ def status(quick=False):
         loaded = None
     if loaded and loaded.get('loaded') and loaded.get('upstream') != f'{HOST}:{PORT}':
         # The core keeps what it read when it started; say which one is in effect.
-        print(f'上游：SOCKS5 {loaded.get("upstream")}（运行中的核心实际使用；仅 TCP；被接管的 DNS 经它走 DoH）')
+        print(f'上游：SOCKS5 {loaded.get("upstream")}（运行中的核心实际使用；TCP 和 UDP；被接管的 DNS 经它走 DoH）')
         print(f'      磁盘上的配置已改为 SOCKS5 {HOST}:{PORT}，尚未加载')
     else:
-        print(f'上游：SOCKS5 {HOST}:{PORT}（仅 TCP；被接管的 DNS 经它走 DoH）')
+        print(f'上游：SOCKS5 {HOST}:{PORT}（TCP 和 UDP；被接管的 DNS 经它走 DoH）')
     result = run([IP, '-j', '-4', 'route', 'get', HOST], check=False)
     if result.returncode == 0:
         data = json.loads(result.stdout)[0]
@@ -1413,7 +1413,7 @@ def status(quick=False):
     print(f'显式查询其他 DNS：公网 IPv4 进入 {TUN} 由核心应答；本机地址改送 127.0.0.1:{DNS_PORT}；'
           '直连范围内的地址直连、不经代理；其余 IPv6 阻断。')
     print(f'只有发往本机地址的 DNS 被改写，改写记录在独立 conntrack zone {DNS_ZONE}，不与其他用户的连接共用跟踪条目。')
-    print('公网：TCP 经代理；ICMP/ping、普通 UDP 和 IPv6 主动出站被阻断。')
+    print('公网：TCP 和 UDP 经代理；ICMP/ping 和 IPv6 主动出站被阻断。')
     print('连通性验证请使用 HTTPS；公网 ping 失败不代表 HTTPS 代理不可用。')
     print('NSS 的 mdns4_minimal 只处理本地域名和链路本地反查，不把公网名称交给共享解析服务。')
     print('重启默认 OFF；故障保留防直连规则，不会自动恢复公网直连。')

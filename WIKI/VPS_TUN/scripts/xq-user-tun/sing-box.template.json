@@ -51,8 +51,7 @@
       "tag": "upstream",
       "server": "127.0.0.1",
       "server_port": 1080,
-      "version": "5",
-      "network": "tcp"
+      "version": "5"
     }
   ],
   "route": {
@@ -68,7 +67,6 @@
       },
       {
         "network": [
-          "udp",
           "icmp"
         ],
         "action": "reject"

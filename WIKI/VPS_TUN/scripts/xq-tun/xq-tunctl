@@ -232,7 +232,7 @@ def start():
     for attempt in range(30):
         try:
             check_ready()
-            print('xq-tun ready (IPv4 TCP and proxied DNS)')
+            print('xq-tun ready (IPv4 TCP, UDP and proxied DNS)')
             return
         except RuntimeError:
             if attempt == 29:
@@ -265,7 +265,7 @@ def teardown():
 def status(settings):
     print('Scope: xq-tun applications only; host network unchanged')
     print(f'Application user: {settings["user"]} ({settings["uid"]}:{settings["gid"]})')
-    print(f'Upstream: SOCKS5 {settings["upstream_host"]}:{settings["upstream_port"]} (TCP only)')
+    print(f'Upstream: SOCKS5 {settings["upstream_host"]}:{settings["upstream_port"]} (TCP and UDP)')
     print('Core: ' + run([SYSTEMCTL, 'is-active', SERVICE], check=False).stdout.strip())
     print('Namespace: ' + ('present' if namespace_exists() else 'absent'))
     if not namespace_exists():

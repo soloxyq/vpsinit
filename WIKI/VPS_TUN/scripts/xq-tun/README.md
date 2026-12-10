@@ -6,6 +6,8 @@
 
 **当前状态：2026-11-13 已在宿主安装并完成自动验收，核心保持运行，开机自启未开启。** 用户调整执行权限后，之前的 sudo 认证阻碍已解除。完整结果和备份路径见 [部署记录](../../VPS-TUN部署记录.md)。文件不包含密码或其他凭据，也不修改 sudoers。
 
+**2026-12-10：本目录的核心配置和控制器已改为转发普通 UDP，与用户级模式一致；这一改动尚未部署到 Mico-system**，那里的房间仍拒绝普通 UDP。见下文[普通 UDP](#普通-udp)。
+
 ## 复现或重新安装
 
 当前已安装，无需重复执行。需要重新安装时，在宿主机的普通终端运行：
@@ -63,7 +65,15 @@ xq_tun stop
 
 入口采用清洁环境，仅传递 HOME、PATH、语言、终端等必要变量；不会继承代理变量、API Key 环境变量、`SSH_AUTH_SOCK`、`XDG_RUNTIME_DIR` 等。依赖自定义环境变量的应用，应在隔离 shell 中按原有方式设置。HOME 和文件仍为同一用户的目录；这不是文件系统容器。交互 Bash 仍会读取用户自己的 `.bashrc`，不要让其中的自动化连接宿主已有 tmux/daemon 来代启动程序。
 
-首期支持 IPv4 TCP 和经 DoH/SOCKS 的 DNS。普通 UDP 与 ICMP由配置拒绝，IPv6 公网被 guard 阻断。普通 UDP/ICMP 的实际数据测试未包含在当前自动验收中；需要 UDP 时应先验证上游能力再调整。
+支持 IPv4 TCP、普通 UDP 和经 DoH/SOCKS 的 DNS。ICMP 由配置拒绝，IPv6 公网被 guard 阻断。自动验收（`verify.py`）不涉及普通 UDP 和 ICMP：上游不支持 UDP 转发时安装和验收照常，只是 UDP 不通。
+
+### 普通 UDP
+
+2026-12-10 起，房间里的普通公网 UDP 由核心经上游的 SOCKS5 UDP 转发，此前由配置拒绝。做法与用户级模式相同：`sing-box.json` 的上游出站去掉 `"network": "tcp"`，拒绝规则由 `["udp", "icmp"]` 改为 `["icmp"]`；53 端口的接管规则仍排在最前，DNS 的路径不变。`xq-tunctl` 只改了 `status` 和 `start` 各一行说明文字；命名空间里的 guard 规则没有改，它本来就不区分 TCP 和 UDP。当初拒绝 UDP 是因为上游的 UDP 没有验证过，这一项已在同一天测过（UDP ASSOCIATE 加 STUN 往返，见[用户级的验证记录](../../VPS-用户级TUN一键部署-验证记录.md#2026-12-10-版普通-udp-经上游转发)）。
+
+核心停止时房间里只剩 `lo`，UDP 和 TCP 一样立即失败（`ENETUNREACH`），不会从宿主的网卡发出。上游不支持 UDP 转发时的表现与用户级模式相同（核心和出站的写法相同，是在那边测的）：上游拒绝 UDP 转发请求时程序立即得到“连接被拒绝”，上游接受却不转发时程序等到自己的超时，TCP 都不受影响。
+
+检查办法：把[用户级指南“检查 UDP”](../../VPS-用户级TUN一键部署.md#检查-udp)那条命令的第一行换成 `xq_tun run python3 - <<'EOF'`，其余不变。打印的“UDP 出口”应与房间里 HTTPS 的出口（`xq_tun run curl --disable --noproxy '*' https://icanhazip.com`）相同。
 
 本次已在 `xuqian` 的 `.bashrc` 末尾加入受管理的 helper 加载块，覆盖旧版代理环境变量函数。其他用户的 shell 配置未改动。查看独立服务用 `xq_tun status`；宿主用户级状态用 `xq_proxystatus`。
 
@@ -107,4 +117,5 @@ sudo systemctl stop xq-tun-netns.service
 - 运行时的 11 项无特权测试覆盖拒绝错误命名空间、缺少核心、DNS 挂载失败、清理危险环境与降权参数。
 - systemd 单元在临时替代执行路径下的静态检查退出码 `0`；执行沙箱有连接限制警告，这不等同于已在宿主启动服务。
 - 安装器、控制器和验收程序完成独立复核。随后已在宿主完成真实的 TUN、DNS、停核心断网、恢复及宿主网络基线对照，全部通过；详见 [部署记录](../../VPS-TUN部署记录.md)。
+- 2026-12-10：普通 UDP 的改动在无特权的用户、挂载和网络命名空间里按房间的布局测过（同一个 sing-box 1.14.4 在外，TUN 和应用在名为 `xq-tun` 的命名空间里，guard 用控制器的原文，上游是替身 SOCKS5）：旧配置下 UDP 立即 `ECONNREFUSED`；新配置下往返成功，替身收到的是 UDP 转发请求；发往房间 resolver 和公网 53 端口的查询没有交给上游的 UDP 转发，仍走 DoH；TCP 不变。核心停止后房间里只有 `lo`，UDP 和 TCP 都是 `ENETUNREACH`。真机上的验收要等部署之后。
 - 早期终端子 shell 开关曾完成双终端测试，随后同名 `xq_proxyon/off` 已替换为用户级开关。当前独立模式使用 `xq_tun shell` / `exit`；指定程序入口在修复后再次实测成功。

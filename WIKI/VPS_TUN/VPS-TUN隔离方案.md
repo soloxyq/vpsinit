@@ -26,7 +26,7 @@
 | 现有网络 | 多个 Docker bridge，网段包括 `172.17.0.0/16` 至 `172.20.0.0/16` |
 | 工具 | 有 `ip`、`nft`、`setpriv` 和 systemd 249；sing-box 已安装到独立的 `/usr/local/lib/xq-tun/sing-box-1.14.4/` |
 | 管理权限 | 用户授权 sudo 并调整工具权限后，已完成宿主提权安装与验收 |
-| UDP | 本次尚未验证；后续 UDP 探测因执行环境限制未能连接 SSH，不能据此判断上游不支持 UDP |
+| UDP | 本次尚未验证；后续 UDP 探测因执行环境限制未能连接 SSH，不能据此判断上游不支持 UDP。2026-12-10 补测：上游接受 UDP ASSOCIATE，STUN 往返 6 次全部成功，UDP 出口与 HTTPS 出口相同 |
 
 执行工具沙箱曾显示 TUN 缺失、sudo 被 `no new privileges` 阻止；这些不是宿主状态。随后通过 SSH 确认了上述宿主信息。最初尝试 `ssh 173` 时没有对应别名，实际解析成 `0.0.0.173`；目标已由用户澄清为当前主机。
 
@@ -65,7 +65,7 @@ sing-box `1.14.0` 起支持 TUN 的 `netns` 字段，能把接口及自动路由
 
 - IPv4 TCP 经 SOCKS5；忽略代理环境变量的应用也会进入 TUN。
 - DNS 的 UDP/TCP 53 请求由 TUN 接收，再经 SOCKS5 上的 DoH 查询，不使用宿主解析器。
-- 普通 UDP 首期明确拒绝；DNS 的 UDP 请求按上一条处理。需要 QUIC/STUN 等协议时，先验证上游 UDP，再启用。
+- 普通 UDP 首期明确拒绝；DNS 的 UDP 请求按上一条处理。需要 QUIC/STUN 等协议时，先验证上游 UDP，再启用。2026-12-10：上游的 UDP 验证通过，仓库里的配置和控制器已改为转发普通 UDP（尚未部署到 Mico-system），见[安装包说明](scripts/xq-tun/README.md#普通-udp)。
 - IPv6 公网流量明确阻断，不调整宿主 IPv6 配置。
 - 不保证 ICMP/ping 可用；SOCKS5 不是任意 IP 协议隧道。用 HTTPS 与 DNS 验收。
 - “代理端口可用”只证明已测试请求能够转发；上游是否对所有目标采用全代理策略，仍由 `192.168.5.34` 上的服务配置决定。

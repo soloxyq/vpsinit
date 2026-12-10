@@ -2,22 +2,22 @@
 
 本目录是 [WSL 从零复现指南](../../WSL-从零复现指南.md) 使用的全部程序副本，对应 WSL 中的 `xq-proxy.service`，作用于当前 WSL 网络命名空间中的全部普通程序。它与 VPS 方案中的用户级 `xq-user-proxy`、独立命名空间 `xq-tun` 不同，不能混用服务或控制器。
 
-本目录当前为 **2026-12-10 修订 F**（下表首四行：只改控制器，`xq-proxy.service`、`proxy.bash` 和启动复位单元与修订 D 相同；`install.py`、`upgrade.py` 的发布表和测试同时修改，见下文“2026-12-10 修订 F”）：在同日的修订 E（`check` 命令和上游探测，见下文“2026-12-10 修订 E”）之上删掉 2026-11-28 之前的迁移代码。修订 E、F 都已通过离线、命名空间（含 root）、变异测试与独立代理审查，都尚未部署；从修订 D 可以直接升级到修订 F。修订 D（控制器和 `xq-proxy.service` 改动；`upgrade.py`、`install.py` 和测试同时修改，见下文“2026-12-09 修订 D”）通过离线、命名空间（含 root）、变异测试与独立代理审查后，2026-12-09 19:06（+08:00）由用户在 `workpcchris` 用 `upgrade.py --install` 从修订 C 原地升级（替换控制器与 `xq-proxy.service` 并 `daemon-reload`，备份 `/var/backups/xq-proxy-before-upgrade-20261209T110647Z-41fd7157`），OFF 13 条、ON 22 条 PASS，实测 `SIGHUP` 后核心拒绝重载（`reload service: decode config at stdin`）、PID 不变、路由仍在，ON 状态下重启 WSL（虚拟机冷启动）后 `boot-off` 由修订 D 复位为 OFF（`controller 51cacb56db50`），见[部署记录](../../WSL-全流量代理部署记录.md)。修订 C（只改控制器；`upgrade.py` 和 `tests/host-accept.py` 同时修改，见下文“2026-12-09 修订 C”）于同日 15:55 部署到 `workpcchris`（备份 `/var/backups/xq-proxy-before-upgrade-20261209T075525Z-2ef8a013`）并运行至 19:06，OFF 13 条、ON 22 条 PASS，冷启动 `boot-off`（`controller 072373a8e6c1`）与 root 命名空间测试均通过。修订 B 为 2026-12-05 修订（在 2026-12-04 修订 A 基础上补齐损坏状态跨中断可重入恢复、systemd 状态精确查询与过渡态识别、下次开机复位单元独立自检、普通用户免密码 `--fingerprint`/`--quick` 查询与 `upgrade.py --list` 备份清点）。2026-12-04 修订 A 已在 `workpcchris` 完成离线/隔离测试、原地升级、回滚演练、再升级、`host-accept.py` 与 ON 态冷启动 `boot-off` 复位验收，见 [部署记录](../../WSL-全流量代理部署记录.md) 与 [从零复现指南](../../WSL-从零复现指南.md) 第 9、12 节。更早的 2026-11-28 修订曾于 2026-11-29 00:33 由用户在自己的终端从干净的 OFF 用 `upgrade.py` 部署到原机器（America/Los_Angeles 时间），00:33–00:46 完成验收；2026-11-27 修订在原机器上从 2026-11-28 02:18:37 运行到 2026-11-29 00:33（备份 `/var/backups/xq-proxy-before-upgrade-20261129T083305Z-75ff7da9/`），2026-11-14 版本运行至 2026-11-28 02:18:37，2026-11-15 修订从未部署：
+本目录当前为 **2026-12-10 修订 F**（下表首四行：只改控制器，`xq-proxy.service`、`proxy.bash` 和启动复位单元与修订 D 相同；`install.py`、`upgrade.py` 的发布表和测试同时修改，见下文“2026-12-10 修订 F”）：在同日的修订 E（`check` 命令和上游探测，见下文“2026-12-10 修订 E”）之上删掉 2026-11-28 之前的迁移代码。修订 E、F 都已通过离线、命名空间（含 root）、变异测试与独立代理审查；2026-12-10 15:47（+08:00）由用户在 `workpcchris` 用 `upgrade.py --install` 从修订 D 直接升级到修订 F（只替换控制器，备份 `/var/backups/xq-proxy-before-upgrade-20261210T074753Z-3eb17690`；修订 E 没有单独部署），OFF 时 `check` 为 3，ON 时 `check` 为 0、`status --upstream` 为 0、ON 22 条 PASS，重复 ON 不重启核心，ON 状态下重启发行版后 `boot-off` 由修订 F 复位为 OFF（`controller 2286fa54b7c1`），见[部署记录](../../WSL-全流量代理部署记录.md)。修订 D（控制器和 `xq-proxy.service` 改动；`upgrade.py`、`install.py` 和测试同时修改，见下文“2026-12-09 修订 D”）通过离线、命名空间（含 root）、变异测试与独立代理审查后，2026-12-09 19:06（+08:00）由用户在 `workpcchris` 用 `upgrade.py --install` 从修订 C 原地升级（替换控制器与 `xq-proxy.service` 并 `daemon-reload`，备份 `/var/backups/xq-proxy-before-upgrade-20261209T110647Z-41fd7157`），OFF 13 条、ON 22 条 PASS，实测 `SIGHUP` 后核心拒绝重载（`reload service: decode config at stdin`）、PID 不变、路由仍在，ON 状态下重启 WSL（虚拟机冷启动）后 `boot-off` 由修订 D 复位为 OFF（`controller 51cacb56db50`），运行至 2026-12-10 15:47。修订 C（只改控制器；`upgrade.py` 和 `tests/host-accept.py` 同时修改，见下文“2026-12-09 修订 C”）于同日 15:55 部署到 `workpcchris`（备份 `/var/backups/xq-proxy-before-upgrade-20261209T075525Z-2ef8a013`）并运行至 19:06，OFF 13 条、ON 22 条 PASS，冷启动 `boot-off`（`controller 072373a8e6c1`）与 root 命名空间测试均通过。修订 B 为 2026-12-05 修订（在 2026-12-04 修订 A 基础上补齐损坏状态跨中断可重入恢复、systemd 状态精确查询与过渡态识别、下次开机复位单元独立自检、普通用户免密码 `--fingerprint`/`--quick` 查询与 `upgrade.py --list` 备份清点）。2026-12-04 修订 A 已在 `workpcchris` 完成离线/隔离测试、原地升级、回滚演练、再升级、`host-accept.py` 与 ON 态冷启动 `boot-off` 复位验收，见 [部署记录](../../WSL-全流量代理部署记录.md) 与 [从零复现指南](../../WSL-从零复现指南.md) 第 9、12 节。更早的 2026-11-28 修订曾于 2026-11-29 00:33 由用户在自己的终端从干净的 OFF 用 `upgrade.py` 部署到原机器（America/Los_Angeles 时间），00:33–00:46 完成验收；2026-11-27 修订在原机器上从 2026-11-28 02:18:37 运行到 2026-11-29 00:33（备份 `/var/backups/xq-proxy-before-upgrade-20261129T083305Z-75ff7da9/`），2026-11-14 版本运行至 2026-11-28 02:18:37，2026-11-15 修订从未部署：
 
 | 版本 | 文件 | SHA256 | 状态 |
 | --- | --- | --- | --- |
-| 2026-12-10 修订 F（本目录） | `xq-proxyctl` | `2286fa54b7c1151040aa4abb5abd48150db2792ab3b18e9fc9b179a4d71fa66d` | 尚未部署；修订 F：在修订 E 之上删掉 2026-11-28 之前的迁移代码（旧版 TUN resolver 的恢复、DNS 入口 1053 → 40 的迁移、旧形态 `18402` 的替换），只在不受支持的手工状态下行为不同 |
+| 2026-12-10 修订 F（本目录） | `xq-proxyctl` | `2286fa54b7c1151040aa4abb5abd48150db2792ab3b18e9fc9b179a4d71fa66d` | `workpcchris` 2026-12-10 15:47 起运行，验收通过；修订 F：在修订 E 之上删掉 2026-11-28 之前的迁移代码（旧版 TUN resolver 的恢复、DNS 入口 1053 → 40 的迁移、旧形态 `18402` 的替换），只在不受支持的手工状态下行为不同 |
 | 2026-12-10 修订 F（本目录） | `xq-proxy.service` | 与修订 D 相同 | 不变 |
 | 2026-12-10 修订 F（本目录） | `proxy.bash` | 与 2026-12-05 相同 | 不变 |
 | 2026-12-10 修订 F（本目录） | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变 |
-| 2026-12-10 修订 E | `xq-proxyctl` | `b326a0d8d087cba04af7036d57c6803bf348769b5a6889ce0c610928c29d968f` | 尚未部署，改动都在修订 F 中；修订 E：`check` 命令，退出码 0–4（第 5 条）；默认 DNS 探测失败时以核心账号绕过核心、经 Karing 探测上游并复测，`status --upstream`（第 18 条）；OFF 状态只在核心确定已停止时报告同名 `xq-tun`（第 20 条后续） |
+| 2026-12-10 修订 E | `xq-proxyctl` | `b326a0d8d087cba04af7036d57c6803bf348769b5a6889ce0c610928c29d968f` | 没有单独部署，改动都在修订 F 中；修订 E：`check` 命令，退出码 0–4（第 5 条）；默认 DNS 探测失败时以核心账号绕过核心、经 Karing 探测上游并复测，`status --upstream`（第 18 条）；OFF 状态只在核心确定已停止时报告同名 `xq-tun`（第 20 条后续） |
 | 2026-12-10 修订 E | `xq-proxy.service` | 与修订 D 相同 | 不变 |
 | 2026-12-10 修订 E | `proxy.bash` | 与 2026-12-05 相同 | 不变 |
 | 2026-12-10 修订 E | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变 |
-| 2026-12-09 修订 D（本目录） | `xq-proxyctl` | `51cacb56db500d114e9b97d72b052b5972b6aab75be17d5c1d58de864e0d5712` | `workpcchris` 2026-12-09 19:06 起运行，验收通过；修订 D：DoH 预检改发 `POST`（第 22 条）；配置中重复的键算偏离（第 23 条）；OFF 状态分清“存在残留”和“无法核实”（第 20 条）、报告挡住开启的 `xq-tun` 接口（第 20 条），`--quick` 不把 VPN 等别人的路由算作残留（第 20 条）；第 23 条和第 20 条这三项只由测试覆盖 |
-| 2026-12-09 修订 D（本目录） | `xq-proxy.service` | `db2771ef112ad6a1b4f54ca3ef74dc13cc2bd0fdf14edba84823f9592ff19bab` | `workpcchris` 2026-12-09 19:06 起运行，验收通过；修订 D：`StandardInput=file:/etc/xq-proxy/sing-box.json`、`ExecStart=/usr/bin/sing-box run -c stdin`，`SIGHUP` 不再让核心重建 TUN（第 17 条） |
-| 2026-12-09 修订 D（本目录） | `proxy.bash` | 与 2026-12-05 相同 | 不变 |
-| 2026-12-09 修订 D（本目录） | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变 |
+| 2026-12-09 修订 D | `xq-proxyctl` | `51cacb56db500d114e9b97d72b052b5972b6aab75be17d5c1d58de864e0d5712` | `workpcchris` 2026-12-09 19:06 至 2026-12-10 15:47 运行，验收通过；修订 D：DoH 预检改发 `POST`（第 22 条）；配置中重复的键算偏离（第 23 条）；OFF 状态分清“存在残留”和“无法核实”（第 20 条）、报告挡住开启的 `xq-tun` 接口（第 20 条），`--quick` 不把 VPN 等别人的路由算作残留（第 20 条）；第 23 条和第 20 条这三项只由测试覆盖 |
+| 2026-12-09 修订 D | `xq-proxy.service` | `db2771ef112ad6a1b4f54ca3ef74dc13cc2bd0fdf14edba84823f9592ff19bab` | `workpcchris` 2026-12-09 19:06 起运行，验收通过；修订 D：`StandardInput=file:/etc/xq-proxy/sing-box.json`、`ExecStart=/usr/bin/sing-box run -c stdin`，`SIGHUP` 不再让核心重建 TUN（第 17 条） |
+| 2026-12-09 修订 D | `proxy.bash` | 与 2026-12-05 相同 | 不变 |
+| 2026-12-09 修订 D | `xq-proxy-boot.service` | 与 2026-11-14 相同 | 不变 |
 | 2026-12-09 修订 C | `xq-proxyctl` | `072373a8e6c1f20ae80e5548fd6d4fce1e8603924bad48922b442a1075e6cf9a` | `workpcchris` 2026-12-09 15:55 至 19:06 运行，验收通过，已被修订 D 替换；修订 C：损坏 `state.json` 改名留存后的 OFF 先停止 DNS 改写再删映射（第 13 条）；改名与写入恢复记录之间被中断时补完恢复记录（第 20 条） |
 | 2026-12-09 修订 C | `xq-proxy.service` | 与 2026-12-04 相同 | 不变 |
 | 2026-12-09 修订 C | `proxy.bash` | 与 2026-12-05 相同 | 不变 |
@@ -97,7 +97,7 @@
 
 ## 2026-12-10 修订 F
 
-出自 [TUN 方案对比](../../../TUN方案对比.md) WSL 清单“可选”中的一项：删掉 2026-11-28 之前的迁移代码。用户 2026-12-10 的要求（原话）：“删掉 2026-11-28 之前的历史迁移代码（约 200–300 行：旧 172.30.255.2 resolver 恢复、1053 → 40 端口迁移、旧 18402 替换）：行为不变的纯减负重构”。在同日的修订 E 之上做，修订 E 的改动都在其中；受管文件中只有控制器改动（3685 行减为 3509 行：删 259 行、加 83 行），`install.py` 同时修改（见下），`xq-proxy.service`、`proxy.bash` 和启动复位单元与修订 D 相同，`upgrade.py --install` 只替换控制器，不需要 `daemon-reload`。尚未部署；从修订 D 可以直接升级到修订 F。
+出自 [TUN 方案对比](../../../TUN方案对比.md) WSL 清单“可选”中的一项：删掉 2026-11-28 之前的迁移代码。用户 2026-12-10 的要求（原话）：“删掉 2026-11-28 之前的历史迁移代码（约 200–300 行：旧 172.30.255.2 resolver 恢复、1053 → 40 端口迁移、旧 18402 替换）：行为不变的纯减负重构”。在同日的修订 E 之上做，修订 E 的改动都在其中；受管文件中只有控制器改动（3685 行减为 3509 行：删 259 行、加 83 行），`install.py` 同时修改（见下），`xq-proxy.service`、`proxy.bash` 和启动复位单元与修订 D 相同，`upgrade.py --install` 只替换控制器，不需要 `daemon-reload`。2026-12-10 15:47 由用户在 `workpcchris` 从修订 D 直接升级并通过验收，见下文“部署”和[部署记录](../../WSL-全流量代理部署记录.md)。
 
 删掉的：
 
@@ -116,7 +116,7 @@
 
 行为只在不受支持的手工状态下不同。`install.py` 只做首次安装；`upgrade.py` 只在严格干净的 OFF 下升级，拒绝旧版 TUN resolver、`18400`–`18402` 上的任何规则和 zone `20262` 中的任何连接；所以按指南安装或升级的机器走不到下面这些情形，它们只来自在 ON 状态下手工把 2026-11-27 及更早的控制器换成新版本，或手工改动：
 
-- 旧形态的 `18402`（`ip rule show` 显示为 `18402: from all lookup 20260`，没有 `iif lo`）算别人的规则。干净 ON 拒绝：`Reserved policy routing priority is already in use (-4: 18402; reserved: 18388–18395, 18400–18402)`（IPv6 为 `-6: 18402; reserved: 18388–18392, 18402`）。已是 ON 时的 ON 和 `attach` 拒绝：`策略路由优先级 18402（-4）已有不属于本功能或被改动的规则；guard 保留，拒绝覆盖`。OFF 和 `boot-off` 保留它、照常完成；OFF 状态的 `status` 不把它算作残留；ON 状态下 `status` 报 `IPv4 TUN 路由规则缺失或不匹配`（IPv6 为 `IPv6 阻断路由规则缺失或不匹配`），无论本功能的 `18402` 是否也在。确认是这种旧规则后手工删除：`sudo ip -4 rule del pref 18402 lookup 20260`、`sudo ip -6 rule del pref 18402 lookup 20260`（带 `iif lo` 的是本功能现在的规则，由 OFF 删除）。
+- 旧形态的 `18402`（`ip rule show` 显示为 `18402: from all lookup 20260`，没有 `iif lo`）算别人的规则。干净 ON 拒绝：`Reserved policy routing priority is already in use (-4: 18402; reserved: 18388–18395, 18400–18402)`（IPv6 为 `-6: 18402; reserved: 18388–18392, 18402`）。已是 ON 时的 ON 和 `attach` 拒绝：`策略路由优先级 18402（-4）已有不属于本功能或被改动的规则；guard 保留，拒绝覆盖`。OFF 和 `boot-off` 保留它、照常完成；OFF 状态的 `status` 不把它算作残留；ON 状态下 `status` 报 `IPv4 TUN 路由规则缺失或不匹配`（IPv6 为 `IPv6 阻断路由规则缺失或不匹配`），无论本功能的 `18402` 是否也在。手工删除时先 `xq_proxyoff`（OFF 删掉本功能自己的 `18402`，保留旧规则），再用 `ip -4 rule show pref 18402`、`ip -6 rule show pref 18402` 确认剩下的是没有 `iif lo` 的旧规则，然后执行 `sudo ip -4 rule del pref 18402 lookup 20260`、`sudo ip -6 rule del pref 18402 lookup 20260`。这两条命令不区分有没有 `iif lo`：ON 时执行，删掉的可能是本功能现在的规则（带 `iif lo`），本机发往公网的流量随即被防直连规则拒绝（不会直连），要再执行 `xq_proxyon` 补回。
 - resolv.conf 中的 `nameserver 172.30.255.2` 或旧管理标记按普通 resolver 对待：首次 ON 不迁移也不拒绝，接管其中的 IPv4 nameserver；`status` 不报；OFF 不碰 resolv.conf。手工遇到时，先把 `/etc/resolv.conf` 恢复成 WSL 的链接（指向 `/mnt/wsl/resolv.conf`）。
 - 没有 `dns_port` 的记录（2026-11-14、2026-11-15 版本写下的）照常读：不再报待迁移，下一次 ON 也不迁移。仍指向 1053 的已连接 UDP 映射保留到 OFF 删除它们或连接跟踪过期：在此之前，这些 socket 的查询发往 `127.0.0.1:1053`（非特权端口，同机任何用户都能监听），不是直连。
 - OFF 状态残留的那句改为 `OFF 状态仍有代理核心或防火墙残留`（修订 E 及以前为 `…代理核心、防火墙或 TUN DNS 残留`）。
@@ -130,11 +130,11 @@
 - `upgrade.py` 演练（临时根目录）：从已登记的 8 个发布版（2026-11-14 至修订 D）各按 5 种顺序升级到修订 F，检查、安装、验收、回滚到原版本再升级，40 种的结果与升级到修订 E 相同，差别只在其中 6 种的状态文件：从 2026-11-14、2026-11-15、2026-11-27 升级、第一次 ON 之前就 OFF 或冷启动时，修订 F 保留旧记录中的 `running_*` 两项；另用最终的 `upgrade.py` 演练从修订 E 升级到修订 F，5 种顺序与从修订 D 升级相同。
 - 变异测试：对修订 F 的改动做 52 个变异，47 个被测试发现；3 个等价：重复 ON 在记录没有 `dns_port` 时另行重启核心（两种写法，这之前 `install_guard()` 总已写回 40），以及 `save()` 再去掉 `running_*`（没有代码读它们）；另 2 个起初没被发现：重复 ON 又删掉记录没有 `dns_port` 时的映射、干净 OFF 下旧版 TUN resolver 让 OFF 要求 conntrack，补成断言后都被发现。脚本和结果在 `/home/wsl/xq-verify/revf-mut/`。
 
-部署：与修订 E 相同（见上文“2026-12-10 修订 E”的部署步骤），`--check` 应只替换控制器（`51cacb56…` → `2286fa54…`），冷启动后应记 `boot-off completed: … controller 2286fa54b7c1`。
+部署：与修订 E 相同（见下文“2026-12-10 修订 E”的部署步骤），`--check` 应只替换控制器（`51cacb56…` → `2286fa54…`），ON 状态下重启后应记 `boot-off completed: … controller 2286fa54b7c1`。2026-12-10 15:47 在 `workpcchris` 执行时，用户依次执行 OFF、`--check`、`--install`、`check`（3）、ON；Claude Code 随后只读核对 `check`（0）、`status --upstream`（0）、`host-accept.py --expect on`（22 条 PASS），并执行一次重复 ON（核心 PID 不变）；ON 状态下重启发行版后 `boot-off` 删掉 17 条规则、2 条路由和防直连表，复位为 OFF，随后的虚拟机冷启动计数为 0，重启后再 ON 22 条 PASS。`host-accept.py --expect off`、OFF 时的 `status --upstream` 和最后的 OFF 没有做，见[部署记录](../../WSL-全流量代理部署记录.md)的本机实录。
 
 ## 2026-12-10 修订 E
 
-出自 [TUN 方案对比](../../../TUN方案对比.md) WSL 清单第 5 条（`check` 命令）、第 18 条（`status` 探测上游），以及第 20 条 OFF 状态一项的后续修正。受管文件中只有控制器改动，`xq-proxy.service`、`proxy.bash` 和启动复位单元与修订 D 相同，`upgrade.py --install` 只替换控制器，不需要 `daemon-reload`；`upgrade.py` 只在 `RELEASES` 中登记新版本，`install.py` 不变。尚未部署：`workpcchris` 仍运行修订 D。
+出自 [TUN 方案对比](../../../TUN方案对比.md) WSL 清单第 5 条（`check` 命令）、第 18 条（`status` 探测上游），以及第 20 条 OFF 状态一项的后续修正。受管文件中只有控制器改动，`xq-proxy.service`、`proxy.bash` 和启动复位单元与修订 D 相同，`upgrade.py --install` 只替换控制器，不需要 `daemon-reload`；`upgrade.py` 只在 `RELEASES` 中登记新版本，`install.py` 不变。没有单独部署：2026-12-10 `workpcchris` 从修订 D 直接升级到包含它的修订 F（见上文“2026-12-10 修订 F”）。
 
 ### `check` 命令（第 5 条）
 
@@ -549,7 +549,7 @@ local 表的规则排在这些规则之前，loopback、本机地址和 `10.255.
 - 已是 ON 时的 ON 和 `attach` 拒绝，防直连规则保留：`策略路由优先级 18402（-4）已有不属于本功能或被改动的规则；guard 保留，拒绝覆盖`。
 - OFF 和 `boot-off` 保留它，照常完成；OFF 状态的 `status` 不把它算作残留。ON 状态下 `status` 报 `IPv4 TUN 路由规则缺失或不匹配`（IPv6 为 `IPv6 阻断路由规则缺失或不匹配`），无论本功能的 `18402` 是否也在。
 
-按 `upgrade.py` 的流程从干净的 OFF 升级时内核中没有它（`upgrade.py` 拒绝 `18400`–`18402` 上的任何规则），只有在 ON 状态下手工把旧控制器换成新版本才会留下。确认是这种旧规则（`ip -4 rule show` 显示为 `18402: from all lookup 20260`，没有 `iif lo`）后手工删除：`sudo ip -4 rule del pref 18402 lookup 20260`、`sudo ip -6 rule del pref 18402 lookup 20260`。
+按 `upgrade.py` 的流程从干净的 OFF 升级时内核中没有它（`upgrade.py` 拒绝 `18400`–`18402` 上的任何规则），只有在 ON 状态下手工把旧控制器换成新版本才会留下。手工删除时先 `xq_proxyoff`（OFF 删掉本功能自己的 `18402`，保留旧规则），再用 `ip -4 rule show pref 18402`、`ip -6 rule show pref 18402` 确认剩下的是旧规则（显示为 `18402: from all lookup 20260`，没有 `iif lo`），然后执行 `sudo ip -4 rule del pref 18402 lookup 20260`、`sudo ip -6 rule del pref 18402 lookup 20260`。这两条命令不区分有没有 `iif lo`：ON 时执行，删掉的可能是本功能现在的规则（带 `iif lo`），本机发往公网的流量随即被防直连规则拒绝（不会直连），要再执行 `xq_proxyon` 补回。
 
 表 `20260`：
 

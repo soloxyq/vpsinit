@@ -172,7 +172,7 @@ ON 期间本表被清空后（现在运行的 2026-11-28 修订）：
 | `xq-proxy-boot.service` | `5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4` | 不变 |
 | `proxy.bash` → `~/.config/xq/proxy.bash` | `1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0` | 不变 |
 
-主要变更（细节见[脚本说明的“2026-12-09 修订 D”](scripts/xq-proxy/README.md#2026-12-09-修订-d)，来由见 [TUN 方案对比](../TUN方案对比.md) WSL 清单第 11、12、16、17、19–23 条）：
+主要变更（细节见[脚本说明的“2026-12-09 修订 D”](../WSL_TUN/scripts/xq-proxy/README.md#2026-12-09-修订-d)，来由见 [TUN 方案对比](../TUN方案对比.md) WSL 清单第 11、12、16、17、19–23 条）：
 1. **`SIGHUP` 不再让核心重建 TUN**（第 17 条）：`StandardInput=file:/etc/xq-proxy/sing-box.json`、`ExecStart=/usr/bin/sing-box run -c stdin`。重载时核心读不到配置，记 `reload service: decode config at stdin`，原实例和路由不动。
 2. **DoH 预检与核心一致**（第 22 条）：`POST /dns-query`、`application/dns-message`。
 3. **重复的键**（第 23 条）：核心配置中同一对象里重复的键算偏离，`prepare` 拒绝启动核心。
@@ -235,7 +235,7 @@ xq_proxystatus                                  # 仍应返回 0
 | `xq-proxy-boot.service` | `5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4` | 不变 |
 | `proxy.bash` → `~/.config/xq/proxy.bash` | `1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0` | 不变 |
 
-主要变更（细节见[脚本说明的“2026-12-09 修订 C”](scripts/xq-proxy/README.md#2026-12-09-修订-c)，来由见 [TUN 方案对比](../TUN方案对比.md) WSL 清单第 13–15 条）：
+主要变更（细节见[脚本说明的“2026-12-09 修订 C”](../WSL_TUN/scripts/xq-proxy/README.md#2026-12-09-修订-c)，来由见 [TUN 方案对比](../TUN方案对比.md) WSL 清单第 13–15 条）：
 1. **损坏状态下的 OFF 先停止 DNS 改写**（第 13 条）：`state.json` 改名留存后，OFF 用 `xq-proxy` 账号的 UID 载入停止形态的规则（UID 不写进记录）；没有账号或没有网关时只删除 `dns_nat_output` 链。修订 B 在查询多时删不完映射、OFF 返回 1。另补第 20 条一项：改名与写入恢复记录之间被中断时补完恢复记录。
 2. **失败记录挡住升级，直到回滚核验收尾**（第 14 条）：`rolling-back`、`rollback-failed`、`restore-failed` 挡住 `--check` 和 `--install`；`--rollback` 放回、需要时重载、逐个核对文件和 systemd 之后才记 `rolled-back`，文件和 systemd 已恢复时只核对并收尾；`--install` 的自动恢复也核对 `NeedDaemonReload`。
 3. **宿主验收的防直连 TCP 按证据判定**（第 15 条）：PASS 要有本机发来的 ICMP 3/13（或 `EPERM`、`EACCES`），并且探测前后 `eth0` 上都没有 `1.1.1.1` 的邻居条目；证据不足记 UNVERIFIED，耗时只作提示。用法错误退出码改为 3。

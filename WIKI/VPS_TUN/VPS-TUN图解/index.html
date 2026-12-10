@@ -321,7 +321,7 @@ footer code { font-family: var(--mono); font-size: .92em; }
     <h2 id="c-sort">分拣：先看是谁，再看去哪</h2>
     <figure class="plate">
       <div class="scroll">
-        <svg viewBox="0 0 1000 430" role="img" aria-label="每个新连接依次判断：不是 UID 1006 照常走；是你且 DNS 查询发往本机地址（如 127.0.0.53），改送 127.0.0.1:40；去局域网或本机则直连；公网 TCP 和发往公网 DNS 的查询打标记进 TUN 交给代理；其余公网 UDP、ping 和 IPv6 被拦下。">
+        <svg viewBox="0 0 1000 430" role="img" aria-label="每个新连接依次判断：不是 UID 1006 照常走；是你且 DNS 查询发往本机地址（如 127.0.0.53），改送 127.0.0.1:40；去局域网或本机则直连；公网 TCP 和 UDP（包括发往公网 DNS 的查询）打标记进 TUN 交给代理；ping 和 IPv6 被拦下。">
           <!-- spine -->
           <path d="M68 220 H120 M260 220 H300 M440 220 H480" class="ln thin c-ink"/>
           <path d="M550 250 V284 Q550 300 566 300 H590" class="ln thin c-ink"/>
@@ -341,8 +341,8 @@ footer code { font-family: var(--mono); font-size: .92em; }
           <text x="460" y="209" text-anchor="middle" class="s-note">不是</text>
           <text x="690" y="209" text-anchor="middle" class="s-note">局域网 / 本机</text>
           <text x="540" y="280" text-anchor="end" class="s-note">公网</text>
-          <text x="745" y="290" text-anchor="middle" class="s-mono">TCP · DNS</text>
-          <text x="648" y="362" text-anchor="end" class="s-note">其他 UDP · ping · IPv6</text>
+          <text x="745" y="290" text-anchor="middle" class="s-mono">TCP · UDP</text>
+          <text x="648" y="362" text-anchor="end" class="s-note">ping · IPv6</text>
 
           <!-- questions -->
           <rect x="120" y="190" width="140" height="60" rx="30" class="box"/>
@@ -388,7 +388,7 @@ footer code { font-family: var(--mono); font-size: .92em; }
           <text x="804" y="395" class="s-note">sing-box 拒绝 · IPv6 无路由</text>
         </svg>
       </div>
-      <figcaption>规则只看“谁发的”和“去哪”，从不看本机 IP。公网 UDP 和 ping 也会进 TUN，但 sing-box 只转发 TCP，其余当场拒绝。</figcaption>
+      <figcaption>规则只看“谁发的”和“去哪”，从不看本机 IP。公网 UDP 进 TUN 后由 sing-box 经上游的 SOCKS5 UDP 转发（2026-12-10 起），发往 53 端口的仍当作 DNS 接管。ping 也会进 TUN，但 SOCKS5 承载不了它，sing-box 当场拒绝。</figcaption>
     </figure>
   </section>
 
@@ -713,7 +713,7 @@ footer code { font-family: var(--mono); font-size: .92em; }
       <dt>开关</dt><dd><code>xq_proxyon</code> 开 · <code>xq_proxyoff</code> 关 · <code>xq_proxystatus</code> 查；重启后默认关</dd>
       <dt>虚拟网卡</dt><dd><code>xq-utun</code> · <code>172.30.254.1/32</code> · MTU 1280 · IPv6 关闭</dd>
       <dt>核心</dt><dd>sing-box 1.14.4 · root · gVisor 用户态协议栈 · <code>xq-user-proxy.service</code></dd>
-      <dt>上游代理</dt><dd>SOCKS5 <code>192.168.5.34:4066</code>，只承载 TCP</dd>
+      <dt>上游代理</dt><dd>SOCKS5 <code>192.168.5.34:4066</code>，承载 TCP 和 UDP（UDP 自 2026-12-10 起）</dd>
       <dt>你的 DNS</dt><dd>发往本机地址的查询改送 <code>127.0.0.1:40</code>，发往公网 DNS 的查询进虚拟网卡；都由 sing-box 走 DoH <code>1.1.1.1:443</code>（cloudflare-dns.com），经上游；只解析 IPv4</dd>
       <dt>别人的 DNS</dt><dd><code>127.0.0.53</code> → systemd-resolved → <code>8.8.8.8</code></dd>
       <dt>标记位</dt><dd>本人 <code>0x10000000</code> · DNS <code>0x20000000</code> · 改道 <code>0x40000000</code></dd>

@@ -2,7 +2,7 @@
 
 **新 VPS 请使用 [便携一键部署指南](../../VPS-用户级TUN一键部署.md)。** 本目录保留 Mico-system 的历史部署及安装器，不用于在其他机器首次安装。
 
-**2026-11-15：Mico-system 已从本目录的冻结版本原地升级为[便携安装包](../xq-user-tun/README.md)的版本。** 升级后运行的控制器、服务单元和核心配置来自 `scripts/xq-user-tun/`（提交 `51eb45c`）。其中控制器此后又替换过几次，2026-11-25 起运行 `77813af` 的控制器（见[下文](#2026-11-25-部署-77813af-的控制器)；`e0d3d24` 之后的两版改了安装和开启前的 NSS 检查（接受 `myhostname`，按 glibc 的读法读 `hosts` 行），以及防直连规则丢失之后修复式开启的顺序（先装回只阻断的规则，再核对配置、做 NSS 检查）和几处报告的措辞，并让 `check` 和 `xq_proxystatus` 在开关 ON 期间也做 NSS 检查，生成的规则不变）；2026-12-06 起控制器、服务单元和 `xq-tun.bash` 换成 2026-12-06 修订（见[下文](#2026-12-06-部署-2026-12-06-修订控制器服务单元与-xq-tunbash)）；2026-12-10 起控制器和服务单元换成 2026-12-09 版（见[下文](#2026-12-10-部署-2026-12-09-版控制器与服务单元)）。本目录的 `xq-user-proxyctl`、`xq-user-proxy.service`、`sing-box.json`、`verify.py` 等是升级前版本的记录，不再是本机现状，也不再维护。升级过程和结果见[下文](#2026-11-15-原地升级为便携包版本)；日常命令没有变化。
+**2026-11-15：Mico-system 已从本目录的冻结版本原地升级为[便携安装包](../xq-user-tun/README.md)的版本。** 升级后运行的控制器、服务单元和核心配置来自 `scripts/xq-user-tun/`（提交 `51eb45c`）。其中控制器此后又替换过几次，2026-11-25 起运行 `77813af` 的控制器（见[下文](#2026-11-25-部署-77813af-的控制器)；`e0d3d24` 之后的两版改了安装和开启前的 NSS 检查（接受 `myhostname`，按 glibc 的读法读 `hosts` 行），以及防直连规则丢失之后修复式开启的顺序（先装回只阻断的规则，再核对配置、做 NSS 检查）和几处报告的措辞，并让 `check` 和 `xq_proxystatus` 在开关 ON 期间也做 NSS 检查，生成的规则不变）；2026-12-06 起控制器、服务单元和 `xq-tun.bash` 换成 2026-12-06 修订（见[下文](#2026-12-06-部署-2026-12-06-修订控制器服务单元与-xq-tunbash)）；2026-12-10 起控制器和服务单元换成 2026-12-09 版（见[下文](#2026-12-10-部署-2026-12-09-版控制器与服务单元)），同日 03:04 起控制器和核心配置换成 2026-12-10 版，普通公网 UDP 改为经上游转发（见[下文](#2026-12-10-部署-2026-12-10-版控制器与核心配置)）。本目录的 `xq-user-proxyctl`、`xq-user-proxy.service`、`sing-box.json`、`verify.py` 等是升级前版本的记录，不再是本机现状，也不再维护。升级过程和结果见[下文](#2026-11-15-原地升级为便携包版本)；日常命令没有变化。
 
 冻结版本有下列已确认的缺陷，升级后不再存在：
 
@@ -245,6 +245,49 @@ sudo /usr/local/sbin/xq-user-proxyctl off
 sudo install -o root -g root -m 0755 "$B/xq-user-proxyctl" /usr/local/sbin/.xq-user-proxyctl.old && sudo mv -f /usr/local/sbin/.xq-user-proxyctl.old /usr/local/sbin/xq-user-proxyctl
 sudo install -o root -g root -m 0644 "$B/xq-user-proxy.service" /etc/systemd/system/.xq-user-proxy.service.old && sudo mv -f /etc/systemd/system/.xq-user-proxy.service.old /etc/systemd/system/xq-user-proxy.service
 sudo systemctl daemon-reload && sudo /usr/local/sbin/xq-user-proxyctl on
+```
+
+## 2026-12-10 部署 2026-12-10 版（控制器与核心配置）
+
+内容见[验证记录](../../VPS-用户级TUN一键部署-验证记录.md#2026-12-10-版普通-udp-经上游转发)：xuqian 的普通公网 UDP 改为经上游的 SOCKS5 UDP 转发。改动在核心配置的两处（上游出站去掉 `"network": "tcp"`，拒绝规则由 `["udp", "icmp"]` 改为 `["icmp"]`）和控制器对它的核对，所以这次换的是控制器和 `/etc/xq-user-proxy/sing-box.json`。服务单元、sing-box 二进制、`settings.json` 和 `xq-tun.bash` 没有动，不需要 `daemon-reload`。
+
+这次没有经过 OFF，是在开启状态下按[指南第 6 节](../../VPS-用户级TUN一键部署.md#修改上游或更新控制器之后)的办法做的：两个文件一起换好，再执行新控制器的 `on`；它发现运行中的核心加载的不是磁盘上的配置，就停掉并重新启动核心。防直连规则和黑洞路由一直在，核心停了约 1 秒，这期间 xuqian 的公网访问被阻断，没有直连的时刻（01:08 那次从 OFF 替换，有 2–3 秒直连）。
+
+部署前（同日 02:40–03:03，服务器时间）：仓库为 `5649556`；离线 `test_lifecycle.py` 147 项、`test_portable.py` 16 项 OK，`dist/` 部署包校验通过；在本机以 root 运行 `sudo unshare --net python3 -I tests/netns-check.py` 2 次（三个真实身份，每次 20 条 PASS）和 `sudo unshare --net python3 -I tests/core-check.py --core /usr/local/lib/xq-user-proxy/bin/sing-box` 3 次（真实 sing-box 1.14.4，每次 13 项 PASS，新增的一项是 owner 的普通 UDP 经核心往返），测试前后线上核心的 `MainPID` 和 `NRestarts` 不变。部署脚本先在无特权的用户和挂载命名空间里用替身控制器演练了 10 种情形（成功；新版 `on` 失败、开启后 xuqian 的网络不通、`check` 不通过，这三种都换回旧文件；换回后旧版 `on` 也失败；只有 UDP 不通；已安装的控制器不是预期的那份、有残留的临时文件、配置不是本包生成的样子，这三种在动手前拒绝；只检查不改动），再在本机用只检查的模式运行一次。
+
+部署（03:03:57–03:04:05，一个脚本连续执行。新版 `on` 失败，或之后 `check`、`status`、规则与路由、xuqian 的 DNS 和 HTTPS 有一项不对时，脚本放回两个旧文件并以旧控制器重新 `on`，这次没有触发；任何情况下都不执行 `off`）：
+
+1. 核对：仓库文件和已安装控制器的 SHA256、两个已安装文件的属主和权限，没有残留的临时文件；服务为 `active`、`MainPID=1648180`、`NRestarts=0`，systemd 没有排队的任务；旧控制器 `check` 返回 0；xuqian 的默认 DNS、HTTPS（`example.com` 200）正常，记下出口。[指南的 UDP 检查](../../VPS-用户级TUN一键部署.md#检查-udp)这时得到 `ConnectionRefusedError`。
+2. 新配置由 root 从已安装的 `sing-box.json` 生成，只改上述两处；结果与新模板按本机 `settings.json` 重新生成的文件逐字节相同，`sing-box check` 通过，新控制器的 `check_config()` 接受它、拒绝旧文件。过程中不显示配置内容。
+3. 备份到 `/var/backups/xq-user-tun-before-20261210udp-20261210-030357/`（两个原文件、`SHA256SUMS`、替换前的 `MainPID`/`NRestarts`），回读校验通过。
+4. 两个文件各自先写到目标目录里的临时文件名、核对之后改名，先配置、后控制器（03:03:57）。
+5. 新控制器 `on` 返回 0（03:03:57–03:04:00）。服务日志里 systemd 的记录：03:03:58.926 `Stopping`，03:03:58.948 `Stopped`，03:03:58.961 `Starting`，03:03:59.937 `Started`。核心 `MainPID` `1648180` → `2068376`，`NRestarts=0`。
+6. 核对（03:04:00–03:04:04）：两个文件的 SHA256、属主和权限；`check`、完整 `status` 返回 0；加载的 nft 规则（`nft --stateless list table inet xq_user_proxy` 的输出）、开关文件、IPv4 和 IPv6 策略规则、表 `20261` 的路由与部署前逐项相同；xuqian 的默认 DNS 和 HTTPS 正常，出口不变。
+7. UDP（03:04:05 起，以 xuqian 身份）：指南的 UDP 检查打印的出口与 HTTPS 出口相同（`<代理出口 IP>`）；WSL 的 `check-udp.py`（Google 的 STUN 服务器）结果相同；NTP（`time.cloudflare.com:123`）有应答，与本机时间相差 0.1 秒；发往 `208.67.222.222:5353` 的 DNS 查询（不是 53 端口，按普通 UDP 转发）有应答；发往 `8.8.8.8:53` 的查询仍由核心接管，0 ms 应答；发往一个没有服务的公网 UDP 端口，3 秒后超时，没有错误。
+
+| 文件 | 替换前 SHA256 | 替换后 SHA256 |
+| --- | --- | --- |
+| `/usr/local/sbin/xq-user-proxyctl` | `fd481e73a0578a1b2420918e119953e0c54acdd78c7d38651e1652a36f27fe46`（2026-12-09 版） | `6b50f9964b3ac93858b439773a0910e7460edaa8b53e75378efda5b6cd70027a` |
+| `/etc/xq-user-proxy/sing-box.json` | `e02f590d36f6f7040eb6a8fac16bb120e01ae08e20574f52cd2e956b407437f4`（2026-11-15 升级时生成，1447 字节） | `bf2e254c0c2151e41edd8a8535c3560349fa575b6cde04a8a8530536f7900892`（1406 字节） |
+
+部署后完整 `status` 返回 0，其中有 `控制器：/usr/local/sbin/xq-user-proxyctl（sha256 6b50f9964b3a）`、`上游：SOCKS5 …（TCP 和 UDP；被接管的 DNS 经它走 DoH）` 和 `公网：TCP 和 UDP 经代理；ICMP/ping 和 IPv6 主动出站被阻断。`。服务单元仍是 `ff31808e…`，sing-box 二进制仍是 `1264361b…`；房间模式的 `xq-tun.service` 没有动（`MainPID` 仍是 `2460344`）。`/var/backups` 下本方案的备份目录现在是 14 个。核心重启后的头 3 分多钟里，服务日志有 3 行 `ERROR`，都是 `connection download closed … endpoint not connected`（TCP 连接关闭时的记录，此前的核心约两小时里有 143 行同样的），没有关于 UDP 的。
+
+没有做的：
+
+- 没有经过 OFF，所以“从关闭状态开启”时的上游探测这次没有运行（开启状态下的 `on` 不探测上游）；上游可用是由部署后的 HTTPS、出口和 UDP 检查确认的。
+- xuqian 自己的 UDP 服务应答公网客户端的情形没有测（按规则和核心的行为推断，应答会经上游发出，客户端收到的来源对不上）。
+- 上游的 UDP 转发中途失效时，已有 UDP 会话的表现没有测。
+- 房间模式（`xq_tun run`）没有改，仍拒绝普通 UDP。
+- `Restart=always` 的真实自动重启仍没有做；下面的回退命令没有在真机上执行过，脚本里自动换回的分支只用替身控制器演练过。
+
+回退（开启状态下放回两个文件，再执行旧控制器的 `on`，它同样因为核心加载的不是磁盘上的配置而重启核心；回退后普通 UDP 重新被核心拒绝）：
+
+```bash
+B=/var/backups/xq-user-tun-before-20261210udp-20261210-030357
+sudo sh -c 'cd "$1" && sha256sum -c SHA256SUMS' _ "$B"
+sudo install -o root -g root -m 0600 "$B/sing-box.json" /etc/xq-user-proxy/.sing-box.json.old && sudo mv -f /etc/xq-user-proxy/.sing-box.json.old /etc/xq-user-proxy/sing-box.json
+sudo install -o root -g root -m 0755 "$B/xq-user-proxyctl" /usr/local/sbin/.xq-user-proxyctl.old && sudo mv -f /usr/local/sbin/.xq-user-proxyctl.old /usr/local/sbin/xq-user-proxyctl
+sudo /usr/local/sbin/xq-user-proxyctl on
 ```
 
 ## 日常操作

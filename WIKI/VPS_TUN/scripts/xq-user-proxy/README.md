@@ -2,7 +2,7 @@
 
 **新 VPS 请使用 [便携一键部署指南](../../VPS-用户级TUN一键部署.md)。** 本目录保留 Mico-system 的历史部署及安装器，不用于在其他机器首次安装。
 
-**2026-11-15：Mico-system 已从本目录的冻结版本原地升级为[便携安装包](../xq-user-tun/README.md)的版本。** 升级后运行的控制器、服务单元和核心配置来自 `scripts/xq-user-tun/`（提交 `51eb45c`）。其中控制器此后又替换过几次，2026-11-25 起运行 `77813af` 的控制器（见[下文](#2026-11-25-部署-77813af-的控制器)；`e0d3d24` 之后的两版改了安装和开启前的 NSS 检查（接受 `myhostname`，按 glibc 的读法读 `hosts` 行），以及防直连规则丢失之后修复式开启的顺序（先装回只阻断的规则，再核对配置、做 NSS 检查）和几处报告的措辞，并让 `check` 和 `xq_proxystatus` 在开关 ON 期间也做 NSS 检查，生成的规则不变）；2026-12-06 起控制器、服务单元和 `xq-tun.bash` 换成 2026-12-06 修订（见[下文](#2026-12-06-部署-2026-12-06-修订控制器服务单元与-xq-tunbash)）。本目录的 `xq-user-proxyctl`、`xq-user-proxy.service`、`sing-box.json`、`verify.py` 等是升级前版本的记录，不再是本机现状，也不再维护。升级过程和结果见[下文](#2026-11-15-原地升级为便携包版本)；日常命令没有变化。
+**2026-11-15：Mico-system 已从本目录的冻结版本原地升级为[便携安装包](../xq-user-tun/README.md)的版本。** 升级后运行的控制器、服务单元和核心配置来自 `scripts/xq-user-tun/`（提交 `51eb45c`）。其中控制器此后又替换过几次，2026-11-25 起运行 `77813af` 的控制器（见[下文](#2026-11-25-部署-77813af-的控制器)；`e0d3d24` 之后的两版改了安装和开启前的 NSS 检查（接受 `myhostname`，按 glibc 的读法读 `hosts` 行），以及防直连规则丢失之后修复式开启的顺序（先装回只阻断的规则，再核对配置、做 NSS 检查）和几处报告的措辞，并让 `check` 和 `xq_proxystatus` 在开关 ON 期间也做 NSS 检查，生成的规则不变）；2026-12-06 起控制器、服务单元和 `xq-tun.bash` 换成 2026-12-06 修订（见[下文](#2026-12-06-部署-2026-12-06-修订控制器服务单元与-xq-tunbash)）；2026-12-10 起控制器和服务单元换成 2026-12-09 版（见[下文](#2026-12-10-部署-2026-12-09-版控制器与服务单元)）。本目录的 `xq-user-proxyctl`、`xq-user-proxy.service`、`sing-box.json`、`verify.py` 等是升级前版本的记录，不再是本机现状，也不再维护。升级过程和结果见[下文](#2026-11-15-原地升级为便携包版本)；日常命令没有变化。
 
 冻结版本有下列已确认的缺陷，升级后不再存在：
 
@@ -204,7 +204,7 @@
 
 ```bash
 B=/var/backups/xq-user-tun-before-20261206-20261206-185148
-(cd "$B" && sha256sum -c SHA256SUMS)
+sudo sh -c 'cd "$1" && sha256sum -c SHA256SUMS' _ "$B"
 sudo install -o root -g root -m 0755 "$B/xq-user-proxyctl" /usr/local/sbin/.xq-user-proxyctl.old && sudo mv -f /usr/local/sbin/.xq-user-proxyctl.old /usr/local/sbin/xq-user-proxyctl
 sudo install -o root -g root -m 0644 "$B/xq-user-proxy.service" /etc/systemd/system/.xq-user-proxy.service.old && sudo mv -f /etc/systemd/system/.xq-user-proxy.service.old /etc/systemd/system/xq-user-proxy.service
 sudo install -o root -g root -m 0644 "$B/xq-tun.bash" /usr/local/share/xq-tun/.xq-tun.bash.old && sudo mv -f /usr/local/share/xq-tun/.xq-tun.bash.old /usr/local/share/xq-tun/xq-tun.bash
@@ -212,6 +212,40 @@ sudo systemctl daemon-reload && source ~/.bashrc
 ```
 
 回退后，新控制器启动过的核心留下的 `core.json` 带 `core` 一项，旧控制器只比较它认识的键，仍会认可。
+
+## 2026-12-10 部署 2026-12-09 版（控制器与服务单元）
+
+内容见[验证记录](../../VPS-用户级TUN一键部署-验证记录.md#2026-12-09-版2026-12-10-部署到-mico-system)：换二进制时先 `sing-box check` 再停旧核心、探测按剩余时间扣减 8 秒总期限、`--quick` 打印默认 DNS 警告、conntrack 超时不再记为“未核验”、`StandardInput=file:` 使 `SIGHUP` 不再重建 TUN、拒绝 JSON 重复键。服务单元的改动要到核心下次启动才生效，所以这次按验证记录的建议从干净的 OFF 替换、再开启，核心换了新进程。`xq-tun.bash` 没有改动。
+
+部署前（同日 01:02–01:07，服务器时间）：仓库为 `d1e9b89`；离线 `test_lifecycle.py` 147 项、`test_portable.py` 16 项 OK，`dist/` 部署包校验通过；在本机以 root 运行 `sudo unshare --net python3 -I tests/netns-check.py`（三个真实身份，20 条 PASS）和 `sudo unshare --net python3 -I tests/core-check.py --core /usr/local/lib/xq-user-proxy/bin/sing-box`（真实 sing-box 1.14.4、配置从标准输入读入，12 项 PASS）。本机早已加载 `dummy` 模块，测试后宿主命名空间里没有 dummy 接口。新控制器从仓库路径对运行中的系统执行 `check`、`status --quick`，均返回 0。
+
+部署（01:08:21–01:08:39，一个脚本连续执行，开新版失败时会自动放回旧文件并以旧控制器重新开启，这次没有触发）：
+
+1. 核对仓库文件和已安装文件的 SHA256，旧控制器 `check` 通过；备份到 `/var/backups/xq-user-tun-before-20261209-20261210-010821/`（两个原文件、`SHA256SUMS`、替换前的 `MainPID`/`NRestarts`），回读校验通过。
+2. 旧控制器 `off` 返回 0（01:08:22 停止核心），`status --quick` 为干净的 OFF、返回 0。到 01:08:24–25 重新开启，OFF 持续约 2–3 秒，期间 xuqian 直连。
+3. 两个文件各自先装到目标目录里的临时文件名、核对 SHA256 后改名；`systemctl daemon-reload` 之后 `NeedDaemonReload=no`，单元显示 `StandardInput=file`、`ExecStart=… run -c stdin`。
+4. 新控制器 `on` 返回 0（从 OFF 开启，含新的 TLS 转发探测）；`check` 返回 0。核心 `MainPID` `2573772` → `1648180`，`NRestarts=0`；`core.json` 第一次带上二进制摘要 `1264361b…`。xuqian 默认 DNS 解析、HTTPS（`example.com` 200）正常，出口为 `<代理出口 IP>`。
+5. `sudo systemctl kill -s HUP xq-user-proxy.service` 之后 4 秒：`MainPID` 仍是 `1648180`，`NRestarts` 仍是 0；服务 journal 记下 `reload service: decode config at stdin: unexpected end of JSON input`（预期：标准输入已读完，重载失败，核心照常运行）；表 `20261` 仍是 `default dev xq-utun` 加黑洞，`check` 返回 0，DNS 和 HTTPS 照常。
+
+| 文件 | 替换前 SHA256 | 替换后 SHA256 |
+| --- | --- | --- |
+| `/usr/local/sbin/xq-user-proxyctl` | `19b926ee9178f8825417f40ad37d984573619921af3108ad3b99ba4deebd8b90`（2026-12-06） | `fd481e73a0578a1b2420918e119953e0c54acdd78c7d38651e1652a36f27fe46` |
+| `/etc/systemd/system/xq-user-proxy.service` | `e2680aa0a3e04efa85c422d529ddd94b2c7a5ec76de3d7f49559cd18b7d7b84b`（2026-12-06） | `ff31808ea9764009b20d310c919e4cb6343f08dd08b64579feb72f7945935506` |
+
+部署后完整 `status` 返回 0，第二行为 `控制器：/usr/local/sbin/xq-user-proxyctl（sha256 fd481e73a057）`。`/usr/local/share/xq-tun/xq-tun.bash` 仍是 `2e522751…`。
+
+没有做的：`Restart=always` 在真实 systemd 下的自动重启（要杀核心，这次没做）；换 sing-box 二进制的修复路径只由离线测试覆盖。
+
+回退（从 OFF 换回、再开启，旧单元要到核心下次启动才生效）：
+
+```bash
+B=/var/backups/xq-user-tun-before-20261209-20261210-010821
+sudo sh -c 'cd "$1" && sha256sum -c SHA256SUMS' _ "$B"
+sudo /usr/local/sbin/xq-user-proxyctl off
+sudo install -o root -g root -m 0755 "$B/xq-user-proxyctl" /usr/local/sbin/.xq-user-proxyctl.old && sudo mv -f /usr/local/sbin/.xq-user-proxyctl.old /usr/local/sbin/xq-user-proxyctl
+sudo install -o root -g root -m 0644 "$B/xq-user-proxy.service" /etc/systemd/system/.xq-user-proxy.service.old && sudo mv -f /etc/systemd/system/.xq-user-proxy.service.old /etc/systemd/system/xq-user-proxy.service
+sudo systemctl daemon-reload && sudo /usr/local/sbin/xq-user-proxyctl on
+```
 
 ## 日常操作
 

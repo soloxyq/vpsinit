@@ -247,9 +247,9 @@ B 批于 2026-12-09 在本机完成正式重建。预检和正式重建各运行
 
 ### VPS：迁移清单（到 VPS 上执行）
 
-2026-12-09：仓库中实现了「2026-12-07 新增」的第 7、8、10、11 条和第 9 条的前四项，离线、root 命名空间（`netns-check.py`、真实核心的 `core-check.py`）和变异测试通过，**没有部署到 Mico-system**；第 9 条最后一项（探测再发一次 DoH 查询、`status` 可选地探测上游）没有做。见[印证记录](#2026-12-09--修订-d-与-vps-下一版实现验证与-wsl-本机部署验收)。
+2026-12-09：仓库中实现了「2026-12-07 新增」的第 7、8、10、11 条和第 9 条的前四项，离线、root 命名空间（`netns-check.py`、真实核心的 `core-check.py`）和变异测试通过，没有立即部署，2026-12-10 部署到 Mico-system；第 9 条最后一项（探测再发一次 DoH 查询、`status` 可选地探测上游）没有做。见[印证记录](#2026-12-09--修订-d-与-vps-下一版实现验证与-wsl-本机部署验收)。
 
-现状：2026-12-06 起 Mico-system 运行控制器 `19b926ee9178`，同日以 root 通过三身份 `netns-check.py` 和 `core-check.py` 12 项（见文末 2026-12-06 一节）。下面第 2、3 条和第 5 条中的三项（超时转换、二进制摘要、出口查询失败返回 3）已在那次做完；第 1、4 条按单人 VPS 的取舍暂不做。新增条目在本清单末尾「2026-12-07 新增」。`ctl` 指仓库里现在的 `scripts/xq-user-tun/xq-user-proxyctl`。括号里的“原第 N 条”是 11-30 那份清单的编号。
+现状：2026-12-10 起 Mico-system 运行 2026-12-09 版（控制器 `fd481e73a057`，部署前在本机以 root 通过三身份 `netns-check.py` 和 `core-check.py` 12 项，见文末 2026-12-10 一节）；2026-12-06 至 12-10 运行 `19b926ee9178`。下面第 2、3 条和第 5 条中的三项（超时转换、二进制摘要、出口查询失败返回 3）已在那次做完；第 1、4 条按单人 VPS 的取舍暂不做。新增条目在本清单末尾「2026-12-07 新增」。`ctl` 指仓库里现在的 `scripts/xq-user-tun/xq-user-proxyctl`。括号里的“原第 N 条”是 11-30 那份清单的编号。
 
 **先做**
 
@@ -278,7 +278,7 @@ B 批于 2026-12-09 在本机完成正式重建。预检和正式重建各运行
 
 **可选**
 
-- 升级工具（原第 3 条，来自 WSL 的 `upgrade.py`）：`install.py --upgrade`，只在干净的关闭状态运行，备份、校验、失败自动恢复。摘要表要从实际部署的 `19b926ee9178` 开始，用可重现的 `dist/` 从 git 重建。做第 4 条时最好一起做，否则从干净关闭手工换控制器更省事。Docker 的 `rebuild.sh`（2026-12-07）有三点可以照搬：替换中每次改动系统状态的调用放进自己的会话（`setsid -w`；Docker 里是每次 `docker` 调用，VPS 上对应 `systemctl` 之类），Ctrl-C 或终端断开只到脚本，由它在调用做完后统一恢复，不会留下做了一半的操作；恢复之后按系统实际报告的状态核对，还差什么就打印要执行的命令；全部输出另经忽略这些信号的 `tee` 记日志，终端没了也留下结果。另有一条通用的：交接时先撤掉旧的那份自启动（Docker 里是把旧容器的重启策略设为 `no`，systemd 里相当于先 `disable` 旧单元），最后才给新的设上，这样中途被 `kill -9` 或断电打断，至多一份会开机自启，不会两份争用同一个端口。还有一条来自第二轮审查：以后要用到“某件事是什么时候发生的”，就在它发生时自己记到磁盘上，连同对象的标识（Docker 里是旧容器退下的时刻和容器 ID），不要事后去读系统的时间戳。旧容器每启动、停下一次，Docker 报的停止时间就变一次，systemd 的 `ActiveExitTimestamp` 也是这样。已经算出的结果（例如改动清单）在可能被打断的那一步之前就存盘。
+- 升级工具（原第 3 条，来自 WSL 的 `upgrade.py`）：`install.py --upgrade`，只在干净的关闭状态运行，备份、校验、失败自动恢复。摘要表要从实际部署的 `fd481e73a057` 开始，用可重现的 `dist/` 从 git 重建。做第 4 条时最好一起做，否则从干净关闭手工换控制器更省事。Docker 的 `rebuild.sh`（2026-12-07）有三点可以照搬：替换中每次改动系统状态的调用放进自己的会话（`setsid -w`；Docker 里是每次 `docker` 调用，VPS 上对应 `systemctl` 之类），Ctrl-C 或终端断开只到脚本，由它在调用做完后统一恢复，不会留下做了一半的操作；恢复之后按系统实际报告的状态核对，还差什么就打印要执行的命令；全部输出另经忽略这些信号的 `tee` 记日志，终端没了也留下结果。另有一条通用的：交接时先撤掉旧的那份自启动（Docker 里是把旧容器的重启策略设为 `no`，systemd 里相当于先 `disable` 旧单元），最后才给新的设上，这样中途被 `kill -9` 或断电打断，至多一份会开机自启，不会两份争用同一个端口。还有一条来自第二轮审查：以后要用到“某件事是什么时候发生的”，就在它发生时自己记到磁盘上，连同对象的标识（Docker 里是旧容器退下的时刻和容器 ID），不要事后去读系统的时间戳。旧容器每启动、停下一次，Docker 报的停止时间就变一次，systemd 的 `ActiveExitTimestamp` 也是这样。已经算出的结果（例如改动清单）在可能被打断的那一步之前就存盘。
 - `set-upstream IP PORT` 命令（原第 3 条）：校验、生成、`sing-box check`、握手都通过后再写两份文件。权限和其他命令一样（`SUDO_UID` 为 0 或目标用户）；开启状态下在已持有的锁里走修复逻辑，不要再调用会重新取锁的 `on()`。
 - 只报告的定时检查（原第 9 条，来自 Docker 的 `HEALTHCHECK`）：第 1 条做完以后，nft 表丢失意味着“仍经代理，只有本机解析器的 DNS 直连”，价值比原来低，到时再定。要做的话由 `on`、`off` 启停，不挂在核心单元上，并写一个目标用户的 shell 能显示的标记文件。
 - 公网 UDP 作为安装选项（原第 7 条）：VPS 用的是同一个上游 `192.168.5.34:4066`，Docker 已实测它的 UDP 可用。默认关闭，53 端口接管规则放最前；`core-check.py` 断言 UDP 往返和“核心停止时不直出”。
@@ -294,16 +294,16 @@ B 批于 2026-12-09 在本机完成正式重建。预检和正式重建各运行
 
 **2026-12-07 新增**（审查 2026-12-06 修订和对照 Docker C 批所得；行号是 `19b926ee9178` 的，都是离线替身里复现的，没有在 VPS 上验证）
 
-7. **换了 sing-box 二进制后，`xq_proxyon` 不先检查就停掉能用的核心**：修复路径（`ctl:1116`）发现二进制被换就 `systemctl stop` 再 `start`，中间没有 `sing-box check`。新二进制不兼容时，用户被黑洞挡住，再执行 `xq_proxyon` 也修不好，只能 `xq_proxyoff`。修法：停核心之前先跑 `check_core()`，不通过就拒绝，旧核心继续运行，并指出是二进制还是配置的问题。（2026-12-09 已在仓库实现并通过测试，未部署到 Mico-system。）
+7. **换了 sing-box 二进制后，`xq_proxyon` 不先检查就停掉能用的核心**：修复路径（`ctl:1116`）发现二进制被换就 `systemctl stop` 再 `start`，中间没有 `sing-box check`。新二进制不兼容时，用户被黑洞挡住，再执行 `xq_proxyon` 也修不好，只能 `xq_proxyoff`。修法：停核心之前先跑 `check_core()`，不通过就拒绝，旧核心继续运行，并指出是二进制还是配置的问题。（2026-12-09 已在仓库实现并通过测试，2026-12-10 部署到 Mico-system。）
 8. **SOCKS5 应答的测试查不出按固定长度读**：`tests/test_lifecycle.py:1577` 那个“绑定地址是名字或 IPv6 时要读完”的测试，在不认 ATYP、少读端口、固定按 IPv4 长度读的三种变异下都通过，因为替身 TLS 不读底层连接。修法：替身 TLS 在连接里还有没读的字节时报错；或者像 Docker C 批那样用真实 TLS 握手（多余的字节会让握手失败）；再加一个未知 ATYP 的用例。（2026-12-09 已做：替身 TLS 在连接里还有没读的字节时失败；绑定地址用例改为 IPv4、名字、IPv6 各自整块和分两块，加多读一个字节和未知 ATYP 的用例。控制器原本就拒绝未知 ATYP。）
 9. **小处**：
-    - 探测的“约 8 秒总期限”在 SOCKS5 各阶段里没有真正执行（`ctl:777`），超时还会算到没开始的阶段头上；每次 `recv` 前按剩余时间设超时（WSL 和 Docker C 批都这样做）。（2026-12-09 已做，未部署。）
-    - `status --quick` 不打印默认 DNS 的警告（`ctl:1358`），DNS 绕过代理时仍报“完整”。（2026-12-09 已做，未部署。）
-    - `run()` 的超时被 `kernel_leftovers()` 吞掉（`ctl:1244`）：`conntrack` 卡住时 `off` 建议安装 conntrack，关闭状态的 `status` 返回 0，与 README 不符。（2026-12-09 已做，未部署。）
-    - `SIGHUP` 同 WSL 第 17 条：单元用 `StandardInput=file:` 加 `run -c stdin`。（2026-12-09 已做，未部署。）
+    - 探测的“约 8 秒总期限”在 SOCKS5 各阶段里没有真正执行（`ctl:777`），超时还会算到没开始的阶段头上；每次 `recv` 前按剩余时间设超时（WSL 和 Docker C 批都这样做）。（2026-12-09 已做，2026-12-10 部署。）
+    - `status --quick` 不打印默认 DNS 的警告（`ctl:1358`），DNS 绕过代理时仍报“完整”。（2026-12-09 已做，2026-12-10 部署。）
+    - `run()` 的超时被 `kernel_leftovers()` 吞掉（`ctl:1244`）：`conntrack` 卡住时 `off` 建议安装 conntrack，关闭状态的 `status` 返回 0，与 README 不符。（2026-12-09 已做，2026-12-10 部署。）
+    - `SIGHUP` 同 WSL 第 17 条：单元用 `StandardInput=file:` 加 `run -c stdin`。（2026-12-09 已做，2026-12-10 部署。）
     - 开启前的探测停在 TLS，WSL 和 Docker 还发一次 DoH 查询、核对应答；`status` 可选地跑这个探测，分清节点死了还是核心卡住。（2026-12-09 没有做。）
 10. **文档**：验证记录第 185 行说 `core-check.py` 改后没运行过，两行后又说它 12 项通过（而且它替换掉了新的探测函数，没有测到它）；`xq-user-tun/README.md` 第 77 行仍说“没有部署，没有在真实内核上重做验收”；镜像目录 `scripts/xq-proxy/README.md` 第 13 行仍说副本“现在”是 2026-11-28 修订，第 19 行的修订 B 没写部署状态，第 73 行的命名空间结果停在修订 A。（2026-12-09 已改：验证记录那一句写明当时的顺序和 `core-check.py` 没有测到探测，README 第 77 行写明 2026-12-06 已部署并通过 root 验收，镜像目录的三处已改并补上修订 D。）
-11. **`check_config` 放过重复的键**（2026-12-07 Docker 第三轮复核，仅对照代码）：`xq-user-proxyctl:154` 用 `read_json`（普通 `json.loads`）读配置再逐段比较，大小写不同的键和多出的顶层键都能查出来，但同一对象里重复的键 Python 只留最后一个，核心却会合并对象（Docker 机器上用同一版本 1.14.4 实测：第二个 `route` 保留了第一个里的 `auto_detect_interface`）。`read_json` 加 `object_pairs_hook` 拒绝重复的键即可。配置由 root 所有、控制器自己写，优先级低。（2026-12-09 已在仓库实现并通过测试，未部署到 Mico-system。）
+11. **`check_config` 放过重复的键**（2026-12-07 Docker 第三轮复核，仅对照代码）：`xq-user-proxyctl:154` 用 `read_json`（普通 `json.loads`）读配置再逐段比较，大小写不同的键和多出的顶层键都能查出来，但同一对象里重复的键 Python 只留最后一个，核心却会合并对象（Docker 机器上用同一版本 1.14.4 实测：第二个 `route` 保留了第一个里的 `auto_detect_interface`）。`read_json` 加 `object_pairs_hook` 拒绝重复的键即可。配置由 root 所有、控制器自己写，优先级低。（2026-12-09 已在仓库实现并通过测试，2026-12-10 部署到 Mico-system。）
 
 ## WSL 机器上的印证记录
 
@@ -410,11 +410,11 @@ B 批于 2026-12-09 在本机完成正式重建。预检和正式重建各运行
 
 ### 2026-12-09 · 修订 D 与 VPS 下一版：实现、验证与 WSL 本机部署验收
 
-按用户 2026-12-09 给出的 Codex 计划（Claude 审阅后执行，并经另一独立代理逐文件复核）。WSL 修订 D 的细节见[脚本说明的“2026-12-09 修订 D”](WSL_TUN/scripts/xq-proxy/README.md#2026-12-09-修订-d)与[部署记录](WSL_TUN/WSL-全流量代理部署记录.md)，已于当日 19:06 由用户在 `workpcchris` 部署并通过验收；VPS 下一版见 [VPS 验证记录](VPS_TUN/VPS-用户级TUN一键部署-验证记录.md#2026-12-09-下一版仓库中尚未部署)，尚未在 Mico-system 上部署。
+按用户 2026-12-09 给出的 Codex 计划（Claude 审阅后执行，并经另一独立代理逐文件复核）。WSL 修订 D 的细节见[脚本说明的“2026-12-09 修订 D”](WSL_TUN/scripts/xq-proxy/README.md#2026-12-09-修订-d)与[部署记录](WSL_TUN/WSL-全流量代理部署记录.md)，已于当日 19:06 由用户在 `workpcchris` 部署并通过验收；VPS 2026-12-09 版见 [VPS 验证记录](VPS_TUN/VPS-用户级TUN一键部署-验证记录.md#2026-12-09-版2026-12-10-部署到-mico-system)，当时尚未在 Mico-system 上部署（2026-12-10 已部署，见文末）。
 
 - WSL：控制器 `51cacb56…`、`xq-proxy.service` `db2771ef…`，已登记进 `upgrade.py` 的 `RELEASES`（同一天的两版标为“修订 C”“修订 D”）。离线：控制器 189 项、升级工具 102 项、安装器 28 项、`proxy.bash` 8 项、`host-accept.py` 61 项，全部 OK。`netns-check.py` root 47 条 PASS（经 `sudo` 在新建的命名空间中运行）、rootless 39 条 PASS 和 1 条 SKIPPED。变异 29 处全部有测试失败。独立代理在 `umask 0000` 沙箱下重跑 WSL + VPS 全部 7 个离线套件（共 551 项）并逐行复核 30 个改动文件与本机环境配置，未发现代码缺陷。
 - WSL 本机实验与部署验收（`workpcchris`，+08:00）：部署前用临时单元核对 sing-box 1.14.4 在 `-c stdin` 时收到 `SIGHUP` 记 `reload service: decode config at stdin`、原实例照常运行，`-c /dev/stdin` 时照样重载，`StandardInput=file:` 由 systemd 以 root 打开；第 19 条在本机 6.18 内核上 LSRR、SSRR 的 `EPERM` 来自 `setsockopt` 的能力检查（没有 nft 规则的新命名空间里也一样），不是第 9、10 条。19:06 用户从干净的 OFF 执行 `upgrade.py --check`、`--install`（备份 `/var/backups/xq-proxy-before-upgrade-20261209T110647Z-41fd7157`，替换控制器与 `xq-proxy.service` 并 `daemon-reload`），OFF 验收 13 条 PASS；`xq_proxyon`（经真实 `POST /dns-query` 预检）开启后核心 `MainPID 94202`，执行 `sudo systemctl kill -s HUP xq-proxy.service` 后 `MainPID` 保持 `94202` 不变、服务 journal 记 `reload service: decode config at stdin`，紧接着 ON 验收 22 条 PASS；保持 ON 重启 WSL（给用户的步骤是 `wsl --shutdown`，实录里没有这条命令），19:09 虚拟机冷启动后 `boot-off completed: … controller 51cacb56db50` 复位为 OFF，再 `xq_proxyon` 后 ON 验收 22 条 PASS。
-- VPS：控制器 `fd481e73…`、服务单元 `ff31808e…`（**尚未部署到 Mico-system**）。离线：`test_lifecycle.py` 147 项、`test_portable.py` 16 项 OK（`dist/` 已重新生成）。root：`netns-check.py` 三身份 20 条 PASS，`core-check.py` 用真实 sing-box 1.14.4 从标准输入读配置 12 项 PASS（本机 WSL 内核，不是 Mico-system）。变异 16 处全部有测试失败。
+- VPS：控制器 `fd481e73…`、服务单元 `ff31808e…`（**2026-12-10 已部署到 Mico-system**，见文末）。离线：`test_lifecycle.py` 147 项、`test_portable.py` 16 项 OK（`dist/` 已重新生成）。root：`netns-check.py` 三身份 20 条 PASS，`core-check.py` 用真实 sing-box 1.14.4 从标准输入读配置 12 项 PASS（本机 WSL 内核，不是 Mico-system）。变异 16 处全部有测试失败。
 - 主机环境（同一计划的第一项）：`/etc/wsl.conf` 加 `appendWindowsPath=false`（保留互操作），`code`、`explorer.exe` 改由 `~/.local/bin` 中的链接提供，`.bashrc`、`.profile` 的 PATH 追加去重，见 [WSL 开发工具配置](WSL_TUN/WSL-开发工具配置.md)第 8 节；密钥迁出 `.bashrc`、fnm 去重和删除 16791 端口函数在 2026-12-04、12-05 已经做完。19:09 虚拟机冷启动后核对生效：`PATH` 中 `/mnt/` 项为 `0`，`node`/`npm`/`npx` 解析到 Linux fnm 路径，`code`/`explorer.exe` 解析到 `~/.local/bin` 链接，跑 `core-check.py` 产生的 `dummy0` 一并消失。
 
 ## 2026-12-07 审查记录（Docker 机器）
@@ -453,3 +453,7 @@ B 批于 2026-12-09 在本机完成正式重建。预检和正式重建各运行
     - 新 `status.py` 的联网检查不在 `--check` 的范围内（隔离容器只跑 `--local`）；代理在本容器以普通用户运行新版，默认和 `--udp` 都返回 0，「SOCKS5 上游转发」0.76 秒 `[PASS]`。旧入口下「核心进程」为 `[WARN]`，与预期一致。
     - 离线测试：入口 33、策略 30、诊断 46、安装 13、升级 43。
 - **正式升级（2026-12-07 14:01–14:02 UTC）**：宿主机 `bash upgrade.sh` 通过。日志与 `--check` 那次除时间戳、端口、进程号和连接编号外逐行相同，结尾换成备份与替换两行；核心 fd 0 的新断言第一次在真实容器里运行，通过。备份 `my-vscode-sandbox-20261207T140230Z` 里是 A 批（`c88f87f`）的四个文件。容器 14:02:31 UTC 重新启动后，在容器里以普通用户只读核对：四个文件与仓库逐字节相同；`docker-tun-status` 的 `--local` 11 项、默认 14 项、`--udp` 15 项全部 `[PASS]`，「核心进程」（PID 67，只保留 `NET_ADMIN`、`NET_RAW`，带 `no_new_privs`）和「SOCKS5 上游转发」（0.79–0.82 秒）都是 `[PASS]`。`docker ps` 在启动 17 秒时显示 `health: starting`，第一次 `HEALTHCHECK` 要到 60 秒，之后没有再看；`upgrade.sh` 收尾时以 root（与 `HEALTHCHECK` 同一身份）跑的默认诊断已通过，`--local` 以普通用户运行也通过。镜像没有重建，新文件只在容器写层。
+
+### 2026-12-10 · VPS 2026-12-09 版部署到 Mico-system
+
+部署前在 Mico-system 上重跑离线 147 + 16 项，以 root 跑 `netns-check.py`（三身份 20 条 PASS）和 `core-check.py`（真实 sing-box，12 项 PASS）。01:08 从干净的 OFF 替换控制器（`19b926ee9178` → `fd481e73a057`）和服务单元（`e2680aa0…` → `ff31808e…`），`daemon-reload` 后开启：`on`、`check`、`status` 都返回 0，核心换成新进程（`2573772` → `1648180`）。`systemctl kill -s HUP` 之后核心 PID 和 `NRestarts` 不变，journal 为 `reload service: decode config at stdin: unexpected end of JSON input`，表 `20261` 的路由仍在，与 WSL 修订 D 的做法和结果一致。nft 规则文本、策略规则和路由不变。经过与回退命令见 [归档说明](VPS_TUN/scripts/xq-user-proxy/README.md#2026-12-10-部署-2026-12-09-版控制器与服务单元)。没有做：`Restart=always` 的真实自动重启、换二进制修复路径的真机演练。

@@ -188,9 +188,9 @@ root 验收（2026-12-06，Mico-system，Ubuntu 22.04）：`sudo unshare --net p
 
 仍没有做的：在第二台新 VPS 上用安装器完整安装；`Restart=always` 在真实 systemd 下的自动重启（本次部署没有杀核心验证）。
 
-## 2026-12-09 下一版（仓库中，尚未部署）
+## 2026-12-09 版（2026-12-10 部署到 Mico-system）
 
-按 [TUN 方案对比](../TUN方案对比.md) VPS 清单「2026-12-07 新增」的第 7、8、9（前四项）、10、11 条修改，只在仓库中实现并测试，没有部署到 Mico-system。nft 规则文本、策略规则和路由不变；控制器 SHA256 `fd481e73a0578a1b2420918e119953e0c54acdd78c7d38651e1652a36f27fe46`，服务单元 `ff31808ea9764009b20d310c919e4cb6343f08dd08b64579feb72f7945935506`。
+按 [TUN 方案对比](../TUN方案对比.md) VPS 清单「2026-12-07 新增」的第 7、8、9（前四项）、10、11 条修改；2026-12-09 在仓库中实现并测试，2026-12-10 部署到 Mico-system（见本节末尾）。nft 规则文本、策略规则和路由不变；控制器 SHA256 `fd481e73a0578a1b2420918e119953e0c54acdd78c7d38651e1652a36f27fe46`，服务单元 `ff31808ea9764009b20d310c919e4cb6343f08dd08b64579feb72f7945935506`。
 
 - 第 7 条：修复式开启要停掉运行中的核心时（例如换了 sing-box 二进制），先用 `sing-box check` 核对磁盘上的二进制和配置；不通过就拒绝，旧核心连同 TUN 和路由照常运行。配置由 `check_config()` 核对过，所以报错指明是二进制不接受控制器生成的配置（二进制在核心启动之后被替换时也写明）。没有运行中的核心要停时不多做这一步。
 - 第 8 条：替身 TLS 在连接里还有没读的字节时失败，像真实的握手一样。绑定地址的用例改为 IPv4、名字、IPv6 三种，各自整块和分两块到达；多读一个字节算 TLS 服务器的，握手失败；另加未知地址类型（ATYP 5）的用例。控制器原本就拒绝未知 ATYP，这一条只改测试。
@@ -206,3 +206,5 @@ root 验收（2026-12-06，Mico-system，Ubuntu 22.04）：`sudo unshare --net p
 - 变异：手工逐处改坏 16 处（控制器 14 处、服务单元 2 处），每处单独一份副本，全部有测试失败。变异脚本和结果在 `/home/wsl/xq-verify/vps-mut/`。
 
 部署时（在 Mico-system 上由管理员执行）：替换控制器和服务单元需要 `systemctl daemon-reload`，单元的改动要到核心下次启动才生效；从干净的 OFF 替换、再 `xq_proxyon` 最简单。Mico-system 是 Ubuntu 22.04（systemd 249），支持 `StandardInput=file:`。部署后可核对：`sudo systemctl kill -s HUP xq-user-proxy.service` 之后核心 PID 不变，服务 journal 有 `reload service: decode config at stdin`，`xq_proxystatus` 仍返回 0。
+
+部署（2026-12-10，Mico-system，Ubuntu 22.04、systemd 249、内核 6.8）：部署前在本机重跑离线 147 + 16 项，以及 root 下的 `netns-check.py`（三身份 20 条 PASS）和 `core-check.py --core /usr/local/lib/xq-user-proxy/bin/sing-box`（12 项 PASS），本机早已加载 `dummy` 模块，没有在宿主留下 dummy 接口。01:08 从干净的 OFF 替换控制器和服务单元、`daemon-reload` 后开启：`on`、`check`、`status` 返回 0，核心 `MainPID` `2573772` → `1648180`。`systemctl kill -s HUP` 之后 `MainPID`、`NRestarts` 不变，journal 为 `reload service: decode config at stdin: unexpected end of JSON input`，表 `20261` 的路由仍在，`check` 返回 0。经过、备份和回退命令见[归档说明](scripts/xq-user-proxy/README.md#2026-12-10-部署-2026-12-09-版控制器与服务单元)。仍没有做的：`Restart=always` 的真实自动重启、换二进制修复路径的真机演练、第二台新 VPS 上的完整安装。

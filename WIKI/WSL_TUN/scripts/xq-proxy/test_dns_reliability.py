@@ -927,7 +927,15 @@ class FakeKernel:
 
             def sendall(self, data):
                 attempt['request'] = data
-                query = base64.urlsafe_b64decode(re.search(rb'\?dns=([A-Za-z0-9_-]+) ', data).group(1) + b'==')
+                # As sing-box sends DoH, and the server that takes nothing else (2026-12-09, item 22):
+                # POST of the DNS message; anything else is answered 405.
+                head, _, query = data.partition(b'\r\n\r\n')
+                lines = head.split(b'\r\n')
+                fields = dict(line.split(b': ', 1) for line in lines[1:] if b': ' in line)
+                if (lines[0] != b'POST /dns-query HTTP/1.0' or fields.get(b'Content-Type') != b'application/dns-message'
+                        or fields.get(b'Content-Length') != str(len(query)).encode() or len(query) < 12):
+                    self.reply = b'HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\n\r\n'
+                    return
                 given = kernel.doh_reply
                 if given is None:
                     answer = query[:2] + struct.pack('!HHHHH', 0x8180, 1, 1, 0, 0) + query[12:]
@@ -963,9 +971,9 @@ class FakeKernel:
         stderr = io.StringIO()
         modules = {'socket': SimpleNamespace(create_connection=create_connection, inet_aton=socket.inet_aton),
                    'sys': SimpleNamespace(stderr=stderr, exit=sys.exit)}
-        if source.startswith('import base64, os, socket, ssl, struct, sys, time\n'):
+        if source.startswith('import os, socket, ssl, struct, sys, time\n'):
             attempt['doh'] = True
-            modules.update(base64=base64, struct=struct, time=time, os=SimpleNamespace(urandom=os.urandom),
+            modules.update(struct=struct, time=time, os=SimpleNamespace(urandom=os.urandom),
                            ssl=SimpleNamespace(create_default_context=Context, SSLEOFError=ssl.SSLEOFError,
                                                SSLError=ssl.SSLError))
 
@@ -1527,9 +1535,10 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(attempt['greeting'], b'\x05\x01\x00')
         self.assertEqual(attempt['connect'], b'\x05\x01\x00\x01' + socket.inet_aton('1.1.1.1') + b'\x01\xbb')
         self.assertEqual(attempt['server_hostname'], 'cloudflare-dns.com')
-        self.assertRegex(attempt['request'], rb'^GET /dns-query\?dns=[A-Za-z0-9_-]+ HTTP/1\.0\r\n'
-                                             rb'Host: cloudflare-dns\.com\r\nAccept: application/dns-message\r\n'
-                                             rb'Connection: close\r\n\r\n$')
+        head, _, query = attempt['request'].partition(b'\r\n\r\n')
+        self.assertEqual(head, b'POST /dns-query HTTP/1.0\r\nHost: cloudflare-dns.com\r\nAccept: application/dns-message\r\n'
+                               b'Content-Type: application/dns-message\r\nContent-Length: 29\r\nConnection: close')
+        self.assertEqual(query[2:], struct.pack('!HHHHH', 0x0100, 1, 0, 0, 0) + b'\x07example\x03com\x00\x00\x01\x00\x01')
 
     def handshake_index(self):
         return self.call_index(lambda call: call[0] == 'runuser')
@@ -1574,8 +1583,9 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse([call for call in self.kernel.calls
                           if call[:2] in (('systemctl','restart'), ('systemctl','stop'))])
 
-    def assert_clean_on_refused(self, cause):
-        """A clean OFF is exactly as before; the entry point names the cause and gives no OFF hint."""
+    def assert_clean_on_refused(self, cause, status_issue=None):
+        """A clean OFF is exactly as before; the entry point names the cause and gives no OFF hint.
+        status_issue: what status OFF names that keeps ON from starting, if it sees it (item 20d)."""
         before = self.world()
         code, out, err = self.run_entry('on')
         self.assertFalse(self.enabled.exists(), 'a refused first ON left the ON marker behind')
@@ -1588,6 +1598,12 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.syslog.records, [(syslog.LOG_ERR, 'controller failed: ' + cause + UNCHANGED)])
         # What was left alone is still a clean OFF.
         result, output = self.capture('status')
+        if status_issue is not None:
+            self.assertEqual(result, 1, output)
+            self.assertIn('代理状态：OFF，但开启会被拒绝', output)
+            self.assertEqual([line for line in output.splitlines() if line.startswith('检查异常')],
+                             ['检查异常：' + status_issue])
+            return
         self.assertEqual(result, 0, output)
         self.assertIn('代理状态：已关闭（恢复原网络）', output)
         self.assertNotIn('检查异常', output)
@@ -2027,7 +2043,7 @@ class ControllerTests(unittest.TestCase):
             self.assertIn('代理状态：OFF，但开启会被拒绝', output)
             self.assertEqual([line for line in output.splitlines() if line.startswith('检查异常：')],
                              ['检查异常：' + FOREIGN_IN_ZONE.format(1)])
-            self.assertIn('建议执行：先处理上面列出的问题（xq_proxyoff 不会删除不属于本功能的连接），再执行 xq_proxyon', output)
+            self.assertIn('建议执行：先处理上面列出的问题（xq_proxyoff 不会删除不属于本功能的连接或网络接口），再执行 xq_proxyon', output)
             # OFF takes what is its own and leaves the rest: it has completed, and says what is in the way.
             result, output = self.capture('off')
             self.assertEqual(result, 0, output)
@@ -2178,12 +2194,14 @@ class ControllerTests(unittest.TestCase):
             self.kernel.mapping_list_errors = [None, 'conntrack v1.4.8 (conntrack-tools): Operation not permitted']
             result, output = self.capture('off')
             self.assertEqual(result, 1, output)
-            self.assertIn('代理状态：OFF，但存在残留配置', output)
+            # Revision D (item 20a): what cannot be listed is not called residue found.
+            self.assertIn('代理状态：OFF，但无法核实是否还有残留', output)
             self.assertIn('检查异常：无法列出本功能 DNS conntrack 映射：conntrack v1.4.8 (conntrack-tools): '
                           'Operation not permitted', output)
             self.assertNotIn(ZONE_AFTER_OFF, output)
             self.assertEqual(self.syslog.records[-1],
-                             (syslog.LOG_WARNING, 'off completed: residual configuration detected' + OFF_DONE + '; ' + CONTROLLER_ID))
+                             (syslog.LOG_WARNING, 'off completed: could not verify that nothing is left' + OFF_DONE + '; '
+                              + CONTROLLER_ID))
 
     def test_on_refuses_foreign_dns_port_listener(self):
         with self.subTest('another process while the core holds 127.0.0.1:40'):
@@ -2986,10 +3004,12 @@ class ControllerTests(unittest.TestCase):
         unit = CONTROLLER.with_name('xq-proxy.service').read_text().splitlines()
         installed = runpy.run_path(str(CONTROLLER), run_name='unit_check')
         lines = [line for line in unit if line.startswith(('ExecStartPre=', 'ExecStart=', 'ExecStartPost=',
-                                                           'ConditionPathExists='))]
+                                                           'ConditionPathExists=', 'StandardInput='))]
+        # Revision D (item 17): the configuration prepare checked, on standard input, read once.
         self.assertEqual(lines, ['ConditionPathExists=' + str(installed['ENABLED']),
                                  f'ExecStartPre=+{installed["INSTALLED"]} prepare',
-                                 'ExecStart=/usr/bin/sing-box run -c ' + str(installed['CONF']),
+                                 'StandardInput=file:' + str(installed['CONF']),
+                                 'ExecStart=/usr/bin/sing-box run -c stdin',
                                  f'ExecStartPost=+{installed["INSTALLED"]} attach'])
         self.assertEqual(installed['INSTALLED'], '/usr/local/sbin/xq-proxyctl')
 
@@ -3564,7 +3584,8 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(self.kernel.main_pid, pid)
 
     def test_on_clears_a_start_limit_before_it_starts_the_core(self):
-        # Without reset-failed the simulated systemd refuses, as the real one does after StartLimitBurst.
+        # Without reset-failed the simulated systemd refuses, as the real one does after StartLimitBurst
+        # with a unit loaded before 2026-12-04 revision A; the unit has had no start limit since.
         self.kernel.start_limited = True
         self.assertEqual(self.kernel.run(given(RESTART), check=False).stderr, START_LIMIT_HIT)
         for prepare in ('clean OFF', 'stopped core while ON'):
@@ -4816,6 +4837,10 @@ class ControllerTests(unittest.TestCase):
              '本地 DNS TCP/UDP 40 监听不完整'),
             ('conntrack removed', lambda: self.conntrack.unlink(), '缺少 conntrack，无法安全关闭 DNS 接管'),
             ('core config drifted', lambda: self.config.write_text('{}\n'), '代理核心配置偏离预期'),
+            # 2026-12-09 (revision D, item 23): json.loads alone takes the last "route" for the whole.
+            ('a repeated key', lambda: self.config.write_text(json.dumps(self.g['config'](self.state), indent=2).replace(
+                '\n  "route": ', '\n  "route": {"auto_detect_interface": true},\n  "route": ', 1)),
+             "代理核心配置偏离预期（对象中有重复的键 'route'）"),
             ('core not reloaded', lambda: self.write_record(config_digest='0'*64), '当前核心尚未加载最新配置'),
             ('core binary replaced', lambda: self.core_binary.write_bytes(b'other\n'), '代理核心二进制已变化，需要重启加载'),
             ('core config missing', lambda: self.config.unlink(), '代理核心配置或二进制不可检查'),
@@ -6190,8 +6215,13 @@ class ControllerTests(unittest.TestCase):
     def test_prepare_starts_no_core_on_a_configuration_this_controller_did_not_generate(self):
         extra = json.loads(self.config.read_text())
         extra['outbounds'].append({'type': 'direct', 'tag': 'direct'})
+        wanted = json.dumps(self.g['config'](self.state), indent=2)
+        repeated = wanted.replace('\n  "route": ', '\n  "route": {"auto_detect_interface": true},\n  "route": ', 1)
+        self.assertEqual(json.loads(repeated), json.loads(wanted))     # what Python alone would take for it
         cases = (('another outbound beside Karing\'s', json.dumps(extra, indent=2) + '\n'),
                  ('not JSON', '{"outbounds": ['),
+                 # 2026-12-09 (revision D, item 23): sing-box merges the two, Python keeps the last.
+                 ('a repeated key, the last of them as generated', repeated + '\n'),
                  ('for another gateway', json.dumps(self.g['config'](dict(self.state, host='172.21.32.9')), indent=2) + '\n'))
         for label, text in cases:
             with self.subTest(label):
@@ -6212,8 +6242,8 @@ class ControllerTests(unittest.TestCase):
             self.reset()
             initial = self.config.read_bytes()
             loads = json.loads
-            def mutate_after_read(data):
-                parsed = loads(data)
+            def mutate_after_read(data, **options):
+                parsed = loads(data, **options)
                 # Mutate the file on disk after prepare() read it once: prepare() must hash the bytes it read.
                 self.config.write_bytes(initial + b'\n')
                 return parsed
@@ -6300,7 +6330,9 @@ class ControllerTests(unittest.TestCase):
         self.make_off()
         self.kernel.foreign_links = ['xq-tun']
         self.assert_clean_on_refused('已有名为 xq-tun 的网络接口，而代理核心没有运行：它不是本功能的；拒绝启用。'
-                                     '请先查明是哪个程序创建了它（ip -d link show xq-tun）')
+                                     '请先查明是哪个程序创建了它（ip -d link show xq-tun）',
+                                     status_issue='已有名为 xq-tun 的网络接口，而代理核心没有运行：它不是本功能的；'
+                                                  'xq_proxyon 会因此拒绝启用。请先查明是哪个程序创建了它（ip -d link show xq-tun）')
         self.assertEqual(self.kernel.handshakes, [])
         # Empty stdout from ip -j link show is an error, never taken for no links.
         self.kernel.foreign_links = []
@@ -6990,6 +7022,96 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual((code, err), (0, ''), out)
         self.assertIn('运行期标记：不存在（OFF）', out)
         self.assertEqual(self.syslog.records, [])
+
+    def test_revision_d_off_status_tells_unverifiable_from_residue(self):
+        """2026-12-09 (revision D, item 20a): an OFF whose listing fails is "cannot be checked", not
+        residue to clean up with xq_proxyoff; with residue found as well it is residue."""
+        rules = self.g['rules']
+
+        def no_ipv4_listing(family):
+            if family == '-4':
+                raise RuntimeError('ip -N -j -4 rule show 失败（exit 1）')
+            return rules(family)
+        self.make_off()
+        self.g['rules'] = no_ipv4_listing
+        outcome = {}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            result = self.g['status'](outcome)
+        output = out.getvalue()
+        self.assertEqual(result, 1, output)
+        self.assertIn('代理状态：OFF，但无法核实是否还有残留', output)
+        self.assertIn('检查异常：无法列出 -4 策略路由：ip -N -j -4 rule show 失败（exit 1）', output)
+        self.assertIn('建议执行：先查明上面无法核实的原因（列出它们的命令能否执行），再执行 xq_proxystatus 复查', output)
+        self.assertNotIn('xq_proxyoff 清理残留配置', output)
+        self.assertTrue(outcome['residue'], 'OFF still does not call it clean')
+        with self.subTest('residue found beside it'):
+            self.kernel.rules6.append({'priority': 18402, 'src': 'all', 'iif': 'lo', 'table': '20260'})
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('代理状态：OFF，但存在残留配置', output)
+            self.assertIn('建议执行：xq_proxyoff 清理残留配置', output)
+
+    def test_revision_d_off_status_names_a_tun_of_someone_elses(self):
+        """2026-12-09 (revision D, item 20d): a device of the TUN's name with no core running is what a
+        first ON refuses; status OFF names it, as what keeps ON from starting, not as residue."""
+        self.make_off()
+        self.kernel.foreign_links = ['xq-tun']
+        outcome = {}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            result = self.g['status'](outcome)
+        output = out.getvalue()
+        self.assertEqual(result, 1, output)
+        self.assertIn('代理状态：OFF，但开启会被拒绝', output)
+        self.assertIn('检查异常：已有名为 xq-tun 的网络接口，而代理核心没有运行：它不是本功能的；xq_proxyon 会因此拒绝启用。'
+                      '请先查明是哪个程序创建了它（ip -d link show xq-tun）', output)
+        self.assertIn('建议执行：先处理上面列出的问题（xq_proxyoff 不会删除不属于本功能的连接或网络接口），再执行 xq_proxyon', output)
+        self.assertFalse(outcome['residue'], 'not this feature\'s: an OFF over it completes')
+        with self.subTest('as the first ON judges it'):
+            self.assertRaisesRegex(RuntimeError, '^已有名为 xq-tun 的网络接口，而代理核心没有运行：它不是本功能的；拒绝启用。',
+                                   self.g['foreign_tun'])
+        with self.subTest('links that cannot be listed'):
+            def failed():
+                raise RuntimeError('ip -j link show 失败')
+            with mock.patch.dict(self.g, {'tun_exists': failed}):
+                result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('检查异常：无法检查是否已有名为 xq-tun 的网络接口（ip -j link show 失败），xq_proxyon 会因此拒绝启用', output)
+        with self.subTest('the TUN of a core still running is the core\'s'):
+            self.reset()
+            self.enabled.unlink()           # the switch OFF, the core and its TUN not yet gone: residue
+            self.assertTrue(self.kernel.core and self.kernel.link_up)
+            result, output = self.capture('status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('代理状态：OFF，但存在残留配置', output)
+            self.assertNotIn('已有名为 xq-tun 的网络接口', output)
+        with self.subTest('none there: clean'):
+            self.reset()
+            self.make_off()
+            result, output = self.capture('status')
+            self.assertEqual(result, 0, output)
+            self.assertIn('代理状态：已关闭（恢复原网络）', output)
+
+    def test_revision_d_off_quick_status_leaves_someone_elses_routing_to_them(self):
+        """2026-12-09 (revision D, item 20c): OFF --quick fails on wrong routing only into this feature's
+        TUN or table; a VPN's is a note, as the full status does not count it either."""
+        self.make_off()
+        result, output = self.capture('quick_status')
+        self.assertEqual(result, 0, output)
+        self.add_rules('-4', {'priority': 5270, 'src': 'all', 'table': '52'})
+        self.kernel.foreign_route_devices = {'52': 'tailscale0'}
+        result, output = self.capture('quick_status')
+        self.assertEqual(result, 0, output)
+        self.assertIn('提示：OFF 态 UID 65534 到公网 1.1.1.1 实际走 tailscale0（表 52），不是本功能的 xq-tun 或表 20260：'
+                      '多半是 VPN 等其他程序的路由，不算本功能的残留', output)
+        self.assertNotIn('快速检查异常', output)
+        result, output = self.capture('status')
+        self.assertEqual(result, 0, output)
+        with self.subTest('into a device of the TUN\'s name'):
+            self.kernel.foreign_route_devices = {'52': 'xq-tun'}
+            result, output = self.capture('quick_status')
+            self.assertEqual(result, 1, output)
+            self.assertIn('快速检查异常：内核选路不符：OFF 态 UID 65534 到公网 1.1.1.1，实际走 xq-tun（表 52），应走 eth0（表 main）',
+                          output)
 
     def is_mutation(self, call):
         return call in self.mutations_of([call])

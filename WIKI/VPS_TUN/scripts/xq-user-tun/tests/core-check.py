@@ -340,7 +340,10 @@ class Unit:
             self.scope['prepare']()
         except REFUSALS as error:
             return 1, f'ExecStartPre: {error}'
-        self.process = subprocess.Popen([self.core, 'run', '-c', config], stdout=subprocess.DEVNULL, stderr=self.log)
+        # As the unit runs it (2026-12-09): the configuration on standard input, read once.
+        with open(config, 'rb') as stdin:
+            self.process = subprocess.Popen([self.core, 'run', '-c', 'stdin'], stdin=stdin,
+                                            stdout=subprocess.DEVNULL, stderr=self.log)
         try:                                                      # ExecStartPost
             self.scope['attach']()
         except REFUSALS as error:

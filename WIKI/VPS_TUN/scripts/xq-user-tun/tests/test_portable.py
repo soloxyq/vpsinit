@@ -172,7 +172,9 @@ class PortableTests(unittest.TestCase):
         # The rules let exactly the unit's user answer from that port.
         self.assertEqual((options['User'], controller.CORE_UID), ('root', 0))
         # What `on` has checked before its first change is the core that the unit then starts.
-        self.assertEqual(options['ExecStart'], f'{controller.CORE} run -c {controller.CONFIG}')
+        # 2026-12-09 (VPS #9): on standard input, read once, so that a SIGHUP cannot make the core reload.
+        self.assertEqual(options['StandardInput'], f'file:{controller.CONFIG}')
+        self.assertEqual(options['ExecStart'], f'{controller.CORE} run -c stdin')
 
     def test_installer_and_controller_agree_on_dns_port_and_classifier(self):
         shipped = installer.package_controller()

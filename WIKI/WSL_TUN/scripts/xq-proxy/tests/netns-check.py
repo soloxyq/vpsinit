@@ -522,10 +522,15 @@ if kind=='srh':
     s.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_RTHDR,srh)
 else:
     s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
-    # Type, length 7, pointer 4 and the first hop, then the end of the options.
-    s.setsockopt(socket.IPPROTO_IP,socket.IP_OPTIONS,bytes([{'lsrr':0x83,'ssrr':0x89}[kind],7,4])+socket.inet_aton(hop)+b'\0')
+    # Type, length 7, pointer 4 and the first hop, then the end of the options. The kernel may refuse
+    # the option itself (stage "option"): 6.18 does without CAP_NET_RAW, whatever the firewall.
+    try:
+        s.setsockopt(socket.IPPROTO_IP,socket.IP_OPTIONS,bytes([{'lsrr':0x83,'ssrr':0x89}[kind],7,4])+socket.inet_aton(hop)+b'\0')
+    except OSError as exc:
+        print(json.dumps({'reply':None,'stage':'option','error':type(exc).__name__,'errno':exc.errno}))
+        sys.exit(0)
 s.settimeout(0.7)
-result={}
+result={'stage':'send'}
 try:
     s.sendto(b'query',(dest,int(port)))
     result['reply']=s.recv(4096).decode()
@@ -570,6 +575,11 @@ def probe(uid, address, port=53, *, tcp=False, source='-', sport=0, device='-'):
 def expect(result, label, context):
     expected = None if label is None else label + ':query'
     assert result.get('reply') == expected, f'{context}: {result!r}, expected {expected!r}'
+
+
+def neighbours(device, address):
+    """The neighbour entries of address on device, whatever their state (INCOMPLETE, FAILED, ...)."""
+    return json.loads(run([IP, '-j', 'neigh', 'show', 'dev', device, 'to', address]) or '[]')
 
 
 def last_rule_hits(chain='output'):
@@ -649,6 +659,13 @@ def identify(full):
                       'rootless (unshare --user --map-root-user --net)'), flush=True)
 
 
+def namespace_identity(path):
+    """A namespace is its nsfs inode: two processes share one when their ns file has the same device
+    and inode (2026-12-09, item 12: no longer the whole stat result)."""
+    info = os.stat(path)
+    return info.st_dev, info.st_ino
+
+
 def main():
     full = initial_user_namespace()
     identify(full)
@@ -656,7 +673,7 @@ def main():
         raise SystemExit('Refusing to run without root in the namespace: ' + USAGE)
     # In a user namespace of its own this process can change no network namespace but
     # the ones that user namespace owns; the only-lo check below refuses any not fresh.
-    if full and os.stat('/proc/self/ns/net') == os.stat('/proc/1/ns/net'):
+    if full and namespace_identity('/proc/self/ns/net') == namespace_identity('/proc/1/ns/net'):
         raise SystemExit('Refusing host network: ' + USAGE)
     interfaces = json.loads(run([IP, '-j', 'link', 'show']))
     if [item['ifname'] for item in interfaces] != ['lo']:
@@ -3106,16 +3123,21 @@ def source_route(ctl, scope, full):
              ('srh', PUBLIC6, 9996, ULA_WIN))
     exits = ('lsrr_wan', 'ssrr_wan', 'rt_wan')
 
-    # The kernel lets only CAP_NET_RAW set an IPv4 source route (IP_OPTIONS with LSRR or SSRR is EPERM
-    # without it), so uid 0 sends those: an application to the guard in both modes (as root the core is
-    # CORE_UID; rootless the guard is NOBODY's). An IPv6 routing header needs no capability: the
-    # application UID sends it, as any process could.
+    # uid 0 sends the IPv4 source routes: an application to the guard in both modes (as root the core is
+    # CORE_UID; rootless the guard is NOBODY's), and allowed to set them on every kernel. An IPv6 routing
+    # header needs no capability: the application UID sends it, as any process could. 2026-12-09 (item
+    # 19): the application UID sends the IPv4 ones too. 6.18 (WSL) refuses it the option itself without
+    # CAP_NET_RAW (EPERM from setsockopt, in a namespace without any nft as well); a kernel that lets it
+    # set them (5.4 did, on the Docker host) must find its datagram refused at the guard's reject.
     def sender(kind):
         return on.app if kind == 'srh' else 0
 
-    def sent(kind, destination, port, hop):
-        return json.loads(run([sys.executable, '-I', '-c', SOURCE_ROUTED, str(sender(kind)), destination,
-                               str(port), hop, kind]))
+    def sent(kind, destination, port, hop, uid=None):
+        return json.loads(run([sys.executable, '-I', '-c', SOURCE_ROUTED,
+                               str(sender(kind) if uid is None else uid), destination, str(port), hop, kind]))
+
+    app_cases = (('lsrr', PUBLIC, 9999, WIN), ('ssrr', PUBLIC, 9999, WIN)) if full else ()
+    option_refused = {}
 
     def accepted():
         """What the private-range accepts of sockets have let out since the guard was loaded: IPv4, IPv6."""
@@ -3133,8 +3155,15 @@ def source_route(ctl, scope, full):
             assert route_get(hop, uid=sender(kind), family='-6' if ':' in hop else '-4')[1]['dev'] == 'test-wan', hop
             before = rule_hits('output', rejects[kind])
             result = sent(kind, destination, port, hop)
-            assert (result['reply'], result.get('errno')) == (None, errno.EPERM), (kind, hop, result)
+            assert (result['stage'], result['reply'], result.get('errno')) == ('send', None, errno.EPERM), \
+                (kind, hop, result)
             assert rule_hits('output', rejects[kind]) == before + 1, (kind, hop)
+        for kind, destination, port, hop in app_cases:
+            before = rule_hits('output', rejects[kind])
+            result = sent(kind, destination, port, hop, on.app)
+            assert (result['reply'], result.get('errno')) == (None, errno.EPERM), ('application', kind, result)
+            option_refused[kind] = result['stage'] == 'option'
+            assert rule_hits('output', rejects[kind]) == before + (0 if option_refused[kind] else 1), ('application', kind)
         assert accepted() == lan and counted(*exits) == (0, 0, 0), (accepted(), lan, counted(*exits))
         assert win.answered() == []
         print('PASS: while ON, a non-core datagram to a public address source-routed by a private first hop '
@@ -3143,6 +3172,12 @@ def source_route(ctl, scope, full):
               'ULA, from the application UID) is refused at the guard\'s '
               'source-route reject of its kind (EPERM), ahead of the private-range accepts; none of it leaves by '
               'the physical interface', flush=True)
+        if app_cases:
+            print('PASS: the application UID\'s IPv4 loose and strict source routes by the Windows host: '
+                  + ('this kernel refuses it the option itself (setsockopt EPERM without CAP_NET_RAW), nothing sent'
+                     if all(option_refused.values()) else
+                     'refused at the guard\'s source-route reject of its kind (EPERM on send)'
+                     if not any(option_refused.values()) else f'mixed: option refused {option_refused}'), flush=True)
 
         guard = on.guard()
         for rule in rejects.values():
@@ -3154,6 +3189,20 @@ def source_route(ctl, scope, full):
         assert all(counted(*exits)) and all(accepted()), (counted(*exits), accepted())
         print('PASS: control: without the source-route rejects the same datagrams leave by the physical interface, '
               'by the private-range accepts', flush=True)
+        if app_cases:
+            # Without the guard's rejects: a refused option is the kernel's own refusal, not the guard's.
+            for kind, destination, port, hop in app_cases:
+                before = counted(*exits)
+                result = sent(kind, destination, port, hop, on.app)
+                if option_refused[kind]:
+                    assert (result['stage'], result.get('errno')) == ('option', errno.EPERM), ('control', kind, result)
+                    assert counted(*exits) == before, ('control', kind)
+                else:
+                    assert result['stage'] == 'send' and result.get('errno') != errno.EPERM, ('control', kind, result)
+                    assert counted(*exits) != before, ('control', kind)
+            print('PASS: control: without the source-route rejects the application UID\'s IPv4 source routes '
+                  + ('are still refused the option by the kernel (EPERM): the refusal is not the guard\'s'
+                     if all(option_refused.values()) else 'leave by the physical interface'), flush=True)
     finally:
         if on is not None:
             on.close()
@@ -3263,11 +3312,22 @@ def exercise(ctl):
                    'private DNS service loss must fail closed')
         tun.close()
         blocked_before = reject_hits()
+        assert neighbours('test-wan', '203.0.113.10') == [], 'a neighbour entry before the probe'
         expect(probe(0, '203.0.113.10', 443, tcp=True, device='test-wan'), None,
                'TUN loss must not allow forced physical egress')
         assert reject_hits() > blocked_before, 'Physical egress probe did not hit the guard'
+        # 2026-12-09 (item 20g): refused at the output hook, the SYN never reached neighbour resolution.
+        assert neighbours('test-wan', '203.0.113.10') == [], 'the refused SYN left a neighbour entry'
         run([NFT, 'list', 'table', 'inet', TABLE])
         print('PASS: DNS listener/TUN loss preserves the independent fail-closed guard', flush=True)
+        # Control: with the guard gone the same socket's SYN is sent, on-link, so the kernel first
+        # solicits 203.0.113.10 on the physical interface: the entry the acceptance looks for.
+        run([NFT, 'delete', 'table', 'inet', TABLE])
+        probe(0, '203.0.113.10', 443, tcp=True, device='test-wan')
+        found = neighbours('test-wan', '203.0.113.10')
+        assert found, 'control: no neighbour entry without the guard'
+        print('PASS: the guard\'s refusal of a SYN bound to the physical interface leaves no neighbour entry there; '
+              f'control: without the guard the same SYN leaves one ({"/".join(found[0].get("state", [])) or "no state"})', flush=True)
     finally:
         if persistent is not None:
             persistent.close()

@@ -86,6 +86,10 @@ DOH_NAME = 'cloudflare-dns.com'
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C'}
 
 
+class CommandTimeout(RuntimeError):
+    """A command that did not end in time: not a missing tool nor a listing that failed (2026-12-09, VPS #9)."""
+
+
 def run(args, *, check=True, data=None, timeout=30):
     try:
         result = subprocess.run(args, env=ENV, input=data, text=True,
@@ -93,7 +97,7 @@ def run(args, *, check=True, data=None, timeout=30):
     except subprocess.TimeoutExpired:
         # An ordinary failure, never a traceback. A timeout during the checks is reported by status as
         # its anomaly; one in the lines status prints before them ends it with the error on stderr.
-        raise RuntimeError(' '.join(args) + f': 超过 {timeout} 秒没有结束') from None
+        raise CommandTimeout(' '.join(args) + f': 超过 {timeout} 秒没有结束') from None
     if check and result.returncode:
         raise RuntimeError(' '.join(args) + ': ' + result.stderr.strip())
     return result
@@ -110,10 +114,21 @@ def trusted(path, *, directory=False):
         raise RuntimeError(f'管理路径类型异常：{path}')
 
 
+def unique_keys(pairs):
+    """One JSON object, refused when a key repeats: Python keeps the last of them, sing-box merges
+    them, so the two would read different configurations (2026-12-09, VPS #11)."""
+    found = {}
+    for key, value in pairs:
+        if key in found:
+            raise ValueError(f'对象中有重复的键 {key!r}')
+        found[key] = value
+    return found
+
+
 def read_json(path):
     """The administrator's JSON file at `path`; one that cannot be read as JSON is named in the error."""
     try:
-        return json.loads(path.read_text())
+        return json.loads(path.read_text(), object_pairs_hook=unique_keys)
     except (ValueError, RecursionError) as error:
         raise RuntimeError(f'{path} 无法作为 JSON 读取（{error}）') from None
 
@@ -743,17 +758,25 @@ def preflight():
                                    '请先确认没有其他服务占用它') from None
 
 
+def core_complaint():
+    """What sing-box check says against CONFIG, or None when it accepts it."""
+    result = run([CORE, 'check', '--disable-color', '-c', str(CONFIG)], check=False)
+    return result.stderr.strip() if result.returncode else None
+
+
 def check_core():
     """The core accepts its configuration; otherwise it would be found out with the owner already blocked."""
-    result = run([CORE, 'check', '--disable-color', '-c', str(CONFIG)], check=False)
-    if result.returncode:
-        raise RuntimeError(f'sing-box check 不接受 {CONFIG}（{result.stderr.strip()}）；拒绝开启，尚未改动网络（仍是直连）')
+    complaint = core_complaint()
+    if complaint is not None:
+        raise RuntimeError(f'sing-box check 不接受 {CONFIG}（{complaint}）；拒绝开启，尚未改动网络（仍是直连）')
 
 
-def receive(link, size):
-    """Up to `size` bytes from `link`, however they are split; fewer only when the peer closes."""
+def receive(link, size, remaining):
+    """Up to `size` bytes from `link`, however they are split; fewer only when the peer closes. Each
+    read waits only for what is left of the probe's deadline (remaining(), 2026-12-09, VPS #9)."""
     data = b''
     while len(data) < size:
+        link.settimeout(remaining())
         part = link.recv(size - len(data))
         if not part:
             break
@@ -782,26 +805,26 @@ def check_upstream():
             raise TimeoutError('8 秒内没有完成')
         return left
     try:
-        with socket.create_connection((HOST, PORT), timeout=4) as link:
+        with socket.create_connection((HOST, PORT), timeout=min(4, remaining())) as link:
             link.settimeout(remaining())
             link.sendall(b'\x05\x01\x00')
-            answer = receive(link, 2)
+            answer = receive(link, 2, remaining)
             if answer != b'\x05\x00':
                 raise RuntimeError(f'上游 {HOST}:{PORT} 没有按无认证的 SOCKS5 应答（收到 {answer.hex() or "空"}）' + refusal)
+            link.settimeout(remaining())        # first: time already gone is the greeting's
             failed, hint = f'上游 {HOST}:{PORT} 没有转发到 {target}', '，节点可能不可用'
-            link.settimeout(remaining())
             link.sendall(b'\x05\x01\x00\x01' + socket.inet_aton(PROBE) + (443).to_bytes(2, 'big'))
-            answer = receive(link, 4)
+            answer = receive(link, 4, remaining)
             if answer[:2] != b'\x05\x00' or len(answer) < 4 or answer[3] not in (1, 3, 4):
                 code = (f'SOCKS5 应答码 {answer[1]}' if answer[:1] == b'\x05' and len(answer) > 1 and answer[1]
                         else f'收到 {answer.hex() or "空"}')
                 raise RuntimeError(f'{failed}（{code}）{hint}{refusal}')
             # The address the upstream bound for us follows, then its port; what they are does not matter.
-            size = {1: 4, 4: 16}.get(answer[3]) or (receive(link, 1) or b'\0')[0]
-            if len(receive(link, size + 2)) != size + 2:
+            size = {1: 4, 4: 16}.get(answer[3]) or (receive(link, 1, remaining) or b'\0')[0]
+            if len(receive(link, size + 2, remaining)) != size + 2:
                 raise RuntimeError(f'{failed}（应答不完整）{hint}{refusal}')
+            link.settimeout(remaining())        # first: time already gone is the request's
             failed = f'经上游 {HOST}:{PORT} 到 {DOH_NAME}（{target}）的 TLS 握手失败'
-            link.settimeout(remaining())
             with ssl.create_default_context().wrap_socket(link, server_hostname=DOH_NAME):
                 pass
     except OSError as error:
@@ -1109,6 +1132,18 @@ def on():
                     # that lost its TUN, is started again. The guard and the
                     # blackhole stay throughout: until the new core is up the
                     # owner is blocked, not direct.
+                    # A core that runs is stopped only for one that can start (2026-12-09, VPS #7):
+                    # sing-box check first, with the binary on disk now. The configuration is the
+                    # controller's (check_config() above), so a refusal is the binary's.
+                    if core_active():
+                        complaint = core_complaint()
+                        if complaint is not None:
+                            replaced = core_fault() == f'{CORE} 在核心启动之后被替换，运行中的仍是替换前的程序'
+                            raise RuntimeError(
+                                (f'{CORE} 在核心启动之后被替换，新的程序不接受控制器生成的配置'
+                                 if replaced else f'{CORE} 不接受控制器生成的配置')
+                                + f'（sing-box check：{complaint}）。没有停止正在运行的核心，它仍运行启动时加载的程序和配置；'
+                                '请换回能通过 sing-box check 的版本，再执行 xq_proxyon')
                     moved = entry_may_have_moved()
                     if moved:
                         dns_connections()       # conntrack must be usable before anything is stopped
@@ -1241,6 +1276,8 @@ def kernel_leftovers():
             found.append(f'路由表 {RTABLE} 中的 {owned[0]}仍存在')
     try:
         mappings = len(dns_connections())
+    except CommandTimeout:
+        raise                   # ends status or off with the command named, exit 1 (README)
     except (RuntimeError, OSError) as error:
         unchecked.append(f'本功能的 DNS conntrack 映射（{error}）')
     else:
@@ -1275,9 +1312,11 @@ def off():
             print('用户代理已关闭。')
             return
         if unchecked:
+            missing = not (os.path.isfile(CONNTRACK) and os.access(CONNTRACK, os.X_OK))
             raise RuntimeError('OFF 需要 conntrack 才能精确清理 DNS 映射，但无法核验' + unchecked[0]
-                               + '。OFF 尚未改动任何东西，代理和防直连规则保持原状。root 自身的网络不经代理，'
-                               '可直接执行 sudo apt install conntrack，然后重试 xq_proxyoff')
+                               + '。OFF 尚未改动任何东西，代理和防直连规则保持原状。'
+                               + ('root 自身的网络不经代理，可直接执行 sudo apt install conntrack，然后重试 xq_proxyoff'
+                                  if missing else f'请先查明 {CONNTRACK} 为什么列不出条目，再重试 xq_proxyoff'))
         ENABLED.unlink(missing_ok=True)
         state['phase'] = 'disabling'
         save(state)
@@ -1356,6 +1395,11 @@ def status(quick=False):
             return 0
         print(f'当前 OFF：{USER} 的流量和 DNS 走宿主原路径，不经本代理；以下各行说明开启后的行为。')
     if quick:
+        # ON: the warnings of the default DNS too (2026-12-09, VPS #9): a resolver that sends the
+        # owner's names past the proxy is not "complete" without them.
+        _, warnings, fault = resolver_report()
+        for warning in ([fault + '；按当前配置 xq_proxyon 会拒绝开启'] if fault else warnings):
+            print('警告：' + warning)
         return 0
     print('局域网：私网、链路本地、多播/广播按宿主路由直连（包括局域网 DNS）。')
     print('IPv4 直连范围：' + ', '.join(LAN_V4))

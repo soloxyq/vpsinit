@@ -22,7 +22,13 @@ NoNewPrivileges=yes
 # loads, bound to its $INVOCATION_ID. attach gives the core its routes only for that
 # record, and confirms it; xq-proxyctl checks that systemd has both lines loaded.
 ExecStartPre=+/usr/local/sbin/xq-proxyctl prepare
-ExecStart=/usr/bin/sing-box run -c /etc/xq-proxy/sing-box.json
+# The configuration on standard input (2026-12-09, revision D, item 17): sing-box reads it once,
+# so a SIGHUP (systemctl kill -s HUP, kill -HUP) cannot make it reload and build xq-tun again
+# without the route attach added; it logs "reload service: decode config at stdin" and runs on.
+# Not -c /dev/stdin: sing-box would open the file again and reload all the same. systemd opens
+# the file as root for each start; prepare has checked it just before.
+StandardInput=file:/etc/xq-proxy/sing-box.json
+ExecStart=/usr/bin/sing-box run -c stdin
 ExecStartPost=+/usr/local/sbin/xq-proxyctl attach
 # Whatever ends the core (a crash, a clean exit, a kill) while the switch is ON, it is started
 # again, through prepare (which refuses a configuration this controller did not generate) and

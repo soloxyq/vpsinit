@@ -275,6 +275,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(record['created_directories'], ['/etc/xq-proxy', '/var/lib/xq-proxy', '/home/chris/.config',
                                                          '/home/chris/.config/xq'])
         self.assertTrue(record['bashrc_existed'] and record['bashrc_updated'] and record['boot_unit_enabled'])
+        self.assertIs(record['completed'], True)
         self.assertEqual(record['bashrc_mode'], 0o644)
         leftovers = [path for path in tree.snapshot() if '.install-' in path]
         self.assertEqual(leftovers, [], 'no temporary file is left behind')
@@ -521,6 +522,15 @@ class CoreUnitTests(unittest.TestCase):
         for label, (text, said) in self.units().items():
             with self.subTest(label):
                 self.assertEqual(I.unit_hook_issue(text), said)
+
+    def test_the_shipped_unit_feeds_the_core_its_configuration_on_standard_input(self):
+        """2026-12-09 (revision D, item 17): sing-box reads the configuration once, from standard input
+        systemd opens on the file, so a SIGHUP cannot make it reload and build xq-tun again; never
+        -c /dev/stdin, which sing-box opens again on a reload, nor the path itself."""
+        text = (I.SOURCE / I.SERVICE).read_text()
+        self.assertEqual(re.findall(r'^StandardInput=(.*)$', text, re.M), ['file:/etc/xq-proxy/sing-box.json'])
+        self.assertEqual(re.findall(r'^ExecStart=(.*)$', text, re.M), ['/usr/bin/sing-box run -c stdin'])
+        self.assertNotRegex(text, r'(?m)^(?!#).*(/dev/stdin|run -c /etc/xq-proxy)')
 
     def test_read_sources_refuses_such_a_unit_before_anything_is_installed(self):
         tree = Tree(self)
@@ -804,7 +814,11 @@ class EmptyOutputTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, '^' + re.escape(said) + '$'):
                     tree.install()
                 (backup,) = tree.path('/var/backups').iterdir()
-                self.assertTrue(json.loads((backup / 'installation.json').read_text())['created_files'])
+                record = json.loads((backup / 'installation.json').read_text())
+                self.assertTrue(record['created_files'])
+                # Stopped at the last check, after the boot unit was enabled: not complete (item 16).
+                self.assertIs(record['completed'], False)
+                self.assertIs(record['boot_unit_enabled'], label == 'autostart')
 
 
 class HostTests(unittest.TestCase):

@@ -105,7 +105,9 @@ BACKUPS = Path('/var/backups')
 BACKUP_PREFIX = 'xq-proxy-before-upgrade-'
 BACKUP_NAME = re.compile(re.escape(BACKUP_PREFIX) + r'\d{8}T\d{6}Z-[0-9a-f]{8}')
 INSTALL_BACKUP_PREFIX = 'xq-proxy-before-install-'
-INSTALL_BACKUP_NAME = re.compile(re.escape(INSTALL_BACKUP_PREFIX) + r'[0-9a-f]{8}')
+# install.py names it with 8 hex digits; before 2026-11-28 it used tempfile.mkdtemp, whose 8 characters
+# are lower-case letters, digits and '_' (the 2026-11-14 backup on the original machine is one).
+INSTALL_BACKUP_NAME = re.compile(re.escape(INSTALL_BACKUP_PREFIX) + r'[0-9a-z_]{8}')
 INSTALL_MANIFEST = 'installation.json'
 MANIFEST = 'manifest.json'
 FORMAT = 'xq-proxy-upgrade-backup/1'
@@ -170,6 +172,7 @@ FAILURES = (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessEr
 # Every released revision of the managed files, by sha256. A revision is added here
 # when it is released, so that the next upgrade recognises it on disk; any other
 # content found installed is a local modification and is never overwritten.
+# Labels are release dates; two releases of one day (2026-12-09) are told apart as 修订 C and 修订 D.
 RELEASES = {
     'xq-proxyctl': {
         '6bf4c30a0fd4e5bb42d519aa7ddf586a09ebd1fe2ed65eec55d8b6a136880708': '2026-11-14',
@@ -178,23 +181,26 @@ RELEASES = {
         'a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78': '2026-11-28',
         '6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be': '2026-12-04',
         'a77a5d894e086bff364f2dbdecb58ebec5a6fded1f677ef194e0f70be7b1d882': '2026-12-05',
-        '072373a8e6c1f20ae80e5548fd6d4fce1e8603924bad48922b442a1075e6cf9a': '2026-12-09',
+        '072373a8e6c1f20ae80e5548fd6d4fce1e8603924bad48922b442a1075e6cf9a': '2026-12-09 修订 C',
+        '51cacb56db500d114e9b97d72b052b5972b6aab75be17d5c1d58de864e0d5712': '2026-12-09 修订 D',
     },
     SERVICE: {
         'c1d5352ada541ee0eccfbe8381181e83c451b5f3cf44c3788ceb0573ce412a37': '2026-11-14、2026-11-15',
         'bb58a34dfd8f4df94b5624baf4b4ef5ace20f92ff71964f5de992a404a3b97e0': '2026-11-27',
         '0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6': '2026-11-28',
-        'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04、2026-12-05、2026-12-09',
+        'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04、2026-12-05、2026-12-09 修订 C',
+        'db2771ef112ad6a1b4f54ca3ef74dc13cc2bd0fdf14edba84823f9592ff19bab': '2026-12-09 修订 D',
     },
     BOOT: {
         '5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4':
-            '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04、2026-12-05、2026-12-09',
+            '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04、2026-12-05、2026-12-09 修订 C、'
+            '2026-12-09 修订 D',
     },
     'proxy.bash': {
         '7497fe2cdac850694e68e4b23867b87223638bf9c46433db33c58f6ba5928799': '2026-11-14、2026-11-15、2026-11-27',
         'b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c': '2026-11-28',
         'd20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305': '2026-12-04',
-        '1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0': '2026-12-05、2026-12-09',
+        '1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0': '2026-12-05、2026-12-09 修订 C、2026-12-09 修订 D',
     },
 }
 
@@ -2055,8 +2061,12 @@ def inspect_install_backup(system, logical):
     boot_ok = record.get('boot_unit_enabled')
     rc_ok = record.get('bashrc_updated')
     hashes = record.get('source_sha256')
+    # install.py writes completed only after its last check (the core's autostart, after enabling the
+    # boot unit); records from before 2026-12-09 have no such field.
+    completed = record.get('completed')
     if (not isinstance(user, str) or not user or not isinstance(existed, bool)
-            or not isinstance(boot_ok, bool) or not isinstance(rc_ok, bool) or not isinstance(hashes, dict)):
+            or not isinstance(boot_ok, bool) or not isinstance(rc_ok, bool) or not isinstance(hashes, dict)
+            or 'completed' in record and not isinstance(completed, bool) or completed and not (boot_ok and rc_ok)):
         raise RuntimeError(f'{INSTALL_MANIFEST} 字段不完整或类型异常')
     bashrc_found = inspect(system, logical / 'bashrc')
     if bashrc_found is None:
@@ -2070,7 +2080,11 @@ def inspect_install_backup(system, logical):
     ctl_hash = hashes.get('xq-proxyctl')
     rev = (backup_revision_label('xq-proxyctl', ctl_hash, system)
            if isinstance(ctl_hash, str) and re.fullmatch(r'[0-9a-f]{64}', ctl_hash) else '未知版本')
-    status = '首次安装完成' if (boot_ok and rc_ok) else '首次安装中断（未全部完成）'
+    if completed is None:
+        status = ('首次安装完成' if boot_ok and rc_ok else '首次安装中断（未全部完成）') + \
+            '（旧版 install.py 的记录没有完成标记，按开机复位单元和 .bashrc 推断）'
+    else:
+        status = '首次安装完成' if completed else '首次安装中断（未全部完成）'
     rc_note = '含原 .bashrc 备份' if existed else '安装前无 .bashrc（空副本）'
     return f'账号 {user}，安装版本 {rev}，{rc_note}，状态：{status}（仅首次安装记录，不可作为 --rollback 目标）'
 

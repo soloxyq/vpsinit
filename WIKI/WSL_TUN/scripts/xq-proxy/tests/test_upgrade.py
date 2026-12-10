@@ -44,6 +44,7 @@ import socket
 import stat
 import subprocess
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -636,18 +637,22 @@ class ReleaseAndSourceTests(Rehearsal):
                             'a744affb0ad67a346c80622f0a85a247aa9a4a2e4d9ee7ea0a7a86321781ab78': '2026-11-28',
                             '6b45c3c2b2e197204f036e877d95eeda73bff03b51b4c0b38b5481a201bbc4be': '2026-12-04',
                             'a77a5d894e086bff364f2dbdecb58ebec5a6fded1f677ef194e0f70be7b1d882': '2026-12-05',
-                            '072373a8e6c1f20ae80e5548fd6d4fce1e8603924bad48922b442a1075e6cf9a': '2026-12-09'},
+                            '072373a8e6c1f20ae80e5548fd6d4fce1e8603924bad48922b442a1075e6cf9a': '2026-12-09 修订 C',
+                            '51cacb56db500d114e9b97d72b052b5972b6aab75be17d5c1d58de864e0d5712': '2026-12-09 修订 D'},
             SERVICE: {'c1d5352ada541ee0eccfbe8381181e83c451b5f3cf44c3788ceb0573ce412a37': '2026-11-14、2026-11-15',
                       'bb58a34dfd8f4df94b5624baf4b4ef5ace20f92ff71964f5de992a404a3b97e0': '2026-11-27',
                       '0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6': '2026-11-28',
-                      'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04、2026-12-05、2026-12-09'},
+                      'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04、2026-12-05、2026-12-09 修订 C',
+                      'db2771ef112ad6a1b4f54ca3ef74dc13cc2bd0fdf14edba84823f9592ff19bab': '2026-12-09 修订 D'},
             BOOT: {'5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4':
-                   '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04、2026-12-05、2026-12-09'},
+                   '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04、2026-12-05、2026-12-09 修订 C、'
+                   '2026-12-09 修订 D'},
             'proxy.bash': {'7497fe2cdac850694e68e4b23867b87223638bf9c46433db33c58f6ba5928799':
                            '2026-11-14、2026-11-15、2026-11-27',
                            'b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c': '2026-11-28',
                            'd20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305': '2026-12-04',
-                           '1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0': '2026-12-05、2026-12-09'},
+                           '1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0':
+                           '2026-12-05、2026-12-09 修订 C、2026-12-09 修订 D'},
         }
         self.assertEqual(sorted(PUBLISHED), sorted(U.NAMES))
         for name, revisions in known.items():
@@ -655,7 +660,8 @@ class ReleaseAndSourceTests(Rehearsal):
         for name, revisions in PUBLISHED.items():
             for key, label in revisions.items():
                 self.assertRegex(key, r'^[0-9a-f]{64}$', name)
-                self.assertRegex(label, r'^\d{4}-\d{2}-\d{2}(、\d{4}-\d{2}-\d{2})*$', name)
+                # A date; a second release of the same day names its revision (2026-12-09 修订 C, 修订 D).
+                self.assertRegex(label, r'^\d{4}-\d{2}-\d{2}( 修订 [A-Z])?(、\d{4}-\d{2}-\d{2}( 修订 [A-Z])?)*$', name)
 
     def test_every_published_revision_is_registered(self):
         """A file that WSL_TUN/SHA256SUMS publishes may end up installed: the next upgrade must recognise it.
@@ -2761,6 +2767,130 @@ class CommandLineTests(Rehearsal):
         self.assertIn('缺少 /var/backups', o_nobk)
 
 
+
+def first_install_backup(box, name, bashrc=b'# original bashrc\n', mode=0o600, drop=(), **fields):
+    """A first-install backup as install.py leaves it (by default the record of an install.py from before
+    2026-12-09, without "completed"); `fields` replaces fields of the record, `drop` removes some."""
+    logical = U.BACKUPS / name
+    box.path(logical).mkdir(mode=0o700)
+    box.path(logical).chmod(0o700)
+    if bashrc is not None:
+        box.put(logical / 'bashrc', bashrc, mode)
+    record = {'user': 'chris', 'home': USER.pw_dir, 'bashrc_existed': True, 'bashrc_mode': 0o644,
+              'created_files': [str(U.CONTROLLER)], 'created_directories': [], 'created_user': True,
+              'boot_unit_enabled': True, 'bashrc_updated': True,
+              'source_sha256': {name: sha(data) for name, data in LAYOUTS['2026-11-14'].items()}, **fields}
+    for key in drop:
+        del record[key]
+    box.put(logical / 'installation.json', (json.dumps(record) + '\n').encode(), 0o600)
+    return logical
+
+
+class ListTests(Rehearsal):
+    """2026-12-09 (item 16): what --list says of each kind of backup, line by line, and its exit code."""
+
+    LEGACY = '（旧版 install.py 的记录没有完成标记，按开机复位单元和 .bashrc 推断）'
+    TAIL = '（仅首次安装记录，不可作为 --rollback 目标）'
+
+    def listed(self, box, code=0):
+        found, out = box.main('--list')
+        self.assertEqual(found, code, out)
+        return out
+
+    def test_a_first_install_backup_named_by_mkdtemp_is_listed(self):
+        """install.py before 2026-11-28 named it with tempfile.mkdtemp: letters, digits and '_'."""
+        for name in ('xq-proxy-before-install-f6uins8t', 'xq-proxy-before-install-k_2x9a0b',
+                     'xq-proxy-before-install-79bcbd0c'):
+            with self.subTest(name):
+                box = self.box()
+                logical = first_install_backup(box, name)
+                out = self.listed(box)
+                self.assertIn('（升级备份 0 个，首次安装备份 1 个）', out)
+                self.assertIn(f'  {logical}\n    账号 chris，安装版本 2026-11-14，含原 .bashrc 备份，'
+                              f'状态：首次安装完成{self.LEGACY}{self.TAIL}\n', out)
+        for name in ('xq-proxy-before-install-F6UINS8T', 'xq-proxy-before-install-f6uins8',
+                     'xq-proxy-before-install-f6uins8t9', 'xq-proxy-before-install-f6uin-8t'):
+            with self.subTest(name):
+                box = self.box()
+                logical = first_install_backup(box, name)
+                out = self.listed(box, 1)
+                self.assertIn(f'  {logical}\n    结果：无法核验 — {logical} 名称不符合首次安装备份格式\n', out)
+
+    def test_an_installation_stopped_at_its_last_check_is_listed_as_unfinished(self):
+        """install.py writes completed only after its last check, the core's autostart, which comes after
+        the boot unit is enabled; a record without the field is read as before, and says so."""
+        unfinished, complete = '首次安装中断（未全部完成）', '首次安装完成'
+        for label, fields, drop, status in (
+                ('stopped at the autostart check', {'completed': False}, (), unfinished),
+                ('complete', {'completed': True}, (), complete),
+                ('stopped before the boot unit', {'completed': False, 'boot_unit_enabled': False}, (), unfinished),
+                ('legacy, complete', {}, ('completed',), complete + self.LEGACY),
+                ('legacy, boot unit not enabled', {'boot_unit_enabled': False}, ('completed',), unfinished + self.LEGACY),
+                ('legacy, .bashrc not updated', {'bashrc_updated': False}, ('completed',), unfinished + self.LEGACY)):
+            with self.subTest(label):
+                box = self.box()
+                logical = first_install_backup(box, 'xq-proxy-before-install-0123abcd', drop=drop,
+                                               **{'completed': None, **fields})
+                out = self.listed(box)
+                self.assertIn(f'  {logical}\n    账号 chris，安装版本 2026-11-14，含原 .bashrc 备份，'
+                              f'状态：{status}{self.TAIL}\n', out)
+        for label, fields in (('complete without the boot unit', {'completed': True, 'boot_unit_enabled': False}),
+                              ('complete without .bashrc', {'completed': True, 'bashrc_updated': False}),
+                              ('not a boolean', {'completed': 'yes'}),
+                              ('null', {'completed': None})):
+            with self.subTest(label):
+                box = self.box()
+                logical = first_install_backup(box, 'xq-proxy-before-install-0123abcd', **fields)
+                out = self.listed(box, 1)
+                self.assertIn(f'  {logical}\n    结果：无法核验 — installation.json 字段不完整或类型异常\n', out)
+
+    def test_each_anomaly_of_the_bashrc_copy_is_reported_on_its_entry(self):
+        for label, options, said in (
+                ('missing', {'bashrc': None}, '缺少 bashrc 备份副本'),
+                ('not empty although there was none', {'bashrc_existed': False}, 'bashrc_existed 为 false，但 bashrc 副本非空'),
+                ('writable by others', {'mode': 0o666}, '/var/backups/xq-proxy-before-install-0123abcd/bashrc '
+                                                        '可被 root 以外的用户写入（权限 0666）'),
+                ('setuid', {'mode': 0o4600}, '/var/backups/xq-proxy-before-install-0123abcd/bashrc '
+                                             '有 setuid、setgid 或 sticky 位（权限 4600）')):
+            with self.subTest(label):
+                box = self.box()
+                logical = first_install_backup(box, 'xq-proxy-before-install-0123abcd', **options)
+                first_install_backup(box, 'xq-proxy-before-install-f6uins8t')
+                out = self.listed(box, 1)
+                self.assertIn(f'  {logical}\n    结果：无法核验 — {said}\n', out)
+                self.assertIn('  /var/backups/xq-proxy-before-install-f6uins8t\n    账号 chris', out)
+        with self.subTest('a link in place of the copy'):
+            box = self.box()
+            logical = first_install_backup(box, 'xq-proxy-before-install-0123abcd', bashrc=None)
+            box.path(logical / 'bashrc').symlink_to(box.path('/home/chris/.config/xq/proxy.bash'))
+            out = self.listed(box, 1)
+            self.assertIn(f'  {logical}\n    结果：无法核验 — ', out)
+        with self.subTest('empty, as there was none'):
+            box = self.box()
+            logical = first_install_backup(box, 'xq-proxy-before-install-0123abcd', bashrc=b'', bashrc_existed=False)
+            out = self.listed(box)
+            self.assertIn(f'  {logical}\n    账号 chris，安装版本 2026-11-14，安装前无 .bashrc（空副本），', out)
+
+    def test_only_the_newest_of_two_installed_upgrades_is_the_rollback_candidate(self):
+        box = self.box(sources=NEW)
+        with mock.patch.object(U.time, 'gmtime', return_value=time.gmtime(1796000000)):     # 2026-11-30
+            self.install(box)
+        box.write_sources(NEW_ALL)
+        with mock.patch.object(U.time, 'gmtime', return_value=time.gmtime(1796086400)):     # a day later
+            self.install(box)
+        older, newer = [path.name for path in box.backups() if path.name.startswith(U.BACKUP_PREFIX)]
+        self.assertTrue(older.startswith('xq-proxy-before-upgrade-20261130T') and
+                        newer.startswith('xq-proxy-before-upgrade-20261201T'), (older, newer))
+        out = self.listed(box)
+        self.assertIn('（升级备份 2 个，首次安装备份 0 个）', out)
+        lines = out.splitlines()
+        said = {name: lines[lines.index(f'  /var/backups/{name}') + 1] for name in (older, newer)}
+        self.assertTrue(said[older].endswith('结果：installed — 升级完成（多步升级的较早备份；'
+                                             '如需回退请按从新到旧顺序先回滚后续备份）'), said[older])
+        self.assertIn('| 文件：xq-proxyctl |', said[older])
+        self.assertTrue(said[newer].endswith('结果：installed — 升级完成（可作为 --rollback 候选）'), said[newer])
+        self.assertIn(f'| 文件：{SERVICE}, {BOOT}, proxy.bash |', said[newer])
+
 # ---- real tools in a fresh network namespace
 
 def sh(args, data=None):
@@ -3413,7 +3543,7 @@ if __name__ == '__main__':
         suite = loader.loadTestsFromTestCase(FreshNamespaceTests)
     else:
         suite = unittest.TestSuite(loader.loadTestsFromTestCase(case) for case in (
-            ReleaseAndSourceTests, CheckTests, InstallTests, RollbackTests, RecordLifecycleTests, HostTests,
+            ReleaseAndSourceTests, CheckTests, InstallTests, RollbackTests, RecordLifecycleTests, ListTests, HostTests,
             CommandLineTests))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(0 if result.wasSuccessful() else 1)

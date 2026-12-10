@@ -16,7 +16,12 @@ NoNewPrivileges=yes
 ExecStartPre=/usr/local/lib/xq-user-proxy/bin/sing-box check -c /etc/xq-user-proxy/sing-box.json
 # prepare notes what the core is about to load; attach confirms it once the core is up.
 ExecStartPre=/usr/local/sbin/xq-user-proxyctl prepare
-ExecStart=/usr/local/lib/xq-user-proxy/bin/sing-box run -c /etc/xq-user-proxy/sing-box.json
+# The configuration on standard input (2026-12-09, VPS #9, as WSL #17): sing-box reads it once, so a
+# SIGHUP (systemctl kill -s HUP, kill -HUP) cannot make it reload and build its TUN again without the
+# route attach added; it logs "reload service: decode config at stdin" and runs on. Not /dev/stdin:
+# sing-box would open the file again and reload all the same.
+StandardInput=file:/etc/xq-user-proxy/sing-box.json
+ExecStart=/usr/local/lib/xq-user-proxy/bin/sing-box run -c stdin
 ExecStartPost=/usr/local/sbin/xq-user-proxyctl attach
 # always: a core that exits on its own is started again, even with status 0 or after SIGTERM.
 # systemctl stop (xq_proxyoff) never restarts it, ConditionPathExists stops it once the switch is

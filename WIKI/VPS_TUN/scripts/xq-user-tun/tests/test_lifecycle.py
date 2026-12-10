@@ -316,6 +316,10 @@ class FakeTLS:
         self.names.append(server_hostname)
         if self.error:
             raise self.error
+        # 2026-12-09 (VPS #8): what the upstream sent and the controller left unread would be taken for
+        # the server's first TLS record, as a real handshake does, and fail it.
+        if any(link.parts):
+            raise OSError('[SSL: WRONG_VERSION_NUMBER] wrong version number')     # ssl.SSLError is one
         return link
 
     def __getattr__(self, attribute):
@@ -1264,7 +1268,9 @@ class PrerequisiteTests(Offline):
                 self.build()
                 self.healthy_on()
                 self.break_conntrack(how)
-                self.assert_refused_unchanged('off', 'conntrack', 'apt install conntrack', '保持原状')
+                # 2026-12-09 (VPS #9): installing it is the remedy only where it is missing.
+                self.assert_refused_unchanged('off', 'conntrack', '保持原状', 'apt install conntrack' if how != 'cannot list'
+                                              else '请先查明 /usr/sbin/conntrack 为什么列不出条目')
                 self.assertIn('enabled', self.state_files())
                 self.assertEqual(self.phase(), 'on')
                 self.assertTrue(self.kernel.core)
@@ -1274,6 +1280,31 @@ class PrerequisiteTests(Offline):
                 self.call('check')
                 self.call('off')
                 self.assert_clean()
+
+    def test_a_conntrack_listing_that_does_not_end_is_named_and_not_taken_for_a_missing_tool(self):
+        """2026-12-09 (VPS #9): a listing that times out ends off and the OFF status with the command named,
+        exit 1 (README); before, status took it for one it could not make, said "未核验" and returned 0, and
+        off told the administrator to install conntrack."""
+        self.healthy_on()
+        listing = self.g['run']
+
+        def hanging(args, **options):
+            if args[:2] == ['/usr/sbin/conntrack', '-L']:
+                raise self.g['CommandTimeout'](' '.join(args) + ': 超过 30 秒没有结束')
+            return listing(args, **options)
+        self.g['run'] = hanging
+        said = self.assert_refused_unchanged('off', '/usr/sbin/conntrack -L', '超过 30 秒没有结束')
+        self.assertNotIn('apt install', said)
+        self.assertEqual(self.phase(), 'on')
+        self.g['run'] = listing
+        self.call('off')
+        self.assert_clean()
+        self.g['run'] = hanging
+        with self.assertRaises(self.g['CommandTimeout']) as caught:
+            self.status()
+        self.assertIn('超过 30 秒没有结束', str(caught.exception))
+        self.g['run'] = listing
+        self.assertEqual(self.status()[0], 0)
 
     def test_interrupted_off_without_conntrack_is_refused_until_it_is_back(self):
         self.healthy_on()
@@ -1545,6 +1576,8 @@ class BeforeTheFirstChangeTests(Offline):
         'no answer to the request': ([b'\x05\x00', TimeoutError('timed out')], 'timed out'),
         'a cut answer': ([b'\x05\x00', CONNECTED[:6]], '应答不完整'),
         'a cut name in the answer': ([b'\x05\x00', b'\x05\x00\x00\x03\x09ab'], '应答不完整'),
+        # 2026-12-09 (VPS #8): an address type SOCKS5 does not have.
+        'an unknown address type': ([b'\x05\x00', b'\x05\x00\x00\x05' + bytes(6)], '收到 05000005'),
     }
 
     def test_an_upstream_that_does_not_forward_stops_a_fresh_on_before_any_change(self):
@@ -1565,21 +1598,60 @@ class BeforeTheFirstChangeTests(Offline):
         self.assertEqual(self.tls.names, ['cloudflare-dns.com', 'cloudflare-dns.com'])
 
     def test_the_whole_probe_shares_one_deadline(self):
+        """2026-12-09 (VPS #9): the 8 seconds hold for the whole probe, before every read of an answer that
+        comes in pieces too; time that runs out between two steps is the earlier step's, which used it up."""
         self.healthy_on()
-        self.assertEqual(self.sockets.timeouts, [8, 8, 8])
-        self.build()
-        clock = iter([0, 0, 3, 9])                 # the deadline is taken, then each step asks what is left
-        self.g['time'].monotonic = lambda: next(clock)
-        self.assert_refused_unchanged('on', 'TLS 握手失败', '8 秒内没有完成', '尚未改动网络（仍是直连）')
-        self.assertEqual(self.sockets.timeouts, [8, 5])
-        self.assertEqual(self.tls.names, [])
+        # Connecting (at most 4), the greeting, its answer, the request, its head, the bound address
+        # after it, the TLS session: each asks what is left.
+        self.assertEqual(self.sockets.connections, [(UPSTREAM, 4)])
+        self.assertEqual(self.sockets.timeouts, [8] * 6)
+        for label, clock, said in (
+                # The answer to the request comes in two pieces; the deadline passes before the second.
+                ('during the answer to the request', [0, 0, 0, 1, 2, 3, 9], f'没有转发到 {PROBE}:443'),
+                # The request's answer is all there at 7.9 s: the time is gone before TLS starts.
+                ('between the request and TLS', [0, 0, 0, 1, 2, 3, 7.9, 8], f'没有转发到 {PROBE}:443'),
+                ('between the greeting and the request', [0, 0, 0, 1, 8], f'上游 SOCKS5 {UPSTREAM[0]}:{UPSTREAM[1]} 握手失败'),
+                ('slow greeting', [0, 0, 0, 8.5], f'上游 SOCKS5 {UPSTREAM[0]}:{UPSTREAM[1]} 握手失败')):
+            with self.subTest(label):
+                self.build()
+                self.sockets.answer = [b'\x05\x00', CONNECTED[:4], CONNECTED[4:]]
+                ticks = iter(clock)
+                self.g['time'].monotonic = lambda: next(ticks)
+                self.assert_refused_unchanged('on', said, '8 秒内没有完成', '尚未改动网络（仍是直连）')
+                self.assertEqual(self.tls.names, [])
 
     def test_an_answer_bound_to_a_name_or_an_ipv6_address_is_read_whole(self):
-        for bound in (b'\x03\x09localhost' + bytes(2), b'\x04' + bytes(18)):
-            with self.subTest(bound=bound[:1]):
-                self.build()
-                self.sockets.answer = [b'\x05\x00', b'\x05\x00\x00' + bound]
-                self.healthy_on()
+        # Whole, and no more: what is left unread fails the TLS session after it (FakeTLS), what is read
+        # beyond it is not there (in one piece, and after the TLS server's first bytes alike).
+        for bound in (b'\x03\x09localhost' + bytes(2), b'\x04' + bytes(18), b'\x01' + bytes(6)):
+            for pieces in ([b'\x05\x00\x00' + bound], [b'\x05\x00\x00' + bound[:2], bound[2:]]):
+                with self.subTest(bound=bound[:1], pieces=len(pieces)):
+                    self.build()
+                    self.sockets.answer = [b'\x05\x00', *pieces]
+                    self.healthy_on()
+        with self.subTest('one byte too many is the TLS server\'s'):
+            self.build()
+            self.sockets.answer = [b'\x05\x00', b'\x05\x00\x00\x01' + bytes(6) + b'\x16']
+            self.assert_refused_unchanged('on', 'TLS 握手失败', 'WRONG_VERSION_NUMBER', '尚未改动网络（仍是直连）')
+
+    def test_a_repeated_key_in_either_file_stops_a_fresh_on_before_any_change(self):
+        """2026-12-09 (VPS #11): Python keeps the last of two equal keys, sing-box merges them; the two would
+        not read the same file. A first `outbounds` that names another upstream is not the controller's to pass."""
+        text = json.dumps(self.config, indent=2)
+        other = json.dumps([dict(self.config['outbounds'][0], server='198.51.100.9')])
+        self.write('/etc/xq-user-proxy/sing-box.json', '{"outbounds": ' + other + ',' + text[1:] + '\n', 0o600)
+        self.assert_refused_unchanged('on', '/etc/xq-user-proxy/sing-box.json 无法作为 JSON 读取', "对象中有重复的键 'outbounds'")
+        self.assertEqual((self.state_files(), self.sockets.connections), ({}, []))
+        self.write('/etc/xq-user-proxy/sing-box.json', text + '\n', 0o600)
+        settings = pathlib.Path(self.box.inside('/etc/xq-user-proxy/settings.json'))
+        good = settings.read_text()
+        settings.write_text(good.rstrip().rstrip('}') + f', "proxy_port": {UPSTREAM[1] + 1}}}\n')
+        with self.assertRaises(RuntimeError) as caught:
+            self.g['load_settings']()               # what every invocation of the controller reads first
+        self.assertIn("/etc/xq-user-proxy/settings.json 无法作为 JSON 读取（对象中有重复的键 'proxy_port'）", str(caught.exception))
+        settings.write_text(good)
+        self.g['load_settings']()
+        self.healthy_on()
 
     def test_a_configuration_the_core_rejects_stops_a_fresh_on_before_any_change(self):
         self.kernel.core_complaint = 'decode config: outbounds[0].server_prt: json: unknown field "server_prt"'
@@ -1604,10 +1676,13 @@ class BeforeTheFirstChangeTests(Offline):
                 change(*([self.kernel] if cause == 'the rules are gone' else []))
                 asked = list(self.sockets.connections)
                 self.sockets.connect_error = ConnectionRefusedError(errno.ECONNREFUSED, 'Connection refused')
-                self.kernel.core_complaint = 'not asked'
+                calls = len(self.kernel.calls)
                 self.call('on')
                 self.call('check')
                 self.assertEqual(self.sockets.connections, asked)
+                # 2026-12-09 (VPS #7): sing-box check only where a core that runs is to be stopped.
+                checks = [call for call in self.kernel.calls[calls:] if call[:2] == ('core', 'check')]
+                self.assertEqual(len(checks), 1 if cause == 'another upstream' else 0, checks)
 
     def test_a_host_without_resolv_conf_can_be_switched_on(self):
         """preflight reads a missing file as glibc does, so the note of the host's state must do without it too."""
@@ -2469,6 +2544,13 @@ class ResolverTests(Offline):
     def test_lan_default_resolver_is_allowed_shown_as_direct_and_warned_about(self):
         self.resolver('nameserver 192.168.1.1\n')
         self.healthy_on()
+        # 2026-12-09 (VPS #9): the quick status leaves out the description, not the warning.
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = self.g['status'](quick=True)
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertIn('警告：默认 DNS 192.168.1.1 在直连范围内，查询直接发给该服务器，不经代理', output.getvalue().splitlines())
+        self.assertNotIn('局域网：', output.getvalue())
         code, text = self.status()
         self.assertEqual(code, 0, text)
         line = self.path_line(text, '192.168.1.1')
@@ -2699,6 +2781,29 @@ class LoadedConfigurationTests(Offline):
         self.call('on')
         self.assertEqual(self.restarts(calls), ['stop', 'start'])
         self.assertEqual(self.record()['core'], hashlib.sha256(b'sing-box 1.13\n').hexdigest())
+        self.assertEqual(self.status()[0], 0)
+
+    def test_a_replaced_core_binary_that_rejects_the_configuration_does_not_stop_the_core(self):
+        """2026-12-09 (VPS #7): on() checks the binary on disk before it stops the core that works; a
+        refusal leaves that core running, with its TUN and route, and names the binary."""
+        self.healthy_on()
+        self.write(CORE_PATH, 'sing-box 1.15\n', 0o755)
+        self.kernel.core_complaint = 'decode config: inbounds[0].stack: unknown stack "gvisor"'
+        calls = len(self.kernel.calls)
+        with self.assertRaises(RuntimeError) as caught:
+            self.call('on')
+        said = str(caught.exception)
+        self.assertIn(f'{CORE_PATH} 在核心启动之后被替换，新的程序不接受控制器生成的配置'
+                      '（sing-box check：FATAL[0000] decode config: inbounds[0].stack: unknown stack "gvisor"）', said)
+        self.assertIn('没有停止正在运行的核心', said)
+        self.assertEqual(self.restarts(calls), [])
+        self.assertTrue(self.kernel.core)
+        self.assertEqual(self.phase(), 'on')
+        # Put back what passes the check: the same on() restarts the core onto it.
+        self.kernel.core_complaint = None
+        calls = len(self.kernel.calls)
+        self.call('on')
+        self.assertEqual(self.restarts(calls), ['stop', 'start'])
         self.assertEqual(self.status()[0], 0)
 
     def test_a_core_recorded_by_an_earlier_controller_is_kept_after_an_in_place_update(self):
@@ -3543,6 +3648,8 @@ class CommandTimeoutTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as caught:
             g['run'](['/usr/sbin/nft', 'list', 'tables'], timeout=3)
         self.assertEqual(str(caught.exception), '/usr/sbin/nft list tables: 超过 3 秒没有结束')
+        # 2026-12-09 (VPS #9): of its own kind, which the checks for leftovers do not take for a missing tool.
+        self.assertIsInstance(caught.exception, g['CommandTimeout'])
 
 
 if __name__ == '__main__':

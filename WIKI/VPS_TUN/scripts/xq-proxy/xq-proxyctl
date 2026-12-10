@@ -210,9 +210,12 @@ if reply != bytes([5, 0]):
 # SOCKS5 CONNECT to the DoH server whose whole reply is read by its address type (exit 5: refused
 # or not understood), TLS by the server's name with the system's CAs (exit 6: a dead node or an
 # expired subscription mostly shows here, as Karing answers the CONNECT all the same), and one DoH
-# query whose answer has to be a DNS answer to it (exit 7). HTTP/1.0: the reply ends with the
-# connection, never chunked. Nothing but the exit status and one line on stderr comes out of it.
-DOH_PROBE = '''import base64, os, socket, ssl, struct, sys, time
+# query whose answer has to be a DNS answer to it (exit 7). The query is a POST of the DNS message
+# (application/dns-message), as sing-box sends every DoH query whatever its configuration says
+# (2026-12-09, revision D, item 22: GET was refused by a server that takes POST only). HTTP/1.0: the
+# reply ends with the connection, never chunked. Nothing but the exit status and one line on stderr
+# comes out of it.
+DOH_PROBE = '''import os, socket, ssl, struct, sys, time
 deadline = time.monotonic() + {limit}
 def fail(code, reason):
     if isinstance(reason, BaseException):
@@ -270,12 +273,13 @@ except (OSError, ValueError) as exc:
     fail(6, exc)
 ident = os.urandom(2)
 query = ident + struct.pack("!HHHHH", 0x0100, 1, 0, 0, 0) + b"\\x07example\\x03com\\x00\\x00\\x01\\x00\\x01"
-request = ("GET " + {path!r} + "?dns=" + base64.urlsafe_b64encode(query).decode().rstrip("=") + " HTTP/1.0\\r\\n"
-           "Host: " + {name!r} + "\\r\\nAccept: application/dns-message\\r\\nConnection: close\\r\\n\\r\\n")
+request = ("POST " + {path!r} + " HTTP/1.0\\r\\nHost: " + {name!r} + "\\r\\nAccept: application/dns-message\\r\\n"
+           "Content-Type: application/dns-message\\r\\nContent-Length: " + str(len(query)) + "\\r\\n"
+           "Connection: close\\r\\n\\r\\n").encode() + query
 answer = b""
 try:
     stream.settimeout(left())
-    stream.sendall(request.encode())
+    stream.sendall(request)
     while len(answer) < 65536:
         stream.settimeout(left())
         try:
@@ -1638,15 +1642,41 @@ def tun_link():
     return result, found, any('UP' in link.get('flags', []) for link in links)
 
 
-def foreign_tun():
-    """Refuse a first ON while a device of the TUN's name exists (read-only). In a clean OFF no core
-    runs, and the core's TUN goes with its process: one there now is someone else's."""
+def tun_exists():
+    """Whether a network device of the TUN's name exists (read-only)."""
     links = json.loads(run([IP, '-j', 'link', 'show']).stdout)
     if not isinstance(links, list):
         raise ValueError('ip -j link show did not return a JSON list')
-    if any(isinstance(link, dict) and link.get('ifname') == TUN for link in links):
-        raise RuntimeError(f'已有名为 {TUN} 的网络接口，而代理核心没有运行：它不是本功能的；拒绝启用。'
-                           f'请先查明是哪个程序创建了它（ip -d link show {TUN}）')
+    return any(isinstance(link, dict) and link.get('ifname') == TUN for link in links)
+
+
+FOREIGN_TUN = (f'已有名为 {TUN} 的网络接口，而代理核心没有运行：它不是本功能的；拒绝启用。'
+               f'请先查明是哪个程序创建了它（ip -d link show {TUN}）')
+
+
+def foreign_tun():
+    """Refuse a first ON while a device of the TUN's name exists (read-only). In a clean OFF no core
+    runs, and the core's TUN goes with its process: one there now is someone else's."""
+    if tun_exists():
+        raise RuntimeError(FOREIGN_TUN)
+
+
+class RepeatedKey(ValueError):
+    pass
+
+
+def parse_config(data):
+    """The core's configuration as JSON, refusing an object with a repeated key (RepeatedKey): Python
+    keeps the last of them, sing-box merges them, so the two would read different configurations
+    (2026-12-09, revision D, item 23). config() never writes one."""
+    def unique(pairs):
+        found = {}
+        for key, value in pairs:
+            if key in found:
+                raise RepeatedKey(f'对象中有重复的键 {key!r}')
+            found[key] = value
+        return found
+    return json.loads(data, object_pairs_hook=unique)
 
 
 def disable_tun_ipv6():
@@ -1830,7 +1860,7 @@ def prepare():
     except (RuntimeError, KeyError) as exc:
         raise RuntimeError(f'无法按状态记录生成预期的代理核心配置（{type(exc).__name__}: {exc}）；拒绝启动核心') from None
     try:
-        found = json.loads(data)
+        found = parse_config(data)
     except ValueError:
         found = None
     if found != wanted:
@@ -2171,7 +2201,8 @@ def on():
         # The record of the start this one replaces describes no other: with none left, a
         # restart that started nothing cannot pass for one that did.
         core_record_path().unlink(missing_ok=True)
-        # A start limit that earlier failures ran into must not refuse this deliberate start.
+        # What earlier failures left must not refuse this deliberate start: the failed state, and the
+        # start limit of a unit loaded before 2026-12-04 revision A (StartLimitIntervalSec=0 since).
         run([SYSTEMCTL, 'reset-failed', SERVICE], check=False)
         run([SYSTEMCTL, 'restart', SERVICE], timeout=RESTART_TIMEOUT)
         # systemctl restart succeeds without a start as well (a condition not met): only the
@@ -2297,7 +2328,8 @@ def off(*, from_boot=False):
     done = (f'{removed[0]} rules, {removed[1]} routes, guard table ' + ('deleted' if guard_exists else 'absent')
             + f', core {core_summary}')
     event(('boot-off' if from_boot else 'off') + ' completed: ' +
-          ('residual configuration detected' if result else
+          (('residual configuration detected' if outcome['confirmed'] else 'could not verify that nothing is left')
+           if result else
            'owned DNS mappings, routes and guard removed'
            + (', but the DNS conntrack zone keeps the next ON from starting' if zone_only else ''))
           + f' ({done}); ' + controller_identity(),
@@ -2836,13 +2868,16 @@ def configuration_issues(s, *, core=None, core_transition=None, core_error=None,
     issues.extend(zone_issues(s))
     if not s.get('unreadable_recovery'):
         try:
-            drifted = json.loads(CONF.read_text()) != config(s)
+            try:
+                drifted = parse_config(CONF.read_text()) != config(s)
+            except RepeatedKey as exc:
+                drifted = str(exc)
             identity = disk_identity()
         except (OSError, ValueError, KeyError):
             issues.append('代理核心配置或二进制不可检查')
         else:
             if drifted:
-                issues.append('代理核心配置偏离预期')
+                issues.append('代理核心配置偏离预期' + (f'（{drifted}）' if isinstance(drifted, str) else ''))
             # What the running core loaded, by the record of its start; a stopped core is named above.
             if core:
                 issues.extend(record_issues(identity))
@@ -2933,13 +2968,21 @@ def status(outcome=None, local_only=False, *, check_boot=True):
         confirmed_residue = bool(confirmed)
         residue = ([core_error] if core_error else []) + ([guard_error] if guard_error else []) + found
         zone = zone_issues(s)
-        issues = residue + zone
+        # What else keeps a first ON from starting (2026-12-09, revision D, item 20d): a device of the
+        # TUN's name with no core running, which foreign_tun() refuses. Not residue: OFF leaves it.
+        blocked = []
+        try:
+            if not core and tun_exists():
+                blocked.append(FOREIGN_TUN.replace('拒绝启用。', 'xq_proxyon 会因此拒绝启用。'))
+        except (RuntimeError, ValueError, OSError) as exc:
+            blocked.append(f'无法检查是否已有名为 {TUN} 的网络接口（{exc}），xq_proxyon 会因此拒绝启用')
+        issues = residue + zone + blocked
     boot_kind, boot_issues = boot_unit_issues() if check_boot else ('ok', [])
     print('代理状态：' + ('已开启（公网经代理；私网直连）' if enabled and not issues else
           'ON，但配置异常' if enabled else
           'OFF，但存在残留配置' if confirmed_residue else
-          'OFF，但无法核实是否还有残留' if (guard_error or core_error) else
-          'OFF，但存在残留配置' if residue else
+          # Only what could not be listed (2026-12-09, revision D, item 20a): not found left.
+          'OFF，但无法核实是否还有残留' if residue else
           'OFF，但开启会被拒绝' if issues else '已关闭（恢复原网络）'))
     try:
         host, interface = gateway()
@@ -2964,8 +3007,9 @@ def status(outcome=None, local_only=False, *, check_boot=True):
     if issues:
         print('建议执行：' + ('xq_proxyoff 完成关闭恢复普通网络' if enabled and s.get('unreadable_recovery') else
                             'xq_proxyon 重新应用配置，或 xq_proxyoff 恢复普通网络' if enabled else
-                            'xq_proxyoff 清理残留配置' if residue else
-                            '先处理上面列出的问题（xq_proxyoff 不会删除不属于本功能的连接），再执行 xq_proxyon'))
+                            'xq_proxyoff 清理残留配置' if confirmed_residue else
+                            '先查明上面无法核实的原因（列出它们的命令能否执行），再执行 xq_proxystatus 复查' if residue else
+                            '先处理上面列出的问题（xq_proxyoff 不会删除不属于本功能的连接或网络接口），再执行 xq_proxyon'))
     if boot_issues:
         if boot_kind == 'unknown':
             print('开机复位：无法核实 — ' + '；'.join(boot_issues))
@@ -2987,7 +3031,8 @@ def status(outcome=None, local_only=False, *, check_boot=True):
     elif enabled:
         print('默认 DNS 连通性：未探测（先修复配置异常）')
     if outcome is not None:
-        outcome.update(residue=bool(residue), zone=zone, issues=bool(issues), dns_ok=dns_ok, boot=boot_issues)
+        outcome.update(residue=bool(residue), confirmed=confirmed_residue, zone=zone, issues=bool(issues),
+                       dns_ok=dns_ok, boot=boot_issues)
     return 1 if issues or not dns_ok or boot_issues else 0
 
 
@@ -3085,7 +3130,7 @@ def quick_status():
     print(QUICK_SCOPE)
     marker = os.path.lexists(RUNTIME)
     print('运行期标记：' + ('存在（ON）' if marker else '不存在（OFF）'))
-    problems = []
+    problems, notes = [], []
     try:
         shown = run([SYSTEMCTL, 'show', '--property=ActiveState', '--property=SubState',
                      '--property=MainPID', SERVICE], check=False)
@@ -3186,8 +3231,15 @@ def quick_status():
                 found, failure = route_get(dst, who, *sel)
                 if failure:
                     problems.append(f'内核选路无法核实：{label}（{failure}）')
-                elif found != want:
+                elif found != want and (found[0] == TUN or found[1] == TABLE):
                     problems.append(f'内核选路不符：{label}，实际走 {found[0]}（表 {found[1]}），应走 {want[0]}（表 {want[1]}）')
+                elif found != want:
+                    # Someone else's routing (a VPN, Tailscale): not this feature's, which the full
+                    # status does not count either (2026-12-09, revision D, item 20c).
+                    notes.append(f'{label} 实际走 {found[0]}（表 {found[1]}），不是本功能的 {TUN} 或表 {TABLE}：'
+                                 '多半是 VPN 等其他程序的路由，不算本功能的残留')
+    for note in notes:
+        print('提示：' + note)
     if problems:
         for item in problems:
             print('快速检查异常：' + item)

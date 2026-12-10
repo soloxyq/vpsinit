@@ -819,7 +819,7 @@ def install(account, target_home, sources, original, updated):
     record = {'user': account.pw_name, 'home': str(target_home),
               'bashrc_existed': found_mode is not None, 'bashrc_mode': bash_mode,
               'created_files': [], 'created_directories': [], 'created_user': False,
-              'boot_unit_enabled': False, 'bashrc_updated': False,
+              'boot_unit_enabled': False, 'bashrc_updated': False, 'completed': False,
               'source_sha256': {name: hashlib.sha256(data).hexdigest() for name, data in sources.items()}}
     write_file(backup / 'bashrc', original, 0o600)
 
@@ -878,6 +878,9 @@ def install(account, target_home, sources, original, updated):
         if autostart != 'disabled':
             raise RuntimeError(f'Unexpected core autostart state ({autostart or "systemctl is-enabled printed nothing"}); '
                                'inspect systemd before using the switch.')
+        # Only now, after the last check: upgrade.py --list reports the installation complete from this.
+        record['completed'] = True
+        save_record()
         print(f'Installed for {account.pw_name}. Backup and manifest: {backup}')
         print('Current mode: OFF. No TUN was started; DNS, routes and firewall were not changed.')
         print('Open a new Bash terminal, or run: source ~/.bashrc')

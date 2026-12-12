@@ -6268,7 +6268,8 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual((result, calls), (0, [False]), output)
 
     def test_a_state_record_that_cannot_be_read(self):
-        for broken in ('{"uid": 999,', '[1, 2]', ''):
+        for broken in ('{"uid": 999,', '[1, 2]', '', '{"replaced_uids":null}', '{"host":null}',
+                       '{"uid":null,"host":"172.21.32.1","interface":"eth0"}'):
             with self.subTest(broken=broken, action='ON and status refuse, naming it'):
                 self.reset()
                 self.statefile.write_text(broken)
@@ -6309,6 +6310,24 @@ class ControllerTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(self.capture('off')[0], 0)
             self.assertEqual(self.load_state()['phase'], 'off')
+
+    def test_state_field_types_are_checked_before_probes_or_network_changes(self):
+        for key, value in (('uid', True), ('uid', -1), ('replaced_uid', 2**32 - 1),
+                           ('replaced_uids', [999, None]), ('replaced_uids', '999'),
+                           ('host', 'not-an-ip'), ('host', 1), ('interface', []), ('interface', '../dev'),
+                           ('dns_active', 'false'), ('dns_zone', False), ('dns_mark', None),
+                           ('port', {}), ('phase', []), ('unreadable_recovery', 1)):
+            with self.subTest(key=key, value=value):
+                self.reset()
+                self.patch_state(**{key: value})
+                (self.lock_dir / 'lock').touch(mode=0o600)
+                before = self.world()
+                for argv, expected in ((('check',), 2), (('status', '--upstream'), 1)):
+                    code, out, err = self.check_entry(*argv)
+                    self.assertEqual(code, expected, (out, err))
+                    self.assertIn('请执行 xq_proxyoff', err)
+                self.assertEqual(self.world(), before)
+                self.assertEqual((self.kernel.handshakes, self.probes), ([], []))
 
     def test_a_state_record_without_a_field_says_so(self):
         state = self.load_state()

@@ -209,6 +209,29 @@ class StatusTests(unittest.TestCase):
         code, text = self.run_main('--local', '--udp')
         self.assertEqual((code, self.network), (0, []), text)
 
+    def test_private_route_uses_the_current_direct_ranges_unless_overridden(self):
+        self.routes.update({'10.20.0.1': ('eth0', None), '10.20.0.9': ('eth0', None),
+                            '192.168.1.1': (TUN, '2022')})
+        direct = (status.ipaddress.IPv4Network('10.20.0.0/24'),)
+        with mock.patch.object(status, 'direct_networks', return_value=direct):
+            for args, expected in (([], '10.20.0.1'), (['--private', '10.20.0.9'], '10.20.0.9')):
+                with self.subTest(args=args):
+                    code, text = self.run_main('--local', *args)
+                    self.assertEqual((code, self.network), (0, []), text)
+                    self.assertIn(f'[PASS] 私网路由：{expected} dev eth0 table main', text)
+            self.assertEqual(self.run_main('--local', '--private', '192.168.1.1')[0], 1)
+        with mock.patch.object(status, 'direct_networks', return_value=()):
+            code, text = self.run_main('--local')
+            self.assertEqual(code, 0, text)
+            self.assertIn('[WARN] 私网路由', text)
+
+    def test_untrusted_deployment_stops_before_invoking_the_helpers(self):
+        self.files = RuntimeError('loose')
+        with mock.patch.object(status, 'helper', side_effect=AssertionError('unsafe helper')):
+            code, text = self.run_main()
+        self.assertEqual((code, self.network), (1, []), text)
+        self.assertIn('[FAIL] 部署文件：loose', text)
+
     def test_udp_on_request(self):
         self.assertEqual(self.run_main('--udp')[0], 0)
         self.assertEqual(self.network[-1], 'udp')
@@ -556,12 +579,27 @@ class StatusTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
+    def test_private_probe_uses_only_suitable_addresses(self):
+        for cidrs, expected in (
+                (['10.0.0.0/8', '192.168.0.0/16'], '192.168.1.1'),
+                (['127.0.0.0/8', '224.0.0.0/24', '10.0.0.0/30'], '10.0.0.2'),
+                (['10.0.0.0/31'], '10.0.0.0'),
+                (['10.0.0.2/32'], '10.0.0.2'),
+                (['10.0.0.1/32', '172.31.255.0/30', '224.0.0.0/4'], None)):
+            with self.subTest(cidrs=cidrs), mock.patch.object(
+                    status, 'ip_objects',
+                    return_value=[{'addr_info': [{'local': '172.31.255.1'}]}]):
+                address = status.private_probe(tuple(map(status.ipaddress.IPv4Network, cidrs)),
+                                               '10.0.0.1', '172.31.255.1/30')
+                self.assertEqual(str(address) if address else None, expected)
+
     def test_both_socket_tables_are_read(self):
         # sshd may listen on an IPv6 socket only ("ListenAddress ::"), which /proc/net/tcp does not list.
         self.assertEqual(status.SOCKETS, (Path('/proc/net/tcp'), Path('/proc/net/tcp6')))
 
     def test_files_that_only_root_may_write(self):
-        for uid, gid, mode, exposed in ((0, 0, 0o644, False), (0, 0, 0o755, False), (0, 0, 0o664, False),
+        # On a file with a POSIX ACL the group bits are the ACL mask even if the group is root.
+        for uid, gid, mode, exposed in ((0, 0, 0o644, False), (0, 0, 0o755, False), (0, 0, 0o664, True),
                                         (0, 1007, 0o644, False), (0, 1007, 0o664, True), (1007, 0, 0o644, True),
                                         (0, 0, 0o646, True), (1007, 1007, 0o600, True)):
             with self.subTest(uid=uid, gid=gid, mode=oct(mode)):
@@ -569,20 +607,30 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(status.exposed(info), exposed)
 
     def test_every_file_that_root_runs_is_looked_at(self):
-        root = types.SimpleNamespace(st_uid=0, st_gid=0, st_mode=0o100755)
-        other = types.SimpleNamespace(st_uid=1007, st_gid=1007, st_mode=0o100755)
-        link = types.SimpleNamespace(st_uid=0, st_gid=0, st_mode=0o120777)
-        paths = [*status.INSTALLED.values(), status.CORE, status.LIBDIR, Path('/etc/sing-box')]
-        self.assertEqual(status.files_status.__code__.co_names.count('lstat'), 1)
-        for loose in (None, *paths):
-            for kind, info, said in (('owner', other, '可以改写'), ('link', link, '符号链接')):
-                with self.subTest(loose=loose, kind=kind), \
-                        mock.patch.object(Path, 'lstat', lambda path: info if path == loose else root):
-                    if loose is None:
-                        self.assertEqual(status.files_status(), f'{len(paths)} 项只有 root 能改写')
-                    else:
-                        with self.assertRaisesRegex(RuntimeError, f'{said}.*{loose}$'):
-                            status.files_status()
+        files = {*status.INSTALLED.values(), status.CORE}
+        paths = files | {parent for path in files for parent in path.parents}
+
+        def inspect(path):
+            self.assertNotIn(bad, path.parents, 'followed an untrusted directory')
+            seen.add(path)
+            mode = 0o100755 if path in files else 0o040755
+            if path == bad:
+                return info
+            return types.SimpleNamespace(st_uid=0, st_gid=0, st_mode=mode)
+
+        bad, seen = None, set()
+        with mock.patch.object(Path, 'lstat', inspect):
+            self.assertEqual(status.files_status(), f'{len(paths)} 项部署文件与上级目录只有 root 能改写')
+            self.assertEqual(seen, paths)
+            for bad in paths:
+                mode = 0o100755 if bad in files else 0o040755
+                for uid, gid, bits, said in ((1007, 1007, mode, 'root'), (0, 0, 0o120777, '符号链接'),
+                                             (0, 0, mode | 0o020, 'ACL'), (0, 50, mode | 0o2020, 'ACL'),
+                                             (0, 0, 0o010600, '类型异常')):
+                    info = types.SimpleNamespace(st_uid=uid, st_gid=gid, st_mode=bits)
+                    with self.subTest(path=bad, mode=oct(bits), uid=uid, gid=gid), \
+                            self.assertRaisesRegex(RuntimeError, f'{said}.*{bad}$'):
+                        status.files_status()
 
     def test_timeout_is_an_ordinary_failure(self):
         with mock.patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('ip', 3)):

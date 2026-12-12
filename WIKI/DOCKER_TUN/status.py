@@ -93,9 +93,8 @@ def ip_objects(*args):
 
 def helper(name, *args):
     """Run config.py or policy.py: the copy beside this file, or the installed one."""
-    sibling = HERE.with_name(name)
-    return output([sys.executable, '-I', str(sibling if sibling.is_file() else LIBDIR / name),
-                   *map(str, args)], 5)
+    path = INSTALLED[name] if HERE == INSTALLED['status.py'] else HERE.with_name(name)
+    return output([sys.executable, '-I', str(path), *map(str, args)], 5)
 
 
 def read_settings(config):
@@ -107,6 +106,25 @@ def direct_networks():
     return tuple(map(ipaddress.IPv4Network, helper('policy.py', 'direct-cidrs').split()))
 
 
+def private_probe(direct, upstream, address):
+    """A unicast route lookup inside the direct ranges, independent of the upstream exception."""
+    preferred = ipaddress.IPv4Address('192.168.1.1')
+    tun = ipaddress.IPv4Interface(address).network
+    excluded = {entry['local'] for link in ip_objects('addr', 'show') for entry in link.get('addr_info', [])}
+    excluded.add(upstream)
+    for network in sorted(direct, key=lambda net: preferred not in net):
+        start = 1 if network.prefixlen < 31 else 0
+        first, last = network[start], network[-1 - start]
+        # Even in a large direct range, only skip as many addresses as this host holds.
+        # One end can be inside the TUN subnet, so try both ends.
+        for offset in range(min(len(excluded) + 1, network.num_addresses)):
+            for target in (preferred, first + offset, last - offset):
+                if (first <= target <= last and str(target) not in excluded and target not in tun
+                        and not (target.is_multicast or target.is_loopback or target.is_reserved or target.is_unspecified)):
+                    return str(target)
+    return None
+
+
 def tun_status(tun, address):
     interface, = ip_objects('addr', 'show', 'dev', tun)
     addresses = [f"{info['local']}/{info['prefixlen']}" for info in interface.get('addr_info', [])]
@@ -116,25 +134,27 @@ def tun_status(tun, address):
 
 
 def exposed(info):
-    """Whether somebody else than root may write the file."""
-    return bool(info.st_uid or info.st_mode & 0o002 or info.st_mode & 0o020 and info.st_gid)
+    """Require root ownership and no group/other writes. With a POSIX access ACL the group bits
+    are its mask, even on a root:root file, so a writable mask also fails the check."""
+    return bool(info.st_uid or info.st_mode & 0o022)
 
 
 def files_status():
-    """Root runs these: whoever else can change one of them, or the directory that holds the
-    configuration, can run code as root. Each is taken as it is, never through a symbolic link."""
-    paths = [*INSTALLED.values(), CORE, LIBDIR, INSTALLED['sing-box.json'].parent]
-    links, loose = [], []
-    for path in paths:
-        info = path.lstat()
-        if stat.S_ISLNK(info.st_mode):
-            links.append(str(path))
-        elif exposed(info):
-            loose.append(str(path))
-    if links or loose:
-        raise RuntimeError('；'.join(text for text in (
-            links and '是符号链接：' + '、'.join(links), loose and '非 root 用户可以改写 ' + '、'.join(loose)) if text))
-    return f'{len(paths)} 项只有 root 能改写'
+    """Walk from / down, stopping at an untrusted directory before reading anything below it."""
+    checked = set()
+    for path in (*INSTALLED.values(), CORE):
+        for item in (*reversed(path.parents), path):
+            if item in checked:
+                continue
+            info = item.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise RuntimeError(f'是符号链接：{item}')
+            if exposed(info):
+                raise RuntimeError(f'须由 root 所有且禁止组及其他用户写入（含 ACL 掩码）：{item}')
+            if not (stat.S_ISREG(info.st_mode) if item == path else stat.S_ISDIR(info.st_mode)):
+                raise RuntimeError(f'路径类型异常：{item}')
+            checked.add(item)
+    return f'{len(checked)} 项部署文件与上级目录只有 root 能改写'
 
 
 def ssh_status():
@@ -297,6 +317,13 @@ def route_status(target, tun, through_tun):
     elif device in (tun, 'lo') or table not in ('main', '254'):
         raise RuntimeError(f'{detail}，预期经 main 表和原网络接口')
     return detail
+
+
+def private_route_status(target, tun, direct, upstream, address):
+    target = target or private_probe(direct, upstream, address)
+    if target is None:
+        return Notice('直连网段中没有合适的单播测试地址，已跳过')
+    return route_status(target, tun, False)
 
 
 def nameservers():
@@ -657,7 +684,7 @@ def fingerprint():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=INSTALLED['sing-box.json'])
-    parser.add_argument('--private', type=ipaddress.IPv4Address, default='192.168.1.1')
+    parser.add_argument('--private', type=ipaddress.IPv4Address, help='私网路由测试地址，默认从直连网段选择')
     parser.add_argument('--https-url', default='https://api.ipify.org')
     parser.add_argument('--timeout', type=float, default=5, help='每个联网探测的超时秒数（1–30）')
     parser.add_argument('--local', action='store_true', help='只检查本机的接口、路由和策略，不发任何网络请求')
@@ -682,13 +709,6 @@ def main():
         if not shutil.which(tool):
             print(f'[ERROR] 找不到 {tool}', file=sys.stderr)
             return 2
-    try:
-        tun, address, upstream, port = read_settings(args.config)
-        direct = direct_networks()
-    except (OSError, RuntimeError, ValueError) as error:
-        print(f'[ERROR] 无法读取配置 {args.config}：{error}', file=sys.stderr)
-        return 2
-
     ok = True
 
     def check(label, function, *values):
@@ -703,18 +723,28 @@ def main():
         print(f'[{"WARN" if isinstance(result, Notice) else "PASS"}] {label}：{result}')
         return None if isinstance(result, Notice) else True
 
+    # Check the installed helpers before running either of them as root.
+    if not check('部署文件', files_status):
+        check('核心进程', core_status)   # Still report a missing core and its last attempted start.
+        return 1
+    try:
+        tun, address, upstream, port = read_settings(args.config)
+        direct = direct_networks()
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f'[ERROR] 无法读取配置 {args.config}：{error}', file=sys.stderr)
+        return 2
+
     tun_up = check('TUN 接口', tun_status, tun, address)
     intact = check('策略规则与防直连路由', policy_status, tun, upstream)
     filtered = check('出站过滤', egress_status, tun, upstream)
     check('IPv6', ipv6_status)
     running = check('核心进程', core_status)
     loaded = check('核心配置', loaded_status, args.config, running)
-    check('部署文件', files_status)
     check('SSH 服务', ssh_status)
     public = '1.1.1.1' if upstream == '8.8.8.8' else '8.8.8.8'
     check('公网路由', route_status, public, tun, True)
     direct_to_upstream = check(f'SOCKS5 上游路由（端口 {port}）', route_status, upstream, tun, False)
-    check('私网路由', route_status, args.private, tun, False)
+    check('私网路由', private_route_status, args.private, tun, direct, upstream, address)
     forwarded = None
     if not args.local:
         if direct_to_upstream:

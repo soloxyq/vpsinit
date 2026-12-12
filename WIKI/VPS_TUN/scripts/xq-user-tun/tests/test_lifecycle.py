@@ -1680,9 +1680,12 @@ class BeforeTheFirstChangeTests(Offline):
                 self.call('on')
                 self.call('check')
                 self.assertEqual(self.sockets.connections, asked)
-                # 2026-12-09 (VPS #7): sing-box check only where a core that runs is to be stopped.
+                # prepare now checks the trusted binary whenever systemd starts it. An edited
+                # upstream is checked by on() and then by the restart path.
                 checks = [call for call in self.kernel.calls[calls:] if call[:2] == ('core', 'check')]
-                self.assertEqual(len(checks), 1 if cause == 'another upstream' else 0, checks)
+                expected = {'nothing': 0, 'the rules are gone': 0, 'the core is stopped': 1,
+                            'another upstream': 2}[cause]
+                self.assertEqual(len(checks), expected, checks)
 
     def test_a_host_without_resolv_conf_can_be_switched_on(self):
         """preflight reads a missing file as glibc does, so the note of the host's state must do without it too."""

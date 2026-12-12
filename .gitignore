@@ -1,3 +1,5 @@
 # vpncovert.py 的输出，含节点密码
 v2rayn_links.txt
 v2rayn_subscription_base64.txt
+.v2rayn_links.txt-*
+.v2rayn_subscription_base64.txt-*

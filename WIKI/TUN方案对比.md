@@ -1,6 +1,6 @@
 # 三套 TUN 方案对比
 
-整理日期：2026-11-30，2026-12-03 第二轮：按现行代码重新通读三套（WSL 为 2026-11-28 修订 `54c83b0`），每套由一个代理提改进，再由另一个代理逐条反驳；2026-12-07 第三轮：审查 2026-12-03 以来 codex 的 9 个提交（`c88f87f..456b1a4`），再为 Docker 提借鉴、逐条反驳，结果是 Docker 的 C 批和两份迁移清单里的新条目（见文末「2026-12-07 审查记录」）；2026-12-09：Docker 的 B 批（`iptables-legacy` 出站与转发过滤链、核心专用 UID 990）与 `rebuild.sh` 在本机完成重建部署并验收。对象是 [Docker TUN](DOCKER_TUN/README.md)、[WSL 全流量代理](WSL_TUN/README.md) 和 [VPS 用户级 TUN](VPS_TUN/README.md)（便携包 `scripts/xq-user-tun`）。历史方案 `VPS_TUN/scripts/xq-tun`、`xq-user-proxy` 只作参考。结论来自通读三套代码、测试和文档；第二轮时只有 Docker 方案在本机运行。2026-12-03 起 WSL 方案也已安装在一台 WSL 机器上（见文末“WSL 机器上的印证记录”），VPS 方案没有在这里执行过。
+整理日期：2026-11-30，2026-12-03 第二轮：按现行代码重新通读三套（WSL 为 2026-11-28 修订 `54c83b0`），每套由一个代理提改进，再由另一个代理逐条反驳；2026-12-07 第三轮：审查 2026-12-03 以来 codex 的 9 个提交（`c88f87f..456b1a4`），再为 Docker 提借鉴、逐条反驳，结果是 Docker 的 C 批和两份迁移清单里的新条目（见文末「2026-12-07 审查记录」）；2026-12-09：Docker 的 B 批（`iptables-legacy` 出站与转发过滤链、核心专用 UID 990）与 `rebuild.sh` 在本机完成重建部署并验收；2026-12-11：WSL 及 VPS 镜像代码更新到修订 G，WSL 控制器为 `704305c42dcc`。对象是 [Docker TUN](DOCKER_TUN/README.md)、[WSL 全流量代理](WSL_TUN/README.md) 和 [VPS 用户级 TUN](VPS_TUN/README.md)（便携包 `scripts/xq-user-tun`）。历史方案 `VPS_TUN/scripts/xq-tun`、`xq-user-proxy` 只作参考。结论来自通读三套代码、测试和文档；第二轮时只有 Docker 方案在本机运行。2026-12-03 起 WSL 方案也已安装在一台 WSL 机器上（见文末“WSL 机器上的印证记录”），VPS 方案没有在这里执行过。
 
 ## 选哪一套
 
@@ -26,8 +26,8 @@
 | 开关和状态 | 没有开关，停容器就是关；`HEALTHCHECK` 每 60 秒做一次本机检查（只报告），另有核心加载记录；C 批（2026-12-07 部署）加核心状态记录 `/run/docker-tun.state`（只供诊断读） | ON/OFF 控制器、状态文件、锁 | ON/OFF 控制器、状态文件、锁 |
 | 重启之后 | 自动开启 | 默认 OFF | 默认 OFF |
 | 已部署机器的升级 | `upgrade.sh` 原地换文件，失败自动放回；`rebuild.sh` 重建镜像并换容器，新容器验收不过自动换回（2026-12-09 已在宿主机完成预检与正式重建；中断与 `--rollback` 仍为离线验证） | `upgrade.py`，失败自动恢复，可续作 | 没有工具，手工替换 |
-| 真实内核测试 | `docker-cycle.sh`，完整容器；C 批（2026-12-07）与 B 批（2026-12-09，含 UID 990、`OUTPUT`/`FORWARD` 跳转缺失诊断与恢复）均已在宿主机跑通；新容器内已实测普通用户强绑 `eth0` 的包级 `DROP` 与 `EPERM`，卸链反例与 TCP 超时留待独占测试网络 | `netns-check.py`（替身核心和 Karing），`tests/test_upgrade.py --netns`（真实 ip、nft、conntrack） | `netns-check.py` 加 `core-check.py`，三个真实身份、真实核心；2026-12-06 以 root 对当前控制器（`19b926ee9178`）重跑，三身份全部通过，`core-check.py` 12 项通过 |
-| 代码规模 | 容器内约 1770 行，另有宿主安装、升级、重建脚本约 1760 行（不含测试，B 批后） | 控制器约 3200 行，另有安装、升级工具 | 控制器约 1400 行，另有安装器 |
+| 真实内核测试 | `docker-cycle.sh`，完整容器；C 批（2026-12-07）与 B 批（2026-12-09，含 UID 990、`OUTPUT`/`FORWARD` 跳转缺失诊断与恢复）均已在宿主机跑通；新容器内已实测普通用户强绑 `eth0` 的包级 `DROP` 与 `EPERM`，卸链反例与 TCP 超时留待独占测试网络 | `netns-check.py`（替身核心和 Karing），`tests/test_upgrade.py --netns`（真实 ip、nft、conntrack） | 已部署版本在 2026-12-06 以 root 完成三身份与 12 项真实核心验收；当前便携包控制器为 `4bd101f2d7cb`，2026-12-10 的 `core-check.py` 已为 13 项，新增核心信任链检查，尚未重新部署真机 |
+| 代码规模 | 容器内约 1770 行，另有宿主安装、升级、重建脚本约 1760 行（不含测试，B 批后） | 控制器约 3500 行，另有安装、升级工具 | 控制器约 1400 行，另有安装器 |
 
 ## 各自的长处
 

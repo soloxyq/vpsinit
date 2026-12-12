@@ -83,8 +83,11 @@ PY
 }
 
 healthy() {
-    local attempt
+    # As in rebuild.sh, do not start another slow online check after about 90 seconds.
+    local attempt start
+    start=$(date +%s)
     for ((attempt=0; attempt<${1:-15}; attempt++)); do
+        (( attempt == 0 || $(date +%s) - start < 90 )) || return 1
         ! docker exec "$name" docker-tun-status >/dev/null 2>&1 || return 0
         sleep 2
     done

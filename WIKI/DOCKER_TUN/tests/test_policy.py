@@ -710,6 +710,19 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.runtime_settings(self.settings),
                          ('sing-tun0', '172.31.255.1/30', '192.168.5.34', 4066))
 
+    def test_additional_network_clients_and_services_are_not_part_of_the_template(self):
+        for key, value in (
+                ('ntp', {'enabled': True, 'server': '192.0.2.11'}),
+                ('http_clients', [{'tag': 'client'}]),
+                ('services', [{'type': 'api', 'listen': '127.0.0.1', 'listen_port': 8080}]),
+                ('network_namespaces', [{'type': 'unshare', 'tag': 'other'}]),
+                ('certificate_providers', [{'type': 'acme', 'tag': 'acme', 'domain': 'test.example'}]),
+                ('future_client', {}), ('experimental', {'clash_api': {'external_controller': '127.0.0.1:8080'}})):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                config.runtime_settings(dict(self.settings, **{key: value}))
+        # Existing global certificate settings are still handled by the diagnostics.
+        config.runtime_settings(dict(self.settings, certificate={'store': 'system'}))
+
     def test_tun_must_omit_iproute2_table_index(self):
         tun, = self.settings['inbounds']
         for index in (2022, 2023, 0, None):

@@ -758,17 +758,25 @@ def preflight():
                                    '请先确认没有其他服务占用它') from None
 
 
+def trusted_core():
+    """The installed binary and its entire path must still be under root's control."""
+    trusted(CORE)
+    if not os.access(CORE, os.X_OK):
+        raise RuntimeError(f'核心程序不可执行：{CORE}')
+
+
 def core_complaint():
     """What sing-box check says against CONFIG, or None when it accepts it."""
+    trusted_core()
     result = run([CORE, 'check', '--disable-color', '-c', str(CONFIG)], check=False)
     return result.stderr.strip() if result.returncode else None
 
 
-def check_core():
-    """The core accepts its configuration; otherwise it would be found out with the owner already blocked."""
+def check_core(refusal):
+    """Use the same checked binary for the fresh ON preflight and the unit's own pre-start check."""
     complaint = core_complaint()
     if complaint is not None:
-        raise RuntimeError(f'sing-box check 不接受 {CONFIG}（{complaint}）；拒绝开启，尚未改动网络（仍是直连）')
+        raise RuntimeError(f'sing-box check 不接受 {CONFIG}（{complaint}）；{refusal}')
 
 
 def receive(link, size, remaining):
@@ -844,6 +852,7 @@ def install_routes():
 
 def disk_identity():
     """What a core started now would load and run, and where it would take its DNS entry."""
+    trusted_core()
     return {'config': hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
             'settings': hashlib.sha256(SETTINGS.read_bytes()).hexdigest(),
             'core': hashlib.sha256(Path(CORE).read_bytes()).hexdigest(),
@@ -873,7 +882,10 @@ def core_fault():
         return '没有这次核心启动所加载配置的记录（核心不是由当前版本的服务单元启动的），无法确认它运行的是磁盘上的配置'
     if not record.get('loaded'):
         return '核心的这次启动没有完成确认（服务单元的启动后步骤未成功），无法确认它运行的是磁盘上的配置'
-    disk = disk_identity()
+    try:
+        disk = disk_identity()
+    except (RuntimeError, OSError, ValueError) as error:
+        return f'核心启动记录无法读取（{error}），无法确认它运行的是磁盘上的配置'
     if 'core' not in record:
         del disk['core']    # recorded by a controller from before 2026-12-06, which noted no binary
     changed = [key for key, value in disk.items() if record.get(key) != value]
@@ -909,6 +921,7 @@ def prepare():
     """
     check_config()
     refuse_unless_on(load(), '拒绝启动核心')
+    check_core('拒绝启动核心')
     atomic(CORE_RECORD, json.dumps(dict(disk_identity(), loaded=False), ensure_ascii=False, indent=2) + '\n')
 
 
@@ -1114,6 +1127,7 @@ def on():
                 try:
                     check_config()
                     check_nss()
+                    trusted_core()
                 except (RuntimeError, OSError, ValueError) as error:
                     if state.get('guard_active'):
                         raise               # the full rules on record are loaded: nothing was changed
@@ -1173,7 +1187,7 @@ def on():
                 raise RuntimeError('上次操作未完成；请先执行 off 完成清理')
             preflight()
             # Not where an on() repairs: there the rules come first, whatever the upstream does.
-            check_core()
+            check_core('拒绝开启，尚未改动网络（仍是直连）')
             check_upstream()
             atomic(STATE / 'before.json', json.dumps(snapshot(), ensure_ascii=False, indent=2) + '\n')
             state = {'owner': 'xq-user-proxy-v1', 'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),

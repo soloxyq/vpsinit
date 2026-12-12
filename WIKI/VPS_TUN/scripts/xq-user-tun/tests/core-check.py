@@ -22,7 +22,7 @@ instead of the SOCKS proxy, since the namespace reaches neither.
 
 systemd is not available in a network namespace. The controller's systemctl
 calls are answered by a stand-in that does what the unit says: ExecStartPre
-(sing-box check, then prepare), ExecStart, ExecStartPost (attach), and
+(prepare, which validates the trusted core and runs sing-box check), ExecStart, ExecStartPost (attach), and
 ConditionPathExists. Every other command the controller may run is ip, nft or
 conntrack, which act on this namespace, and the core's own check of its
 configuration. The controller's greeting of the upstream is left out, as nothing
@@ -333,11 +333,8 @@ class Unit:
     def start(self):
         if self.active() or not self.scope['ENABLED'].exists():   # ConditionPathExists
             return 0, ''
-        try:                                                      # ExecStartPre, twice
+        try:                                                      # ExecStartPre: prepare checks the binary and config
             config = self.derived()
-            checked = subprocess.run([self.core, 'check', '-c', config], capture_output=True, text=True, timeout=30)
-            if checked.returncode:
-                return 1, 'sing-box check: ' + checked.stderr.strip()
             self.scope['prepare']()
         except REFUSALS as error:
             return 1, f'ExecStartPre: {error}'

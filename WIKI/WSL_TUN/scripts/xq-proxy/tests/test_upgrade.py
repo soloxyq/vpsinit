@@ -640,22 +640,23 @@ class ReleaseAndSourceTests(Rehearsal):
                             '072373a8e6c1f20ae80e5548fd6d4fce1e8603924bad48922b442a1075e6cf9a': '2026-12-09 修订 C',
                             '51cacb56db500d114e9b97d72b052b5972b6aab75be17d5c1d58de864e0d5712': '2026-12-09 修订 D',
                             'b326a0d8d087cba04af7036d57c6803bf348769b5a6889ce0c610928c29d968f': '2026-12-10 修订 E',
-                            '2286fa54b7c1151040aa4abb5abd48150db2792ab3b18e9fc9b179a4d71fa66d': '2026-12-10 修订 F'},
+                            '2286fa54b7c1151040aa4abb5abd48150db2792ab3b18e9fc9b179a4d71fa66d': '2026-12-10 修订 F',
+                            '704305c42dcc35f472382e48a1581ebf8c4a578fd12e1f1722e30e4d187fd4f7': '2026-12-11 修订 G'},
             SERVICE: {'c1d5352ada541ee0eccfbe8381181e83c451b5f3cf44c3788ceb0573ce412a37': '2026-11-14、2026-11-15',
                       'bb58a34dfd8f4df94b5624baf4b4ef5ace20f92ff71964f5de992a404a3b97e0': '2026-11-27',
                       '0014f835a33806e2086581796cff53fc835c17add212ed8b4505cfdc7c3f29c6': '2026-11-28',
                       'a8eeb9fecf9561930aa1fadbad0abfcd9454ffa2dd1a0af7a7ff05684ce586eb': '2026-12-04、2026-12-05、2026-12-09 修订 C',
                       'db2771ef112ad6a1b4f54ca3ef74dc13cc2bd0fdf14edba84823f9592ff19bab':
-                      '2026-12-09 修订 D、2026-12-10 修订 E、2026-12-10 修订 F'},
+                      '2026-12-09 修订 D、2026-12-10 修订 E、2026-12-10 修订 F、2026-12-11 修订 G'},
             BOOT: {'5c71563b0b722546bc3995f06f345c02d6d311565233ed39368d97e1be3560e4':
                    '2026-11-14、2026-11-15、2026-11-27、2026-11-28、2026-12-04、2026-12-05、2026-12-09 修订 C、'
-                   '2026-12-09 修订 D、2026-12-10 修订 E、2026-12-10 修订 F'},
+                   '2026-12-09 修订 D、2026-12-10 修订 E、2026-12-10 修订 F、2026-12-11 修订 G'},
             'proxy.bash': {'7497fe2cdac850694e68e4b23867b87223638bf9c46433db33c58f6ba5928799':
                            '2026-11-14、2026-11-15、2026-11-27',
                            'b581cc3edfdeb8c2ddc31e427929aab6f0375aef9f37061b99e5baba423a2d9c': '2026-11-28',
                            'd20218c94525aa320e822678f245ca1b3263cbcaff07caff9b8c870e3a191305': '2026-12-04',
                            '1a42807ada7fdd57cc6417cec032ef1c4a746ada072efbb6d3e1203b263558c0':
-                           '2026-12-05、2026-12-09 修订 C、2026-12-09 修订 D、2026-12-10 修订 E、2026-12-10 修订 F'},
+                           '2026-12-05、2026-12-09 修订 C、2026-12-09 修订 D、2026-12-10 修订 E、2026-12-10 修订 F、2026-12-11 修订 G'},
         }
         self.assertEqual(sorted(PUBLISHED), sorted(U.NAMES))
         for name, revisions in known.items():
@@ -2616,6 +2617,20 @@ class HostTests(unittest.TestCase):
         system = U.System(root=tempfile.gettempdir(), proc=self.proc(same=False))
         self.assertEqual(system.host_issues(), [])
 
+    def test_real_kernel_tests_require_explicit_opt_in_and_a_separate_namespace(self):
+        module = sys.modules[__name__]
+        suite = unittest.TestLoader().loadTestsFromModule(module)
+        self.assertFalse(any(isinstance(test, FreshNamespaceTests) for group in suite for test in group))
+        with mock.patch.object(module, 'sh') as command:
+            with self.assertRaises(unittest.SkipTest):
+                FreshNamespaceTests.setUpClass()
+            with (mock.patch.object(FreshNamespaceTests, 'requested', True),
+                  mock.patch.object(os, 'geteuid', return_value=0),
+                  mock.patch.object(os.path, 'samefile', return_value=True)):
+                with self.assertRaisesRegex(SystemExit, '宿主'):
+                    FreshNamespaceTests.setUpClass()
+            command.assert_not_called()
+
 
 class CommandLineTests(Rehearsal):
     @unittest.skipIf(os.geteuid() == 0, 'needs an ordinary account')
@@ -2906,6 +2921,15 @@ def sh(args, data=None):
 
 class FreshNamespaceTests(Rehearsal):
     """upgrade.py's kernel probe against the real ip, nft and conntrack of this namespace."""
+
+    requested = False
+
+    @classmethod
+    def setUpClass(cls):
+        # Runners that ignore load_tests or select this class by name must also be safe.
+        if not cls.requested:
+            raise unittest.SkipTest('真实内核测试需在独立网络命名空间内显式指定 --netns')
+        fresh_namespace()
 
     def setUp(self):
         super().setUp()
@@ -3533,20 +3557,34 @@ def fresh_namespace():
     if os.geteuid() != 0:
         raise SystemExit('--netns 需要在新的网络命名空间中以 root（或映射的 root）运行：\n'
                          '  unshare --user --map-root-user --net python3 -I -B tests/test_upgrade.py --netns')
+    try:
+        if os.path.samefile('/proc/self/ns/net', '/proc/1/ns/net'):
+            raise SystemExit('拒绝在宿主网络命名空间运行测试')
+    except PermissionError:
+        # A single mapped UID cannot read PID 1's namespace or administer its network.
+        mapping = Path('/proc/self/uid_map').read_text().split()
+        if len(mapping) != 3 or mapping[0] != '0' or mapping[1] == '0' or mapping[2] != '1':
+            raise SystemExit('无法核实宿主网络命名空间，拒绝运行测试')
     links = json.loads(sh(['ip', '-j', 'link', 'show']))
     if [item.get('ifname') for item in links] != ['lo']:
         raise SystemExit('拒绝：这不是新建的网络命名空间（除 lo 外还有接口）')
 
 
+def load_tests(loader, standard_tests, pattern):
+    """Discovery and the default command line run the same offline tests."""
+    return unittest.TestSuite(loader.loadTestsFromTestCase(case) for case in (
+        ReleaseAndSourceTests, CheckTests, InstallTests, RollbackTests, RecordLifecycleTests, ListTests, HostTests,
+        CommandLineTests))
+
+
 if __name__ == '__main__':
     loader = unittest.TestLoader()
-    if '--netns' in sys.argv:
-        sys.argv.remove('--netns')
-        fresh_namespace()
+    if sys.argv[1:] == ['--netns']:
+        FreshNamespaceTests.requested = True
         suite = loader.loadTestsFromTestCase(FreshNamespaceTests)
+    elif sys.argv[1:]:
+        sys.exit('Usage: test_upgrade.py [--netns]')
     else:
-        suite = unittest.TestSuite(loader.loadTestsFromTestCase(case) for case in (
-            ReleaseAndSourceTests, CheckTests, InstallTests, RollbackTests, RecordLifecycleTests, ListTests, HostTests,
-            CommandLineTests))
+        suite = loader.loadTestsFromModule(sys.modules[__name__])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(0 if result.wasSuccessful() else 1)

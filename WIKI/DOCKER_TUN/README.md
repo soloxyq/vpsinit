@@ -189,7 +189,7 @@ SSH 会话不断，公网连接要重新建立。通常几秒后恢复（入口�
 
 ### 更新 sing-box 核心
 
-`prepare-core.sh` 固定下载并校验 `1.14.4`。换版本要改它的三处：第 5 行的归档名、第 6 行的官方 SHA-256、第 18 行下载地址里的 `v1.14.4`。然后运行 `bash prepare-core.sh`，它校验归档、用新核心对仓库模板执行 `sing-box check`，结果放在 `bin/sing-box`；宿主机下载不了时可以在容器里运行，`bin/` 在共享的家目录里。
+`prepare-core.sh` 固定下载并校验 `1.14.4`。换版本要改它的三处：第 5 行的归档名、第 6 行的官方 SHA-256、第 20 行下载地址里的 `v1.14.4`。然后运行 `bash prepare-core.sh`，它校验归档、用新核心对仓库模板执行 `sing-box check`，结果放在 `bin/sing-box`；宿主机下载不了时可以在容器里运行，`bin/` 在共享的家目录里。
 
 接着在宿主机上按下方「重建镜像」运行 `rebuild.sh`，加上 `--core bin/sing-box`（先 `bash rebuild.sh --check --core bin/sing-box`，通过后去掉 `--check`），否则装进新镜像的仍是容器里的旧核心。构建时用新核心对本机配置执行 `sing-box check`，`docker-cycle.sh` 和替换后的验收也都用它；容器里的配置、账号等照常核对，只有核心不再要求与容器里的相同。之后用 `docker exec my-vscode-sandbox sing-box version` 确认版本。不要直接替换运行中容器里的二进制。
 

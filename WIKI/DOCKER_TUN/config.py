@@ -17,6 +17,10 @@ NON_FINAL = ("sniff", "resolve", "route-options")
 ODD_KEYS = {"$schema", "alterId"}
 MAP_OPTIONS = {"headers", "extra_headers", "predefined", "interface_address", "network_interface_address",
                "fallback_for_alpn", "handshake_for_server_name", "servers", "torrc"}
+# Additional clients and services (NTP, HTTP clients, etc.) can open sockets of their own.
+# Keep the existing empty endpoints list and disabled experimental cache compatible.
+TOP_LEVEL_OPTIONS = {"$schema", "log", "dns", "certificate", "inbounds", "outbounds", "route",
+                     "endpoints", "experimental"}
 
 
 def unique_keys(pairs):
@@ -174,6 +178,9 @@ def runtime_settings(settings):
     if not isinstance(settings, dict):
         raise ValueError("configuration must be a JSON object")
     check_options(settings)
+    extra = sorted(set(settings) - TOP_LEVEL_OPTIONS)
+    if extra:
+        raise ValueError("top-level option(s) not allowed in this deployment: " + ", ".join(map(repr, extra)))
     tun, = (item for item in settings["inbounds"] if item.get("type") == "tun")
     proxy = proxy_outbound(settings)
     rules = settings["route"]["rules"]
@@ -190,7 +197,7 @@ def runtime_settings(settings):
     # the policy's sight, and one bound to an interface takes the kernel's on-link path past table 2022.
     if settings["outbounds"] != [proxy]:
         raise ValueError("the SOCKS5 outbound must be the only outbound")
-    if settings.get("endpoints"):       # WireGuard or Tailscale: they connect by themselves
+    if settings.get("endpoints") not in (None, []):
         raise ValueError("endpoints are not part of this deployment")
     # The core runs as UID 990 (docker-tun-core): a file that it would make where only root may write stops it at
     # start, which sing-box check cannot see, as it starts nothing. It logs to stderr, which docker logs reads:
@@ -198,7 +205,10 @@ def runtime_settings(settings):
     if (settings.get("log") or {}).get("output") not in (None, "", "stderr", "stdout"):
         raise ValueError("log.output: the core runs as UID 990 and cannot make a log file; log to stderr, "
                          "which docker logs keeps")
-    if ((settings.get("experimental") or {}).get("cache_file") or {}).get("enabled"):
+    experimental = settings.get("experimental") or {}
+    if not isinstance(experimental, dict) or set(experimental) - {"cache_file"}:
+        raise ValueError("experimental only supports a disabled cache_file in this deployment")
+    if (experimental.get("cache_file") or {}).get("enabled"):
         raise ValueError("experimental.cache_file: the core runs as UID 990, which cannot write it where root may")
     for rule in rules:
         if rule.get("outbound", proxy["tag"]) != proxy["tag"]:

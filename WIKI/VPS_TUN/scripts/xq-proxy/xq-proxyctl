@@ -375,8 +375,33 @@ def atomic(path, data, mode=0o600):
 
 
 class UnreadableState(RuntimeError):
-    """state.json is there but cannot be read as a JSON object. ON and status refuse over it;
+    """state.json is there but cannot be used safely. ON and status refuse over it;
     OFF and boot-off set it aside and clean up by what can still be known (set_aside_state())."""
+
+
+def validate_state(s):
+    """Check fields before they reach rule generation or cleanup. Older and recovery
+    records omit some of them, including the UID on purpose after set_aside_state()."""
+    if not isinstance(s, dict):
+        raise ValueError('不是 JSON 对象')
+    for key, kind in (('phase', str), ('guard_digest', str), ('guard_source', str),
+                      ('dns_active', bool), ('unreadable_recovery', bool),
+                      ('dns_zone', int), ('dns_mark', int), ('dns_port', int), ('port', int)):
+        if key in s and type(s[key]) is not kind:
+            raise ValueError(f'字段 {key} 类型错误')
+    for key in ('uid', 'replaced_uid', 'replaced_uids'):
+        if key in s:
+            values = s[key] if key == 'replaced_uids' else [s[key]]
+            if not isinstance(values, list) or any(type(uid) is not int or not 0 <= uid < 2**32 - 1 for uid in values):
+                raise ValueError(f'字段 {key} 不是有效的 UID 或 UID 列表')
+    if 'host' in s:
+        if not isinstance(s['host'], str):
+            raise ValueError('字段 host 必须是 IPv4 地址')
+        ipaddress.IPv4Address(s['host'])
+    if 'interface' in s and (not isinstance(s['interface'], str)
+                             or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}', s['interface'])
+                             or s['interface'] in ('.', '..')):
+        raise ValueError('字段 interface 不是有效的网卡名')
 
 
 def load():
@@ -384,12 +409,10 @@ def load():
         return {}
     try:
         s = json.loads(STATEFILE.read_text())
+        validate_state(s)
     except (OSError, ValueError) as exc:
-        s = exc
-    if not isinstance(s, dict):
-        reason = f'{type(s).__name__}: {s}' if isinstance(s, Exception) else '不是 JSON 对象'
-        raise UnreadableState(f'状态记录 {STATEFILE} 无法读取（{reason}）；'
-                              '请执行 xq_proxyoff：它会把这个文件改名留存，并按能推出的信息清理本功能的配置')
+        raise UnreadableState(f'状态记录 {STATEFILE} 无法读取（{exc}）；'
+                              '请执行 xq_proxyoff：它会把这个文件改名留存，并按能推出的信息清理本功能的配置') from exc
     return s
 
 
@@ -582,7 +605,8 @@ def gateway():
     if not routes:
         raise RuntimeError('No physical IPv4 default gateway')
     r = min(routes, key=lambda x: x.get('metric', 0))
-    return str(ipaddress.IPv4Address(r['gateway'])), r['dev']
+    validate_state({'host': r['gateway'], 'interface': r['dev']})
+    return r['gateway'], r['dev']
 
 
 def guard_text(s, dns_active=True):

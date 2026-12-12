@@ -23,6 +23,7 @@ docker run --rm -i --pull=never --network bridge --init --restart=no --no-health
 import ctypes
 import errno
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -78,9 +79,34 @@ for name, target, mode in (('entrypoint.sh', '/usr/local/sbin/docker-tun-entrypo
         target.chmod(mode)
 fields = subprocess.check_output(
     ['/usr/bin/python3', '-I', '/usr/local/lib/docker-tun/config.py', str(CONFIG)], text=True).split()
-tun, _, upstream, _ = fields
+tun, tun_address, upstream, _ = fields
 public = '203.0.113.7' if upstream != '203.0.113.7' else '203.0.113.8'
-lan = '10.0.0.1'
+direct_cidrs = subprocess.check_output(
+    ['/usr/bin/python3', '-I', '/usr/local/lib/docker-tun/policy.py', 'direct-cidrs'], text=True).split()
+direct = tuple(map(ipaddress.IPv4Network, direct_cidrs))
+tun_network = ipaddress.ip_interface(tun_address).network
+local_addresses = {entry['local'] for link in json.loads(
+    subprocess.check_output(['ip', '-j', '-4', 'addr', 'show'], text=True))
+    for entry in link.get('addr_info', [])}
+preferred = ipaddress.IPv4Address('192.168.1.1')
+lan = None
+for network in sorted(direct, key=lambda net: preferred not in net):
+    start = 1 if network.prefixlen < 31 else 0
+    first, last = network[start], network[-1 - start]
+    for offset in range(min(len(local_addresses) + 1, network.num_addresses)):
+        for target in (preferred, first + offset, last - offset):
+            if (first <= target <= last and str(target) not in local_addresses
+                    and str(target) != upstream and target not in tun_network
+                    and not (target.is_multicast or target.is_loopback or target.is_reserved
+                            or target.is_unspecified)):
+                lan = str(target)
+                break
+        if lan:
+            break
+    if lan:
+        break
+if lan is None:
+    raise SystemExit('docker-cycle: policy.py has no suitable direct unicast test address')
 
 
 def ip(*args):

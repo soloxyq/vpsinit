@@ -59,6 +59,10 @@ done
 [[ -z $rollback || -z $check_only$flatten$core ]] || die '--rollback 不能与 --check、--flatten、--core 同时使用'
 [[ -z $core || -f $core ]] || die "没有核心文件 $core"
 [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "容器名 $name 不合 Docker 的规则"
+# The interrupted-rollback path also uses this argument as a record basename, before
+# there is necessarily a container left under that name to inspect.
+[[ -z $rollback || $rollback =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] ||
+    die "$rollback 不是合法的容器名"
 backups=$HOME/docker-tun-backup
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 old=$name-$stamp                    # the name the replaced container steps aside to
@@ -151,6 +155,11 @@ def facts(box):
                 if binds.get(mount.get('Destination')) != mount.get('Name' if mount.get('Type') == 'volume' else 'Source')]
     if host.get('Mounts'):
         problems.append('--mount')
+    # These cannot survive flags() and the new image's USER root. Reject them before
+    # pausing the old container for a commit, keeping compare() as the final check.
+    problems += ['HostConfig.' + key for key in ('Memory', 'NanoCpus', 'Ulimits') if host.get(key)]
+    if box['Config'].get('User') not in ('', 'root'):
+        problems.append('Config.User')
     networks = (box.get('NetworkSettings') or {}).get('Networks') or {}
     if len(networks) > 1:
         problems.append('networks ' + ' '.join(sorted(networks)))
@@ -161,11 +170,21 @@ def facts(box):
                                   box.get('SizeRw') or 0, box.get('SizeRootFs') or 0))
 
 
+def aliases(box, canonical=None):
+    """Explicit aliases on the single network. Older Engines also list the short container ID."""
+    networks = (box.get('NetworkSettings') or {}).get('Networks') or {}
+    own = {box.get('Id', '')[:12], box.get('Name', '').lstrip('/'), canonical or ''}
+    return sorted({alias for endpoint in networks.values() for alias in endpoint.get('Aliases') or []
+                   if alias and alias not in own})
+
+
 def flags(box):
     """docker create options that give a new container the old one's settings, the restart policy aside."""
     host, config, out = box['HostConfig'], box['Config'], []
     if host.get('NetworkMode'):
         out += ['--network', host['NetworkMode']]
+    for alias in aliases(box):
+        out += ['--network-alias', alias]
     for key, flag in (('Dns', '--dns'), ('DnsOptions', '--dns-option'), ('DnsSearch', '--dns-search'),
                       ('ExtraHosts', '--add-host'), ('CapAdd', '--cap-add'), ('CapDrop', '--cap-drop'),
                       ('SecurityOpt', '--security-opt'), ('Binds', '--volume')):
@@ -263,6 +282,8 @@ def compare(old, new, image):
                        ('Config', CONFIG)):
         for key in keys:
             one, other = old[part].get(key), new[part].get(key)
+            if part == 'Config' and key == 'User' and {one, other} <= {'', 'root'}:
+                continue
             if not same(one, other):
                 differences.append('{}.{}：旧 {} 新 {}'.format(part, key, json.dumps(one), json.dumps(other)))
     if mounts(old) != mounts(new):
@@ -270,6 +291,9 @@ def compare(old, new, image):
     networks = [sorted(((box.get('NetworkSettings') or {}).get('Networks') or {})) for box in (old, new)]
     if networks[0] != networks[1]:
         differences.append('网络：旧 {} 新 {}'.format(*networks))
+    canonical = old.get('Name', '').lstrip('/')
+    if aliases(old, canonical) != aliases(new, canonical):
+        differences.append('网络别名：旧 {} 新 {}'.format(aliases(old, canonical), aliases(new, canonical)))
     if differences:
         fail('新容器的设置与旧容器不同，没有替换：\n  ' + '\n  '.join(differences))
 
@@ -367,7 +391,7 @@ printf "ping %s\n" "$(getcap /usr/bin/ping 2>/dev/null)"'
 # Files the old container changed after the snapshot ($1, seconds since the epoch), outside the home directory
 # and what is meant to change: they stay behind in it. Mount points (the home directory, Docker's own files)
 # are left out. Ends with #end; #incomplete before it where find met errors.
-changed_script='{ find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /tmp -o -path /var/tmp -o -path /var/log -o -path /var/cache \) -prune -o -newerct "@$1" -print || echo "#incomplete"; } | grep -vxF "$(awk "{print \$5}" /proc/self/mountinfo)"; echo "#end"'
+changed_script='{ find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /tmp -o -path /var/tmp -o -path /var/log -o -path /var/cache \) -prune -o -newerct "@$1" -print || echo "#incomplete"; } | grep -vxF "$(awk "{print \$5}" /proc/self/mountinfo | sed "s/\\\\\\\\040/ /g")"; echo "#end"'
 
 # Files outside the mounts that carry extended attributes besides security.capability, the one a commit or an
 # export keeps: "acl PATH NAMES" for POSIX ACLs, which a rebuild would drop with the permissions they give,

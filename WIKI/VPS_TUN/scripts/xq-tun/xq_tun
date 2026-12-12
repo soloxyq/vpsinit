@@ -38,7 +38,7 @@ if [[ /proc/self/ns/net -ef /run/netns/xq-tun ]]; then
       exit 1
       ;;
     start|stop|restart)
-      printf '服务管理请在宿主终端执行；返回宿主使用 xq_proxyoff 或 exit。\n' >&2
+      printf '请用 exit 退出房间，再在宿主终端管理服务。\n' >&2
       exit 2
       ;;
     *) printf '未知操作；可用操作：start stop restart status shell run。\n' >&2; exit 2 ;;

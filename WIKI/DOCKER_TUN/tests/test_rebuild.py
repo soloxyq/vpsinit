@@ -299,7 +299,8 @@ def publish(spec, host, config):
     config['ExposedPorts'] = dict(config.get('ExposedPorts') or {}, **{port: {}})
 
 
-CREATE = {'--name': 'name', '--restart': 'restart', '--network': 'network', '--dns': 'dns', '--dns-option': 'dnsopt',
+CREATE = {'--name': 'name', '--restart': 'restart', '--network': 'network', '--network-alias': 'network_alias',
+          '--dns': 'dns', '--dns-option': 'dnsopt',
           '--dns-search': 'dnssearch', '--add-host': 'host', '--cap-add': 'capadd', '--cap-drop': 'capdrop',
           '--security-opt': 'secopt', '--volume': 'volume', '-v': 'volume', '--device': 'device', '--sysctl': 'sysctl',
           '--publish': 'publish', '-p': 'publish', '--log-driver': 'logdriver', '--log-opt': 'logopt', '--ipc': 'ipc',
@@ -370,7 +371,8 @@ def create(items):
            'State': {'Running': False, 'Status': 'created', 'StartedAt': '0001-01-01T00:00:00Z',
                      'FinishedAt': '0001-01-01T00:00:00Z'},
            'HostConfig': host, 'Config': config, 'Mounts': mounts,
-           'NetworkSettings': {'Networks': {network: {'IPAMConfig': None, 'IPAddress': ''}}},
+           'NetworkSettings': {'Networks': {network: {'IPAMConfig': None, 'IPAddress': '',
+                                                       'Aliases': [name, *found.get('network_alias', [])]}}},
            'files': copy.deepcopy(source['files']), 'attrs': copy.deepcopy(source['attrs'])}
     state['containers'].append(box)
     return box
@@ -550,7 +552,11 @@ elif verb == 'rename':
         sys.exit('Error response from daemon: Renaming a container with the same name as its current name')
     if any(other['Name'] == '/' + args[2] for other in state['containers']):
         sys.exit('Error response from daemon: Conflict. The name "/{}" is already in use'.format(args[2]))
+    old_name = box['Name'].lstrip('/')
     box['Name'] = '/' + args[2]
+    for endpoint in (box.get('NetworkSettings') or {}).get('Networks', {}).values():
+        endpoint['Aliases'] = [args[2] if alias == old_name else alias
+                               for alias in endpoint.get('Aliases') or []]
 elif verb == 'create':
     print(create(args[1:])['Id'])
 elif verb == 'update':

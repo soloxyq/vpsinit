@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>TUN 流量链路图解</title>
-<meta name="description" content="Mico-system 上 xuqian 用户级 TUN 的流量链路与转发细节，按 2026-11-14 的实测配置和抓包绘制，2026-11-15 升级后更新。">
+<meta name="description" content="Mico-system 上 xuqian 用户级 TUN 的流量链路与转发细节，按 2026-11-14 的实测配置和抓包绘制，2026-12-10 更新。">
 <style>
 /* Layout: a transit map read top to bottom. Each chapter is one large map plate
    and one sentence; technical names ride beside the stations in mono.
@@ -217,7 +217,7 @@ footer code { font-family: var(--mono); font-size: .92em; }
       <a href="index.html" aria-current="page">流量链路</a>
       <a href="files.html">动了哪些文件</a>
     </nav>
-    <p class="eyebrow">Mico-system · 用户级 TUN · 2026-11-14 实测 · 2026-11-15 更新</p>
+    <p class="eyebrow">Mico-system · 用户级 TUN · 2026-11-14 实测 · 2026-12-10 更新</p>
     <h1>你的流量走另一条路</h1>
     <p class="lede">同一台机器、同一张网卡。内核只把你（xuqian，UID 1006）发往公网的连接改道，交给 Windows 上的代理；别人一切照常。</p>
     <ul class="legend" aria-label="线路颜色">
@@ -726,7 +726,7 @@ footer code { font-family: var(--mono); font-size: .92em; }
     </dl>
   </section>
 
-  <footer>依据本机 2026-11-14 的配置、路由表和一次抓包绘制；2026-11-15 本机升级后更新了 DNS 部分。用户级模式的源码在 WIKI 的 <code>scripts/xq-user-tun</code>，房间模式在 <code>scripts/xq-tun</code>。</footer>
+  <footer>依据本机 2026-11-14 的配置、路由表和一次抓包绘制；2026-12-10 更新了公网 UDP 和当前上游说明。用户级模式的源码在 WIKI 的 <code>scripts/xq-user-tun</code>，房间模式在 <code>scripts/xq-tun</code>。</footer>
 </main>
 </body>
 </html>

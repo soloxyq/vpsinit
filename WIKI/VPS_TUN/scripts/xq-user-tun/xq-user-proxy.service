@@ -13,8 +13,8 @@ Group=root
 # CAP_NET_BIND_SERVICE: the private DNS entry is a privileged loopback port.
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
-ExecStartPre=/usr/local/lib/xq-user-proxy/bin/sing-box check -c /etc/xq-user-proxy/sing-box.json
-# prepare notes what the core is about to load; attach confirms it once the core is up.
+# prepare validates the binary path before running sing-box check and recording the start.
+# This also applies when systemd restarts the core without an explicit on command.
 ExecStartPre=/usr/local/sbin/xq-user-proxyctl prepare
 # The configuration on standard input (2026-12-09, VPS #9, as WSL #17): sing-box reads it once, so a
 # SIGHUP (systemctl kill -s HUP, kill -HUP) cannot make it reload and build its TUN again without the

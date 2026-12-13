@@ -128,6 +128,17 @@ function Test-XqProxiFyreConfig {
         $cnt = if ($cfg.proxies -is [System.Array]) { $cfg.proxies.Count } else { 0 }
         return [pscustomobject]@{ Valid = $false; Reason = "xq_wintun 仅支持单条代理规则 (proxies 必须为长度 1 的数组，当前: $cnt)" }
     }
+    $excludes = $cfg.PSObject.Properties['excludes']
+    if ($excludes) {
+        if ($excludes.Name -cne 'excludes' -or $excludes.Value -isnot [System.Array]) {
+            return [pscustomobject]@{ Valid = $false; Reason = "excludes 必须使用小写字段名，值为字符串数组" }
+        }
+        foreach ($entry in $excludes.Value) {
+            if ($entry -isnot [string] -or [string]::IsNullOrWhiteSpace($entry)) {
+                return [pscustomobject]@{ Valid = $false; Reason = "excludes 包含非字符串或空白项" }
+            }
+        }
+    }
     $rule = $cfg.proxies[0]
     if ($null -eq $rule -or $rule -isnot [pscustomobject]) {
         return [pscustomobject]@{ Valid = $false; Reason = "proxies[0] 不是有效的规则对象" }
@@ -156,6 +167,15 @@ function Test-XqProxiFyreConfig {
         return [pscustomobject]@{ Valid = $false; Reason = "socks5ProxyEndpoint 格式无效: $($rule.socks5ProxyEndpoint)" }
     }
     $epHost = $epMatch.Groups[1].Value
+    $hostType = [Uri]::CheckHostName($epHost)
+    $validHost = if ($epHost -match '\A[0-9.]+\z') {
+        $hostType -eq [UriHostNameType]::IPv4 -and $epHost.Split('.').Length -eq 4
+    } else {
+        $hostType -eq [UriHostNameType]::Dns
+    }
+    if (-not $validHost) {
+        return [pscustomobject]@{ Valid = $false; Reason = "代理地址必须为有效的 IPv4 地址或主机名" }
+    }
 
     if (-not $rule.PSObject.Properties['appNames'] -or ($rule.appNames -isnot [System.Array]) -or ($rule.appNames.Count -eq 0)) {
         return [pscustomobject]@{ Valid = $false; Reason = "appNames 必须为非空字符串数组" }
@@ -284,7 +304,7 @@ function Enter-XqWinTunSubShell {
     }
 }
 
-# 当处于 xq-tun-run 透明代理子进程树内时，无损为提示符加上青色 [TUN] 前缀（兼容 oh-my-posh 与反复 . $PROFILE 重载）
+# 当处于 xq-tun-run 透明代理子进程树内时，无损为提示符加上青色 [TUN] 前缀（兼容 oh-my-posh 与反复 . $PROFILE 重载）；服务未运行时改为红色 [TUN-OFF]
 if ($env:XQ_WINTUN_ACTIVE -eq "1") {
     $promptCmd = Get-Command -Name "prompt" -CommandType Function -ErrorAction SilentlyContinue
     if ($promptCmd -and $promptCmd.ScriptBlock -and $promptCmd.Definition -notmatch 'XqWinTunOrigPromptSb') {
@@ -300,7 +320,12 @@ if ($env:XQ_WINTUN_ACTIVE -eq "1") {
                 $global:NVS_ORIGINAL_LASTEXECUTIONSTATUS = $null
                 $global:LASTEXITCODE = $lastCode
             }
-            return "${esc}[96m[TUN]${esc}[0m $rendered"
+            # 服务一停，本窗口的新连接就是直连；前缀要跟着变，不能只凭环境变量
+            $svc = Get-Service -Name "ProxiFyreService" -ErrorAction Ignore
+            if ($svc -and $svc.Status -eq "Running") {
+                return "${esc}[96m[TUN]${esc}[0m $rendered"
+            }
+            return "${esc}[91m[TUN-OFF]${esc}[0m $rendered"
         }
     }
 }
@@ -373,6 +398,13 @@ function xq_wintun {
             }
 
             $inSession = ($env:XQ_WINTUN_ACTIVE -eq "1")
+            $windowText = if (-not $inSession) {
+                "DIRECT (普通直连窗口)"
+            } elseif ($svc -and $svc.Status -eq "Running") {
+                "ACTIVE (在 [TUN] 透明代理进程树内, RootPID=$($env:XQ_WINTUN_ROOT_PID))"
+            } else {
+                "DIRECT (在 [TUN] 进程树内, RootPID=$($env:XQ_WINTUN_ROOT_PID)，但 ProxiFyreService 未运行，新连接为直连)"
+            }
             Write-Host "=== xq_wintun 状态检查 ===" -ForegroundColor Cyan
             Write-Host ("  NDISRD 驱动     : {0} (ndisrd.sys: {1})" -f $(if ($ndis) { "$($ndis.Status) [$($ndis.StartType)]" } else { "未注册" }), $drvVer)
             Write-Host ("  ProxiFyreService: {0}" -f $(if ($svc) { "$($svc.Status) [$($svc.StartType)]" } else { "未安装" }))
@@ -381,7 +413,7 @@ function xq_wintun {
             Write-Host ("  启动壳          : {0} ({1})" -f $launcher, $(if (Test-Path $launcher) { "已就绪" } else { "缺失" }))
             Write-Host ("  规则配置        : {0}" -f $(if ($cfgCheck.Valid) { "PASS ($($cfgCheck.Endpoint), Addr=$($cfgCheck.AddressFamilies), DNS=$($cfgCheck.DnsMode), Apps=$($cfgCheck.AppCount))" } else { "FAIL - $($cfgCheck.Reason)" }))
             Write-Host ("  上游连通性      : {0}" -f $(if ($upCheck.Socks5Tcp -and $upCheck.UdpAssociate) { "PASS (${proxyHost}:${proxyPort} SOCKS5 TCP+UDP, relay=$($upCheck.RelayEndpoint))" } else { "FAIL (${proxyHost}:${proxyPort}) - $($upCheck.Error)" }))
-            Write-Host ("  当前窗口状态    : {0}" -f $(if ($inSession) { "ACTIVE (在 [TUN] 透明代理进程树内, RootPID=$($env:XQ_WINTUN_ROOT_PID))" } else { "DIRECT (普通直连窗口)" }))
+            Write-Host ("  当前窗口状态    : {0}" -f $windowText)
             if ($pxf) {
                 Write-Host ("  ProxifierDrv    : {0} [{1}]" -f $pxf.Status, $pxf.StartType) -ForegroundColor DarkGray
             }
@@ -536,6 +568,20 @@ function xq_wintun {
                 return
             }
 
+            # 启动壳经 CreateProcess 拉起子进程，裸命令名只会自动补 .exe；npm 等安装的 .cmd/.bat 垫片需先解析为完整路径
+            $app = Get-Command -Name ([WildcardPattern]::Escape($CommandArgs[0])) -CommandType Application -All -ErrorAction SilentlyContinue |
+                Where-Object { $_.Extension -in ".exe", ".com", ".cmd", ".bat" } | Select-Object -First 1
+            if ($app -and $app.Extension -in ".cmd", ".bat") {
+                $CommandArgs[0] = $app.Path
+            }
+            if ([IO.Path]::GetExtension($CommandArgs[0]) -in '.cmd', '.bat') {
+                foreach ($argument in $CommandArgs) {
+                    if ($argument -match '["\r\n\x00]') {
+                        throw "批处理参数不能包含双引号、换行或空字符，请直接运行目标 exe。"
+                    }
+                }
+            }
+
             if ((Get-Service -Name "ProxiFyreService" -ErrorAction SilentlyContinue).Status -ne "Running") {
                 Write-Host "[X] ProxiFyreService 尚未就绪，已取消启动程序。" -ForegroundColor Red
                 return
@@ -554,6 +600,10 @@ function xq_wintun {
                 }
 
                 if ($Action -eq "run") {
+                    # 旧式参数传递会丢掉空字符串，也不会转义带空格路径末尾的反斜杠。
+                    if ($PSVersionTable.PSVersion -lt [version]'7.3' -or $PSNativeCommandArgumentPassing -eq 'Legacy') {
+                        $CommandArgs = @($CommandArgs | ForEach-Object { Format-XqWin32Arg $_ })
+                    }
                     & $launcher "--" @CommandArgs
                 } else {
                     $formattedArgs = (@("--") + $CommandArgs | ForEach-Object { Format-XqWin32Arg $_ }) -join " "

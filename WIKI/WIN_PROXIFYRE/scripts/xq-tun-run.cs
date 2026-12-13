@@ -7,9 +7,9 @@ namespace XqWinTun
 {
     internal static class Program
     {
-        private static string QuoteArg(string arg)
+        private static string QuoteArg(string arg, bool forceQuotes = false)
         {
-            if (arg.Length > 0 && arg.IndexOfAny(new[] { ' ', '\t', '\n', '\v', '\"' }) == -1)
+            if (!forceQuotes && arg.Length > 0 && arg.IndexOfAny(new[] { ' ', '\t', '\n', '\v', '\"' }) == -1)
                 return arg;
 
             var sb = new StringBuilder();
@@ -40,6 +40,26 @@ namespace XqWinTun
             }
             sb.Append('\"');
             return sb.ToString();
+        }
+
+        private static string BatchCommand(string[] args, int start)
+        {
+            // cmd removes the outer quotes with /s /c. Protect each argument separately.
+            var command = new StringBuilder("/d /v:off /s /c \"");
+            for (int i = start; i < args.Length; ++i)
+            {
+                string arg = args[i];
+                if (arg.IndexOfAny(new[] { '"', '\r', '\n', '\0' }) >= 0)
+                    throw new ArgumentException("Batch files cannot safely accept embedded quotes or line breaks. Run the target executable directly.");
+                if (i != start) command.Append(' ');
+                bool quote = i == start || arg.IndexOfAny("&|<>^=,;()%!".ToCharArray()) >= 0;
+                // Replace percent signs in a single expansion pass, including in the script path.
+                command.Append(QuoteArg(arg, quote).Replace("%", "%XQ_TUN_PERCENT%"));
+            }
+            command.Append('"');
+            if (command.Length > 8191)
+                throw new ArgumentException("Batch command too long. Run the target executable directly.");
+            return command.ToString();
         }
 
         private static string ResolveDefaultShell()
@@ -95,6 +115,14 @@ namespace XqWinTun
 
             try
             {
+                string ext = Path.GetExtension(fileName);
+                if (string.Equals(ext, ".cmd", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(ext, ".bat", StringComparison.OrdinalIgnoreCase))
+                {
+                    psi.FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+                    psi.Arguments = BatchCommand(args, start);
+                    psi.EnvironmentVariables["XQ_TUN_PERCENT"] = "%";
+                }
                 using (Process child = Process.Start(psi))
                 {
                     if (child == null)

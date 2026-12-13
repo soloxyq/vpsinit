@@ -30,10 +30,10 @@ xq_wintun shell / run  ──▶ xq-tun-run.exe (驻留父进程，屏蔽自身 
 | 文件 | 用途 |
 | --- | --- |
 | [scripts/xq-tun-run.cs](scripts/xq-tun-run.cs) | 驻留启动壳明文 C# 源码；安装时由 Windows 内置 `.NET Framework csc.exe` 编译到 `%LOCALAPPDATA%\xq-wintun\xq-tun-run.exe`，注入 `XQ_WINTUN_ACTIVE=1` 与 `XQ_WINTUN_ROOT_PID` |
-| [scripts/xq-tun-tray.cs](scripts/xq-tun-tray.cs) | 右下角状态托盘与一体化配置 UI 明文 C# 源码（编译到 `%LOCALAPPDATA%\xq-wintun\xq-tun-tray.exe`）：仅在服务开启时显示青绿色 `T` 徽章托盘（停服自动收起退出），集成上游代理 `Host:Port` 切换、SOCKS5 TCP/UDP 与出口 IP 探测、`xq_common.ps1` 同步、`app-config.json` 单规则校验编辑及服务热重载（失败直接报错） |
+| [scripts/xq-tun-tray.cs](scripts/xq-tun-tray.cs) | 托盘与配置窗口，提供代理程序、排除列表、高级 JSON 三个标签页，支持选择运行中的进程、程序文件或文件夹，保存时校验配置并重启服务 |
 | [scripts/install.ps1](scripts/install.ps1) | 安装与配置器：`-Check` 只读预检；正式运行经本地代理下载固定版本的 `Windows.Packet.Filter.3.6.2.1.x64.msi` 与 `ProxiFyre-2.10.0-win-x64.msi`，强制核对字节长度、固定 SHA-256 及 WinpkFilter 的 Authenticode 签名，编译启动壳与状态托盘并单次 UAC 提权完成安装与 `app-config.json` 写入 |
 | [scripts/xq_wintun.ps1](scripts/xq_wintun.ps1) | 日常控制函数 `xq_wintun`：`on [-ServiceOnly]`、`off`、`status`、`ui`、`shell`、`run [-NoEnv] <cmd>`、`start [-NoEnv] <exe>` |
-| [scripts/verify.ps1](scripts/verify.ps1) | 6 项真机对照验收脚本：强制校验单行合法 IPv4 响应防异常假阳性；只读对比普通进程与 `-NoEnv` 代理会话的裸 TCP 出口、裸 UDP STUN 出口、公网 IPv6 连通与阻断（宿主机本身无可用公网 IPv6 时标 `UNVERIFIED`）、物理局域网 `bypassLan` 闭环及三级子进程树继承；公网 IP 自动脱敏显示 |
+| [scripts/verify.ps1](scripts/verify.ps1) | 6 项真机对照验收脚本：强制校验单行合法 IPv4 响应防异常假阳性；只读对比普通进程与 `-NoEnv` 代理会话的裸 TCP 出口、裸 UDP STUN 出口、公网 IPv6 连通与阻断（宿主机本身无可用公网 IPv6 时标 `UNVERIFIED`）、对默认网关的 `bypassLan` 探测结果（网关既不回 HTTP 也不拒绝关闭端口时标 `UNVERIFIED`）及三级子进程树继承；公网 IP 自动脱敏显示 |
 | [scripts/uninstall.ps1](scripts/uninstall.ps1) | 一键卸载与回退：停止服务与托盘、卸载 `ProxiFyre` MSI（自动移除服务与 2 条入站防火墙规则）、清理本地启动壳与托盘编译产物，**默认保留 `C:\Program Files\ProxiFyre` 下的配置、备份与日志**（加 `-PurgeConfig` 才一并清除）；加 `-RemoveDriver` 一并卸载 `Windows Packet Filter`，加 `-RestoreProxifier` 恢复启动 `ProxifierDrv` |
 
 固定上游安装包摘要（写死在 `install.ps1` 中校验）：
@@ -82,17 +82,25 @@ xq_wintun off                           # 停止后台 ProxiFyreService，若当
 xq_wintun on -ServiceOnly               # 仅开启后台服务与托盘，当前窗口保持普通直连
 xq_wintun status                        # 免提权查看驱动、服务、托盘、配置、上游握手及当前窗口归属
 xq_wintun ui                            # 直接打开“代理出口 + app-config.json 配置与热重载”界面（双击托盘图标同效）
-xq_wintun run   curl.exe -I https://... # 前台单条命令透明走代理（等待结束）
+xq_wintun run opencode --version        # 通过 PATH 解析 npm 安装的 opencode.cmd
+xq_wintun run opencode                  # 在当前窗口启动 OpenCode
+xq_wintun run curl.exe -I https://example.com/
 xq_wintun start "D:\...\Code.exe"       # 后台启动 GUI/IDE 进透明代理进程树，终端立即返回，关闭 IDE 后父壳自动回收
 ```
+
+运行 npm 命令时直接传命令名即可。对于 `.cmd` 和 `.bat`，`run`、`start` 都按独立参数传给批处理入口。在 PowerShell 中用单引号包住含特殊字符的参数，例如 `'https://example.com/?a=1&b=2'`。含内嵌双引号、换行或空字符的批处理参数会被拒绝，此时请直接调用目标 `.exe`。显式调用 `cmd.exe /c` 时，命令解释器仍按自己的语法解析命令。
+
+启动壳和托盘分别由 `xq-tun-run.cs` 和 `xq-tun-tray.cs` 编译。更新这两份源码后需部署对应的 exe。更新 PowerShell 函数后，已打开的窗口可执行 `. $PROFILE` 重载。
 
 ### 右下角状态托盘与一体化配置窗口
 
 - **状态严格同步**：`xq_wintun on` 时以当前普通用户启动托盘（无需额外 UAC），Win11 首次出现若收在任务栏右下角 `^` 溢出面板中，拖出一次即可常驻外显；`ProxiFyreService` 停止后 2 秒内托盘自动退出（配置窗口打开编辑中除外，避免编辑丢失）。
 - **双击托盘图标（或运行 `xq_wintun ui`）** 打开一体化配置窗口：
   1. **上游代理出口配置**：可自由填写或下拉选择预设端口（如 Karing 全代理混合端口 `127.0.0.1:3066`、Karing 规则分流混合端口 `127.0.0.1:16789`、v2rayN `127.0.0.1:16880`、局域网 `IP:Port`），点击 **「探测连通性与出口 IP」** 异步测试 SOCKS5 TCP、`UDP ASSOCIATE`、HTTP 混合代理能力并经该代理查询当前公网出口 IP；勾选同步选项后，**仅在配置写入且服务重载确认 `Running` 成功，并明确探测到新端口支持 HTTP 代理（`HttpProxy=true`）时**才同步更新 `Documents\PowerShell\xq_common.ps1` 的 `$XqProxyHost` / `$XqProxyPort`（保留 UTF-8 BOM；若新端口不可达或为纯 SOCKS5 端口则自动跳过覆盖 `xq_common.ps1`，避免破坏普通窗口 `xq_setproxy` / `xq_codex_update`）。
-  2. **`app-config.json` 编辑与热重载（单代理规则模型）**：`xq_wintun` 固定维护单条代理规则（所有需透明代理的程序共用唯一代理出口），支持点击 **「+ 选择程序 (.exe) 加入代理规则」**（直接修改反序列化 JSON 对象树并格式化输出）、**「仅校验 JSON」** 本地语法与类型检查，以及 **「保存并刷新重加载」**（单次 UAC 覆盖写入最新配置 → 强制重启 `ProxiFyreService` → 校验 `Running` 状态，失败直接弹窗报错）。服务成功重载后，仍被代理规则匹配的进程，其新建连接使用最新代理出口。已有连接、显式代理设置及父进程链已断开的会话可能需要重新启动。
-  3. **右键托盘菜单**：支持一键打开透明代理终端（与命令行共用完整的服务+规则+上游握手三道门禁）、仅重启服务重载、唤起官方完整 `ProxiFyreUI.exe`（查看实时日志流等）及一键关闭 `xq_wintun`。
+  2. **单规则编辑**。在「代理程序」或「排除列表」页点「添加程序文件...」「添加运行中的进程...」「添加文件夹...」，也可手动输入进程名、路径或通配模式。文件夹包含子目录。添加系统目录或可能匹配终端宿主的条目时会提示确认。「移除所选」会一并清除同一列表中仅大小写不同的重复项。启动壳必须保留。
+  3. **校验与保存**。「高级 (JSON)」可编辑完整配置并单独校验。`excludes` 可省略或使用空数组，提供时必须是非空白字符串组成的数组，字段名须小写。普通页地址或端口无效时会阻止保存。关闭窗口或重新读取磁盘前会检查未保存的编辑，包括仍在输入中的端口。
+  4. **应用改动**。点击「保存并刷新重加载」后，授权写入配置并重启 `ProxiFyreService`。服务重载失败时会报错，新配置可能已写入磁盘。成功后，仍匹配规则的进程新建连接时使用最新出口。已有连接、显式代理设置及父进程链已断开的会话可能需要重新启动。
+  5. **右键托盘菜单**：支持一键打开透明代理终端（与命令行共用完整的服务+规则+上游握手三道门禁）、仅重启服务重载、唤起官方完整 `ProxiFyreUI.exe`（查看实时日志流等）及一键关闭 `xq_wintun`。
 
 ### 让 VS Code 或其他 IDE 整个进入 `xq_wintun`
 
@@ -104,7 +112,7 @@ xq_wintun start "D:\...\Code.exe"       # 后台启动 GUI/IDE 进透明代理�
      ```powershell
      xq_wintun start "D:\devtools\Microsoft VS Code\Code.exe" --user-data-dir "$env:USERPROFILE\.vscode-tun"
      ```
-2. **常驻规则模式（从桌面图标 / 右键打开即自动走代理）**：打开右下角托盘配置窗，点击「+ 选择程序 (.exe) 加入代理规则」选中 IDE 主程序（如 `Code.exe`），点「保存并刷新重加载」，随后重启一次 IDE 即可整棵进程树（含插件与内置终端）全部走透明代理。
+2. **常驻规则模式**。打开托盘配置窗，在「代理程序」页点「添加程序文件...」选择 IDE 主程序，或从「添加运行中的进程...」选择已打开的 IDE。点「保存并刷新重加载」，再重新启动 IDE。
 
 一键卸载与回退：
 
@@ -115,12 +123,21 @@ pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\uninstall.ps1 -RemoveDriver -
 
 ## 已知限制与边界
 
-- **无服务崩溃硬防直连（Kill-Switch）**：按 Windows 网络栈分层，Windows 防火墙（WFP `ALE_AUTH_CONNECT`）位于 NDIS LWF 驱动之前，无法用防火墙出站公网阻断为 ProxiFyre 做兜底（否则包在到达 NDIS 前即被丢弃）。若 `ProxiFyreService` 在会话运行中途崩溃或被强行停止，已在运行的子进程新发起的连接会回退直连；但若上游 Karing `127.0.0.1:3066` 断开而 `ProxiFyreService` 仍在运行，匹配的 TCP/UDP 流量会连接失败，**不会回退直连**。
+- **无服务崩溃硬防直连（Kill-Switch）**：按 Windows 网络栈分层，Windows 防火墙（WFP `ALE_AUTH_CONNECT`）位于 NDIS LWF 驱动之前，无法用防火墙出站公网阻断为 ProxiFyre 做兜底（否则包在到达 NDIS 前即被丢弃）。若 `ProxiFyreService` 在会话运行中途崩溃或被强行停止，已在运行的子进程新发起的连接会回退直连（此时 PowerShell 提示符前缀由青色 `[TUN]` 变为红色 `[TUN-OFF]`，`xq_wintun status` 的当前窗口状态显示 `DIRECT`）；但若上游 Karing `127.0.0.1:3066` 断开而 `ProxiFyreService` 仍在运行，匹配的 TCP/UDP 流量会连接失败，**不会回退直连**。
 - **系统 DNS 缓存与 `Dnscache` 边界**：默认 `dns.mode: "Direct"` 下，不认代理环境变量的程序通过系统 `getaddrinfo()` 解析域名时，53 端口查询由 `svchost (Dnscache)` 直连发出，拿回 IP 后的实际 TCP/UDP 数据连接再由 ProxiFyre 透明转发走代理；若目标域名在本地 DNS 被污染为不可达/错误 IP，纯包层转发无法像 Fake IP 那样修正域名。需要代理端远程解析的工具应显式使用自身的代理参数。
 - **脱离进程树的外部守护进程**：通过 Windows 服务、计划任务、`explorer.exe` / COM 代理启动，或在 `xq_wintun` 之外早已启动的后台守护进程不在 `xq-tun-run.exe` 子进程树下，不会被自动接管。
 - **超大 IPv6 分片 UDP 包**：ProxiFyre 官方说明对分片 IPv6 数据报放行直通以避免改写残缺分片；常规 TCP 与遵循 Path MTU 的 QUIC 不受影响。
 - **全代理端口 `3066` 与显式环境变量边界**：本方案默认推荐对接 Karing 全代理端口 `127.0.0.1:3066` 且默认不注入代理环境变量——进程树外的宿主程序天然直连，进程树内的公网流量全走 `3066` 代理，私网流量（含 Node `undici`、Python `urllib` 等不识别 `NO_PROXY` CIDR 的客户端）统一由 ProxiFyre 内核包层 `bypassLan: true` 直连放行。若父窗口此前手工执行过 `xq_setproxy` 注入了 `HTTP_PROXY=http://127.0.0.1:3066`，上述不识别 CIDR 的客户端会经本机环回把私网请求交给全代理端口 `3066`；此时执行 `xq_unsetproxy` 或使用 `-NoEnv` 即可恢复包层局域网直连。
 - **双驱动与游戏反作弊注意点**：不建议将 `ProxifierDrv`（WFP 驱动）与 `NDISRD`（NDIS LWF 驱动）长期同时启用拦截同一批流量。运行带强内核反作弊（如 ACE、Vanguard、EAC）的游戏前，建议执行 `xq_wintun off` 停止 `ProxiFyreService`；若特定反作弊对已加载的 `NDISRD` 驱动本身报警，可用 `uninstall.ps1 -RemoveDriver` 卸载驱动。
+
+## 离线回归测试
+
+在仓库根目录运行以下命令。测试使用模拟服务与临时目录，覆盖配置校验、批处理和原生程序的参数传递。Windows PowerShell 5.1 还会在内存中编译托盘，测试列表编辑、端口输入和提示逻辑。
+
+```powershell
+powershell.exe -NoProfile -File .\tests\test_win_proxifyre.ps1
+pwsh.exe -NoProfile -File .\tests\test_win_proxifyre.ps1
+```
 
 ## 本机部署与验收记录（2026-12-12）
 

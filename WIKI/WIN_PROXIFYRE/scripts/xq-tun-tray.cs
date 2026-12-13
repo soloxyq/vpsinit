@@ -24,6 +24,15 @@ namespace XqWinTunTray
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern bool DestroyIcon(IntPtr handle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(int desiredAccess, bool inheritHandle, int processId);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern bool QueryFullProcessImageName(IntPtr process, int flags, StringBuilder exeName, ref int size);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr handle);
     }
 
     internal static class Program
@@ -150,6 +159,9 @@ namespace XqWinTunTray
             _tray.Text = ClipTooltip("xq_wintun: 运行中 (" + _lastEndpoint + ")");
             _tray.Visible = true;
             _tray.DoubleClick += OnOpenConfig;
+
+            // WaitShowSignalLoop 借菜单句柄切回界面线程；该句柄默认到首次右键弹出菜单才创建，这里提前创建
+            IntPtr menuHandle = menu.Handle;
 
             _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, showEventName);
             _ipcThread = new Thread(WaitShowSignalLoop);
@@ -446,18 +458,29 @@ namespace XqWinTunTray
         private readonly TextBox _hostBox;
         private readonly TextBox _portBox;
         private readonly Button _probeBtn;
-        private readonly Button _applyEndpointBtn;
         private readonly Label _probeResultLabel;
         private readonly CheckBox _syncPsCheck;
+        private readonly TabControl _tabs;
+        private readonly TabPage _appTab;
+        private readonly TabPage _excludeTab;
+        private readonly TabPage _jsonTab;
+        private readonly EntryListPanel _appPanel;
+        private readonly EntryListPanel _excludePanel;
+        private readonly EntryIconCache _icons = new EntryIconCache();
         private readonly TextBox _jsonEditor;
         private readonly Label _footerStatus;
+        private string _savedText = string.Empty;
+        // 区分手动修改的 JSON 与列表或输入框写入的 JSON，避免切页时覆盖尚未同步的输入。
+        private string _visualText = string.Empty;
+        private string _syncedHost = "127.0.0.1";
+        private string _syncedPort = "3066";
 
         public ConfigForm(TrayApplicationContext ctx)
         {
             _ctx = ctx;
             Text = "xq_wintun 配置与热重载 (ProxiFyre)";
-            Size = new Size(760, 640);
-            MinimumSize = new Size(680, 520);
+            Size = new Size(800, 680);
+            MinimumSize = new Size(700, 560);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
             Icon = TrayApplicationContext.CreateBadgeIcon();
@@ -512,7 +535,8 @@ namespace XqWinTunTray
 
             _hostBox = new TextBox();
             _hostBox.Dock = DockStyle.Fill;
-            _hostBox.Text = "127.0.0.1";
+            _hostBox.Text = _syncedHost;
+            _hostBox.Leave += OnEndpointBoxLeave;
             upGrid.Controls.Add(_hostBox, 1, 0);
 
             Label portLbl = new Label();
@@ -523,7 +547,8 @@ namespace XqWinTunTray
 
             _portBox = new TextBox();
             _portBox.Dock = DockStyle.Fill;
-            _portBox.Text = "3066";
+            _portBox.Text = _syncedPort;
+            _portBox.Leave += OnEndpointBoxLeave;
             upGrid.Controls.Add(_portBox, 3, 0);
 
             Label presetLbl = new Label();
@@ -551,13 +576,6 @@ namespace XqWinTunTray
             upGrid.SetColumnSpan(probeRow, 6);
             upGrid.Controls.Add(probeRow, 0, 1);
 
-            _applyEndpointBtn = new Button();
-            _applyEndpointBtn.Text = "填入下方 JSON";
-            _applyEndpointBtn.AutoSize = true;
-            _applyEndpointBtn.Padding = new Padding(6, 2, 6, 2);
-            _applyEndpointBtn.Click += OnApplyEndpointToJson;
-            probeRow.Controls.Add(_applyEndpointBtn);
-
             _probeBtn = new Button();
             _probeBtn.Text = "探测连通性与出口 IP";
             _probeBtn.AutoSize = true;
@@ -581,12 +599,44 @@ namespace XqWinTunTray
             upGrid.SetColumnSpan(_syncPsCheck, 6);
             upGrid.Controls.Add(_syncPsCheck, 0, 2);
 
-            // 3. JSON Editor group
-            GroupBox jsonGroup = new GroupBox();
-            jsonGroup.Text = "2. ProxiFyre 规则配置 (C:\\Program Files\\ProxiFyre\\app-config.json)";
-            jsonGroup.Dock = DockStyle.Fill;
-            jsonGroup.Padding = new Padding(10, 8, 10, 8);
-            root.Controls.Add(jsonGroup, 0, 2);
+            // 3. Rules group: 列表页按行编辑代理程序与排除列表，高级页保留完整 JSON
+            GroupBox rulesGroup = new GroupBox();
+            rulesGroup.Text = "2. ProxiFyre 规则配置 (C:\\Program Files\\ProxiFyre\\app-config.json)";
+            rulesGroup.Dock = DockStyle.Fill;
+            rulesGroup.Padding = new Padding(10, 8, 10, 8);
+            root.Controls.Add(rulesGroup, 0, 2);
+
+            _tabs = new TabControl();
+            _tabs.Dock = DockStyle.Fill;
+            rulesGroup.Controls.Add(_tabs);
+
+            _appPanel = new EntryListPanel("这些程序及它们启动的子进程都走代理。启动壳是 xq_wintun 会话的入口，不能移除。", false, _icons);
+            _appPanel.AddRequested += delegate (IList<string> entries) { EditEntries(entries, false, true); };
+            _appPanel.RemoveRequested += delegate (IList<string> entries) { EditEntries(entries, false, false); };
+            _appTab = new TabPage("代理程序");
+            _appTab.Padding = new Padding(6);
+            _appTab.UseVisualStyleBackColor = true;
+            _appTab.Controls.Add(_appPanel);
+            _tabs.TabPages.Add(_appTab);
+
+            _excludePanel = new EntryListPanel("这些程序始终直连，经它们启动的子进程也不再走代理。名称按“包含”匹配。", true, _icons);
+            _excludePanel.AddRequested += delegate (IList<string> entries) { EditEntries(entries, true, true); };
+            _excludePanel.RemoveRequested += delegate (IList<string> entries) { EditEntries(entries, true, false); };
+            _excludeTab = new TabPage("排除列表");
+            _excludeTab.Padding = new Padding(6);
+            _excludeTab.UseVisualStyleBackColor = true;
+            _excludeTab.Controls.Add(_excludePanel);
+            _tabs.TabPages.Add(_excludeTab);
+
+            _jsonTab = new TabPage("高级 (JSON)");
+            _jsonTab.Padding = new Padding(6);
+            _jsonTab.UseVisualStyleBackColor = true;
+            _tabs.TabPages.Add(_jsonTab);
+            _tabs.Deselecting += delegate (object s, TabControlCancelEventArgs e)
+            {
+                if (e.TabPage == _jsonTab) RefreshAfterJsonEdit();
+                else if (EndpointEdited) SyncEndpointBoxesIntoEditor(false);
+            };
 
             TableLayoutPanel jsonLayout = new TableLayoutPanel();
             jsonLayout.Dock = DockStyle.Fill;
@@ -594,29 +644,25 @@ namespace XqWinTunTray
             jsonLayout.RowCount = 2;
             jsonLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             jsonLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            jsonGroup.Controls.Add(jsonLayout);
+            _jsonTab.Controls.Add(jsonLayout);
 
             FlowLayoutPanel toolRow = new FlowLayoutPanel();
             toolRow.Dock = DockStyle.Fill;
             toolRow.AutoSize = true;
-
-            Button addAppBtn = new Button();
-            addAppBtn.Text = "+ 选择程序 (.exe) 加入代理规则...";
-            addAppBtn.AutoSize = true;
-            addAppBtn.Click += OnAddAppExe;
-            toolRow.Controls.Add(addAppBtn);
-
-            Button reloadDiskBtn = new Button();
-            reloadDiskBtn.Text = "重新读取磁盘配置";
-            reloadDiskBtn.AutoSize = true;
-            reloadDiskBtn.Click += (s, e) => LoadConfigFromDisk();
-            toolRow.Controls.Add(reloadDiskBtn);
 
             Button validateBtn = new Button();
             validateBtn.Text = "仅校验 JSON";
             validateBtn.AutoSize = true;
             validateBtn.Click += OnValidateOnly;
             toolRow.Controls.Add(validateBtn);
+
+            Label jsonHint = new Label();
+            jsonHint.AutoSize = true;
+            jsonHint.Anchor = AnchorStyles.Left;
+            jsonHint.Padding = new Padding(6, 6, 0, 0);
+            jsonHint.ForeColor = Color.DimGray;
+            jsonHint.Text = "完整配置原文；日志级别、DNS 等其余字段在这里改";
+            toolRow.Controls.Add(jsonHint);
 
             jsonLayout.Controls.Add(toolRow, 0, 0);
 
@@ -627,14 +673,16 @@ namespace XqWinTunTray
             _jsonEditor.AcceptsTab = true;
             _jsonEditor.Dock = DockStyle.Fill;
             _jsonEditor.Font = new Font("Consolas", 10F, FontStyle.Regular);
+            _jsonEditor.Leave += delegate { RefreshAfterJsonEdit(); };
             jsonLayout.Controls.Add(_jsonEditor, 0, 1);
 
             // 4. Bottom action bar
             TableLayoutPanel bottomBar = new TableLayoutPanel();
             bottomBar.Dock = DockStyle.Fill;
             bottomBar.AutoSize = true;
-            bottomBar.ColumnCount = 4;
+            bottomBar.ColumnCount = 5;
             bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -647,12 +695,22 @@ namespace XqWinTunTray
             _footerStatus.Text = "就绪";
             bottomBar.Controls.Add(_footerStatus, 0, 0);
 
+            Button reloadDiskBtn = new Button();
+            reloadDiskBtn.Text = "重新读取磁盘配置";
+            reloadDiskBtn.AutoSize = true;
+            reloadDiskBtn.Padding = new Padding(8, 4, 8, 4);
+            reloadDiskBtn.Click += delegate
+            {
+                if (ConfirmDiscard("重新读取磁盘配置")) LoadConfigFromDisk();
+            };
+            bottomBar.Controls.Add(reloadDiskBtn, 1, 0);
+
             Button restartOnlyBtn = new Button();
             restartOnlyBtn.Text = "仅重启服务重载";
             restartOnlyBtn.AutoSize = true;
             restartOnlyBtn.Padding = new Padding(8, 4, 8, 4);
             restartOnlyBtn.Click += OnRestartOnly;
-            bottomBar.Controls.Add(restartOnlyBtn, 1, 0);
+            bottomBar.Controls.Add(restartOnlyBtn, 2, 0);
 
             Button saveReloadBtn = new Button();
             saveReloadBtn.Text = "保存并刷新重加载";
@@ -660,17 +718,48 @@ namespace XqWinTunTray
             saveReloadBtn.Padding = new Padding(10, 4, 10, 4);
             saveReloadBtn.Font = new Font(Font, FontStyle.Bold);
             saveReloadBtn.Click += OnSaveAndReload;
-            bottomBar.Controls.Add(saveReloadBtn, 2, 0);
+            bottomBar.Controls.Add(saveReloadBtn, 3, 0);
 
             Button closeBtn = new Button();
             closeBtn.Text = "关闭窗口";
             closeBtn.AutoSize = true;
             closeBtn.Padding = new Padding(8, 4, 8, 4);
             closeBtn.Click += (s, e) => Close();
-            bottomBar.Controls.Add(closeBtn, 3, 0);
+            bottomBar.Controls.Add(closeBtn, 4, 0);
+
+            FormClosing += OnFormClosingConfirm;
 
             LoadConfigFromDisk();
             UpdateServiceStatusBanner(Program.IsServiceRunning(), _hostBox.Text + ":" + _portBox.Text);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _icons.Dispose();
+            base.Dispose(disposing);
+        }
+
+        private bool EndpointEdited
+        {
+            get { return _hostBox.Text != _syncedHost || _portBox.Text != _syncedPort; }
+        }
+
+        public static bool HasUnsavedChanges(string json, string savedJson, bool endpointEdited)
+        {
+            return endpointEdited || json != savedJson;
+        }
+
+        private bool ConfirmDiscard(string action)
+        {
+            if (!HasUnsavedChanges(_jsonEditor.Text, _savedText, EndpointEdited)) return true;
+            return MessageBox.Show(this, action + "将丢弃未保存的修改，是否继续？", "xq_wintun",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+        }
+
+        private void OnFormClosingConfirm(object sender, FormClosingEventArgs e)
+        {
+            if (e.CloseReason == CloseReason.UserClosing && !ConfirmDiscard("关闭窗口"))
+                e.Cancel = true;
         }
 
         public void UpdateServiceStatusBanner(bool running, string endpoint)
@@ -701,7 +790,7 @@ namespace XqWinTunTray
             {
                 _hostBox.Text = h;
                 _portBox.Text = p.ToString();
-                SyncEndpointBoxesIntoEditor(false);
+                SyncEndpointBoxesIntoEditor(true);
             }
         }
 
@@ -711,21 +800,26 @@ namespace XqWinTunTray
             {
                 if (!File.Exists(Program.ConfigPath))
                 {
+                    if (_jsonEditor.Text.Length == 0 && !EndpointEdited) RefreshVisualFromJson();
                     _footerStatus.Text = "未找到配置文件: " + Program.ConfigPath;
                     return;
                 }
                 string raw = File.ReadAllText(Program.ConfigPath, Encoding.UTF8);
                 _jsonEditor.Text = raw.Replace("\r\n", "\n").Replace("\n", "\r\n");
+                _savedText = _jsonEditor.Text;
+                string status = "已加载磁盘配置 (" + DateTime.Now.ToString("HH:mm:ss") + ")";
 
-                string ep = ConfigHelper.ExtractPrimaryEndpoint(raw);
-                string h;
-                int p;
-                if (ConfigHelper.TrySplitEndpoint(ep, out h, out p))
+                // 规则里缺启动壳时 xq_wintun 的会话不会被代理，读入时直接补上
+                string withLauncher;
+                string error;
+                if (ConfigHelper.TryAddAppToFirstRule(_jsonEditor.Text, Program.GetLauncherPath(), out withLauncher, out error) &&
+                    !string.Equals(withLauncher, _jsonEditor.Text, StringComparison.Ordinal))
                 {
-                    _hostBox.Text = h;
-                    _portBox.Text = p.ToString();
+                    _jsonEditor.Text = withLauncher;
+                    status = "已自动补上启动壳（未保存）";
                 }
-                _footerStatus.Text = "已加载磁盘配置 (" + DateTime.Now.ToString("HH:mm:ss") + ")";
+                RefreshVisualFromJson();
+                _footerStatus.Text = status;
             }
             catch (Exception ex)
             {
@@ -733,42 +827,127 @@ namespace XqWinTunTray
             }
         }
 
+        private void RefreshAfterJsonEdit()
+        {
+            if (_jsonEditor.Text != _visualText) RefreshVisualFromJson();
+        }
+
+        private void RefreshVisualFromJson(bool updateEndpoint = true)
+        {
+            List<string> apps;
+            List<string> excludes;
+            string error;
+            if (ConfigHelper.TryReadEntryLists(_jsonEditor.Text, out apps, out excludes, out error))
+            {
+                _appPanel.SetEntries(apps, Program.GetLauncherPath());
+                _excludePanel.SetEntries(excludes, null);
+                _appTab.Text = "代理程序 (" + apps.Count + ")";
+                _excludeTab.Text = "排除列表 (" + excludes.Count + ")";
+            }
+            else
+            {
+                string message = "当前配置无法按列表显示: " + error + " 请到“高级 (JSON)”页修正，或点“重新读取磁盘配置”。";
+                _appPanel.SetError(message);
+                _excludePanel.SetError(message);
+                _appTab.Text = "代理程序";
+                _excludeTab.Text = "排除列表";
+            }
+
+            _visualText = _jsonEditor.Text;
+            if (!updateEndpoint) return;
+            string h;
+            int p;
+            bool valid = ConfigHelper.TrySplitEndpoint(ConfigHelper.ExtractPrimaryEndpoint(_visualText), out h, out p);
+            _hostBox.Text = _syncedHost = valid ? h : string.Empty;
+            _portBox.Text = _syncedPort = valid ? p.ToString() : string.Empty;
+            _presetBox.SelectedIndex = 0;
+        }
+
+        private void EditEntries(IList<string> entries, bool excludes, bool add)
+        {
+            string json = _jsonEditor.Text;
+            int changed = 0;
+            foreach (string entry in entries)
+            {
+                string updated;
+                string err;
+                bool ok = excludes
+                    ? (add ? ConfigHelper.TryAddExclude(json, entry, out updated, out err) : ConfigHelper.TryRemoveExclude(json, entry, out updated, out err))
+                    : (add ? ConfigHelper.TryAddAppToFirstRule(json, entry, out updated, out err) : ConfigHelper.TryRemoveAppFromFirstRule(json, entry, out updated, out err));
+                if (!ok)
+                {
+                    MessageBox.Show(this, (add ? "添加" : "移除") + " “" + entry + "” 失败:\n" + err, "规则配置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    if (changed == 0) return;
+                    break;
+                }
+                if (!string.Equals(updated, json, StringComparison.Ordinal)) changed++;
+                json = updated;
+            }
+            if (changed > 0)
+            {
+                _jsonEditor.Text = json;
+                RefreshVisualFromJson(false);
+                _footerStatus.Text = string.Format("已{0} {1} 项（未保存）", add ? "添加" : "移除", changed);
+            }
+            else if (add)
+                _footerStatus.Text = "所选条目已在列表中";
+        }
+
+        public static bool TryReadEndpointInput(string hostText, string portText, out string host, out int port)
+        {
+            return ConfigHelper.TrySplitEndpoint(hostText + ":" + portText, out host, out port);
+        }
+
         private bool SyncEndpointBoxesIntoEditor(bool showMsgOnError)
         {
-            string host = (_hostBox.Text ?? string.Empty).Trim();
+            string host;
             int port;
-            if (string.IsNullOrEmpty(host) || !int.TryParse((_portBox.Text ?? string.Empty).Trim(), out port) || port < 1 || port > 65535)
+            if (!TryReadEndpointInput(_hostBox.Text, _portBox.Text, out host, out port))
             {
+                _footerStatus.Text = "代理地址或端口无效";
                 if (showMsgOnError)
-                    MessageBox.Show("代理地址或端口无效（端口范围 1~65535）。", "参数错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(this, "请输入有效的 IPv4 地址或主机名，端口应为 1 到 65535 的整数。", "参数错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return false;
             }
+            if (!EndpointEdited) return true;
+
             string newEp = host + ":" + port.ToString();
+            if (host == _syncedHost && port.ToString() == _syncedPort)
+            {
+                _portBox.Text = _syncedPort;
+                return true;
+            }
             string updated;
             string err;
             if (!ConfigHelper.TryReplacePrimaryEndpoint(_jsonEditor.Text, newEp, out updated, out err))
             {
+                _footerStatus.Text = "出口未同步，请检查高级页配置";
                 if (showMsgOnError)
-                    MessageBox.Show("无法写入 JSON 编辑器（请先修正 JSON 语法）:\n" + err, "JSON 错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(this, "无法更新规则配置，请先到“高级 (JSON)”页修正。\n" + err, "配置错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return false;
             }
             _jsonEditor.Text = updated;
-            _footerStatus.Text = "已将代理出口 " + newEp + " 填入 JSON 编辑器（尚未保存）";
+            _visualText = _jsonEditor.Text;
+            _syncedHost = host;
+            _portBox.Text = _syncedPort = port.ToString();
+            _footerStatus.Text = "代理出口已改为 " + newEp + "（未保存）";
             return true;
         }
 
-        private void OnApplyEndpointToJson(object sender, EventArgs e)
+        // 出口输入框失去焦点时把新地址写进配置，省去单独的“填入”步骤
+        private void OnEndpointBoxLeave(object sender, EventArgs e)
         {
-            SyncEndpointBoxesIntoEditor(true);
+            _presetBox.SelectedIndex = 0;
+            if (EndpointEdited) SyncEndpointBoxesIntoEditor(false);
         }
 
         private void OnProbeClicked(object sender, EventArgs e)
         {
-            string host = (_hostBox.Text ?? string.Empty).Trim();
+            string host;
             int port;
-            if (string.IsNullOrEmpty(host) || !int.TryParse((_portBox.Text ?? string.Empty).Trim(), out port) || port < 1 || port > 65535)
+            if (!TryReadEndpointInput(_hostBox.Text, _portBox.Text, out host, out port))
             {
-                MessageBox.Show("请输入有效的代理地址与端口（1~65535）。", "参数无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "请输入有效的 IPv4 地址或主机名，端口应为 1 到 65535 的整数。", "参数无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -800,26 +979,6 @@ namespace XqWinTunTray
             });
         }
 
-        private void OnAddAppExe(object sender, EventArgs e)
-        {
-            using (OpenFileDialog dlg = new OpenFileDialog())
-            {
-                dlg.Title = "选择要加入透明代理规则的主程序 (.exe)";
-                dlg.Filter = "可执行程序 (*.exe)|*.exe|所有文件 (*.*)|*.*";
-                if (dlg.ShowDialog(this) != DialogResult.OK) return;
-
-                string updated;
-                string err;
-                if (!ConfigHelper.TryAddAppToFirstRule(_jsonEditor.Text, dlg.FileName, out updated, out err))
-                {
-                    MessageBox.Show("添加程序失败:\n" + err, "JSON 错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
-                }
-                _jsonEditor.Text = updated;
-                _footerStatus.Text = "已添加 " + Path.GetFileName(dlg.FileName) + " 到规则（请点击“保存并刷新重加载”生效）";
-            }
-        }
-
         private void OnValidateOnly(object sender, EventArgs e)
         {
             string err;
@@ -841,7 +1000,7 @@ namespace XqWinTunTray
             if (ConfigHelper.RestartServiceElevated(out err))
             {
                 _ctx.RefreshCurrentEndpoint();
-                UpdateServiceStatusBanner(Program.IsServiceRunning(), _hostBox.Text + ":" + _portBox.Text);
+                UpdateServiceStatusBanner(Program.IsServiceRunning(), ConfigHelper.ExtractPrimaryEndpoint(_savedText));
                 _footerStatus.Text = "服务已重启重载 (" + DateTime.Now.ToString("HH:mm:ss") + ")";
             }
             else if (!string.IsNullOrEmpty(err))
@@ -857,27 +1016,10 @@ namespace XqWinTunTray
 
         private void OnSaveAndReload(object sender, EventArgs e)
         {
-            // 若上方输入框与当前 JSON 第一条规则不同，先询问或自动同步
-            string curEpInJson = ConfigHelper.ExtractPrimaryEndpoint(_jsonEditor.Text);
-            string boxHost = (_hostBox.Text ?? string.Empty).Trim();
-            int boxPort;
-            if (!string.IsNullOrEmpty(boxHost) && int.TryParse((_portBox.Text ?? string.Empty).Trim(), out boxPort) && boxPort >= 1 && boxPort <= 65535)
-            {
-                string boxEp = boxHost + ":" + boxPort;
-                if (!string.IsNullOrEmpty(curEpInJson) && !string.Equals(curEpInJson, boxEp, StringComparison.OrdinalIgnoreCase))
-                {
-                    DialogResult dr = MessageBox.Show(
-                        string.Format("上方代理出口输入框为 {0}，而 JSON 中为 {1}。\n是否按上方输入框 ({0}) 更新 JSON 后保存？", boxEp, curEpInJson),
-                        "代理出口不一致",
-                        MessageBoxButtons.YesNoCancel,
-                        MessageBoxIcon.Question);
-                    if (dr == DialogResult.Cancel) return;
-                    if (dr == DialogResult.Yes)
-                    {
-                        if (!SyncEndpointBoxesIntoEditor(true)) return;
-                    }
-                }
-            }
+            // 普通页直接校验当前输入。高级页允许先在 JSON 中修复损坏的配置。
+            if (_tabs.SelectedTab == _jsonTab) RefreshAfterJsonEdit();
+            if ((_tabs.SelectedTab != _jsonTab || EndpointEdited) && !SyncEndpointBoxesIntoEditor(true))
+                return;
 
             string validEp;
             string valErr;
@@ -890,16 +1032,12 @@ namespace XqWinTunTray
             string h;
             int p;
             bool epParsed = ConfigHelper.TrySplitEndpoint(validEp, out h, out p);
-            if (epParsed)
-            {
-                _hostBox.Text = h;
-                _portBox.Text = p.ToString();
-            }
 
             _footerStatus.Text = "正在写入配置并重启 ProxiFyreService ...";
             string applyErr;
             if (ConfigHelper.SaveAndReloadElevated(_jsonEditor.Text, out applyErr))
             {
+                _savedText = _jsonEditor.Text;
                 string syncNote = string.Empty;
                 if (epParsed && _syncPsCheck.Checked && File.Exists(Program.GetXqCommonPs1Path()))
                 {
@@ -938,7 +1076,7 @@ namespace XqWinTunTray
             else if (!string.IsNullOrEmpty(applyErr))
             {
                 _ctx.RefreshCurrentEndpoint();
-                UpdateServiceStatusBanner(Program.IsServiceRunning(), validEp);
+                UpdateServiceStatusBanner(Program.IsServiceRunning(), "未确认");
                 _footerStatus.Text = "保存或重载失败";
                 MessageBox.Show("保存或重载失败:\n" + applyErr, "应用失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
@@ -946,6 +1084,501 @@ namespace XqWinTunTray
             {
                 _footerStatus.Text = "已取消 UAC 授权，未做更改";
             }
+        }
+    }
+
+    // 列表按行显示程序时用的文件图标缓存，取不到图标的条目用通用图标
+    internal sealed class EntryIconCache : IDisposable
+    {
+        private readonly Dictionary<string, int> _index = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        public readonly ImageList Images = new ImageList();
+
+        public EntryIconCache()
+        {
+            Images.ColorDepth = ColorDepth.Depth32Bit;
+            Images.ImageSize = SystemInformation.SmallIconSize;
+            Images.Images.Add(SystemIcons.Application);
+        }
+
+        public int IndexFor(string path)
+        {
+            int index;
+            if (string.IsNullOrEmpty(path)) return 0;
+            if (_index.TryGetValue(path, out index)) return index;
+            index = 0;
+            try
+            {
+                if (File.Exists(path))
+                {
+                    using (Icon icon = Icon.ExtractAssociatedIcon(path))
+                    {
+                        if (icon != null)
+                        {
+                            Images.Images.Add(icon);
+                            index = Images.Images.Count - 1;
+                        }
+                    }
+                }
+            }
+            catch { }
+            _index[path] = index;
+            return index;
+        }
+
+        public void Dispose()
+        {
+            Images.Dispose();
+        }
+    }
+
+    // 按行显示一组规则条目（代理程序或排除列表）。条目通过选择文件、运行中的进程、文件夹或手动输入添加，实际修改由宿主窗口完成
+    internal sealed class EntryListPanel : TableLayoutPanel
+    {
+        private readonly bool _forExcludes;
+        private readonly EntryIconCache _icons;
+        private readonly string _hintText;
+        private readonly Label _hint;
+        private readonly ListView _list;
+        private readonly TextBox _manualBox;
+        private readonly Button _removeBtn;
+        private readonly List<Control> _editControls = new List<Control>();
+        private string _lockedEntry;
+        private bool _fittingColumns;
+
+        public event Action<IList<string>> AddRequested;
+        public event Action<IList<string>> RemoveRequested;
+
+        public EntryListPanel(string hintText, bool forExcludes, EntryIconCache icons)
+        {
+            _hintText = hintText;
+            _forExcludes = forExcludes;
+            _icons = icons;
+            Dock = DockStyle.Fill;
+            ColumnCount = 2;
+            RowCount = 3;
+            ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            _hint = new Label();
+            _hint.AutoSize = true;
+            _hint.Dock = DockStyle.Fill;
+            _hint.Margin = new Padding(3, 2, 3, 6);
+            SetColumnSpan(_hint, 2);
+            Controls.Add(_hint, 0, 0);
+
+            _list = new ListView();
+            _list.Dock = DockStyle.Fill;
+            _list.View = View.Details;
+            _list.FullRowSelect = true;
+            _list.HideSelection = false;
+            _list.MultiSelect = true;
+            _list.ShowItemToolTips = true;
+            _list.HeaderStyle = ColumnHeaderStyle.Nonclickable;
+            _list.SmallImageList = icons.Images;
+            _list.Columns.Add("程序 / 路径");
+            _list.Columns.Add("类型");
+            _list.SelectedIndexChanged += delegate { UpdateRemoveEnabled(); };
+            _list.ClientSizeChanged += delegate { FitColumns(); };
+            _list.KeyDown += delegate (object s, KeyEventArgs e) { if (e.KeyCode == Keys.Delete) OnRemoveSelected(s, e); };
+            Controls.Add(_list, 0, 1);
+
+            TableLayoutPanel buttons = new TableLayoutPanel();
+            buttons.AutoSize = true;
+            buttons.ColumnCount = 1;
+            buttons.Margin = new Padding(3, 0, 0, 0);
+            buttons.Controls.Add(MakeButton("添加程序文件...", OnAddFiles));
+            buttons.Controls.Add(MakeButton("添加运行中的进程...", OnAddRunning));
+            buttons.Controls.Add(MakeButton("添加文件夹...", OnAddFolder));
+            _removeBtn = MakeButton("移除所选", OnRemoveSelected);
+            buttons.Controls.Add(_removeBtn);
+            Controls.Add(buttons, 1, 1);
+
+            TableLayoutPanel manualRow = new TableLayoutPanel();
+            manualRow.Dock = DockStyle.Fill;
+            manualRow.AutoSize = true;
+            manualRow.ColumnCount = 3;
+            manualRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            manualRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            manualRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            manualRow.Margin = new Padding(0, 4, 0, 0);
+            SetColumnSpan(manualRow, 2);
+            Controls.Add(manualRow, 0, 2);
+
+            Label manualLabel = new Label();
+            manualLabel.AutoSize = true;
+            manualLabel.Anchor = AnchorStyles.Left;
+            manualLabel.Text = "手动添加（进程名、路径或通配模式）:";
+            manualRow.Controls.Add(manualLabel, 0, 0);
+
+            _manualBox = new TextBox();
+            _manualBox.Dock = DockStyle.Fill;
+            _manualBox.KeyDown += delegate (object s, KeyEventArgs e)
+            {
+                if (e.KeyCode != Keys.Enter) return;
+                e.SuppressKeyPress = true;
+                OnAddManual(s, e);
+            };
+            manualRow.Controls.Add(_manualBox, 1, 0);
+            _editControls.Add(_manualBox);
+
+            Button manualButton = new Button();
+            manualButton.Text = "添加";
+            manualButton.AutoSize = true;
+            manualButton.Click += OnAddManual;
+            manualRow.Controls.Add(manualButton, 2, 0);
+            _editControls.Add(manualButton);
+
+            SetEntries(new List<string>(), null);
+        }
+
+        private Button MakeButton(string text, EventHandler onClick)
+        {
+            Button button = new Button();
+            button.Text = text;
+            button.AutoSize = true;
+            button.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            button.Padding = new Padding(6, 2, 6, 2);
+            button.Click += onClick;
+            _editControls.Add(button);
+            return button;
+        }
+
+        public void SetEntries(IList<string> entries, string lockedEntry)
+        {
+            _lockedEntry = lockedEntry;
+            _hint.Text = _hintText;
+            _hint.ForeColor = Color.DimGray;
+            _list.BeginUpdate();
+            try
+            {
+                _list.Items.Clear();
+                foreach (string entry in entries)
+                {
+                    bool locked = IsLocked(entry);
+                    ListViewItem item = new ListViewItem(entry, _icons.IndexFor(entry));
+                    item.SubItems.Add(ConfigHelper.DescribeEntry(entry, locked));
+                    item.ToolTipText = entry;
+                    item.Tag = entry;
+                    if (locked)
+                    {
+                        item.ForeColor = SystemColors.GrayText;
+                        _list.Items.Insert(0, item);
+                    }
+                    else
+                    {
+                        _list.Items.Add(item);
+                    }
+                }
+            }
+            finally
+            {
+                _list.EndUpdate();
+            }
+            _list.Enabled = true;
+            foreach (Control control in _editControls) control.Enabled = true;
+            UpdateRemoveEnabled();
+        }
+
+        // 配置解析不了时停用编辑，把原因显示在说明行
+        public void SetError(string message)
+        {
+            _hint.Text = message;
+            _hint.ForeColor = Color.Firebrick;
+            _list.Items.Clear();
+            _list.Enabled = false;
+            foreach (Control control in _editControls) control.Enabled = false;
+        }
+
+        private bool IsLocked(string entry)
+        {
+            return _lockedEntry != null && string.Equals(entry, _lockedEntry, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void UpdateRemoveEnabled()
+        {
+            bool removable = false;
+            foreach (ListViewItem item in _list.SelectedItems)
+            {
+                if (!IsLocked((string)item.Tag))
+                {
+                    removable = true;
+                    break;
+                }
+            }
+            _removeBtn.Enabled = removable && _list.Enabled;
+        }
+
+        private void FitColumns()
+        {
+            if (_fittingColumns || _list.Columns.Count < 2) return;
+            _fittingColumns = true;
+            try
+            {
+                int typeWidth = TextRenderer.MeasureText("文件夹（路径片段）", _list.Font).Width + 24;
+                _list.Columns[1].Width = typeWidth;
+                _list.Columns[0].Width = Math.Max(160, _list.ClientSize.Width - typeWidth);
+            }
+            finally
+            {
+                _fittingColumns = false;
+            }
+        }
+
+        private void OnAddFiles(object sender, EventArgs e)
+        {
+            using (OpenFileDialog dialog = new OpenFileDialog())
+            {
+                dialog.Title = _forExcludes ? "选择始终直连的程序" : "选择要走代理的程序";
+                dialog.Filter = "可执行程序 (*.exe)|*.exe|所有文件 (*.*)|*.*";
+                dialog.Multiselect = true;
+                if (dialog.ShowDialog(FindForm()) != DialogResult.OK) return;
+                RequestAdd(dialog.FileNames);
+            }
+        }
+
+        private void OnAddRunning(object sender, EventArgs e)
+        {
+            using (ProcessPickerForm dialog = new ProcessPickerForm(_forExcludes))
+            {
+                if (dialog.ShowDialog(FindForm()) != DialogResult.OK) return;
+                RequestAdd(dialog.SelectedEntries);
+            }
+        }
+
+        private void OnAddFolder(object sender, EventArgs e)
+        {
+            using (FolderBrowserDialog dialog = new FolderBrowserDialog())
+            {
+                dialog.Description = _forExcludes ? "选择文件夹：其中（含子目录）的程序始终直连" : "选择文件夹：其中（含子目录）的程序都走代理";
+                dialog.ShowNewFolderButton = false;
+                if (dialog.ShowDialog(FindForm()) != DialogResult.OK) return;
+                RequestAdd(new[] { dialog.SelectedPath.TrimEnd('\\') + @"\**" });
+            }
+        }
+
+        private void OnAddManual(object sender, EventArgs e)
+        {
+            string text = _manualBox.Text.Trim();
+            if (text.Length == 0) return;
+            if (RequestAdd(new[] { text })) _manualBox.Clear();
+        }
+
+        private void OnRemoveSelected(object sender, EventArgs e)
+        {
+            List<string> entries = new List<string>();
+            foreach (ListViewItem item in _list.SelectedItems)
+            {
+                string entry = (string)item.Tag;
+                if (!IsLocked(entry)) entries.Add(entry);
+            }
+            if (entries.Count > 0 && RemoveRequested != null) RemoveRequested(entries);
+        }
+
+        // 文件选择和手动输入共用此处的确认逻辑。每个条目只询问一次。
+        private bool RequestAdd(IList<string> entries)
+        {
+            List<string> accepted = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string entry in entries)
+            {
+                if (!seen.Add(entry)) continue;
+                string warning = null;
+                string shell = ConfigHelper.FindShellHostMatch(entry, _forExcludes);
+                if (shell != null)
+                {
+                    warning = _forExcludes
+                        ? string.Format("“{0}” 会命中 {1}。\n排除终端或系统进程会切断继承：[TUN] 窗口里经它启动的程序将全部直连。\n\n仍要排除吗？", entry, shell)
+                        : string.Format("“{0}” 会命中 {1}。\n它是终端或系统进程：加入后，经它启动的所有程序都会走代理，范围远大于单个 xq_wintun 会话。\n\n仍要加入吗？", entry, shell);
+                }
+                else if (ConfigHelper.IsBroadFolder(entry))
+                {
+                    warning = _forExcludes
+                        ? string.Format("“{0}” 覆盖整个盘或 Windows 系统目录，可能同时排除终端及其子进程。\n\n仍要排除吗？", entry)
+                        : string.Format("“{0}” 覆盖整个盘或 Windows 系统目录，其中的程序及其子进程都会走代理。\n\n仍要加入吗？", entry);
+                }
+                if (warning == null || Confirm(warning)) accepted.Add(entry);
+            }
+            if (accepted.Count == 0) return false;
+            if (AddRequested != null) AddRequested(accepted);
+            return true;
+        }
+
+        private bool Confirm(string message)
+        {
+            return MessageBox.Show(FindForm(), message, "xq_wintun", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+        }
+    }
+
+    internal sealed class RunningApp
+    {
+        public string Name;
+        public string FilePath;
+        public int Count;
+    }
+
+    // “添加运行中的进程”对话框：按可执行文件归并当前进程，点选后返回要加入列表的条目
+    internal sealed class ProcessPickerForm : Form
+    {
+        private readonly List<RunningApp> _apps;
+        private readonly EntryIconCache _icons = new EntryIconCache();
+        private readonly string _windowsDir;
+        private readonly TextBox _filterBox;
+        private readonly CheckBox _showSystemCheck;
+        private readonly CheckBox _byNameCheck;
+        private readonly ListView _list;
+        private readonly Button _okButton;
+
+        public readonly List<string> SelectedEntries = new List<string>();
+
+        public ProcessPickerForm(bool forExcludes)
+        {
+            Text = forExcludes ? "选择始终直连的运行中进程" : "选择要走代理的运行中进程";
+            Size = new Size(760, 520);
+            MinimumSize = new Size(560, 360);
+            StartPosition = FormStartPosition.CenterParent;
+            ShowInTaskbar = false;
+            MinimizeBox = false;
+            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
+            _windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\') + "\\";
+            _apps = ConfigHelper.ListRunningApps();
+
+            TableLayoutPanel root = new TableLayoutPanel();
+            root.Dock = DockStyle.Fill;
+            root.Padding = new Padding(10);
+            root.ColumnCount = 1;
+            root.RowCount = 3;
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            Controls.Add(root);
+
+            TableLayoutPanel filterRow = new TableLayoutPanel();
+            filterRow.Dock = DockStyle.Fill;
+            filterRow.AutoSize = true;
+            filterRow.ColumnCount = 3;
+            filterRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            filterRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            filterRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            root.Controls.Add(filterRow, 0, 0);
+
+            Label filterLabel = new Label();
+            filterLabel.AutoSize = true;
+            filterLabel.Anchor = AnchorStyles.Left;
+            filterLabel.Text = "筛选:";
+            filterRow.Controls.Add(filterLabel, 0, 0);
+
+            _filterBox = new TextBox();
+            _filterBox.Dock = DockStyle.Fill;
+            _filterBox.TextChanged += delegate { FillList(); };
+            filterRow.Controls.Add(_filterBox, 1, 0);
+
+            _showSystemCheck = new CheckBox();
+            _showSystemCheck.AutoSize = true;
+            _showSystemCheck.Anchor = AnchorStyles.Left;
+            _showSystemCheck.Text = "显示 Windows 系统目录下的进程";
+            _showSystemCheck.CheckedChanged += delegate { FillList(); };
+            filterRow.Controls.Add(_showSystemCheck, 2, 0);
+
+            _list = new ListView();
+            _list.Dock = DockStyle.Fill;
+            _list.View = View.Details;
+            _list.FullRowSelect = true;
+            _list.HideSelection = false;
+            _list.MultiSelect = true;
+            _list.ShowItemToolTips = true;
+            _list.HeaderStyle = ColumnHeaderStyle.Nonclickable;
+            _list.SmallImageList = _icons.Images;
+            _list.Columns.Add("进程名", 200);
+            _list.Columns.Add("实例数", 60, HorizontalAlignment.Right);
+            _list.Columns.Add("路径", 440);
+            _list.SelectedIndexChanged += delegate { _okButton.Enabled = _list.SelectedItems.Count > 0; };
+            _list.ItemActivate += delegate { AcceptSelection(); };
+            _list.ClientSizeChanged += delegate
+            {
+                _list.Columns[2].Width = Math.Max(200, _list.ClientSize.Width - _list.Columns[0].Width - _list.Columns[1].Width);
+            };
+            root.Controls.Add(_list, 0, 1);
+
+            TableLayoutPanel bottomRow = new TableLayoutPanel();
+            bottomRow.Dock = DockStyle.Fill;
+            bottomRow.AutoSize = true;
+            bottomRow.ColumnCount = 3;
+            bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            bottomRow.Margin = new Padding(0, 6, 0, 0);
+            root.Controls.Add(bottomRow, 0, 2);
+
+            _byNameCheck = new CheckBox();
+            _byNameCheck.AutoSize = true;
+            _byNameCheck.Anchor = AnchorStyles.Left;
+            _byNameCheck.Text = "只按进程名匹配（不限安装路径）";
+            bottomRow.Controls.Add(_byNameCheck, 0, 0);
+
+            _okButton = new Button();
+            _okButton.Text = "添加所选";
+            _okButton.AutoSize = true;
+            _okButton.Padding = new Padding(10, 4, 10, 4);
+            _okButton.Click += delegate { AcceptSelection(); };
+            bottomRow.Controls.Add(_okButton, 1, 0);
+
+            Button cancelButton = new Button();
+            cancelButton.Text = "取消";
+            cancelButton.AutoSize = true;
+            cancelButton.Padding = new Padding(8, 4, 8, 4);
+            cancelButton.DialogResult = DialogResult.Cancel;
+            bottomRow.Controls.Add(cancelButton, 2, 0);
+
+            AcceptButton = _okButton;
+            CancelButton = cancelButton;
+            FillList();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _icons.Dispose();
+            base.Dispose(disposing);
+        }
+
+        private void FillList()
+        {
+            string filter = _filterBox.Text.Trim();
+            _list.BeginUpdate();
+            try
+            {
+                _list.Items.Clear();
+                foreach (RunningApp app in _apps)
+                {
+                    if (!_showSystemCheck.Checked && app.FilePath.StartsWith(_windowsDir, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (filter.Length > 0 && app.FilePath.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    ListViewItem item = new ListViewItem(app.Name, _icons.IndexFor(app.FilePath));
+                    item.SubItems.Add(app.Count.ToString());
+                    item.SubItems.Add(app.FilePath);
+                    item.ToolTipText = app.FilePath;
+                    item.Tag = app;
+                    _list.Items.Add(item);
+                }
+            }
+            finally
+            {
+                _list.EndUpdate();
+            }
+            _okButton.Enabled = false;
+        }
+
+        private void AcceptSelection()
+        {
+            foreach (ListViewItem item in _list.SelectedItems)
+            {
+                RunningApp app = (RunningApp)item.Tag;
+                SelectedEntries.Add(_byNameCheck.Checked ? app.Name : app.FilePath);
+            }
+            if (SelectedEntries.Count == 0) return;
+            DialogResult = DialogResult.OK;
+            Close();
         }
     }
 
@@ -969,10 +1602,17 @@ namespace XqWinTunTray
             if (string.IsNullOrEmpty(ep)) return false;
             Match m = EndpointStrictRegex.Match(ep);
             if (!m.Success) return false;
+            string name = m.Groups[1].Value;
+            UriHostNameType type = Uri.CheckHostName(name);
+            if (Regex.IsMatch(name, @"\A[0-9.]+\z"))
+            {
+                if (type != UriHostNameType.IPv4 || name.Split('.').Length != 4) return false;
+            }
+            else if (type != UriHostNameType.Dns) return false;
             int p;
             if (!int.TryParse(m.Groups[2].Value, out p) || p < 1 || p > 65535)
                 return false;
-            host = m.Groups[1].Value;
+            host = name;
             port = p;
             return true;
         }
@@ -1019,7 +1659,9 @@ namespace XqWinTunTray
                 error = "顶层 JSON 必须为对象。";
                 return false;
             }
-            if (!HasCanonicalKeys(root, out error, "bypassLan", "proxies"))
+            if (!HasCanonicalKeys(root, out error, "bypassLan", "proxies", "excludes"))
+                return false;
+            if (root.ContainsKey("excludes") && !CopyStringList(root["excludes"], "excludes", null, out error))
                 return false;
             ArrayList proxies = root.ContainsKey("proxies") ? root["proxies"] as ArrayList : null;
             if (proxies == null || proxies.Count != 1)
@@ -1305,23 +1947,232 @@ namespace XqWinTunTray
                 return false;
             }
 
-            bool exists = false;
-            foreach (object item in apps)
-            {
-                if (string.Equals(item as string, exePath, StringComparison.OrdinalIgnoreCase))
-                {
-                    exists = true;
-                    break;
-                }
-            }
-            if (!exists) apps.Add(exePath);
-            string candidate = exists ? json : FormatJsonIndented(root);
-            string ep;
-            if (!ValidateAppConfigJson(candidate, out ep, out error))
-                return false;
+            bool changed = EditEntry(apps, exePath, true);
+            return TryFinishEdit(json, root, changed, out updatedJson, out error);
+        }
 
+        // 读出代理程序与排除列表，供配置窗按行显示
+        public static bool TryReadEntryLists(string json, out List<string> apps, out List<string> excludes, out string error)
+        {
+            apps = new List<string>();
+            excludes = new List<string>();
+            Dictionary<string, object> root, rule;
+            if (!TryReadSingleRule(json, out root, out rule, out error)) return false;
+            if (root.ContainsKey("excludes"))
+                foreach (string entry in (ArrayList)root["excludes"]) excludes.Add(entry);
+            return !rule.ContainsKey("appNames") || CopyStringList(rule["appNames"], "appNames", apps, out error);
+        }
+
+        private static bool CopyStringList(object value, string name, List<string> target, out string error)
+        {
+            error = null;
+            ArrayList list = value as ArrayList;
+            if (list == null)
+            {
+                error = name + " 必须为字符串数组。";
+                return false;
+            }
+            foreach (object item in list)
+            {
+                string text = item as string;
+                if (string.IsNullOrWhiteSpace(text))
+                {
+                    error = name + " 包含非字符串或空白项。";
+                    return false;
+                }
+                if (target != null) target.Add(text);
+            }
+            return true;
+        }
+
+        // 旧配置可能存有仅大小写不同的重复项。移除时一次删净，添加时仍保持幂等。
+        private static bool EditEntry(ArrayList items, string entry, bool add)
+        {
+            int before = items.Count;
+            for (int i = items.Count - 1; i >= 0; i--)
+            {
+                if (!string.Equals(items[i] as string, entry, StringComparison.OrdinalIgnoreCase)) continue;
+                if (add) return false;
+                items.RemoveAt(i);
+            }
+            if (add) items.Add(entry);
+            return items.Count != before;
+        }
+
+        // 与 TryAddAppToFirstRule 一样，编辑结果须通过完整校验才交还；没有改动时原样返回
+        private static bool TryFinishEdit(string json, Dictionary<string, object> root, bool changed, out string updatedJson, out string error)
+        {
+            updatedJson = null;
+            string candidate = changed ? FormatJsonIndented(root) : json;
+            string ep;
+            if (!ValidateAppConfigJson(candidate, out ep, out error)) return false;
             updatedJson = candidate;
             return true;
+        }
+
+        public static bool TryRemoveAppFromFirstRule(string json, string entry, out string updatedJson, out string error)
+        {
+            updatedJson = null;
+            if (string.Equals(entry, Program.GetLauncherPath(), StringComparison.OrdinalIgnoreCase))
+            {
+                error = "不能移除透明代理启动壳。";
+                return false;
+            }
+            Dictionary<string, object> root, rule;
+            if (!TryReadSingleRule(json, out root, out rule, out error)) return false;
+            ArrayList apps = rule.ContainsKey("appNames") ? rule["appNames"] as ArrayList : null;
+            if (apps == null)
+            {
+                error = "appNames 必须为字符串数组。";
+                return false;
+            }
+            bool changed = EditEntry(apps, entry, false);
+            return TryFinishEdit(json, root, changed, out updatedJson, out error);
+        }
+
+        public static bool TryAddExclude(string json, string entry, out string updatedJson, out string error)
+        {
+            return TryEditExcludes(json, entry, true, out updatedJson, out error);
+        }
+
+        public static bool TryRemoveExclude(string json, string entry, out string updatedJson, out string error)
+        {
+            return TryEditExcludes(json, entry, false, out updatedJson, out error);
+        }
+
+        private static bool TryEditExcludes(string json, string entry, bool add, out string updatedJson, out string error)
+        {
+            updatedJson = null;
+            if (string.IsNullOrWhiteSpace(entry))
+            {
+                error = "条目不能为空。";
+                return false;
+            }
+            Dictionary<string, object> root, rule;
+            if (!TryReadSingleRule(json, out root, out rule, out error)) return false;
+            ArrayList items = root.ContainsKey("excludes") ? (ArrayList)root["excludes"] : new ArrayList();
+            bool changed = EditEntry(items, entry, add);
+            if (changed) root["excludes"] = items;
+            return TryFinishEdit(json, root, changed, out updatedJson, out error);
+        }
+
+        // 列表“类型”一栏的文字。条目含 \ 或 / 时按路径匹配，否则按进程名匹配
+        public static string DescribeEntry(string entry, bool isLauncher)
+        {
+            if (isLauncher) return "启动壳（必需）";
+            string path = entry.Replace('/', '\\');
+            if (path.IndexOf('\\') < 0) return "进程名";
+            if (path.IndexOfAny(new[] { '*', '?' }) >= 0)
+                return path.EndsWith(@"\**", StringComparison.Ordinal) ? "文件夹（含子目录）" : "通配模式";
+            try
+            {
+                if (File.Exists(path)) return "程序文件";
+                if (path.EndsWith("\\", StringComparison.Ordinal) || Directory.Exists(path)) return "文件夹（路径片段）";
+            }
+            catch { }
+            return path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? "程序文件（不存在）" : "路径片段";
+        }
+
+        private static readonly string[] ShellHostNames = { "cmd", "powershell", "pwsh", "wt", "windowsterminal", "openconsole", "bash", "wsl", "explorer", "svchost" };
+
+        // 条目会命中哪个终端或系统宿主进程，不会命中时返回 null。
+        // 代理列表里的进程名须与整个文件名相同；排除列表里的名称只要被文件名包含就算命中
+        public static string FindShellHostMatch(string entry, bool substringMatch)
+        {
+            if (string.IsNullOrWhiteSpace(entry)) return null;
+            string name = entry.Trim().Replace('/', '\\');
+            bool isPath = name.IndexOf('\\') >= 0;
+            if (isPath) name = name.Substring(name.LastIndexOf('\\') + 1);
+            if (name.Length == 0 || (isPath && (name == "*" || name == "**"))) return null;
+            Regex pattern = null;
+            if (name.IndexOfAny(new[] { '*', '?' }) >= 0)
+            {
+                string glob = Regex.Escape(Regex.Replace(name, @"\*+", "*")).Replace(@"\*", ".*").Replace(@"\?", ".");
+                if (!substringMatch || isPath) glob = @"\A" + glob + @"\z";
+                pattern = new Regex(glob, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            }
+            foreach (string shell in ShellHostNames)
+            {
+                string file = shell + ".exe";
+                if (pattern != null)
+                {
+                    if (pattern.IsMatch(file) || pattern.IsMatch(shell)) return file;
+                    continue;
+                }
+                bool hit = (substringMatch && !isPath)
+                    ? file.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0
+                    : string.Equals(name, file, StringComparison.OrdinalIgnoreCase) || string.Equals(name, shell, StringComparison.OrdinalIgnoreCase);
+                if (hit) return file;
+            }
+            return null;
+        }
+
+        // 文件夹范围是否过大：整个盘，或 Windows 系统目录及其子目录
+        public static bool IsBroadFolder(string folder)
+        {
+            if (string.IsNullOrWhiteSpace(folder)) return false;
+            folder = folder.Trim().Replace('/', '\\');
+            if (folder.EndsWith(@"\**", StringComparison.Ordinal) || folder.EndsWith(@"\*", StringComparison.Ordinal))
+                folder = folder.TrimEnd('*');
+            else if (folder.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || folder.IndexOf('\\') < 0)
+                return false;
+            try
+            {
+                string full = Path.GetFullPath(folder).TrimEnd('\\') + "\\";
+                string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\') + "\\";
+                return full.Length <= 3 || full.StartsWith(windows, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // 当前运行中的进程，按可执行文件路径归并；读不到路径的进程（多为系统进程）不列出
+        public static List<RunningApp> ListRunningApps()
+        {
+            Dictionary<string, RunningApp> byPath = new Dictionary<string, RunningApp>(StringComparer.OrdinalIgnoreCase);
+            foreach (Process process in Process.GetProcesses())
+            {
+                try
+                {
+                    string path = QueryProcessPath(process.Id);
+                    if (string.IsNullOrEmpty(path)) continue;
+                    RunningApp app;
+                    if (!byPath.TryGetValue(path, out app))
+                    {
+                        app = new RunningApp();
+                        app.Name = Path.GetFileName(path);
+                        app.FilePath = path;
+                        byPath[path] = app;
+                    }
+                    app.Count++;
+                }
+                catch { }
+                finally
+                {
+                    process.Dispose();
+                }
+            }
+            List<RunningApp> apps = new List<RunningApp>(byPath.Values);
+            apps.Sort(delegate (RunningApp a, RunningApp b) { return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase); });
+            return apps;
+        }
+
+        private static string QueryProcessPath(int processId)
+        {
+            IntPtr handle = NativeMethods.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, processId);
+            if (handle == IntPtr.Zero) return null;
+            try
+            {
+                StringBuilder buffer = new StringBuilder(1024);
+                int size = buffer.Capacity;
+                return NativeMethods.QueryFullProcessImageName(handle, 0, buffer, ref size) ? buffer.ToString(0, size) : null;
+            }
+            finally
+            {
+                NativeMethods.CloseHandle(handle);
+            }
         }
 
         public static bool TryUpdateXqCommonPs1(string ps1Path, string host, int port, out string error)

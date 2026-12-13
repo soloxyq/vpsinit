@@ -147,14 +147,36 @@ elif mode == "ipv6_connect":
     print(f"BLOCKED:{last_err}")
     sys.exit(2)
 
-elif mode == "lan_client":
-    target_ip = sys.argv[2]
-    target_port = int(sys.argv[3])
-    s = socket.create_connection((target_ip, target_port), timeout=3)
-    data = s.recv(64).decode("utf-8", "ignore").strip()
-    s.close()
-    print(data)
-    sys.exit(0 if data == "LAN_DIRECT_OK" else 1)
+elif mode == "lan_probe":
+    # 对另一台局域网主机逐端口探测，输出形如 "80=HTTP 9=REFUSED"，供普通进程与代理会话对照
+    target = sys.argv[2]
+
+    def probe(port, payload=None):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(5)
+        try:
+            try:
+                s.connect((target, port))
+            except ConnectionRefusedError:
+                return "REFUSED"
+            except socket.timeout:
+                return "TIMEOUT"
+            except OSError as e:
+                return f"ERR:{type(e).__name__}"
+            try:
+                if payload:
+                    s.sendall(payload)
+                    if s.recv(16).startswith(b"HTTP/"):
+                        return "HTTP"
+            except OSError:
+                pass
+            return "OPEN"
+        finally:
+            s.close()
+
+    http = probe(80, f"GET / HTTP/1.0\r\nHost: {target}\r\n\r\n".encode())
+    print(f"80={http} 9={probe(9)}")
+    sys.exit(0)
 '@
 [System.IO.File]::WriteAllText($pyProbePath, $pyCode, [System.Text.UTF8Encoding]::new($false))
 
@@ -218,42 +240,21 @@ if ($hostV6 -match '^CONNECTED\(') {
     Report-Unverified "4. 代理会话公网 IPv6 阻断防泄漏" ("宿主机当前无可用公网 IPv6 ($hostV6)，跳过正反对照 (代理会话=$proxyV6)")
 }
 
-# 5. 局域网直连 bypassLan 闭环对照 (优先选默认网关所在物理网卡的私网 IPv4)
-$defaultIfIndex = (Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1).ifIndex
-$lanIp = $null
-if ($defaultIfIndex) {
-    $lanIp = (Get-NetIPAddress -InterfaceIndex $defaultIfIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress
-}
-if (-not $lanIp) {
-    $lanIp = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -match '^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)' -and $_.PrefixOrigin -ne 'WellKnown' } | Select-Object -First 1).IPAddress
-}
-if ($lanIp) {
-    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Parse($lanIp), 0)
-    $listener.Start()
-    $lanPort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
-    $acceptTask = $listener.AcceptTcpClientAsync()
-    try {
-        $job = Start-Job -ScriptBlock {
-            param($scriptDir, $probe, $ip, $port)
-            . (Join-Path $scriptDir "xq_wintun.ps1")
-            (xq_wintun run -NoEnv python $probe "lan_client" $ip "$port" 2>&1 | Out-String).Trim()
-        } -ArgumentList $PSScriptRoot, $pyProbePath, $lanIp, $lanPort
-
-        if ($acceptTask.Wait(4000)) {
-            $cli = $acceptTask.Result
-            $bytes = [System.Text.Encoding]::UTF8.GetBytes("LAN_DIRECT_OK`n")
-            $cli.GetStream().Write($bytes, 0, $bytes.Length)
-            $cli.Close()
-        }
-        $lanOut = (Wait-Job $job -Timeout 5 | Receive-Job | Out-String).Trim()
-        Remove-Job $job -Force -ErrorAction SilentlyContinue
-        $ok5 = ($lanOut -match "LAN_DIRECT_OK")
-        Report-Check $ok5 "5. 代理会话局域网直连 (bypassLan)" ("目标 ${lanIp}:${lanPort} -> $lanOut")
-    } finally {
-        $listener.Stop()
+# 5. 局域网直连 bypassLan 对照：对端必须是另一台局域网主机 (这里用默认网关)。
+#    发往本机自身地址的流量由协议栈本地回环、不经过 NDIS 过滤层，测不出 bypassLan
+$gateway = (Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1).NextHop
+if ($gateway -match '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)') {
+    $hostLan  = (& python $pyProbePath "lan_probe" $gateway 2>&1 | Out-String).Trim()
+    $proxyLan = (xq_wintun run -NoEnv python $pyProbePath "lan_probe" $gateway 2>&1 | Out-String).Trim()
+    $detail5 = "网关 $gateway 普通进程=[$hostLan] | 代理会话=[$proxyLan]"
+    # 只有网关亲自给出的信号才算证据：HTTP 响应，或关闭端口的拒绝。被重定向的连接总是先连上 ProxiFyre 本地监听，关闭的端口会变成 OPEN
+    if ($hostLan -match '=(HTTP|REFUSED)\b') {
+        Report-Check ($proxyLan -eq $hostLan) "5. 代理会话局域网直连 (bypassLan)" $detail5
+    } else {
+        Report-Unverified "5. 代理会话局域网直连 (bypassLan)" ("网关未返回 HTTP 响应或端口拒绝，无法判定 ($detail5)")
     }
 } else {
-    Report-Check $false "5. 代理会话局域网直连 (bypassLan)" "未找到本机私网 IPv4 地址"
+    Report-Unverified "5. 代理会话局域网直连 (bypassLan)" "默认网关 ($gateway) 不在 bypassLan 覆盖的私网 IPv4 段内，无局域网对端可测"
 }
 
 # 6. 三级子进程树继承 (xq-tun-run -> pwsh -> cmd -> python)

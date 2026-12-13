@@ -2,7 +2,7 @@
 
 记录日期：2026-12-12。这套方案用于 Windows 11 本机 PowerShell（同时支持 PowerShell 7 与 Windows PowerShell 5.1），按终端窗口按需开关，通过进程级环境变量把流量指向本机代理客户端（默认 Karing 混合端口 `http://127.0.0.1:3066`）。
 
-**它不是 TUN 方案**，不修改 Windows 系统代理、路由表、防火墙或系统时区，也不会影响其他已打开的窗口和桌面程序；新开终端默认关闭（OFF）。需要强制接管全流量、透明拦截 DNS/UDP 或具备防直连保证时，改用 [Docker TUN](../DOCKER_TUN/README.md)、[WSL 全局 TUN](../WSL_TUN/README.md) 或 [VPS 用户级 TUN](../VPS_TUN/README.md)，四套方案差异见 [TUN 方案对比](../TUN方案对比.md)。
+**它不是 TUN 方案**，不修改 Windows 系统代理、路由表、防火墙或系统时区，也不会影响其他已打开的窗口和桌面程序；新开终端默认关闭（OFF）。需要透明接管不认环境变量的程序或裸 UDP 时，在本机可直接使用 [Windows 单会话透明代理（ProxiFyre）](../WIN_PROXIFYRE/README.md)，或使用 Linux 侧的 [Docker TUN](../DOCKER_TUN/README.md)、[WSL 全局 TUN](../WSL_TUN/README.md)、[VPS 用户级 TUN](../VPS_TUN/README.md)；五套方案差异见 [TUN 方案对比](../TUN方案对比.md)。
 
 ## 文件布局与配套脚本
 
@@ -70,6 +70,27 @@ xq_codex_update -proxyPort 7890  # 可临时覆盖代理端口
    - 细微差异：Node 将 `Intl.DateTimeFormat().resolvedOptions().timeZone` 归一化为 `America/Los_Angeles`，而 Bun 返回字面量 `PST8PDT`（偏移量均正确）。
 4. **共享脚本与 PS 5.1 profile 必须保存为 UTF-8 with BOM**：Windows PowerShell 5.1 读取无 BOM 的 UTF-8 脚本时会按系统 ANSI 代码页（中文 Windows 为 GBK）解码，中文注释和提示字符串会乱码甚至破坏引号配对导致解析失败；UTF-8 with BOM 在 PS 5.1 与 PS 7 中均兼容。
 5. **不代理名单**：包含 `127.0.0.1,localhost,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12`，完整覆盖本机回环与 RFC 1918 三段私网。
+
+## Node.js 与 npm 全局配置（`~/.npmrc`）
+
+Windows 开发环境安装大量全局 AI CLI（Codex、Claude Code 等）时，建议在用户目录 `%USERPROFILE%\.npmrc` 维护以下两项配置，同时**不写入**固定代理地址：
+
+```ini
+prefix=D:\nodejs-global
+allow-scripts=@anthropic-ai/claude-code,@cometix/ccline,@iflow-ai/iflow-cli,@github/keytar,node-pty,better-sqlite3,@qwen-code/audio-capture,@ampcode/cli,@opencode/cli
+```
+
+1. **全局包目录与 Node 本体解耦（`prefix`）**：
+   - 将 `prefix` 指向独立于 Node.js 安装目录（如 `D:\devtools\nodejs`）之外的专用路径，并将该 `prefix` 目录排在用户 `PATH` 中 Node 本体目录之前。
+   - **收益**：原地覆盖升级 Node.js 时，所有已安装的全局 CLI 包以及独立升级的高版本 `npm`（位于 `<prefix>\node_modules\npm`）均完整保留，不会被 Node MSI 安装器重置或混杂。
+2. **`npm 12+` 安装脚本白名单（`allow-scripts`）语法与防坑**：
+   - `npm 12`（如 `12.2.3`）默认拦截未授权依赖的 `preinstall` / `install` / `postinstall` 脚本；依赖原生编译或平台二进制拉取的包（如 `node-pty`、`better-sqlite3`、`@github/keytar` 及部分 AI CLI）需加入白名单。
+   - **必须用英文逗号 `,` 分隔**（或多行 `allow-scripts[]=...`）：按 `@npmcli/config` 的 `parse-allow-scripts-list.js` 实现，列表仅按 `,` 切分后再由 `npm-package-arg` 校验。**切勿用空格分隔**——多项空格拼接会被当成单个非法包名（`EINVALIDPACKAGENAME`）并被整条忽略失效。
+   - **版本写法限制**：仅支持裸包名（匹配任意版本）或以 `||` 连接的精确版本号（如 `pkg@1.2.3 || 1.2.4`）；不支持 `^`/`~` 范围或 `@latest` 等 dist-tag（会被警告并忽略）。
+   - **作用范围与覆盖风险**：`~/.npmrc` 中的 `allow-scripts` 适用于 `npm install -g`、`npx` / `npm exec`（项目内安装若 `package.json` 声明了 `allowScripts` 对象则会优先使用 `package.json`）。部分第三方 CLI 的自更新器改写 `~/.npmrc` 时可能直接覆盖 `allow-scripts` 导致原有条目丢失，更新后可用 `npm.cmd config get allow-scripts` 核对。
+3. **代理与源隔离规范**：
+   - **不在 `~/.npmrc` 写死 `proxy` / `https-proxy`**：保证新开普通终端默认直连；需要代理时按窗口执行 `xq_setproxy` / `xq_proxyon`，或在脚本中单次显式传 `--proxy` / `--https-proxy`（如 `xq_codex_update`），或放入 `xq_wintun` 透明代理会话。
+   - **全局查询加 `-g`**：执行 `npm.cmd view -g <pkg> version` 查询全局包远端版本，避免当前工作目录项目 `.npmrc` 配置的私有 `registry` 干扰全局查询。
 
 ## 新机复现步骤
 

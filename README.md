@@ -13,6 +13,7 @@
 | [WIKI/WIN_PROXIFYRE/](WIKI/WIN_PROXIFYRE/README.md) | Windows 11 原生单会话透明代理（PowerShell 7.3+、ProxiFyre 和 ETW 进程树）。不经 WSL、不建虚拟网卡、不改系统路由，只把 `xq_wintun shell`/`run` 派生的子孙进程树（含不认环境变量的裸 TCP + 裸 UDP）透明转发到本机 Karing SOCKS5 并阻断匹配进程 IPv6 防泄漏，宿主微信与游戏保持直连；含一键安装/验收/回退脚本与本机 6 项实测记录 |
 | [WIKI/TUN方案对比.md](WIKI/TUN方案对比.md) | 上面三套 Linux TUN 方案与两套 Windows 原生代理方案的对比：各适合什么场景、怎样防直连、互相学到了什么、还有哪些待办 |
 | [devai/agy-skill/](devai/agy-skill/README.md) | Claude Code 的 agy skill：把审查、调研、第二意见这类长任务交给 Google Antigravity CLI（Gemini 4 Neon XHigh），默认只读。换电脑时用其中的 `install.ps1` 安装，附不耗配额的回归测试 |
+| [devai/codex-update/](devai/codex-update/README.md) | Linux 版 Codex CLI 与 `app-server daemon` 更新命令 `xq_codex_update`（参考 `WIKI/WIN_PROXY`）：适配 Docker/WSL/VPS 透明 TUN（支持可选 `--proxy`），双源查版本、SHA-256 校验官方 `install.sh`、`flock` 锁保护并保留 `latest` 自动更新通道，附 17 项离线回归测试 |
 
 ## VPS 初始化脚本：快速开始
 

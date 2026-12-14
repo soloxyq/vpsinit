@@ -1,0 +1,677 @@
+#!/usr/bin/env bash
+# Linux 版 Codex CLI 与 app-server daemon 更新命令（适配 Docker TUN / WSL / VPS）。
+# 参考 WIKI/WIN_PROXY/scripts/xq_common.ps1 的 xq_codex_update：
+# 分别检查与更新 npm 全局 CLI 与官方稳定版 daemon，保留官方 latest 自动更新通道，
+# 不中断正在写入的后台自动更新器，重启前二次确认。
+set -euo pipefail
+
+readonly OPENAI_META_URL="https://releases.openai.com/codex/channels/latest"
+readonly GITHUB_META_URL="https://api.github.com/repos/openai/codex/releases/latest"
+readonly OPENAI_ASSET_PREFIX="https://releases.openai.com/codex/"
+readonly GITHUB_ASSET_PREFIX="https://github.com/openai/codex/releases/"
+readonly DEFAULT_NO_PROXY="127.0.0.1,localhost,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"
+
+CHECK_ONLY=0
+AUTO_YES=0
+PROXY_URL=""
+TMP_DIR=""
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    C_GREEN=$'\033[32m'
+    C_YELLOW=$'\033[33m'
+    C_RED=$'\033[31m'
+    C_GRAY=$'\033[90m'
+    C_RESET=$'\033[0m'
+else
+    C_GREEN="" C_YELLOW="" C_RED="" C_GRAY="" C_RESET=""
+fi
+
+usage() {
+    cat <<'EOF'
+用法：xq_codex_update [--check] [--proxy URL] [-y|--yes] [-h|--help]
+
+检查或更新本机 Codex npm CLI 与官方稳定版 app-server daemon。
+本机在 Docker TUN / WSL TUN / VPS TUN 下默认直接走透明隧道，无需指定代理。
+
+选项：
+  --check, -Check  仅联网检查版本和 daemon 运行状态，不安装、不询问重启
+  --proxy URL      临时指定代理地址（http/https/socks5/socks5h），仅作用于本次命令
+  -y, --yes        daemon 待重启时免交互直接重启（默认交互询问 [y/N]）
+  -h, --help       显示此帮助
+EOF
+}
+
+cleanup() {
+    if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+        rm -rf -- "$TMP_DIR"
+    fi
+}
+trap cleanup EXIT
+
+die() {
+    printf '%s错误：%s%s\n' "$C_RED" "$1" "$C_RESET" >&2
+    exit 1
+}
+
+warn() {
+    printf '%s警告：%s%s\n' "$C_YELLOW" "$1" "$C_RESET" >&2
+}
+
+while (( $# > 0 )); do
+    case "$1" in
+        --check|-Check|-c)
+            CHECK_ONLY=1
+            shift
+            ;;
+        -y|--yes)
+            AUTO_YES=1
+            shift
+            ;;
+        --proxy)
+            (( $# >= 2 )) || { usage >&2; die "--proxy 需要提供代理 URL"; }
+            PROXY_URL="$2"
+            shift 2
+            ;;
+        --proxy=*)
+            PROXY_URL="${1#--proxy=}"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage >&2
+            die "未知参数：$1"
+            ;;
+    esac
+done
+
+for cmd in python3 curl npm sha256sum; do
+    command -v "$cmd" >/dev/null 2>&1 || die "缺少必需命令：$cmd"
+done
+
+read -r -d '' PY_HELPER <<'PY' || true
+import fcntl
+import json
+import re
+import socket
+import sys
+from urllib.parse import urlparse
+
+SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
+SHA256_RE = re.compile(r"^sha256:([0-9a-fA-F]{64})$")
+
+
+def parse_semver(text, stable=False):
+    if not isinstance(text, str):
+        return None
+    m = SEMVER_RE.fullmatch(text)
+    if not m:
+        return None
+    major, minor, patch, pre, build = m.groups()
+    if stable and (pre is not None or build is not None):
+        return None
+    pre_parts = None
+    if pre is not None:
+        pre_parts = []
+        for ident in pre.split("."):
+            if ident.isdigit():
+                pre_parts.append((0, int(ident)))
+            else:
+                pre_parts.append((1, ident))
+    return (int(major), int(minor), int(patch), pre_parts)
+
+
+def cmp_semver(a_str, b_str):
+    a = parse_semver(a_str)
+    b = parse_semver(b_str)
+    if a is None or b is None:
+        raise ValueError("invalid semver")
+    if a[:3] != b[:3]:
+        return -1 if a[:3] < b[:3] else 1
+    pa, pb = a[3], b[3]
+    if pa is None and pb is None:
+        return 0
+    if pa is None:
+        return 1
+    if pb is None:
+        return -1
+    for ia, ib in zip(pa, pb):
+        if ia != ib:
+            return -1 if ia < ib else 1
+    if len(pa) != len(pb):
+        return -1 if len(pa) < len(pb) else 1
+    return 0
+
+
+def format_diagnostic(message):
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", message)
+    text = re.sub(r"\?\S+(?:[ \t]*[\r\n].*)?", "?[已脱敏]", text, flags=re.S)
+    text = re.sub(r"[\s\x00-\x1f\x7f-\x9f]+", " ", text).strip()
+    text = re.sub(r"://[^/\s]+@", "://[已脱敏]@", text)
+    field = r'(?:authorization|cookie|token|api[-_ ]?key|secret|passw(?:or)?d|pwd)(?:\\?["\'])?\s*[:=]'
+    text = re.sub(
+        rf"(?:{field}|\b(?:bearer|basic)\s+|sk-[a-z0-9_-]{{6,}}|-----BEGIN ).*",
+        "[已脱敏]",
+        text,
+        flags=re.I,
+    )
+    if len(text) > 240:
+        return text[:240] + "…"
+    return text
+
+
+action = sys.argv[1]
+args = sys.argv[2:]
+
+if action == "validate-semver":
+    stable = args[0] == "stable"
+    text = args[1] if len(args) > 1 else ""
+    sys.exit(0 if parse_semver(text, stable=stable) is not None else 1)
+
+elif action == "cmp-semver":
+    print(cmp_semver(args[0], args[1]))
+
+elif action == "format-diag":
+    print(format_diagnostic(sys.stdin.read()))
+
+elif action == "check-proxy":
+    url = args[0]
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https", "socks5", "socks5h") or not parsed.hostname or not parsed.port:
+        print("代理 URL 须为 http(s):// 或 socks5(h):// 协议且包含主机与端口", file=sys.stderr)
+        sys.exit(2)
+    try:
+        with socket.create_connection((parsed.hostname, parsed.port), timeout=2):
+            pass
+    except OSError as exc:
+        print(f"无法连接代理 {parsed.scheme}://{parsed.hostname}:{parsed.port}：{format_diagnostic(str(exc))}", file=sys.stderr)
+        sys.exit(1)
+
+elif action == "parse-release":
+    prefix = args[0]
+    raw = sys.stdin.read()
+    try:
+        data = json.loads(raw)
+    except Exception:
+        print("返回内容不是有效 JSON", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(data, dict):
+        print("返回内容不是 JSON 对象", file=sys.stderr)
+        sys.exit(1)
+    tag = data.get("tag_name")
+    if not isinstance(tag, str) or not tag.startswith("rust-v"):
+        print("缺少有效的稳定版 tag_name", file=sys.stderr)
+        sys.exit(1)
+    ver = tag[len("rust-v"):]
+    if parse_semver(ver, stable=True) is None:
+        print("缺少有效的稳定版 tag_name", file=sys.stderr)
+        sys.exit(1)
+    installer_url = ""
+    installer_sha = ""
+    assets = data.get("assets")
+    if isinstance(assets, list):
+        for item in assets:
+            if isinstance(item, dict) and item.get("name") == "install.sh":
+                u = item.get("browser_download_url", "")
+                d = item.get("digest", "")
+                dm = SHA256_RE.fullmatch(d) if isinstance(d, str) else None
+                if isinstance(u, str) and u.startswith(prefix) and dm:
+                    installer_url = u
+                    installer_sha = dm.group(1).lower()
+                break
+    print(f"{ver}|{installer_url}|{installer_sha}")
+
+elif action == "parse-daemon-state":
+    raw = sys.stdin.read()
+    if not re.match(r"^\s*\{", raw):
+        print("无法解析 daemon 返回的 JSON。", file=sys.stderr)
+        sys.exit(1)
+    try:
+        state = json.loads(raw)
+    except Exception:
+        print("无法解析 daemon 返回的 JSON。", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(state, dict) or not isinstance(state.get("status"), str):
+        print("无法识别 daemon 运行状态", file=sys.stderr)
+        sys.exit(1)
+    status = state["status"]
+    if status in ("notRunning", "stopped"):
+        print("stopped|")
+        sys.exit(0)
+    if status != "running":
+        print("无法识别 daemon 运行状态", file=sys.stderr)
+        sys.exit(1)
+    ver = state.get("appServerVersion")
+    if parse_semver(ver, stable=False) is None:
+        print("运行中的 daemon 版本格式无效", file=sys.stderr)
+        sys.exit(1)
+    print(f"running|{ver}")
+
+elif action == "check-flock":
+    path = args[0]
+    try:
+        with open(path, "r+b") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                sys.exit(0)
+            except BlockingIOError:
+                sys.exit(1)
+    except FileNotFoundError:
+        sys.exit(0)
+    except OSError:
+        sys.exit(2)
+
+else:
+    print(f"unknown helper action: {action}", file=sys.stderr)
+    sys.exit(2)
+PY
+
+py_helper() {
+    python3 -I -c "$PY_HELPER" "$@"
+}
+
+format_diag() {
+    printf '%s' "$1" | py_helper format-diag
+}
+
+curl_args() {
+    local -n _out=$1
+    _out=(--disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10)
+    if [[ -n "$PROXY_URL" ]]; then
+        _out+=(--proxy "$PROXY_URL")
+    fi
+}
+
+npm_proxy_args() {
+    local -n _out=$1
+    _out=()
+    if [[ -n "$PROXY_URL" ]]; then
+        _out=("--proxy=$PROXY_URL" "--https-proxy=$PROXY_URL")
+    fi
+}
+
+get_codex_version() {
+    local path="$1"
+    if [[ ! -f "$path" || ! -x "$path" ]]; then
+        return 0
+    fi
+    local out rc=0
+    out="$("$path" --version 2>/dev/null)" || rc=$?
+    if (( rc != 0 )) || [[ ! "$out" =~ ^codex-cli\ ([^[:space:]]+)$ ]]; then
+        die "无法读取版本，请检查 $path"
+    fi
+    local ver="${BASH_REMATCH[1]}"
+    if ! py_helper validate-semver any "$ver"; then
+        die "无法读取版本，请检查 $path"
+    fi
+    printf '%s' "$ver"
+}
+
+fetch_release_from() {
+    local source_name="$1" url="$2" prefix="$3"
+    local -a cargs
+    curl_args cargs
+    local body err_file rc=0
+    err_file="$TMP_DIR/meta_${source_name}.err"
+    body="$(curl "${cargs[@]}" --max-time 15 "$url" 2>"$err_file")" || rc=$?
+    if (( rc != 0 )); then
+        local diag
+        diag="$(format_diag "$(cat "$err_file" 2>/dev/null || true)")"
+        FETCH_ERR="${source_name} ${diag:-退出码 $rc}"
+        return 1
+    fi
+    local parsed
+    if ! parsed="$(printf '%s' "$body" | py_helper parse-release "$prefix" 2>"$err_file")"; then
+        local diag
+        diag="$(format_diag "$(cat "$err_file" 2>/dev/null || true)")"
+        FETCH_ERR="${source_name} ${diag:-元数据解析失败}"
+        return 1
+    fi
+    FETCH_PARSED="$parsed"
+    return 0
+}
+
+get_daemon_latest() {
+    local failures=()
+    DAEMON_PRIMARY_SOURCE=""
+    DAEMON_LATEST=""
+    DAEMON_INSTALLER_URL=""
+    DAEMON_INSTALLER_SHA=""
+
+    if fetch_release_from "OpenAI" "$OPENAI_META_URL" "$OPENAI_ASSET_PREFIX"; then
+        IFS='|' read -r DAEMON_LATEST DAEMON_INSTALLER_URL DAEMON_INSTALLER_SHA <<< "$FETCH_PARSED"
+        DAEMON_PRIMARY_SOURCE="OpenAI"
+        return 0
+    fi
+    failures+=("$FETCH_ERR")
+
+    if fetch_release_from "GitHub" "$GITHUB_META_URL" "$GITHUB_ASSET_PREFIX"; then
+        IFS='|' read -r DAEMON_LATEST DAEMON_INSTALLER_URL DAEMON_INSTALLER_SHA <<< "$FETCH_PARSED"
+        DAEMON_PRIMARY_SOURCE="GitHub"
+        return 0
+    fi
+    failures+=("$FETCH_ERR")
+
+    die "查询 daemon 稳定版失败。${failures[0]} | ${failures[1]}"
+}
+
+download_and_verify_installer() {
+    local source_name="$1" url="$2" expected_sha="$3" dest="$4"
+    if [[ -z "$url" || -z "$expected_sha" ]]; then
+        DL_ERR="${source_name} 元数据缺少有效的 install.sh 链接或 SHA-256 摘要"
+        return 1
+    fi
+    local -a cargs
+    curl_args cargs
+    local err_file rc=0
+    err_file="$TMP_DIR/dl_${source_name}.err"
+    rm -f -- "$dest"
+    curl "${cargs[@]}" --max-time 60 "$url" -o "$dest" 2>"$err_file" || rc=$?
+    if (( rc != 0 )); then
+        local diag
+        diag="$(format_diag "$(cat "$err_file" 2>/dev/null || true)")"
+        DL_ERR="${source_name} ${diag:-下载失败（退出码 $rc）}"
+        return 1
+    fi
+    local actual_sha
+    actual_sha="$(sha256sum "$dest" | awk '{print tolower($1)}')"
+    if [[ "$actual_sha" != "$expected_sha" ]]; then
+        rm -f -- "$dest"
+        DL_ERR="${source_name} install.sh 未通过 SHA-256 校验"
+        return 1
+    fi
+    chmod 0600 "$dest"
+    return 0
+}
+
+install_codex_daemon() {
+    local lock_path="$DAEMON_ROOT/install.lock"
+    if [[ -e "$lock_path" ]]; then
+        local lrc=0
+        py_helper check-flock "$lock_path" || lrc=$?
+        if (( lrc == 1 )); then
+            die "无法获取 daemon 安装锁（后台自动更新器或其他安装进程正在写入），请稍后重试：$lock_path"
+        elif (( lrc != 0 )); then
+            die "无法检查 daemon 安装锁状态：$lock_path"
+        fi
+    fi
+
+    local installer="$TMP_DIR/install.sh"
+    local dl_failures=()
+    local verified=0
+
+    if download_and_verify_installer "$DAEMON_PRIMARY_SOURCE" "$DAEMON_INSTALLER_URL" "$DAEMON_INSTALLER_SHA" "$installer"; then
+        verified=1
+    else
+        dl_failures+=("$DL_ERR")
+        local backup_source backup_url backup_prefix
+        if [[ "$DAEMON_PRIMARY_SOURCE" == "OpenAI" ]]; then
+            backup_source="GitHub"
+            backup_url="$GITHUB_META_URL"
+            backup_prefix="$GITHUB_ASSET_PREFIX"
+        else
+            backup_source="OpenAI"
+            backup_url="$OPENAI_META_URL"
+            backup_prefix="$OPENAI_ASSET_PREFIX"
+        fi
+        if fetch_release_from "$backup_source" "$backup_url" "$backup_prefix"; then
+            local b_ver b_url b_sha
+            IFS='|' read -r b_ver b_url b_sha <<< "$FETCH_PARSED"
+            if [[ "$(py_helper cmp-semver "$b_ver" "$DAEMON_LATEST")" -lt 0 ]]; then
+                dl_failures+=("${backup_source} 发布版本 $b_ver 低于目标版本 $DAEMON_LATEST")
+            elif download_and_verify_installer "$backup_source" "$b_url" "$b_sha" "$installer"; then
+                verified=1
+            else
+                dl_failures+=("$DL_ERR")
+            fi
+        else
+            dl_failures+=("$FETCH_ERR")
+        fi
+    fi
+
+    if (( ! verified )); then
+        die "下载或校验 daemon 安装脚本失败。${dl_failures[0]}${dl_failures[1]:+ | ${dl_failures[1]}}"
+    fi
+
+    local from_release=""
+    if [[ -L "$DAEMON_ROOT/current" ]]; then
+        local resolved_current resolved_releases
+        resolved_current="$(readlink -f "$DAEMON_ROOT/current" 2>/dev/null || true)"
+        resolved_releases="$(readlink -f "$DAEMON_ROOT/releases" 2>/dev/null || true)"
+        if [[ -n "$resolved_current" && -n "$resolved_releases" && "$resolved_current" == "$resolved_releases/"* ]]; then
+            from_release="$(basename "$resolved_current")"
+        fi
+    fi
+
+    local -a env_args=(
+        "CODEX_HOME=$CODEX_HOME_DIR"
+        "CODEX_RELEASE=latest"
+        "CODEX_NON_INTERACTIVE=1"
+        "CODEX_INSTALL_DAEMON_ONLY=1"
+        "CODEX_INSTALL_DEFER_SELECTION=0"
+        "CODEX_INSTALL_IF_LATEST=0"
+        "CODEX_MANAGED_BY_NPM=1"
+        "CODEX_MANAGED_PACKAGE_ROOT=$NPM_ROOT/@openai/codex"
+    )
+    if [[ -n "$from_release" ]]; then
+        env_args+=("CODEX_INSTALL_IF_CURRENT=1" "CODEX_UPDATE_FROM_RELEASE=$from_release")
+    else
+        env_args+=("CODEX_INSTALL_IF_CURRENT=0")
+    fi
+    if [[ -n "$PROXY_URL" ]]; then
+        env_args+=(
+            "HTTP_PROXY=$PROXY_URL" "HTTPS_PROXY=$PROXY_URL" "ALL_PROXY=$PROXY_URL" "NO_PROXY=$DEFAULT_NO_PROXY"
+            "http_proxy=$PROXY_URL" "https_proxy=$PROXY_URL" "all_proxy=$PROXY_URL" "no_proxy=$DEFAULT_NO_PROXY"
+        )
+    fi
+
+    local irc=0
+    env "${env_args[@]}" sh "$installer" || irc=$?
+    if (( irc != 0 )); then
+        die "daemon 安装失败，退出码 $irc"
+    fi
+}
+
+print_version_status() {
+    local name="$1" local_ver="$2" latest_ver="$3"
+    if [[ -z "$local_ver" ]]; then
+        printf '%s%s  未安装 → %s  [可安装]%s\n' "$C_YELLOW" "$name" "$latest_ver" "$C_RESET"
+        return
+    fi
+    local cmp
+    cmp="$(py_helper cmp-semver "$local_ver" "$latest_ver")"
+    if (( cmp < 0 )); then
+        printf '%s%s  %s → %s  [可更新]%s\n' "$C_YELLOW" "$name" "$local_ver" "$latest_ver" "$C_RESET"
+    elif (( cmp > 0 )); then
+        printf '%s%s  %s  [本地较新，发布版 %s]%s\n' "$C_GRAY" "$name" "$local_ver" "$latest_ver" "$C_RESET"
+    else
+        printf '%s%s  %s  [已是最新]%s\n' "$C_GREEN" "$name" "$local_ver" "$C_RESET"
+    fi
+}
+
+invoke_daemon_cmd() {
+    local action="$1"
+    local out_file="$TMP_DIR/daemon_${action}.out"
+    local err_file="$TMP_DIR/daemon_${action}.err"
+    local rc=0
+    CODEX_HOME="$CODEX_HOME_DIR" "$CODEX_BIN" app-server daemon "$action" >"$out_file" 2>"$err_file" || rc=$?
+    DAEMON_CMD_RC=$rc
+    DAEMON_CMD_STDOUT="$(cat "$out_file" 2>/dev/null || true)"
+    DAEMON_CMD_STDERR="$(cat "$err_file" 2>/dev/null || true)"
+    return "$rc"
+}
+
+get_daemon_state() {
+    local after_restart="${1:-0}"
+    DAEMON_STATE_KNOWN=0
+    DAEMON_RUNNING=0
+    DAEMON_RUN_VER=""
+
+    if ! invoke_daemon_cmd version; then
+        # Linux 上 daemon 停止且存在遗留 control socket 时，codex 返回退出码 1 和 Connection refused / ENOENT；
+        # 仅在非重启复查、且 daemon.lock 未被持有时确认为已停止，避免把真正卡死的进程误报为未运行。
+        if (( ! after_restart )) &&
+           [[ "$DAEMON_CMD_STDERR" =~ failed\ to\ connect\ to\ .*app-server-control\.sock ]] &&
+           [[ "$DAEMON_CMD_STDERR" =~ (Connection\ refused|No\ such\ file\ or\ directory|os\ error\ (111|2)) ]]; then
+            local dlock="$CODEX_HOME_DIR/app-server-daemon/daemon.lock"
+            local dlrc=0
+            py_helper check-flock "$dlock" || dlrc=$?
+            if (( dlrc == 0 )); then
+                DAEMON_STATE_KNOWN=1
+                DAEMON_RUNNING=0
+                return 0
+            fi
+        fi
+        local detail reason
+        detail="$(format_diag "$DAEMON_CMD_STDERR")"
+        reason="退出码 $DAEMON_CMD_RC"
+        [[ -z "$detail" ]] || reason+="，$detail"
+        if (( after_restart )); then
+            die "daemon 重启后状态查询失败，$reason"
+        fi
+        warn "daemon 状态查询失败，运行状态未知。$reason"
+        return 0
+    fi
+
+    local parsed err_file="$TMP_DIR/state_parse.err"
+    if ! parsed="$(printf '%s' "$DAEMON_CMD_STDOUT" | py_helper parse-daemon-state 2>"$err_file")"; then
+        die "$(cat "$err_file" 2>/dev/null || echo '无法解析 daemon 返回的状态')"
+    fi
+    local status_word ver_word
+    IFS='|' read -r status_word ver_word <<< "$parsed"
+    DAEMON_STATE_KNOWN=1
+    if [[ "$status_word" == "stopped" ]]; then
+        DAEMON_RUNNING=0
+    else
+        DAEMON_RUNNING=1
+        DAEMON_RUN_VER="$ver_word"
+    fi
+}
+
+main() {
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/xq-codex-update.XXXXXX")"
+
+    if [[ -n "$PROXY_URL" ]]; then
+        local perr
+        if ! perr="$(py_helper check-proxy "$PROXY_URL" 2>&1)"; then
+            die "$perr"
+        fi
+    fi
+
+    CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
+    DAEMON_ROOT="$CODEX_HOME_DIR/packages/app-server-daemon"
+    DAEMON_BIN="$DAEMON_ROOT/current/bin/codex"
+
+    local npm_rc=0
+    NPM_PREFIX="$(npm prefix -g 2>/dev/null)" || npm_rc=$?
+    if (( npm_rc != 0 )) || [[ -z "$NPM_PREFIX" ]]; then
+        die "获取 npm 全局目录失败"
+    fi
+    NPM_ROOT="$(npm root -g 2>/dev/null || true)"
+    [[ -n "$NPM_ROOT" ]] || NPM_ROOT="$NPM_PREFIX/lib/node_modules"
+    CODEX_BIN="$NPM_PREFIX/bin/codex"
+
+    local cli_ver daemon_ver cli_latest
+    cli_ver="$(get_codex_version "$CODEX_BIN")"
+    daemon_ver="$(get_codex_version "$DAEMON_BIN")"
+
+    local -a npm_pargs
+    npm_proxy_args npm_pargs
+    local npm_ver_raw="" view_rc=0 npm_err_file="$TMP_DIR/npm_view.err"
+    npm_ver_raw="$(npm view -g '@openai/codex@latest' version "${npm_pargs[@]}" 2>"$npm_err_file" | tr -d '\r\n')" || view_rc=$?
+    if (( view_rc != 0 )) || ! py_helper validate-semver stable "$npm_ver_raw"; then
+        local detail
+        detail="$(format_diag "$(cat "$npm_err_file" 2>/dev/null || true)")"
+        die "查询 npm 最新版本失败${detail:+：$detail}"
+    fi
+    cli_latest="$npm_ver_raw"
+
+    get_daemon_latest
+
+    if (( ! CHECK_ONLY )); then
+        if [[ -z "$cli_ver" ]] || [[ "$(py_helper cmp-semver "$cli_ver" "$cli_latest")" -lt 0 ]]; then
+            printf '正在更新 @openai/codex 到 %s ...\n' "$cli_latest"
+            local inst_rc=0
+            npm install -g "@openai/codex@${cli_latest}" "${npm_pargs[@]}" || inst_rc=$?
+            if (( inst_rc != 0 )); then
+                die "npm 更新失败，已停止后续操作。"
+            fi
+            cli_ver="$(get_codex_version "$CODEX_BIN")"
+            if [[ -z "$cli_ver" || "$cli_ver" != "$cli_latest" ]]; then
+                die "CLI 更新后版本不符，请检查 $CODEX_BIN"
+            fi
+        fi
+
+        if [[ -z "$daemon_ver" ]] || [[ "$(py_helper cmp-semver "$daemon_ver" "$DAEMON_LATEST")" -lt 0 ]]; then
+            printf '正在更新 daemon 到稳定版 %s ...\n' "$DAEMON_LATEST"
+            install_codex_daemon
+            daemon_ver="$(get_codex_version "$DAEMON_BIN")"
+            if [[ -z "$daemon_ver" ]] || [[ "$(py_helper cmp-semver "$daemon_ver" "$DAEMON_LATEST")" -lt 0 ]]; then
+                die "daemon 更新后版本校验失败，请检查 $DAEMON_BIN"
+            fi
+        fi
+    fi
+
+    print_version_status "CLI   " "$cli_ver" "$cli_latest"
+    print_version_status "daemon" "$daemon_ver" "$DAEMON_LATEST"
+
+    if [[ -z "$cli_ver" || -z "$daemon_ver" ]]; then
+        return 0
+    fi
+
+    get_daemon_state 0
+    if (( ! DAEMON_STATE_KNOWN )); then
+        return 0
+    fi
+    if (( ! DAEMON_RUNNING )); then
+        printf '%sdaemon  [未运行]%s\n' "$C_GRAY" "$C_RESET"
+        return 0
+    fi
+
+    local run_cmp
+    run_cmp="$(py_helper cmp-semver "$DAEMON_RUN_VER" "$daemon_ver")"
+    if (( run_cmp > 0 )); then
+        printf '%s运行中  %s  [高于已安装版本]%s\n' "$C_YELLOW" "$DAEMON_RUN_VER" "$C_RESET"
+        return 0
+    fi
+    if (( run_cmp < 0 )); then
+        printf '%s运行中  %s → %s  [待重启]%s\n' "$C_YELLOW" "$DAEMON_RUN_VER" "$daemon_ver" "$C_RESET"
+        if (( CHECK_ONLY )); then
+            return 0
+        fi
+        if (( ! AUTO_YES )); then
+            local answer=""
+            printf '重启 daemon 可能中断任务。现在重启吗？[y/N] '
+            IFS= read -r answer || answer=""
+            if [[ ! "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+                warn "daemon 暂未重启。稍后可再次运行 xq_codex_update。"
+                return 0
+            fi
+        fi
+        if ! invoke_daemon_cmd restart; then
+            local detail reason
+            detail="$(format_diag "$DAEMON_CMD_STDERR")"
+            reason="退出码 $DAEMON_CMD_RC"
+            [[ -z "$detail" ]] || reason+="，$detail"
+            die "daemon 重启失败，$reason"
+        fi
+        get_daemon_state 1
+        if (( ! DAEMON_RUNNING )); then
+            die "daemon 重启后未运行"
+        fi
+        if [[ "$DAEMON_RUN_VER" != "$daemon_ver" ]]; then
+            die "daemon 重启后版本不符，预期 $daemon_ver，实际 $DAEMON_RUN_VER"
+        fi
+    fi
+
+    printf '%s运行中  %s  [正常运行]%s\n' "$C_GREEN" "$DAEMON_RUN_VER" "$C_RESET"
+}
+
+main

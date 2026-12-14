@@ -259,7 +259,6 @@ if ($isAdmin) {
 }
 
 Write-Host "[OK] 部署完成!" -ForegroundColor Green
-if ($StartService) {
-    Start-XqTrayIfAvailable
-}
+# 第 3 步为替换 exe 结束了旧托盘；服务仍在运行时 (含 -StartService) 恢复托盘，否则直接返回。
+Start-XqTrayIfAvailable
 xq_wintun status

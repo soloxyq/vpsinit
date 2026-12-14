@@ -225,17 +225,140 @@ function Test-XqProxiFyreConfig {
     }
 }
 
+# 只有前台终端能把切到前台的权限交给其他进程；ASFW_ANY 在用户下一次输入后失效。
+function Grant-XqForegroundRights {
+    try {
+        if (-not ("XqWinTun.NativeMethods" -as [type])) {
+            Add-Type -Namespace XqWinTun -Name NativeMethods -MemberDefinition '[DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int processId);'
+        }
+        [void][XqWinTun.NativeMethods]::AllowSetForegroundWindow(-1)
+    } catch { }
+}
+
+# 托盘的单实例互斥体和唤醒事件都在 Local\ 命名空间，只认当前登录会话里的进程。
+function Get-XqSessionProcess {
+    param([string]$Name)
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    Get-Process -Name $Name -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session
+}
+
+# 由桌面 explorer.exe 创建进程。终端关闭时可能结束自己 Job Object 里的全部进程，
+# 在 [TUN] 会话里直接启动还会进入透明代理进程树并继承临时环境变量。
+function Start-XqDesktopProcess {
+    param([string]$FilePath, [string]$Arguments = "", [int]$TimeoutMs = 3000)
+    # explorer 无法启动文件时会弹窗报错，调用要等弹窗关闭才返回；相对路径它按自己的目录解释。
+    # 所以只把确实存在的磁盘文件以完整路径交给它，其他情况都按启动失败处理。
+    if (-not $FilePath -or -not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return $false }
+    try { $resolved = Resolve-Path -LiteralPath $FilePath -ErrorAction Stop } catch { return $false }
+    if ($resolved.Provider.Name -ne "FileSystem") { return $false }
+    $FilePath = $resolved.ProviderPath
+    $name = [IO.Path]::GetFileNameWithoutExtension($FilePath)
+    $before = @(Get-XqSessionProcess -Name $name | ForEach-Object Id)
+    $windows = $desktop = $view = $shell = $null
+    try {
+        $windows = [Activator]::CreateInstance([Type]::GetTypeFromCLSID([guid]"9BA05972-F6A8-11CF-A442-00A0C90A8F39"))
+        $hwnd = 0
+        # SWC_DESKTOP = 8，SWFO_NEEDDISPATCH = 1。桌面视图的 Application 对象在 explorer.exe 进程内执行。
+        $desktop = $windows.FindWindowSW(0, $null, 8, [ref]$hwnd, 1)
+        $view = $desktop.Document
+        $shell = $view.Application
+        # 不指定目录会沿用 explorer 的 System32；托盘菜单打开的终端也从这个目录启动。
+        $shell.ShellExecute($FilePath, $Arguments, $HOME, "open", 1)
+    } catch {
+        return $false
+    } finally {
+        # 立即释放 explorer 中的 COM 对象，不等垃圾回收。
+        foreach ($com in $shell, $view, $desktop, $windows) {
+            if ($null -ne $com) { try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($com) } catch { } }
+        }
+    }
+    # ShellExecute 不返回结果，看到新进程才算启动成功。
+    $deadline = [Environment]::TickCount64 + $TimeoutMs
+    do {
+        if (Get-XqSessionProcess -Name $name | Where-Object Id -notin $before) { return $true }
+        Start-Sleep -Milliseconds 100
+    } while ([Environment]::TickCount64 -lt $deadline)
+    return $false
+}
+
+function Send-XqTrayShowSignal {
+    param([int]$TimeoutMs = 3000, [string]$EventName = "Local\XqWinTunTray_ShowEvent_v1")
+    # 托盘刚启动时可能还没创建唤醒事件；托盘已退出就不再等。
+    $deadline = [Environment]::TickCount64 + $TimeoutMs
+    do {
+        $showEvent = $null
+        try {
+            if ([Threading.EventWaitHandle]::TryOpenExisting($EventName, [ref]$showEvent)) {
+                Grant-XqForegroundRights
+                return $showEvent.Set()
+            }
+        } catch {
+            return $false
+        } finally {
+            if ($showEvent) { $showEvent.Dispose() }
+        }
+        if (-not (Get-XqSessionProcess -Name "xq-tun-tray")) { return $false }
+        Start-Sleep -Milliseconds 100
+    } while ([Environment]::TickCount64 -lt $deadline)
+    return $false
+}
+
+# 不带 --open 的托盘只在服务运行或正在启动时留下，否则立即退出。
+function Test-XqTrayServiceUp {
+    $svc = Get-Service -Name "ProxiFyreService" -ErrorAction SilentlyContinue
+    [bool]($svc -and $svc.Status -in "Running", "StartPending")
+}
+
+# 已有托盘时，ui 唤醒它的配置窗口，其他命令什么都不做。返回 $true 表示已处理完毕；
+# 没有托盘，或托盘在等待唤醒期间退出了，返回 $false。
+function Invoke-XqRunningTray {
+    param([switch]$OpenWindow)
+    if (-not (Get-XqSessionProcess -Name "xq-tun-tray")) { return $false }
+    if (-not $OpenWindow -or (Send-XqTrayShowSignal)) { return $true }
+    $tray = Get-XqSessionProcess -Name "xq-tun-tray" | Select-Object -First 1
+    if (-not $tray) { return $false }
+    # 事件建立后托盘界面卡住也照样能触发，走到这里的托盘还没有或已不再有唤醒事件；
+    # 以管理员身份运行的托盘建立的事件，普通终端无权打开，也走到这里。
+    # 它仍持有单实例互斥体，新启动的副本会立即退出，所以只能提示。
+    Write-Host "[!] 未能唤醒托盘 (PID $($tray.Id))：它可能卡在启动或退出阶段，或以管理员身份运行。可双击托盘图标打开，或结束该进程后重试。" -ForegroundColor Yellow
+    return $true
+}
+
 function Start-XqTrayIfAvailable {
     param([switch]$OpenWindow)
     $trayExe = Join-Path $env:LOCALAPPDATA "xq-wintun\xq-tun-tray.exe"
-    if (-not (Test-Path -LiteralPath $trayExe)) { return }
-    if ($OpenWindow) {
-        Start-Process -FilePath $trayExe -ArgumentList "--open" | Out-Null
-    } else {
-        $existing = Get-Process -Name "xq-tun-tray" -ErrorAction SilentlyContinue
-        if (-not $existing) {
-            Start-Process -FilePath $trayExe | Out-Null
+    if (-not (Test-Path -LiteralPath $trayExe -PathType Leaf)) { return }
+    if ((Invoke-XqRunningTray -OpenWindow:$OpenWindow) -or (-not $OpenWindow -and -not (Test-XqTrayServiceUp))) {
+        return
+    }
+
+    $arguments = if ($OpenWindow) { "--open" } else { "" }
+    if ($OpenWindow) { Grant-XqForegroundRights }
+    if (-not (Start-XqDesktopProcess -FilePath $trayExe -Arguments $arguments)) {
+        # 另一个命令可能刚好启动了托盘，本次的副本被单实例保护挡下后立即退出，看起来像启动失败；
+        # 服务也可能在这期间停止了，不带 --open 的托盘会立即退出。这两种情况都不必再从终端启动。
+        if ((Invoke-XqRunningTray -OpenWindow:$OpenWindow) -or (-not $OpenWindow -and -not (Test-XqTrayServiceUp))) {
+            return
         }
+        # 托盘只是辅助界面，启动失败不应中断 shell、run 和 install.ps1。
+        $startArgs = @{ FilePath = $trayExe; WorkingDirectory = $HOME; ErrorAction = "Stop" }
+        if ($OpenWindow) {
+            $startArgs.ArgumentList = $arguments
+            # 距上次授权已过了几秒，期间的键盘或鼠标输入会让它失效。
+            Grant-XqForegroundRights
+        }
+        try {
+            Start-Process @startArgs | Out-Null
+        } catch {
+            Write-Host "[!] 托盘启动失败：$($_.Exception.Message)" -ForegroundColor Yellow
+            return
+        }
+        Write-Host "[!] 未能经桌面 explorer.exe 启动托盘，已改由当前终端启动：关闭此终端可能连带结束托盘；托盘会继承此窗口的环境变量，在 [TUN] 窗口中还会进入透明代理进程树。" -ForegroundColor Yellow
+    }
+    # 另一个命令同时启动的、不带 --open 的托盘可能先拿到单实例保护，本次的副本随即退出，配置窗口靠这次信号打开；
+    # 窗口已经打开时，托盘只会把它切到前台。信号落空且已没有托盘进程，说明刚启动的托盘随即退出了。
+    if ($OpenWindow -and -not (Send-XqTrayShowSignal) -and -not (Get-XqSessionProcess -Name "xq-tun-tray")) {
+        Write-Host "[!] 托盘启动后随即退出，配置窗口没有打开。可重新执行 xq_wintun ui。" -ForegroundColor Yellow
     }
 }
 

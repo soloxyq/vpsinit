@@ -306,3 +306,425 @@ class Args {
         Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
+
+# The tray is woken when it already runs, otherwise started by the desktop shell; only then from this terminal.
+& {
+    # Built in advance under names the function does not use: with dynamic scoping, a stub that read $session
+    # when called would see the function's own value, or the test's if the function forgot to set one.
+    $currentSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $fakeProcesses = @(
+        [pscustomobject]@{ Id = 1; SessionId = $currentSession + 1 }
+        [pscustomobject]@{ Id = 2; SessionId = $currentSession }
+    )
+    & {
+        function Get-Process {
+            param($Name)
+            if ($Name -ne 'xq-tun-tray') { throw "Asked for process '$Name'" }
+            $fakeProcesses
+        }
+        $found = @(Get-XqSessionProcess -Name 'xq-tun-tray')
+        if ($found.Count -ne 1 -or $found[0].Id -ne 2) { throw 'Processes from other sessions were not ignored' }
+    }
+
+    $calls = [System.Collections.Generic.List[string]]::new()
+    $state = @{}
+    $trayPath = Join-Path $env:LOCALAPPDATA 'xq-wintun\xq-tun-tray.exe'
+    # The stubs check the names and paths they are given, so a typo in the function cannot pass unnoticed.
+    function Test-Path {
+        param($LiteralPath, $PathType)
+        if ($LiteralPath -ne $trayPath -or $PathType -ne 'Leaf') { throw "Tested '$LiteralPath' as '$PathType'" }
+        $state.Exists
+    }
+    function Get-Service {
+        param($Name)
+        if ($Name -ne 'ProxiFyreService') { throw "Asked for service '$Name'" }
+        [pscustomobject]@{ Status = $state.Service }
+    }
+    function Get-XqSessionProcess {
+        param($Name)
+        if ($Name -ne 'xq-tun-tray') { throw "Asked for process '$Name'" }
+        $state.Tray
+    }
+    function Send-XqTrayShowSignal {
+        $calls.Add('Signal')
+        # The tray found running exits while it is being woken; one started after that stays.
+        if ($state.ExitsWhileWaking) { $state.Tray = $null; $state.ExitsWhileWaking = $false }
+        $state.Signal
+    }
+    function Grant-XqForegroundRights { $calls.Add('Grant') }
+    function Start-XqDesktopProcess {
+        param($FilePath, $Arguments)
+        if ($FilePath -ne $trayPath) { throw "Started '$FilePath'" }
+        $calls.Add("Desktop[$Arguments]")
+        # Another command started the tray at the same time, so this copy quit at once.
+        if ($state.AppearsDuringLaunch) { $state.Tray = $runningTray }
+        if ($state.StopsDuringLaunch) { $state.Service = 'Stopped' }
+        if ($state.Desktop -and -not $state.LaunchedQuits) { $state.Tray = $runningTray }
+        $state.Desktop
+    }
+    function Start-Process {
+        [CmdletBinding()]
+        param($FilePath, $ArgumentList, $WorkingDirectory)
+        if ($FilePath -ne $trayPath -or $WorkingDirectory -ne $HOME) { throw "Started '$FilePath' in '$WorkingDirectory'" }
+        # Some failures, such as an invalid working directory, are non-terminating errors: without -ErrorAction Stop
+        # they would pass the catch and be followed by the message that the tray was started.
+        if ($PSBoundParameters['ErrorAction'] -ne 'Stop') { throw 'Start-Process was called without -ErrorAction Stop' }
+        $calls.Add("Terminal[$ArgumentList]")
+        if ($state.TerminalFails) { throw 'Blocked by policy' }
+        if (-not $state.LaunchedQuits) { $state.Tray = $runningTray }
+    }
+    # Not named $tray: through dynamic scoping the function would read this one if it failed to set its own.
+    $runningTray = [pscustomobject]@{ Id = 4242 }
+    foreach ($case in @(
+        @{ Label = 'missing tray'; Exists = $false; Expect = '' }
+        @{ Label = 'service stopped'; Service = 'Stopped'; Expect = '' }
+        @{ Label = 'start'; Expect = 'Desktop[]' }
+        @{ Label = 'service starting'; Service = 'StartPending'; Expect = 'Desktop[]' }
+        @{ Label = 'already running'; Tray = $runningTray; Expect = '' }
+        @{ Label = 'open running'; Open = $true; Tray = $runningTray; Expect = 'Signal' }
+        # A second tray would see the first one's mutex and quit at once, so only report it.
+        @{ Label = 'open unresponsive'; Open = $true; Tray = $runningTray; Signal = $false; Expect = 'Signal'; Warn = 'PID 4242' }
+        # After a desktop launch, ui signals as well: a tray without --open started at the same moment may have won
+        # the single-instance check, and then only the signal opens the window.
+        @{ Label = 'open while exiting'; Open = $true; Tray = $runningTray; Signal = $false; ExitsWhileWaking = $true; Expect = 'Signal,Grant,Desktop[--open],Signal' }
+        @{ Label = 'open stopped'; Open = $true; Service = 'Stopped'; Expect = 'Grant,Desktop[--open],Signal' }
+        # A tray that quits right after starting, for one beaten by a second copy that then quit as well.
+        @{ Label = 'open, launched tray quits'; Open = $true; Signal = $false; LaunchedQuits = $true; Expect = 'Grant,Desktop[--open],Signal'; Warn = '随即退出' }
+        @{ Label = 'desktop fails'; Desktop = $false; Expect = 'Desktop[],Terminal[]'; Warn = 'explorer' }
+        # From the terminal too, ui grants the foreground again and signals after the launch.
+        @{ Label = 'open desktop fails'; Open = $true; Desktop = $false; Expect = 'Grant,Desktop[--open],Grant,Terminal[--open],Signal'; Warn = 'explorer' }
+        # ui opens the window whatever the service is doing.
+        @{ Label = 'open stopped, desktop fails'; Open = $true; Service = 'Stopped'; Desktop = $false; Expect = 'Grant,Desktop[--open],Grant,Terminal[--open],Signal'; Warn = 'explorer' }
+        # A tray that stays only while the service runs would quit at once, so nothing is started from here.
+        @{ Label = 'service stops during launch'; Desktop = $false; StopsDuringLaunch = $true; Expect = 'Desktop[]' }
+        @{ Label = 'started elsewhere'; Desktop = $false; AppearsDuringLaunch = $true; Expect = 'Desktop[]' }
+        @{ Label = 'open started elsewhere'; Open = $true; Desktop = $false; AppearsDuringLaunch = $true; Expect = 'Grant,Desktop[--open],Signal' }
+        @{ Label = 'open started elsewhere, no answer'; Open = $true; Desktop = $false; AppearsDuringLaunch = $true; Signal = $false; Expect = 'Grant,Desktop[--open],Signal'; Warn = 'PID 4242' }
+        @{ Label = 'open started elsewhere, then exits'; Open = $true; Desktop = $false; AppearsDuringLaunch = $true; Signal = $false; ExitsWhileWaking = $true; Expect = 'Grant,Desktop[--open],Signal,Grant,Terminal[--open],Signal'; Warn = 'explorer' }
+        # The tray is optional: failing to start it must not stop shell, run or install.ps1.
+        @{ Label = 'terminal fails'; Desktop = $false; TerminalFails = $true; Expect = 'Desktop[],Terminal[]'; Warn = '托盘启动失败' }
+    )) {
+        $state.Exists = $case.Exists -ne $false
+        $state.Service = $case.Service ?? 'Running'
+        $state.Tray = $case.Tray
+        $state.Signal = $case.Signal -ne $false
+        $state.ExitsWhileWaking = [bool]$case.ExitsWhileWaking
+        $state.Desktop = $case.Desktop -ne $false
+        $state.AppearsDuringLaunch = [bool]$case.AppearsDuringLaunch
+        $state.StopsDuringLaunch = [bool]$case.StopsDuringLaunch
+        $state.TerminalFails = [bool]$case.TerminalFails
+        $state.LaunchedQuits = [bool]$case.LaunchedQuits
+        $calls.Clear()
+        $records = @(Start-XqTrayIfAvailable -OpenWindow:([bool]$case.Open) 6>&1)
+        # Warnings come through Write-Host; any other value would be printed by xq_wintun ui and the like.
+        $leaked = @($records | Where-Object { $_ -isnot [System.Management.Automation.InformationRecord] })
+        if ($leaked.Count) { throw "Tray launch '$($case.Label)' wrote to the output stream: $($leaked -join ',')" }
+        $log = $records | Out-String
+        # At most one warning, and the expected one.
+        $warnings = [regex]::Matches($log, '\[!\]').Count
+        if (($calls -join ',') -ne $case.Expect -or $warnings -ne [int][bool]$case.Warn -or
+            ($case.Warn -and -not $log.Contains($case.Warn))) {
+            throw "Tray launch '$($case.Label)': calls=$($calls -join ',') log=$log"
+        }
+    }
+    Write-Output 'PASS tray wake-up, unresponsive tray, desktop launch, service gate, concurrent start, service stop, quick exit and terminal fallback'
+}
+
+# A unique event name keeps a tray running on this machine out of the test.
+& {
+    # Whatever a helper writes to the output stream joins its caller's result, and an array of two or more values
+    # counts as true in an if, whatever the values are.
+    if (@(Grant-XqForegroundRights).Count) { throw 'Grant-XqForegroundRights wrote to the output stream' }
+    if (-not ('XqWinTun.NativeMethods' -as [type])) { throw 'Foreground helper failed to compile' }
+    # The function swallows errors, so call the import once directly: a wrong DLL or entry point throws here.
+    $null = [XqWinTun.NativeMethods]::AllowSetForegroundWindow(-1)
+    # The default event name is the contract with the tray. Compare the two sources; the real event stays closed.
+    $nameParam = (Get-Command Send-XqTrayShowSignal).ScriptBlock.Ast.Body.ParamBlock.Parameters |
+        Where-Object { $_.Name.VariablePath.UserPath -eq 'EventName' }
+    $trayEvent = [regex]::Match([IO.File]::ReadAllText((Join-Path $scripts 'xq-tun-tray.cs')),
+        'ShowEventName\s*=\s*@"([^"]+)"').Groups[1].Value
+    if (-not $trayEvent -or $nameParam.DefaultValue.Value -cne $trayEvent) {
+        throw "Show event names differ: script '$($nameParam.DefaultValue.Value)', tray '$trayEvent'"
+    }
+    # The callers rely on the default wait, which the README gives as 3 seconds; the calls below all pass their own.
+    foreach ($command in 'Send-XqTrayShowSignal', 'Start-XqDesktopProcess') {
+        $timeout = (Get-Command $command).ScriptBlock.Ast.Body.ParamBlock.Parameters |
+            Where-Object { $_.Name.VariablePath.UserPath -eq 'TimeoutMs' }
+        if ($timeout.DefaultValue.Value -ne 3000) { throw "$command waits $($timeout.DefaultValue) ms by default, not 3000" }
+    }
+    $prefix = 'Local\XqWinTunTrayTest_' + [guid]::NewGuid().ToString('N')
+    $fake = @{ Alive = $true; Calls = 0; LateName = $null; LateEvent = $null }
+    $readyEvent = $null
+    # Records whether the event was already set: the tray takes the foreground as soon as it wakes.
+    $grantedAfterSet = [System.Collections.Generic.List[bool]]::new()
+    function Grant-XqForegroundRights { $grantedAfterSet.Add([bool]($readyEvent -and $readyEvent.WaitOne(0))) }
+    function Get-XqSessionProcess {
+        param($Name)
+        if ($Name -ne 'xq-tun-tray') { throw "Asked for process '$Name'" }
+        $fake.Calls++
+        # A tray that is still starting creates its event a moment after the script begins to wait.
+        if ($fake.LateName -and $fake.Calls -eq 3) {
+            $fake.LateEvent = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $fake.LateName)
+        }
+        if ($fake.Alive) { [pscustomobject]@{ Id = 4242 } }
+    }
+    # Exactly one [bool] must come back, or the callers' if statements would misread it.
+    function Invoke-ShowSignal([string]$Name, [int]$TimeoutMs) {
+        $result = @(Send-XqTrayShowSignal -EventName $Name -TimeoutMs $TimeoutMs)
+        if ($result.Count -ne 1 -or $result[0] -isnot [bool]) { throw "Send-XqTrayShowSignal returned $($result.Count) values" }
+        $result[0]
+    }
+    try {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        if ((Invoke-ShowSignal "$prefix-none" 300) -or $clock.ElapsedMilliseconds -lt 250 -or
+            $clock.ElapsedMilliseconds -gt 2000) {
+            throw "A running tray without its event was not waited for its 300 ms timeout ($($clock.ElapsedMilliseconds) ms)"
+        }
+        $fake.Alive = $false
+        $fake.Calls = 0
+        $clock.Restart()
+        # One look at the process list must be enough to stop.
+        if ((Invoke-ShowSignal "$prefix-none" 10000) -or $fake.Calls -ne 1 -or $clock.ElapsedMilliseconds -gt 2000) {
+            throw "Kept waiting for the show event after the tray exited ($($fake.Calls) checks, $($clock.ElapsedMilliseconds) ms)"
+        }
+        if ($grantedAfterSet.Count) { throw 'Foreground rights were granted with no event to signal' }
+        $fake.Alive = $true
+        $fake.Calls = 0
+        $fake.LateName = "$prefix-late"
+        if (-not (Invoke-ShowSignal $fake.LateName 5000) -or -not $fake.LateEvent -or
+            -not $fake.LateEvent.WaitOne(0)) {
+            throw 'An event created while waiting was not signalled'
+        }
+        # An event the script may not open, such as one from an elevated tray, is a failure, not an exception.
+        $security = [System.Security.AccessControl.EventWaitHandleSecurity]::new()
+        $security.AddAccessRule([System.Security.AccessControl.EventWaitHandleAccessRule]::new(
+            [Security.Principal.WindowsIdentity]::GetCurrent().User,
+            [System.Security.AccessControl.EventWaitHandleRights]::Synchronize,
+            [System.Security.AccessControl.AccessControlType]::Allow))
+        $created = $false
+        $denied = [System.Threading.EventWaitHandleAcl]::Create($false, [Threading.EventResetMode]::ManualReset,
+            "$prefix-denied", [ref]$created, $security)
+        $fake.LateName = $null
+        $fake.Calls = 0
+        try {
+            try { $signalled = Invoke-ShowSignal "$prefix-denied" 5000 }
+            catch { throw "An event without access rights raised an error: $_" }
+            if ($signalled) { throw 'An event without access rights was reported as signalled' }
+            # Waiting cannot help here, so the script gives up at once: a wait would look at the process list.
+            if ($fake.Calls) { throw "An event without access rights was waited for ($($fake.Calls) checks)" }
+        } finally {
+            $denied.Dispose()
+        }
+        $grantedAfterSet.Clear()
+        $readyEvent = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, "$prefix-ready")
+        if (-not (Invoke-ShowSignal "$prefix-ready" 3000) -or -not $readyEvent.WaitOne(0)) {
+            throw 'Tray show event not signalled'
+        }
+        if ($grantedAfterSet.Count -ne 1 -or $grantedAfterSet[0]) {
+            throw 'Foreground rights were not granted exactly once before the event was set'
+        }
+        # A named event lives as long as any handle to it. One the script kept open would outlive the tray.
+        $readyEvent.Dispose()
+        $readyEvent = $null
+        $leftOpen = $null
+        if ([Threading.EventWaitHandle]::TryOpenExisting("$prefix-ready", [ref]$leftOpen)) {
+            $leftOpen.Dispose()
+            throw 'Send-XqTrayShowSignal kept a handle to the show event'
+        }
+    } finally {
+        if ($readyEvent) { $readyEvent.Dispose() }
+        if ($fake.LateEvent) { $fake.LateEvent.Dispose() }
+    }
+    Write-Output 'PASS tray show event name, default waits and result, late event, denied event, early stop after the tray exits, foreground rights first and no handle left'
+}
+
+# Some IDE terminals and AI CLIs kill every process in their job when they close. A program started from the
+# terminal dies with it; one started through the desktop shell survives and inherits nothing from the terminal.
+& {
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)) {
+        Write-Output 'SKIP desktop launch survival (no explorer.exe in this session)'
+        return
+    }
+    if (-not ('XqTestJob' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class XqTestJob {
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION flattened.
+    [StructLayout(LayoutKind.Sequential)]
+    struct Limits {
+        public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass, SchedulingClass;
+        public ulong ReadOperations, WriteOperations, OtherOperations, ReadBytes, WriteBytes, OtherBytes;
+        public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref Limits info, int length);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE without any breakaway flag.
+    public static IntPtr Create() {
+        IntPtr job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) throw new Win32Exception();
+        Limits info = new Limits { LimitFlags = 0x2000 };
+        if (!SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(typeof(Limits)))) {
+            int error = Marshal.GetLastWin32Error();
+            CloseHandle(job);
+            throw new Win32Exception(error);
+        }
+        return job;
+    }
+    public static void Assign(IntPtr job, IntPtr process) {
+        if (!AssignProcessToJobObject(job, process)) throw new Win32Exception();
+    }
+    public static void Close(IntPtr job) { CloseHandle(job); }
+}
+'@
+    }
+    $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('xq detach ' + [guid]::NewGuid().ToString('N'))
+    # A process name of its own keeps probes of another run, or of another session, out of every count below.
+    $probeName = 'xq-detach-probe-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $probe = Join-Path $dir "$probeName.exe"
+    $source = Join-Path $dir 'probe.cs'
+    $quote = { param($text) "'" + $text.Replace("'", "''") + "'" }
+    $null = [IO.Directory]::CreateDirectory($dir)
+    try {
+        [IO.File]::WriteAllText($source, @'
+using System;
+using System.IO;
+using System.Threading;
+class Probe {
+    static void Main(string[] args) {
+        string dir = AppDomain.CurrentDomain.BaseDirectory;
+        string report = Path.Combine(dir, "probe-" + System.Diagnostics.Process.GetCurrentProcess().Id + ".txt");
+        // Written aside and moved into place, so the test never reads half a report.
+        File.WriteAllLines(report + ".tmp", new[] { Environment.CurrentDirectory,
+            Environment.GetEnvironmentVariable("XQ_WINTUN_ACTIVE") ?? "",
+            Environment.GetEnvironmentVariable("XQ_DETACH_MARK") ?? "",
+            string.Join("|", args) });
+        File.Move(report + ".tmp", report);
+        // Stays until the test leaves a stop file, for a minute at most.
+        string stop = Path.Combine(dir, "stop");
+        for (int i = 0; i < 600 && !File.Exists(stop); i++) Thread.Sleep(100);
+    }
+}
+'@)
+        & $compiler /nologo /target:winexe /out:$probe $source
+        if ($LASTEXITCODE) { throw 'Probe compilation failed' }
+        $failures = @{
+            3 = 'Start-XqDesktopProcess reported a failed launch'
+            4 = 'it never got the start signal'
+            5 = 'the probe it started never reported'
+            6 = 'Start-XqDesktopProcess returned something other than one [bool]'
+            7 = 'Start-XqDesktopProcess returned before the new process existed'
+        }
+        # xq_wintun ui passes --open; the quoted value checks that the argument string reaches the program intact.
+        $launches = @{
+            # Waits for the probe's report, so the probe is known to run inside the job when the job closes.
+            Terminal = "`$probe = Start-Process -FilePath $(& $quote $probe) -PassThru; " +
+                "`$report = Join-Path $(& $quote $dir) ('probe-' + `$probe.Id + '.txt'); " +
+                "while (-not (Test-Path -LiteralPath `$report)) { if ([Environment]::TickCount64 -gt `$deadline) { exit 5 }; Start-Sleep -Milliseconds 20 }"
+            # Callers act on the result at once, so the new process must exist by the time it comes back. The long
+            # timeout keeps a slow explorer from leaving a probe that appears after the launcher has given up.
+            Desktop  = "`$result = @(Start-XqDesktopProcess -FilePath $(& $quote $probe) -Arguments $(& $quote '--open "a b"') -TimeoutMs 10000); " +
+                "if (`$result.Count -ne 1 -or `$result[0] -isnot [bool]) { exit 6 }; if (-not `$result[0]) { exit 3 }; " +
+                "if (-not (Get-Process -Name $(& $quote $probeName) -ErrorAction SilentlyContinue)) { exit 7 }"
+        }
+        $killMs = 0
+        $survivors = @()
+        foreach ($mode in 'Terminal', 'Desktop') {
+            $go = Join-Path $dir "go-$mode"
+            # Wait until the launcher is in the job, then start the probe from a [TUN]-like environment.
+            $command = "`$ErrorActionPreference = 'Stop'; `$deadline = [Environment]::TickCount64 + 30000; " +
+                "while (-not (Test-Path -LiteralPath $(& $quote $go))) { if ([Environment]::TickCount64 -gt `$deadline) { exit 4 }; Start-Sleep -Milliseconds 20 }; " +
+                ". $(& $quote (Join-Path $scripts 'xq_wintun.ps1')); " +
+                "`$env:XQ_WINTUN_ACTIVE = '1'; `$env:XQ_DETACH_MARK = 'terminal'; " + $launches[$mode]
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+            $launcher = $null
+            $job = [XqTestJob]::Create()
+            try {
+                # Not the folder the suite runs from, which may be $HOME, so the working-directory check means something.
+                $launcher = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -WindowStyle Hidden -PassThru `
+                    -WorkingDirectory $dir -ArgumentList '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded
+                [XqTestJob]::Assign($job, $launcher.Handle)
+                [IO.File]::WriteAllText($go, '')
+                if (-not $launcher.WaitForExit(30000)) { throw "$mode launcher timed out" }
+                if ($launcher.ExitCode) {
+                    throw "$mode launcher failed: $($failures[$launcher.ExitCode] ?? "exit code $($launcher.ExitCode)")"
+                }
+            } finally {
+                # Closing the last handle kills what is left in the job, as a closing terminal would.
+                [XqTestJob]::Close($job)
+                # A launcher that never joined the job would otherwise wait for its start signal. Errors here must
+                # not replace the one that brought us to this finally block.
+                if ($launcher) {
+                    try { if (-not $launcher.HasExited) { $launcher.Kill() }; $null = $launcher.WaitForExit(5000) } catch { }
+                    $launcher.Dispose()
+                }
+            }
+            $closed = [Diagnostics.Stopwatch]::StartNew()
+            if ($mode -eq 'Terminal') {
+                # The job ends its processes asynchronously: wait for the probe to go instead of a fixed time.
+                while (Get-Process -Name $probeName -ErrorAction SilentlyContinue) {
+                    if ($closed.ElapsedMilliseconds -gt 5000) {
+                        throw 'A probe started from the terminal outlived its job, so the job does not prove anything'
+                    }
+                    Start-Sleep -Milliseconds 20
+                }
+                $killMs = $closed.ElapsedMilliseconds
+                # The desktop probe may get the same process id, and must not find this report as its own.
+                Remove-Item -Path (Join-Path $dir 'probe-*.txt') -Force
+            } else {
+                # Twice as long as the job took to end the terminal probe, so a probe still in a job would be gone.
+                Start-Sleep -Milliseconds ([Math]::Max(500, 2 * $killMs))
+                $survivors = @(Get-Process -Name $probeName -ErrorAction SilentlyContinue)
+            }
+        }
+
+        if ($survivors.Count -ne 1) { throw "Expected one probe from the desktop shell, found $($survivors.Count)" }
+        $survivor = $survivors[0].Id
+        $parent = (Get-CimInstance Win32_Process -Filter "ProcessId=$survivor").ParentProcessId
+        if ((Get-Process -Id $parent -ErrorAction SilentlyContinue).ProcessName -ne 'explorer') {
+            throw "Probe parent $parent is not explorer.exe"
+        }
+        $report = Join-Path $dir "probe-$survivor.txt"
+        # As long as the terminal round allows: a virus scan of the newly built probe can hold up its start.
+        for ($i = 0; $i -lt 300 -and -not (Test-Path -LiteralPath $report); $i++) { Start-Sleep -Milliseconds 100 }
+        if (-not (Test-Path -LiteralPath $report)) { throw 'The probe started through the desktop shell never reported' }
+        $lines = [IO.File]::ReadAllLines($report)
+        if ($lines.Count -ne 4 -or $lines[0].TrimEnd('\') -ne $HOME.TrimEnd('\') -or $lines[1] -or $lines[2]) {
+            throw "Desktop launch inherited terminal state: $($lines -join ' / ')"
+        }
+        if ($lines[3] -cne '--open|a b') { throw "Desktop launch arguments arrived as: $($lines[3])" }
+
+        # explorer reports nothing when it cannot start a program, so only a new process counts as a launch. Here the
+        # one process the function can see was there before, so the launch must come back as failed after the wait.
+        $unseen = @(& {
+            function Get-XqSessionProcess { [pscustomobject]@{ Id = 4242 } }
+            Start-XqDesktopProcess -FilePath $probe -TimeoutMs 300
+        })
+        if ($unseen.Count -ne 1 -or $unseen[0] -isnot [bool] -or $unseen[0]) {
+            throw "A launch whose process never showed up came back as: $($unseen -join ',')"
+        }
+        Write-Output 'PASS desktop launch survives a kill-on-close job, starts in the home folder, keeps --open, drops terminal variables and counts only a new process'
+    } finally {
+        # Probes leave by themselves once the stop file is there; whatever remains is ended. Errors here must not
+        # replace the one that brought us to this finally block.
+        try { [IO.File]::WriteAllText((Join-Path $dir 'stop'), '') } catch { }
+        foreach ($left in @(Get-Process -Name $probeName -ErrorAction SilentlyContinue)) {
+            try { if (-not $left.WaitForExit(3000)) { $left.Kill(); $null = $left.WaitForExit(5000) } } catch { } finally { $left.Dispose() }
+        }
+        # A probe that has just ended can keep its file locked for a moment.
+        for ($i = 0; $i -lt 10 -and (Test-Path -LiteralPath $dir); $i++) {
+            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $dir) { Start-Sleep -Milliseconds 200 }
+        }
+    }
+}

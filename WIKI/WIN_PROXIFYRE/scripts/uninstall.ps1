@@ -1,4 +1,5 @@
-﻿# ProxiFyre 单会话透明代理一键卸载与回退脚本
+﻿#requires -Version 7.3
+# ProxiFyre 单会话透明代理一键卸载与回退脚本
 # 用法:
 #   pwsh -File .\uninstall.ps1                                                # 卸载 ProxiFyre 与启动壳，默认保留 app-config.json / .bak / logs
 #   pwsh -File .\uninstall.ps1 -PurgeConfig                                   # 卸载并一并清除保留的配置文件、备份和日志

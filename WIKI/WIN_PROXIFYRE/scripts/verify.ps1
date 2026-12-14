@@ -1,4 +1,5 @@
-﻿# Windows 11 原生单会话透明代理 (ProxiFyre) 6 项对照真机验收脚本
+﻿#requires -Version 7.3
+# Windows 11 原生单会话透明代理 (ProxiFyre) 6 项对照真机验收脚本
 # 前提: ProxiFyreService 已开启 (xq_wintun on)，本脚本只读探测网络路径并自动脱敏展示公网 IP
 
 $ErrorActionPreference = "Stop"
@@ -26,7 +27,7 @@ function Test-ValidIpv4([string]$Value) {
 
 $svc = Get-Service -Name "ProxiFyreService" -ErrorAction SilentlyContinue
 if (-not $svc -or $svc.Status -ne "Running") {
-    throw "ProxiFyreService 未运行，请先执行: xq_wintun on -ServiceOnly (或在另一窗口开启服务)"
+    throw "ProxiFyreService 未运行，请先执行: xq_wintun on"
 }
 
 # 确保本验收脚本运行在普通直连进程树中，否则第 1/3/4 项“宿主普通进程”也会被当前父壳透明代理而失去对照基准

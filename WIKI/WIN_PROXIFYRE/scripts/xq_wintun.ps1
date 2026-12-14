@@ -1,10 +1,11 @@
-﻿# ProxiFyre 单终端进程树透明代理控制函数 (Windows 11 原生)
+﻿#requires -Version 7.3
+# ProxiFyre 单终端进程树透明代理控制函数 (Windows 11 原生，PowerShell 7.3+)
 # 用法:
-#   xq_wintun on [-ServiceOnly] [-NoEnv]     # 开启服务并在当前窗口原地进入 [TUN] 透明代理会话 (-ServiceOnly 仅开后台服务)
-#   xq_wintun off [-KeepShell]               # 停止后台服务，若当前在 [TUN] 会话内则自动退回原直连窗口
+#   xq_wintun on                             # 开启后台 ProxiFyreService 与右下角托盘 (不自动进入子会话)
+#   xq_wintun off                            # 停止后台 ProxiFyreService (不自动退出当前窗口)
 #   xq_wintun status                         # 免提权查看驱动、服务、托盘、配置、上游握手及当前窗口状态
 #   xq_wintun ui                             # 打开右下角托盘配置界面 (代理出口 + app-config.json 热重载)
-#   xq_wintun shell [-NoEnv]                 # 在服务已开启时，让当前窗口进入 [TUN] 透明代理会话 (输入 exit 仅当前窗口退回直连)
+#   xq_wintun shell [-US|-SG] [-NoEnv]       # 进入 [TUN] 会话，可选洛杉矶英文或新加坡中文；输入 exit 返回原窗口
 #   xq_wintun run   [-NoEnv] <cmd> [args...] # 前台运行单条命令并等待结束
 #   xq_wintun start [-NoEnv] <exe> [args...] # 后台启动 GUI/IDE 进透明代理树，终端立即返回
 
@@ -110,11 +111,7 @@ function Test-XqProxiFyreConfig {
             return [pscustomobject]@{ Valid = $false; Reason = "配置内容不能为空" }
         }
         # PS 7 默认会把只有一个元素的顶层数组展开成对象。
-        if ($PSVersionTable.PSVersion.Major -ge 7) {
-            $cfg = ConvertFrom-Json -InputObject $rawJson -NoEnumerate -ErrorAction Stop
-        } else {
-            $cfg = ConvertFrom-Json -InputObject $rawJson -ErrorAction Stop
-        }
+        $cfg = ConvertFrom-Json -InputObject $rawJson -NoEnumerate -ErrorAction Stop
     } catch {
         return [pscustomobject]@{ Valid = $false; Reason = "JSON 解析失败: $($_.Exception.Message)" }
     }
@@ -254,12 +251,31 @@ function Invoke-XqServiceControl {
     }
 }
 
-function Set-XqProcessEnvVar {
-    param([string]$Name, [string]$Value)
-    if ([string]::IsNullOrEmpty($Value)) {
-        Remove-Item -LiteralPath "Env:\$Name" -ErrorAction SilentlyContinue
-    } else {
-        [Environment]::SetEnvironmentVariable($Name, $Value, "Process")
+function Invoke-XqWinTunProcess {
+    param([scriptblock]$Command, [bool]$NoEnv, [hashtable]$Overrides = @{})
+
+    if ($NoEnv) {
+        # 显式指定的地区时区优先于 -NoEnv 清理的旧 TZ。
+        foreach ($name in "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "TZ") {
+            if (-not $Overrides.ContainsKey($name)) { $Overrides[$name] = $null }
+        }
+    }
+
+    $saved = @{}
+    try {
+        foreach ($name in $Overrides.Keys) {
+            $current = [Environment]::GetEnvironmentVariable($name)
+            $value = $Overrides[$name]
+            if ($current -ceq $value) { continue }
+            $saved[$name] = $current
+            # 传给 .NET 的 $null 会被转换为空串，用 NullString 明确删除环境变量。
+            [Environment]::SetEnvironmentVariable($name, ($value ?? [NullString]::Value))
+        }
+        & $Command
+    } finally {
+        foreach ($name in $saved.Keys) {
+            [Environment]::SetEnvironmentVariable($name, ($saved[$name] ?? [NullString]::Value))
+        }
     }
 }
 
@@ -268,44 +284,66 @@ function Enter-XqWinTunSubShell {
         [string]$LauncherPath,
         [string]$ProxyHost,
         [int]$ProxyPort,
-        [bool]$NoEnv
+        [bool]$NoEnv,
+        [ValidateSet("", "US", "SG")][string]$Region = ""
     )
-    $currentShell = (Get-Process -Id $PID).Path
-    if (-not $currentShell) {
-        $currentShell = if ($PSVersionTable.PSEdition -eq "Core") { "pwsh.exe" } else { "powershell.exe" }
-    }
+    $currentShell = Join-Path $PSHOME "pwsh.exe"
+    $shellArgs = @("-NoLogo")
+    $tunLabel = if ($Region) { "[TUN:$Region]" } else { "[TUN]" }
+    $regionBanner = ""
 
-    $envKeys = @("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "TZ")
-    $saved = @{}
-    if ($NoEnv) {
-        foreach ($k in $envKeys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k, "Process") }
-    }
+    $overrides = @{}
     $savedTitle = $null
     try { $savedTitle = $Host.UI.RawUI.WindowTitle } catch { }
 
     try {
-        if ($NoEnv) {
-            foreach ($k in $envKeys) { Set-XqProcessEnvVar -Name $k -Value $null }
+        if ($Region) {
+            if ($Region -eq "US") {
+                $zone = "Pacific Standard Time"
+                $tzVal = "PST8PDT"
+                $culture = "en-US"
+            } else {
+                $zone = "Singapore Standard Time"
+                # Windows Python 和 Git 会误读 Asia/Singapore；本机已用新加坡时区时直接用系统值。
+                $tzVal = if ([TimeZoneInfo]::Local.Id -ne $zone) { "Asia/Singapore" } else { $null }
+                $culture = "zh-SG"
+            }
+            $posixLocale = $culture.Replace("-", "_") + ".UTF-8"
+            $overrides = @{
+                TZ = $tzVal
+                LANG = $posixLocale
+                LC_ALL = $posixLocale
+                LC_CTYPE = $posixLocale
+                XQ_WINTUN_REGION = $Region
+            }
+            $shellArgs += "-NoExit", "-Command", "[Globalization.CultureInfo]::CurrentCulture=[Globalization.CultureInfo]::CurrentUICulture=[Globalization.CultureInfo]::GetCultureInfo('$culture')"
+            $now = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTimeOffset]::Now, $zone)
+            $regionBanner = " | $zone | $culture | $($now.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
         }
         try {
-            if ($savedTitle -and $savedTitle -notmatch '^\[TUN\]') {
-                $Host.UI.RawUI.WindowTitle = "[TUN] $savedTitle"
+            if ($savedTitle -and $savedTitle -notmatch '^\[TUN(?:[:\-][^\]]+)?\]') {
+                $Host.UI.RawUI.WindowTitle = "$tunLabel $savedTitle"
             }
         } catch { }
 
-        Write-Host "[OK] 当前窗口已进入 [TUN] 透明代理会话 -> ${ProxyHost}:${ProxyPort} (输入 exit 仅当前窗口退回直连；输入 xq_wintun off 停服务并退回)" -ForegroundColor Green
-        & $LauncherPath "--" $currentShell "-NoLogo"
-        Write-Host "[OK] 当前窗口已退出 [TUN] 透明代理会话，恢复直连。" -ForegroundColor DarkGray
-    } finally {
-        if ($NoEnv) {
-            foreach ($k in $envKeys) { Set-XqProcessEnvVar -Name $k -Value $saved[$k] }
+        Write-Host "[OK] 正在启动 $tunLabel 透明代理会话 -> ${ProxyHost}:${ProxyPort}${regionBanner} (输入 exit 返回原窗口)" -ForegroundColor Green
+        Invoke-XqWinTunProcess -NoEnv $NoEnv -Overrides $overrides -Command {
+            & $LauncherPath "--" $currentShell @shellArgs
         }
+        Write-Host "[OK] $tunLabel 子会话已结束，已返回原窗口。" -ForegroundColor DarkGray
+    } finally {
         try { if ($null -ne $savedTitle) { $Host.UI.RawUI.WindowTitle = $savedTitle } } catch { }
     }
 }
 
-# 当处于 xq-tun-run 透明代理子进程树内时，无损为提示符加上青色 [TUN] 前缀（兼容 oh-my-posh 与反复 . $PROFILE 重载）；服务未运行时改为红色 [TUN-OFF]
+# 当处于 xq-tun-run 透明代理子进程树内时：按会话地区同步语言区域，并无损为提示符加上青色 [TUN]/[TUN:US]/[TUN:SG] 前缀；服务未运行时改为红色 [-OFF]
 if ($env:XQ_WINTUN_ACTIVE -eq "1") {
+    if ($env:XQ_WINTUN_REGION -in "US", "SG") {
+        $xqCulture = if ($env:XQ_WINTUN_REGION -eq "US") { "en-US" } else { "zh-SG" }
+        [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($xqCulture)
+        [Globalization.CultureInfo]::CurrentUICulture = [Globalization.CultureInfo]::CurrentCulture
+        Remove-Variable -Name xqCulture -ErrorAction SilentlyContinue
+    }
     $promptCmd = Get-Command -Name "prompt" -CommandType Function -ErrorAction SilentlyContinue
     if ($promptCmd -and $promptCmd.ScriptBlock -and $promptCmd.Definition -notmatch 'XqWinTunOrigPromptSb') {
         $global:XqWinTunOrigPromptSb = $promptCmd.ScriptBlock
@@ -320,12 +358,13 @@ if ($env:XQ_WINTUN_ACTIVE -eq "1") {
                 $global:NVS_ORIGINAL_LASTEXECUTIONSTATUS = $null
                 $global:LASTEXITCODE = $lastCode
             }
-            # 服务一停，本窗口的新连接就是直连；前缀要跟着变，不能只凭环境变量
+            # 服务停止后透明代理失效，前缀要跟着变，不能只凭环境变量。
+            $tag = if ($env:XQ_WINTUN_REGION) { "TUN:$($env:XQ_WINTUN_REGION)" } else { "TUN" }
             $svc = Get-Service -Name "ProxiFyreService" -ErrorAction Ignore
             if ($svc -and $svc.Status -eq "Running") {
-                return "${esc}[96m[TUN]${esc}[0m $rendered"
+                return "${esc}[96m[${tag}]${esc}[0m $rendered"
             }
-            return "${esc}[91m[TUN-OFF]${esc}[0m $rendered"
+            return "${esc}[91m[${tag}-OFF]${esc}[0m $rendered"
         }
     }
 }
@@ -339,8 +378,7 @@ function xq_wintun {
     }
 
     $NoEnv = $false
-    $ServiceOnly = $false
-    $KeepShell = $false
+    $Region = ""
     $CommandArgs = @()
 
     if ($Action -in @("run", "start")) {
@@ -360,13 +398,25 @@ function xq_wintun {
         if ($idx -lt $args.Count) {
             $CommandArgs = @($args[$idx..($args.Count - 1)] | ForEach-Object { [string]$_ })
         }
-    } else {
+    } elseif ($Action -eq "shell") {
         for ($i = 1; $i -lt $args.Count; $i++) {
             $tok = [string]$args[$i]
-            if ($tok -ieq "-NoEnv") { $NoEnv = $true }
-            elseif ($tok -ieq "-ServiceOnly") { $ServiceOnly = $true }
-            elseif ($tok -ieq "-KeepShell") { $KeepShell = $true }
+            if ($tok -ieq "-NoEnv") {
+                $NoEnv = $true
+            } elseif ($tok -ieq "-US" -or $tok -ieq "-SG") {
+                if ($Region) {
+                    Write-Host "[X] -US 与 -SG 互斥，一次只能指定一个地区。" -ForegroundColor Red
+                    return
+                }
+                $Region = $tok.Substring(1).ToUpperInvariant()
+            } else {
+                Write-Host "[X] 用法: xq_wintun shell [-US | -SG] [-NoEnv]" -ForegroundColor Red
+                return
+            }
         }
+    } elseif ($args.Count -gt 1) {
+        Write-Host "[X] 用法: xq_wintun $Action (该子命令不接受额外参数；进入透明代理会话请用 xq_wintun shell)" -ForegroundColor Red
+        return
     }
 
     $launcher = Join-Path $env:LOCALAPPDATA "xq-wintun\xq-tun-run.exe"
@@ -398,12 +448,13 @@ function xq_wintun {
             }
 
             $inSession = ($env:XQ_WINTUN_ACTIVE -eq "1")
+            $tunTag = if ($env:XQ_WINTUN_REGION) { "[TUN:$($env:XQ_WINTUN_REGION)]" } else { "[TUN]" }
             $windowText = if (-not $inSession) {
-                "DIRECT (普通直连窗口)"
+                "OUTSIDE (当前窗口不在 TUN 会话内，显式代理由程序自行处理)"
             } elseif ($svc -and $svc.Status -eq "Running") {
-                "ACTIVE (在 [TUN] 透明代理进程树内, RootPID=$($env:XQ_WINTUN_ROOT_PID))"
+                "ACTIVE (在 $tunTag 透明代理进程树内, RootPID=$($env:XQ_WINTUN_ROOT_PID))"
             } else {
-                "DIRECT (在 [TUN] 进程树内, RootPID=$($env:XQ_WINTUN_ROOT_PID)，但 ProxiFyreService 未运行，新连接为直连)"
+                "OFF (在 $tunTag 进程树内, RootPID=$($env:XQ_WINTUN_ROOT_PID)，透明代理未运行，显式代理仍可能生效)"
             }
             Write-Host "=== xq_wintun 状态检查 ===" -ForegroundColor Cyan
             Write-Host ("  NDISRD 驱动     : {0} (ndisrd.sys: {1})" -f $(if ($ndis) { "$($ndis.Status) [$($ndis.StartType)]" } else { "未注册" }), $drvVer)
@@ -457,30 +508,17 @@ function xq_wintun {
                     Start-Sleep -Milliseconds 300
                     $svc.Refresh()
                 } catch {
-                    Write-Host "[X] 启动 ProxiFyreService 失败或超时，已阻止进入代理终端: $($_.Exception.Message)" -ForegroundColor Red
+                    Write-Host "[X] 启动 ProxiFyreService 失败或超时: $($_.Exception.Message)" -ForegroundColor Red
                     return
                 }
             }
             $svc.Refresh()
             if ($svc.Status -ne "Running") {
-                Write-Host "[X] ProxiFyreService 未处于 Running 状态 (当前: $($svc.Status))，已阻止进入 [TUN] 终端以防直连" -ForegroundColor Red
+                Write-Host "[X] ProxiFyreService 未处于 Running 状态 (当前: $($svc.Status))" -ForegroundColor Red
                 return
             }
             Start-XqTrayIfAvailable
-
-            if ($ServiceOnly) {
-                Write-Host "[OK] ProxiFyreService 已在后台开启 -> ${proxyHost}:${proxyPort} (右下角托盘已就绪)" -ForegroundColor Green
-                return
-            }
-            if ($env:XQ_WINTUN_ACTIVE -eq "1") {
-                if ($NoEnv) {
-                    Write-Host "[!] 当前窗口已在 [TUN] 会话内 (RootPID=$($env:XQ_WINTUN_ROOT_PID))，无法对已运行的当前 Shell 追溯应用 -NoEnv；如需清除当前窗口显式代理变量请运行 xq_proxyoff / xq_unsetproxy，或 exit 后重新执行 xq_wintun on -NoEnv" -ForegroundColor Yellow
-                } else {
-                    Write-Host "[OK] ProxiFyreService 运行中 -> ${proxyHost}:${proxyPort}，当前窗口已在 [TUN] 透明代理会话内 (RootPID=$($env:XQ_WINTUN_ROOT_PID))" -ForegroundColor Green
-                }
-                return
-            }
-            Enter-XqWinTunSubShell -LauncherPath $launcher -ProxyHost $proxyHost -ProxyPort $proxyPort -NoEnv $NoEnv
+            Write-Host "[OK] ProxiFyreService 已在后台开启 -> ${proxyHost}:${proxyPort} (右下角托盘已就绪；运行 xq_wintun shell 进入代理会话)" -ForegroundColor Green
         }
 
         "off" {
@@ -504,17 +542,17 @@ function xq_wintun {
                 Write-Host "[X] ProxiFyreService 未能停止 (当前: $($svc.Status))" -ForegroundColor Red
                 return
             }
-            Write-Host "[OK] ProxiFyreService 已停止 (右下角托盘将自动收起退出)" -ForegroundColor Yellow
-
-            if (-not $KeepShell -and $env:XQ_WINTUN_ACTIVE -eq "1") {
-                $Host.SetShouldExit(0)
+            if ($env:XQ_WINTUN_ACTIVE -eq "1") {
+                Write-Host "[OK] ProxiFyreService 已停止，透明代理已关闭。新连接可能直连，显式代理仍可能生效。输入 exit 返回原窗口。" -ForegroundColor Yellow
+            } else {
+                Write-Host "[OK] ProxiFyreService 已停止 (右下角托盘将自动收起退出)" -ForegroundColor Yellow
             }
         }
 
         "shell" {
             $svc = Get-Service -Name "ProxiFyreService" -ErrorAction SilentlyContinue
             if (-not $svc -or $svc.Status -ne "Running") {
-                Write-Host "[X] ProxiFyreService 当前未运行，拒绝启动 (防止静默直连)。可直接运行 xq_wintun on 一键开启并进入" -ForegroundColor Red
+                Write-Host "[X] ProxiFyreService 当前未运行，拒绝启动 (防止静默直连)。请先运行: xq_wintun on" -ForegroundColor Red
                 return
             }
             $cfgCheck = Test-XqProxiFyreConfig -ConfigPath $cfgPath -LauncherPath $launcher
@@ -530,10 +568,13 @@ function xq_wintun {
                 return
             }
             if ($env:XQ_WINTUN_ACTIVE -eq "1") {
-                if ($NoEnv) {
-                    Write-Host "[!] 当前窗口已在 [TUN] 会话内 (RootPID=$($env:XQ_WINTUN_ROOT_PID))，无法对已运行的当前 Shell 追溯应用 -NoEnv；如需清除当前窗口显式代理变量请运行 xq_proxyoff / xq_unsetproxy，或 exit 后重新执行 xq_wintun shell -NoEnv" -ForegroundColor Yellow
+                $curTag = if ($env:XQ_WINTUN_REGION) { "[TUN:$($env:XQ_WINTUN_REGION)]" } else { "[TUN]" }
+                if ($Region) {
+                    Write-Host "[!] 已在 $curTag 会话内，地区设置未改变。请先 exit 返回原窗口，再执行 xq_wintun shell -$Region。" -ForegroundColor Yellow
+                } elseif ($NoEnv) {
+                    Write-Host "[!] 当前窗口已在 $curTag 会话内 (RootPID=$($env:XQ_WINTUN_ROOT_PID))，无法对已运行的当前 Shell 追溯应用 -NoEnv；如需清除当前窗口显式代理变量请运行 xq_proxyoff / xq_unsetproxy，或 exit 后重新执行 xq_wintun shell -NoEnv" -ForegroundColor Yellow
                 } else {
-                    Write-Host "[OK] 当前窗口已在 [TUN] 透明代理会话内 (RootPID=$($env:XQ_WINTUN_ROOT_PID))" -ForegroundColor Green
+                    Write-Host "[OK] 当前窗口已在 $curTag 透明代理会话内 (RootPID=$($env:XQ_WINTUN_ROOT_PID))" -ForegroundColor Green
                 }
                 return
             }
@@ -542,13 +583,13 @@ function xq_wintun {
                 return
             }
             Start-XqTrayIfAvailable
-            Enter-XqWinTunSubShell -LauncherPath $launcher -ProxyHost $proxyHost -ProxyPort $proxyPort -NoEnv $NoEnv
+            Enter-XqWinTunSubShell -LauncherPath $launcher -ProxyHost $proxyHost -ProxyPort $proxyPort -NoEnv $NoEnv -Region $Region
         }
 
         { $_ -in "run", "start" } {
             $svc = Get-Service -Name "ProxiFyreService" -ErrorAction SilentlyContinue
             if (-not $svc -or $svc.Status -ne "Running") {
-                Write-Host "[X] ProxiFyreService 当前未运行，拒绝启动 (防止静默直连)。请先运行: xq_wintun on -ServiceOnly (或 xq_wintun on)" -ForegroundColor Red
+                Write-Host "[X] ProxiFyreService 当前未运行，拒绝启动 (防止静默直连)。请先运行: xq_wintun on" -ForegroundColor Red
                 return
             }
             $cfgCheck = Test-XqProxiFyreConfig -ConfigPath $cfgPath -LauncherPath $launcher
@@ -588,20 +629,10 @@ function xq_wintun {
             }
             Start-XqTrayIfAvailable
 
-            $envKeys = @("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "TZ")
-            $saved = @{}
-            if ($NoEnv) {
-                foreach ($k in $envKeys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k, "Process") }
-            }
-
-            try {
-                if ($NoEnv) {
-                    foreach ($k in $envKeys) { Set-XqProcessEnvVar -Name $k -Value $null }
-                }
-
+            Invoke-XqWinTunProcess -NoEnv $NoEnv -Command {
                 if ($Action -eq "run") {
                     # 旧式参数传递会丢掉空字符串，也不会转义带空格路径末尾的反斜杠。
-                    if ($PSVersionTable.PSVersion -lt [version]'7.3' -or $PSNativeCommandArgumentPassing -eq 'Legacy') {
+                    if ($PSNativeCommandArgumentPassing -eq 'Legacy') {
                         $CommandArgs = @($CommandArgs | ForEach-Object { Format-XqWin32Arg $_ })
                     }
                     & $launcher "--" @CommandArgs
@@ -609,10 +640,6 @@ function xq_wintun {
                     $formattedArgs = (@("--") + $CommandArgs | ForEach-Object { Format-XqWin32Arg $_ }) -join " "
                     $bgProc = Start-Process -FilePath $launcher -ArgumentList $formattedArgs -WindowStyle Hidden -PassThru
                     Write-Host ("[OK] 已在透明代理进程树后台启动 (RootPID={0}) -> {1}" -f $bgProc.Id, ($CommandArgs -join " ")) -ForegroundColor Green
-                }
-            } finally {
-                if ($NoEnv) {
-                    foreach ($k in $envKeys) { Set-XqProcessEnvVar -Name $k -Value $saved[$k] }
                 }
             }
         }

@@ -1,4 +1,5 @@
-﻿# PowerShell 7 ($PROFILE) 模板：UTF-8、oh-my-posh(可选)、加载 xq_common.ps1
+﻿#requires -Version 7.3
+# PowerShell 7 ($PROFILE) 模板：UTF-8、oh-my-posh(可选)、加载 xq_common.ps1
 # 部署路径: Documents\PowerShell\Microsoft.PowerShell_profile.ps1
 
 # PowerShell UTF-8 编码配置 - 极简版
@@ -20,5 +21,5 @@ if ($env:POSH_THEMES_PATH -and (Test-Path (Join-Path $env:POSH_THEMES_PATH 'para
 
 if ($env:TERM_PROGRAM -eq "kiro") { . "$(kiro --locate-shell-integration-path pwsh)" }
 
-# 加载与 Windows PowerShell 5.1 共用的代理配置与 Codex 更新命令
+# 加载本地代理配置与 Codex 更新命令
 . (Join-Path $PSScriptRoot "xq_common.ps1")

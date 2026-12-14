@@ -9,8 +9,8 @@
 | [WIKI/VPS_TUN/](WIKI/VPS_TUN/README.md) | Linux 主机上的用户级 TUN 代理：一键部署、便携安装包、验收和排错记录；也收着一份和 WSL_TUN 相同的 WSL 全流量代理部署记录，新装 WSL 看 WSL_TUN |
 | [WIKI/WSL_TUN/](WIKI/WSL_TUN/README.md) | WSL 全流量代理：从零复现指南、开发工具配置、配套脚本和部署记录；已经装过的机器用其中的 `upgrade.py` 原地升级，不要再次运行首次安装器 |
 | [WIKI/DOCKER_TUN/](WIKI/DOCKER_TUN/README.md) | Docker Ubuntu 开发容器的 TUN 代理：公网 TCP/UDP 和 DNS 走 SOCKS5，局域网直连，保留原 SSH 入口和家目录挂载；新机用 `install.sh` 首次部署，本机已有 `:checked` 镜像且容器名空闲时用 `~/docwork.sh` 新建，现有容器启停用 `docker start`/`restart`，保留容器内软件和配置重建用 `rebuild.sh`（仅换脚本文件用 `upgrade.sh`） |
-| [WIKI/WIN_PROXY/](WIKI/WIN_PROXY/README.md) | Windows 11 窗口级代理与 npm 全局配置。PowerShell 7 和 Windows PowerShell 5.1 共用 `xq_common.ps1` 管理代理、时区和语言，使用 `xq_codex_update` 检查或更新 Codex CLI 与 daemon。另附 `~/.npmrc` 独立全局 `prefix` 与 `npm 12+` 的 `allow-scripts` 白名单配置 |
-| [WIKI/WIN_PROXIFYRE/](WIKI/WIN_PROXIFYRE/README.md) | Windows 11 原生单会话透明代理（ProxiFyre + ETW 进程树）：不经 WSL、不建虚拟网卡、不改系统路由，只把 `xq_wintun shell`/`run` 派生的子孙进程树（含不认环境变量的裸 TCP + 裸 UDP）透明转发到本机 Karing SOCKS5 并阻断匹配进程 IPv6 防泄漏，宿主微信与游戏保持直连；含一键安装/验收/回退脚本与本机 6 项实测记录 |
+| [WIKI/WIN_PROXY/](WIKI/WIN_PROXY/README.md) | Windows 11 PowerShell 7.3+ 窗口级代理与 npm 全局配置。通过 `xq_common.ps1` 单点管理代理环境变量、局部时区 `PST8PDT` 与语言还原，使用 `xq_codex_update` 检查或更新 Codex CLI 与 daemon；另附 `~/.npmrc` 独立全局 `prefix` 与 `npm 12+` 的 `allow-scripts` 白名单配置 |
+| [WIKI/WIN_PROXIFYRE/](WIKI/WIN_PROXIFYRE/README.md) | Windows 11 原生单会话透明代理（PowerShell 7.3+、ProxiFyre 和 ETW 进程树）。不经 WSL、不建虚拟网卡、不改系统路由，只把 `xq_wintun shell`/`run` 派生的子孙进程树（含不认环境变量的裸 TCP + 裸 UDP）透明转发到本机 Karing SOCKS5 并阻断匹配进程 IPv6 防泄漏，宿主微信与游戏保持直连；含一键安装/验收/回退脚本与本机 6 项实测记录 |
 | [WIKI/TUN方案对比.md](WIKI/TUN方案对比.md) | 上面三套 Linux TUN 方案与两套 Windows 原生代理方案的对比：各适合什么场景、怎样防直连、互相学到了什么、还有哪些待办 |
 
 ## VPS 初始化脚本：快速开始

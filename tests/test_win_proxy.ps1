@@ -1,13 +1,18 @@
-﻿# Run with powershell.exe and pwsh.exe -NoProfile -NonInteractive -File tests/test_win_proxy.ps1
+﻿#requires -Version 7.3
+# Run with: pwsh.exe -NoProfile -NonInteractive -File tests/test_win_proxy.ps1
 using namespace System.Management.Automation.Language
 $ErrorActionPreference = 'Stop'
 $scripts = Join-Path (Split-Path -Parent $PSScriptRoot) 'WIKI\WIN_PROXY\scripts'
-# An old profile definition after the dot-source would override the shared updater.
-foreach ($file in 'profile.ps5.ps1','profile.ps7.ps1','xq_common.ps1') {
+
+if (Test-Path -LiteralPath (Join-Path $scripts 'profile.ps5.ps1')) {
+    throw 'profile.ps5.ps1 should be removed in PS7-only mode'
+}
+
+foreach ($file in 'profile.ps7.ps1', 'xq_common.ps1') {
     $tokens = $errors = $null
     $tree = [Parser]::ParseFile((Join-Path $scripts $file), [ref]$tokens, [ref]$errors)
     if ($errors) { throw ($errors -join [Environment]::NewLine) }
-    $definitions = $tree.FindAll({param($node) $node -is [FunctionDefinitionAst] -and $node.Name -eq 'xq_codex_update'}, $true)
+    $definitions = $tree.FindAll({ param($node) $node -is [FunctionDefinitionAst] -and $node.Name -eq 'xq_codex_update' }, $true)
     if ($file -eq 'xq_common.ps1') {
         if ($definitions.Count -ne 1) { throw 'Expected one shared xq_codex_update' }
         $update = $definitions[0]
@@ -16,17 +21,91 @@ foreach ($file in 'profile.ps5.ps1','profile.ps7.ps1','xq_common.ps1') {
     }
 }
 
-# Exclude the nested installer and the two TCP probe statements. Leave all decisions,
-# native command handling and version checks in the production function.
+# 1. Test proxy env / timezone / culture toggle and snapshot restore in xq_common.ps1
+& {
+    . (Join-Path $scripts 'xq_common.ps1')
+    $priorSnapshot = Get-Variable -Name XqSavedEnv -Scope Global -ErrorAction SilentlyContinue
+    if ($priorSnapshot) { $priorValue = $priorSnapshot.Value }
+    $savedVars = @{}
+    foreach ($k in 'HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY','TZ') {
+        $savedVars[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
+    }
+    $origCulture = [Threading.Thread]::CurrentThread.CurrentCulture
+    $origUICulture = [Threading.Thread]::CurrentThread.CurrentUICulture
+    try {
+        Remove-Variable -Name XqSavedEnv -Scope Global -ErrorAction SilentlyContinue
+        foreach ($k in $savedVars.Keys) { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue }
+        $env:TZ = 'UTC'
+        xq_proxyon -proxyPort 7890 6>$null
+        xq_proxyon -proxyPort 3066 6>$null
+        if ($env:HTTP_PROXY -ne 'http://127.0.0.1:3066' -or $env:ALL_PROXY -ne 'http://127.0.0.1:3066' -or
+            $env:NO_PROXY -notmatch '172\.16\.0\.0/12' -or $env:TZ -ne 'PST8PDT' -or
+            [Threading.Thread]::CurrentThread.CurrentCulture.Name -ne 'en-US') {
+            throw 'xq_proxyon failed to apply expected proxy/TZ/culture'
+        }
+        xq_proxyoff 6>$null
+        foreach ($k in 'HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY') {
+            if (Test-Path "Env:\$k") { throw "xq_proxyoff leaked $k" }
+        }
+        if ($env:TZ -ne 'UTC' -or
+            [Threading.Thread]::CurrentThread.CurrentCulture.Name -ne $origCulture.Name -or
+            (Get-Variable -Name XqSavedEnv -Scope Global -ErrorAction SilentlyContinue)) {
+            throw "xq_proxyoff failed to restore snapshot (TZ=$($env:TZ))"
+        }
+        Remove-Item Env:\TZ -ErrorAction SilentlyContinue
+        xq_proxyon 6>$null
+        xq_proxyoff 6>$null
+        if (Test-Path Env:\TZ) { throw 'xq_proxyoff left empty TZ when originally unset' }
+        Write-Output 'PASS xq_setproxy / xq_proxyon / xq_proxyoff snapshot & restore'
+    } finally {
+        foreach ($k in $savedVars.Keys) {
+            [Environment]::SetEnvironmentVariable($k, ($savedVars[$k] ?? [NullString]::Value), 'Process')
+        }
+        [Threading.Thread]::CurrentThread.CurrentCulture = $origCulture
+        [Threading.Thread]::CurrentThread.CurrentUICulture = $origUICulture
+        if ($priorSnapshot) { $global:XqSavedEnv = $priorValue }
+        else { Remove-Variable -Name XqSavedEnv -Scope Global -ErrorAction SilentlyContinue }
+    }
+}
+
+# 2. Test Format-XqDiagnostic preserves normal URLs/errors while redacting credentials
+& {
+    $fmtAst = $update.Find({ param($n) $n -is [FunctionDefinitionAst] -and $n.Name -eq 'Format-XqDiagnostic' }, $true)
+    . ([scriptblock]::Create($fmtAst.Extent.Text))
+
+    $plain1 = Format-XqDiagnostic 'Request to https://releases.openai.com/codex/channels/latest failed: 502 Bad Gateway'
+    if ($plain1 -notmatch 'https://releases\.openai\.com/.*502 Bad Gateway') { throw "Over-redacted URL status: $plain1" }
+    $plain2 = Format-XqDiagnostic 'Unexpected token } in JSON? Check daemon port 3066'
+    if ($plain2 -notmatch 'Unexpected token \} in JSON\? Check daemon port 3066') { throw "Over-redacted token/?: $plain2" }
+
+    $sec1 = Format-XqDiagnostic "https://user:myPass123@proxy.local:3066/api?token=SECRET_Q&a=1 failed: 407"
+    if ($sec1 -match 'myPass123|SECRET_Q' -or $sec1 -notmatch 'failed: 407') { throw "URL credential redaction failed: $sec1" }
+    $sec2 = Format-XqDiagnostic "header Authorization: Bearer`r`nsk-live-abcdef123456"
+    if ($sec2 -match 'sk-live-abcdef123456') { throw "Bearer/sk redaction failed: $sec2" }
+    $samples = @{
+        Json = '{"access_token":"PRIVATE_VALUE"}'
+        EscapedJson = '{\"access_token\":\"PRIVATE_VALUE\"}'
+        Environment = 'OPENAI_API_KEY=PRIVATE_VALUE'
+        Cookie = 'Cookie: a=1; b=2; session=PRIVATE_VALUE'
+        Multiline = "Authorization: Bearer abcdef`r`nPRIVATE_VALUE"
+        Query = "GET https://example.invalid/?token=abc`r`nPRIVATE_VALUE"
+    }
+    foreach ($kind in $samples.Keys) {
+        if ((Format-XqDiagnostic $samples[$kind]) -match 'PRIVATE_VALUE') { throw "$kind credential exposed" }
+    }
+    $long = Format-XqDiagnostic ('error https://user:PRIVATE_VALUE' + ('x' * 4096) + '@example.invalid/ 407')
+    if ($long -match 'PRIVATE_VALUE' -or $long -notmatch '407') { throw 'URL truncated before redaction' }
+    Write-Output 'PASS Format-XqDiagnostic targeted redaction without swallowing errors'
+}
+
+# 3. Isolate only the two TCP probe statements; exercise production Install-XqCodexDaemon too.
 $external = $update.Body.EndBlock.Statements | Where-Object {
-    ($_ -is [FunctionDefinitionAst] -and $_.Name -eq 'Install-XqCodexDaemon') -or
     ($_ -is [AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$tcp') -or
     ($_ -is [TryStatementAst] -and $_.Extent.Text -match '\$tcp\.ConnectAsync')
 }
-if ($external.Count -ne 3) { throw 'Cannot isolate the installer and TCP probe' }
+if ($external.Count -ne 2) { throw 'Cannot isolate TCP probe' }
 $offline = $update.Extent.Text
 foreach ($statement in $external) { $offline = $offline.Replace($statement.Extent.Text, '') }
-if ($offline -match 'ConnectAsync|Invoke-WebRequest|Get-AuthenticodeSignature') { throw 'Unexpected live dependency' }
 $reachable = $true
 . ([scriptblock]::Create($offline))
 
@@ -50,20 +129,16 @@ function npm.cmd {
     $global:LASTEXITCODE = 0
     switch ($args[0]) {
         'prefix' { return $temp }
-        'view' { return '0.178.0' }
+        'view' { return $fixture.NpmVersion }
         'install' {
             if ($args -notcontains '@openai/codex@0.178.0') { throw "Wrong npm target $args" }
             $fixture.Events += 'cli'
             if ($fixture.NpmFails) { $global:LASTEXITCODE = 1; return }
             [IO.File]::WriteAllText($cliFile, 'codex-cli 0.178.0')
+            [IO.File]::WriteAllText($cliCmd, $script:currentShim, [Text.Encoding]::ASCII)
         }
         default { throw "Unexpected npm command $args" }
     }
-}
-
-function Install-XqCodexDaemon {
-    $fixture.Events += 'daemon'
-    [IO.File]::WriteAllText($daemonFile, 'codex-cli 0.177.4')
 }
 
 function Invoke-RestMethod {
@@ -75,6 +150,7 @@ function Invoke-RestMethod {
                 'error' { throw 'offline' }
                 'missing' { return @{name='release'} }
                 'invalid' { return @{tag_name='rust-v0.179.0-beta.1'} }
+                'leading zero' { return @{tag_name='rust-v0.177.04'} }
             }
         }
         'https://api.github.com/repos/openai/codex/releases/latest' {
@@ -84,6 +160,38 @@ function Invoke-RestMethod {
         default { throw "Unexpected URL $Uri" }
     }
     return @{tag_name='rust-v0.177.4'}
+}
+
+function Invoke-WebRequest {
+    param($Uri, $OutFile)
+    switch ($Uri) {
+        'https://releases.openai.com/codex/install.ps1' { $source = 'OpenAI'; $mode = $fixture.InstallerPrimary }
+        'https://github.com/openai/codex/releases/latest/download/install.ps1' { $source = 'GitHub'; $mode = $fixture.InstallerBackup }
+        default { throw "Unexpected installer URL $Uri" }
+    }
+    $fixture.Events += "dl$source"
+    if ($mode -eq 'error') { throw 'download failed 502' }
+    $body = @"
+# source=$mode
+[IO.File]::AppendAllText('$($callsFile.Replace("'","''"))', 'install$source' + [Environment]::NewLine)
+if (`$env:CODEX_INSTALL_DAEMON_ONLY -ne '1' -or `$env:HTTP_PROXY -ne 'http://127.0.0.1:1') { exit 42 }
+[IO.File]::WriteAllText('$($daemonFile.Replace("'","''"))', 'codex-cli 0.177.4')
+[IO.File]::WriteAllText('$($daemonCmd.Replace("'","''"))', [IO.File]::ReadAllText('$($cliCmd.Replace("'","''"))'), [Text.Encoding]::ASCII)
+"@
+    [IO.File]::WriteAllText($OutFile, $body, [Text.Encoding]::UTF8)
+}
+
+function Get-AuthenticodeSignature {
+    param($LiteralPath)
+    $firstLine = (Get-Content -LiteralPath $LiteralPath -TotalCount 1)
+    if ($firstLine -eq '# source=unsigned') {
+        return [pscustomobject]@{ Status = 'NotSigned'; SignerCertificate = $null }
+    }
+    $fixture.Events += 'verified'
+    return [pscustomobject]@{
+        Status = 'Valid'
+        SignerCertificate = [pscustomobject]@{ Subject = 'CN="OpenAI, LLC", O="OpenAI, LLC", L=San Francisco, S=California, C=US' }
+    }
 }
 
 function Read-Host {
@@ -96,21 +204,18 @@ function Test-XqUpdateCase {
           [string]$Events='OpenAI', [string]$Calls='version', [string[]]$Messages, [string]$Failure)
 
     $fixture = @{
-        Cli='0.178.0'; Daemon='0.177.4'; Running='0.177.4'; After='0.177.4'
+        Cli='0.178.0'; NpmVersion='0.178.0'; Daemon='0.177.4'; Running='0.177.4'; After='0.177.4'
         Events=@(); Answer='n'; Status='running'; ExitCode=0; AfterExit=0; Stderr=''
+        InstallerPrimary='ok'; InstallerBackup='ok'
     }
     foreach ($key in $Settings.Keys) { $fixture[$key] = $Settings[$key] }
-    [IO.File]::WriteAllText($cliFile, "codex-cli $($fixture.Cli)")
-    [IO.File]::WriteAllText($daemonFile, "codex-cli $($fixture.Daemon)")
     [IO.File]::WriteAllText($stderrFile, $fixture.Stderr)
     [IO.File]::WriteAllText($callsFile, '')
     $state = @{status=$fixture.Status; appServerVersion=$fixture.Running} | ConvertTo-Json -Compress
-    if ($fixture.InvalidJson) { $state = '{broken' }
+    if ($fixture.Stdout) { $state = $fixture.Stdout }
     [IO.File]::WriteAllText($stateFile, $state)
 
-    # Use a native process for both --version and the daemon protocol. Keep stdout
-    # and stderr separate so a warning exercises Windows PowerShell 5.1 redirection.
-    $shim = @"
+    $script:currentShim = @"
 @echo off
 if "%*"=="--version" (
     type "%~dpn0.txt"
@@ -129,17 +234,36 @@ set /p code=<"%~dp0exit.txt"
 exit /b %code%
 "@
     [IO.File]::WriteAllText($exitFile, [string]$fixture.ExitCode)
-    [IO.File]::WriteAllText($cliCmd, $shim, [Text.Encoding]::ASCII)
-    [IO.File]::WriteAllText($daemonCmd, $shim, [Text.Encoding]::ASCII)
+    Remove-Item -LiteralPath $cliCmd, $daemonCmd, $cliFile, $daemonFile -Force -ErrorAction SilentlyContinue
+    if ($null -ne $fixture.Cli) {
+        [IO.File]::WriteAllText($cliFile, "codex-cli $($fixture.Cli)")
+        [IO.File]::WriteAllText($cliCmd, $script:currentShim, [Text.Encoding]::ASCII)
+    }
+    if ($null -ne $fixture.Daemon) {
+        [IO.File]::WriteAllText($daemonFile, "codex-cli $($fixture.Daemon)")
+        [IO.File]::WriteAllText($daemonCmd, $script:currentShim, [Text.Encoding]::ASCII)
+    }
 
+    $savedCodexHome = $env:CODEX_HOME
+    $before = @{}
+    foreach ($name in 'HTTP_PROXY','CODEX_INSTALL_DAEMON_ONLY') {
+        $before[$name] = [Environment]::GetEnvironmentVariable($name)
+    }
+    $env:CODEX_HOME = $temp
     $output = @()
     $caught = ''
     try {
-        xq_codex_update -proxyHost '127.0.0.1' -proxyPort 1 -Check:(!$UpdateNow) 3>&1 6>&1 |
+        xq_codex_update -proxyHost '127.0.0.1' -proxyPort 1 -Check:(!$UpdateNow) *>&1 |
             ForEach-Object { $output += [string]$_ }
     } catch {
         $caught = $_.Exception.Message
+    } finally {
+        $env:CODEX_HOME = $savedCodexHome
     }
+    foreach ($name in $before.Keys) {
+        if ($before[$name] -cne [Environment]::GetEnvironmentVariable($name)) { throw "$Label failed to restore $name" }
+    }
+
     $log = $output -join [Environment]::NewLine
     if ("$log $caught" -match 'PRIVATE_VALUE') { throw "$Label exposed a credential" }
     if ($fixture.ExitCode -and $log -match '正常运行|未运行') { throw "$Label reported a known state. $log" }
@@ -148,7 +272,7 @@ exit /b %code%
         throw "$Label expected failure [$Failure], got [$caught]. $log"
     }
     if (($fixture.Events -join ',') -ne $Events -or $actual -ne $Calls) {
-        throw "$Label expected $Events / $Calls, got $($fixture.Events) / $actual. $log"
+        throw "$Label expected [$Events] / [$Calls], got [$($fixture.Events -join ',')] / [$actual]. $log"
     }
     foreach ($message in $Messages) {
         if ($log -notmatch $message) { throw "$Label missing $message. $log" }
@@ -158,21 +282,32 @@ exit /b %code%
 
 $null = [IO.Directory]::CreateDirectory($temp)
 try {
-    foreach ($mode in 'error','missing','invalid') {
+    foreach ($mode in 'error','missing','invalid','leading zero') {
         Test-XqUpdateCase "fallback on $mode" @{Primary=$mode} -Events 'OpenAI,GitHub' -Messages '正常运行'
     }
     Test-XqUpdateCase 'both sources failed' @{Primary='missing'; BackupFails=$true; Cli='0.175.0'} `
         -UpdateNow -Events 'OpenAI,GitHub' -Calls '' -Failure 'OpenAI.*GitHub'
     Test-XqUpdateCase 'check only' @{Cli='0.175.0'; Daemon='0.177.3'; Running='0.177.2'} `
         -Messages 'CLI.*可更新','daemon.*可更新','待重启'
-    Test-XqUpdateCase 'no downgrade' @{Cli='0.179.0-alpha.1'; Daemon='0.178.0'; Running='0.178.0'} `
-        -UpdateNow -Messages '本地较新','正常运行'
+    Test-XqUpdateCase 'uninstalled check' @{Cli=$null; Daemon=$null} -Calls '' `
+        -Messages 'CLI.*未安装.*可安装','daemon.*未安装.*可安装'
+    Test-XqUpdateCase 'fresh install CLI and daemon' @{Cli=$null; Daemon=$null; Status='notRunning'} `
+        -UpdateNow -Events 'OpenAI,cli,dlOpenAI,verified' -Calls 'installOpenAI,version' -Messages 'CLI.*已是最新','daemon.*已是最新','未运行'
+    Test-XqUpdateCase 'installer unsigned primary falls back to GitHub' @{Daemon='0.177.3'; InstallerPrimary='unsigned'} `
+        -UpdateNow -Events 'OpenAI,dlOpenAI,dlGitHub,verified' -Calls 'installGitHub,version' -Messages '正常运行'
+    Test-XqUpdateCase 'installer both unsigned rejected' @{Daemon='0.177.3'; InstallerPrimary='unsigned'; InstallerBackup='unsigned'} `
+        -UpdateNow -Events 'OpenAI,dlOpenAI,dlGitHub' -Calls '' -Failure '签名校验'
+    Test-XqUpdateCase 'incomplete local version' @{Cli='0.177'} -Events '' -Calls '' -Failure '无法读取版本'
+    Test-XqUpdateCase 'invalid npm version' @{NpmVersion='0.0178.0'} -UpdateNow -Events '' -Calls '' -Failure '查询 npm 最新版本失败'
+    Test-XqUpdateCase 'incomplete running version' @{Running='0.177'} -Failure '运行中的 daemon 版本格式无效'
+    Test-XqUpdateCase 'no downgrade' @{Cli='0.179.0-alpha.1+build.9'; Daemon='0.178.0'; Running='0.178.0'} `
+        -UpdateNow -Messages 'CLI.*本地较新','正常运行'
     Test-XqUpdateCase 'CLI only, daemon stopped' @{Cli='0.175.0'; Status='stopped'} `
         -UpdateNow -Events 'OpenAI,cli' -Messages 'CLI\s+0\.178\.0\s+\[已是最新\]','未运行'
     Test-XqUpdateCase 'npm failure stops daemon install' @{Cli='0.175.0'; Daemon='0.177.3'; NpmFails=$true} `
         -UpdateNow -Events 'OpenAI,cli' -Calls '' -Failure 'npm 更新失败'
     Test-XqUpdateCase 'daemon only, defer restart' @{Daemon='0.177.3'; Running='0.177.3'} `
-        -UpdateNow -Events 'OpenAI,daemon,prompt' -Messages '待重启','暂未重启'
+        -UpdateNow -Events 'OpenAI,dlOpenAI,verified,prompt' -Calls 'installOpenAI,version' -Messages '待重启','暂未重启'
     Test-XqUpdateCase 'confirm restart' @{Running='0.177.3'; Answer='yes'} `
         -UpdateNow -Events 'OpenAI,prompt' -Calls 'version,restart,version' -Messages '正常运行'
     Test-XqUpdateCase 'restart version mismatch' @{Running='0.177.3'; Answer='y'; After='0.177.3'} `
@@ -182,10 +317,9 @@ try {
     Test-XqUpdateCase 'stderr warning before JSON' @{Stderr='warning'} -Messages '正常运行'
     Test-XqUpdateCase 'unknown state, redacted stderr' @{ExitCode=7; Stderr="socket error: Bearer`r`nPRIVATE_VALUE"} `
         -Messages '运行状态未知','退出码 7','socket error','已脱敏'
-    Test-XqUpdateCase 'invalid JSON' @{InvalidJson=$true} -Failure '无法解析.*JSON'
+    Test-XqUpdateCase 'nonzero exit without stderr' @{ExitCode=9; Stdout='{"detail":"PRIVATE_VALUE"}'} `
+        -Messages '运行状态未知','退出码 9'
+    Test-XqUpdateCase 'invalid JSON' @{Stdout='{broken'} -Failure '无法解析.*JSON'
 } finally {
-    foreach ($file in $cliCmd,$daemonCmd,$cliFile,$daemonFile,$stateFile,$exitFile,$stderrFile,$callsFile) {
-        [IO.File]::Delete($file)
-    }
-    [IO.Directory]::Delete($temp, $false)
+    Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
 }

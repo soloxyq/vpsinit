@@ -1,4 +1,5 @@
-﻿# Windows 11 原生单会话透明代理 (ProxiFyre 2.10.0 + WinpkFilter 3.6.2.1) 安装与配置脚本
+﻿#requires -Version 7.3
+# Windows 11 原生单会话透明代理 (ProxiFyre 2.10.0 + WinpkFilter 3.6.2.1) 安装与配置脚本
 # 用法:
 #   pwsh -File .\install.ps1 -Check                             # 只读预检，不下载不修改系统
 #   pwsh -File .\install.ps1 -StopProxifier -StartService       # 下载校验、停用 ProxifierDrv、单次 UAC 安装并启动服务

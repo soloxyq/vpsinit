@@ -2,12 +2,12 @@
 
 记录日期：2026-12-12。这套方案在 Windows 11 原生环境（不经 WSL、不建 Wintun 虚拟网卡、不改系统路由表）下，用开源的 `ProxiFyre 2.10.0` + `Windows Packet Filter (WinpkFilter 3.6.2.1)` NDIS 轻量化过滤驱动，结合一个本地编译的驻留启动壳 `xq-tun-run.exe` 与 ETW 子进程树追踪（`includeChildren: true`），把**单个代理终端会话（或单次 `xq_wintun run` 命令）及其派生的全部子孙进程**的 IPv4 **TCP 与 UDP（含 QUIC）** 流量透明转发给本机 Karing SOCKS5 端口（默认 `127.0.0.1:3066`），同时直接阻断匹配进程的公网 IPv6 以防本机双栈泄漏。
 
-同一台机器上的普通终端窗口、微信、国内软件和游戏不命中任何规则，不经过虚拟网卡，保持原生物理网卡直连。`ProxiFyreService` 启动模式保持 `Manual`，Windows 重启后默认关闭（OFF）。与其他方案的取舍见 [代理与 TUN 方案对比](../TUN方案对比.md)；若只需要零驱动的轻量环境变量代理，看 [WIN_PROXY](../WIN_PROXY/README.md)。
+默认规则不接管普通终端窗口、微信、国内软件和游戏。这些程序仍按各自的网络配置连接。`ProxiFyreService` 启动模式保持 `Manual`，Windows 重启后默认关闭（OFF）。与其他方案的取舍见 [代理与 TUN 方案对比](../TUN方案对比.md)。若只需要零驱动的轻量环境变量代理，看 [WIN_PROXY](../WIN_PROXY/README.md)。
 
 ## 工作原理
 
 ```text
-普通窗口 / 微信 / 游戏 ──(不命中规则)──────────────────────────▶ 物理网卡 (WLAN/以太网) 原生直连
+普通窗口 / 微信 / 游戏 ──(不命中规则)──────────────────────────▶ 沿用各自的网络配置
 xq_wintun shell / run  ──▶ xq-tun-run.exe (驻留父进程，屏蔽自身 Ctrl+C 退出)
                              └─▶ pwsh / cmd / node / python / curl / 任意子孙进程 (ETW 最多 256 层追踪)
                                    ├─ 私网 / 链路本地 / 多播 (bypassLan: true) ──▶ 原生直连
@@ -23,7 +23,7 @@ xq_wintun shell / run  ──▶ xq-tun-run.exe (驻留父进程，屏蔽自身 
    - 按 ProxiFyre 2.10.0 规范，秒退的启动器在进程启动最初几秒或服务重启时会丢失父子继承链。`xq-tun-run.exe`（由系统内置 `csc.exe` 从明文 [`scripts/xq-tun-run.cs`](scripts/xq-tun-run.cs) 本地编译）全程 `WaitForExit()` 驻留到子进程结束，并忽略父进程自身的 `Ctrl+C` 终止，确保整棵进程树稳定继承。
 3. **启动前门禁防呆**：`xq_wintun on`、`xq_wintun shell` 和 `xq_wintun run` 均先核验 `app-config.json` 规则与上游 `127.0.0.1:3066` 的 **SOCKS5 TCP + `UDP ASSOCIATE` 握手**；`shell`/`run` 还要求 `ProxiFyreService` 处于 `Running`，任一不满足立即拒绝执行，避免“误以为已进代理实际在静默直连”。
 4. **防本机公网 IPv6 泄漏**：规则限定 `"supportedAddressFamilies": ["IPv4"]`。根据 ProxiFyre 2.10.0 机制，匹配进程发往不支持地址族（IPv6）的流量会被直接丢弃（日志记录 `Blocking IPv6 TCP traffic`），绝不回退直连，应用程序随即回落到 IPv4 经代理出站。
-5. **DNS 与代理变量**。Windows 的常规域名查询由系统共享的 `Dnscache` 服务发出。为避免影响其他程序，默认使用 `"dns": { "mode": "Direct" }`。遵循 KISS 原则，`xq_wintun on`、`shell`、`run`、`start` 及托盘启动终端**默认均不主动设置任何代理环境变量（`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`）与 `TZ`**，保留父进程原有环境，匹配的 TCP/UDP 连接统一由 ProxiFyre 在包层透明转发；需要显式代理变量或时区/语言设置时，继续按需使用独立的 `xq_setproxy` / `xq_proxyon`。命令行传入 `-NoEnv` 时，会临时清除从父进程继承的上述四个代理变量及 `TZ`，结束后恢复。
+5. Windows 的常规域名查询由系统共享的 `Dnscache` 服务发出，默认使用 `"dns": { "mode": "Direct" }`。`xq_wintun shell`、`run`、`start` 及托盘启动的终端默认继承父进程的代理变量和 `TZ`。`-NoEnv` 可在启动时清除继承的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 和 `TZ`。如需指定子窗口的时区和语言，可用 `xq_wintun shell -US` 或 `xq_wintun shell -SG`。
 
 ## 配套脚本清单
 
@@ -32,7 +32,7 @@ xq_wintun shell / run  ──▶ xq-tun-run.exe (驻留父进程，屏蔽自身 
 | [scripts/xq-tun-run.cs](scripts/xq-tun-run.cs) | 驻留启动壳明文 C# 源码；安装时由 Windows 内置 `.NET Framework csc.exe` 编译到 `%LOCALAPPDATA%\xq-wintun\xq-tun-run.exe`，注入 `XQ_WINTUN_ACTIVE=1` 与 `XQ_WINTUN_ROOT_PID` |
 | [scripts/xq-tun-tray.cs](scripts/xq-tun-tray.cs) | 托盘与配置窗口，提供代理程序、排除列表、高级 JSON 三个标签页，支持选择运行中的进程、程序文件或文件夹，保存时校验配置并重启服务 |
 | [scripts/install.ps1](scripts/install.ps1) | 安装与配置器：`-Check` 只读预检；正式运行经本地代理下载固定版本的 `Windows.Packet.Filter.3.6.2.1.x64.msi` 与 `ProxiFyre-2.10.0-win-x64.msi`，强制核对字节长度、固定 SHA-256 及 WinpkFilter 的 Authenticode 签名，编译启动壳与状态托盘并单次 UAC 提权完成安装与 `app-config.json` 写入 |
-| [scripts/xq_wintun.ps1](scripts/xq_wintun.ps1) | 日常控制函数 `xq_wintun`：`on [-ServiceOnly]`、`off`、`status`、`ui`、`shell`、`run [-NoEnv] <cmd>`、`start [-NoEnv] <exe>` |
+| [scripts/xq_wintun.ps1](scripts/xq_wintun.ps1) | 日常控制函数 `xq_wintun`（PowerShell 7.3+），支持 `on` / `off`（仅开关后台服务）、`status`、`ui`、`shell [-US/-SG] [-NoEnv]`、`run [-NoEnv] <cmd>`、`start [-NoEnv] <exe>` |
 | [scripts/verify.ps1](scripts/verify.ps1) | 6 项真机对照验收脚本：强制校验单行合法 IPv4 响应防异常假阳性；只读对比普通进程与 `-NoEnv` 代理会话的裸 TCP 出口、裸 UDP STUN 出口、公网 IPv6 连通与阻断（宿主机本身无可用公网 IPv6 时标 `UNVERIFIED`）、对默认网关的 `bypassLan` 探测结果（网关既不回 HTTP 也不拒绝关闭端口时标 `UNVERIFIED`）及三级子进程树继承；公网 IP 自动脱敏显示 |
 | [scripts/uninstall.ps1](scripts/uninstall.ps1) | 一键卸载与回退：停止服务与托盘、卸载 `ProxiFyre` MSI（自动移除服务与 2 条入站防火墙规则）、清理本地启动壳与托盘编译产物，**默认保留 `C:\Program Files\ProxiFyre` 下的配置、备份与日志**（加 `-PurgeConfig` 才一并清除）；加 `-RemoveDriver` 一并卸载 `Windows Packet Filter`，加 `-RestoreProxifier` 恢复启动 `ProxifierDrv` |
 
@@ -43,7 +43,7 @@ xq_wintun shell / run  ──▶ xq-tun-run.exe (驻留父进程，屏蔽自身 
 
 ## 首次部署步骤
 
-前提：Windows 11 x64、`.NET Framework >= 4.7.2`、Visual C++ 2015–2022 x64 运行库 `>= 14.44.35211.0`，且本机 Karing 已监听 `127.0.0.1:3066`（支持 SOCKS5 TCP 与 `UDP ASSOCIATE`）。
+请使用 Windows 11 x64、**PowerShell 7.3 或更高版本**、`.NET Framework >= 4.7.2`、Visual C++ 2015–2022 x64 运行库 `>= 14.44.35211.0`，并确认本机 Karing 已监听 `127.0.0.1:3066`（支持 SOCKS5 TCP 与 `UDP ASSOCIATE`）。以下命令均在仓库根目录执行。
 
 1. **只读预检**（不下载、不改系统）：
 
@@ -67,19 +67,31 @@ pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\verify.ps1
 
 4. **（可选）接入日常 PowerShell `$PROFILE`**：
 
-在 `Documents\PowerShell\xq_common.ps1`（或 `$PROFILE`）末尾追加一行即可在任意窗口直接使用 `xq_wintun`：
+正式安装会把两个 exe 编译到 `%LOCALAPPDATA%\xq-wintun`。要让日常窗口也能加载控制函数，请另行复制脚本。已有同名文件时先核对本地改动。
 
 ```powershell
-. "E:\repogit\vpsinit\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1"
+Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "$env:LOCALAPPDATA\xq-wintun\xq_wintun.ps1"
 ```
+
+在 `$PROFILE` 或由它加载的 `Documents\PowerShell\xq_common.ps1` 末尾加入下列代码，放在 oh-my-posh 初始化之后。已有加载语句时只保留一处。
+
+```powershell
+if (Test-Path -LiteralPath "$env:LOCALAPPDATA\xq-wintun\xq_wintun.ps1" -PathType Leaf) {
+    . "$env:LOCALAPPDATA\xq-wintun\xq_wintun.ps1"
+}
+```
+
+新开窗口或执行 `. $PROFILE` 后，用 `(Get-Command xq_wintun).ScriptBlock.File` 核对实际加载的文件。若原配置直接加载仓库中的脚本，更新仓库后重载即可。
 
 ## 日常使用、右下角托盘 UI 与 IDE 整体接入
 
 ```powershell
-xq_wintun on                            # 一步到位：开启后台服务与托盘，并在当前窗口原地进入同版本 [TUN] 透明代理会话
-exit                                    # 仅当前窗口退出 [TUN] 会话恢复直连（后台服务继续运行）
-xq_wintun off                           # 停止后台 ProxiFyreService，若当前在 [TUN] 会话内则自动退回原直连窗口
-xq_wintun on -ServiceOnly               # 仅开启后台服务与托盘，当前窗口保持普通直连
+xq_wintun on                            # 仅开启后台 ProxiFyreService 与右下角托盘（不自动进入子会话）
+xq_wintun shell                         # 在当前窗口进入 [TUN] 透明代理子会话，继承父窗口环境变量
+xq_wintun shell -US                     # 进入 [TUN:US] 会话：洛杉矶时区，英文（美国）
+xq_wintun shell -SG                     # 进入 [TUN:SG] 会话：新加坡时区，中文（新加坡）
+exit                                    # 结束当前 [TUN] 子会话并返回原窗口，后台服务状态不变
+xq_wintun off                           # 仅停止后台 ProxiFyreService（不自动关闭当前窗口）
 xq_wintun status                        # 免提权查看驱动、服务、托盘、配置、上游握手及当前窗口归属
 xq_wintun ui                            # 直接打开“代理出口 + app-config.json 配置与热重载”界面（双击托盘图标同效）
 xq_wintun run opencode --version        # 通过 PATH 解析 npm 安装的 opencode.cmd
@@ -90,7 +102,23 @@ xq_wintun start "D:\...\Code.exe"       # 后台启动 GUI/IDE 进透明代理�
 
 运行 npm 命令时直接传命令名即可。对于 `.cmd` 和 `.bat`，`run`、`start` 都按独立参数传给批处理入口。在 PowerShell 中用单引号包住含特殊字符的参数，例如 `'https://example.com/?a=1&b=2'`。含内嵌双引号、换行或空字符的批处理参数会被拒绝，此时请直接调用目标 `.exe`。显式调用 `cmd.exe /c` 时，命令解释器仍按自己的语法解析命令。
 
-启动壳和托盘分别由 `xq-tun-run.cs` 和 `xq-tun-tray.cs` 编译。更新这两份源码后需部署对应的 exe。更新 PowerShell 函数后，已打开的窗口可执行 `. $PROFILE` 重载。
+启动壳和托盘分别由 `xq-tun-run.cs` 和 `xq-tun-tray.cs` 编译。更新这两份源码后需部署对应的 exe。只更新控制函数时，按上面的加载路径更新 `xq_wintun.ps1` 并重载 `$PROFILE` 即可。
+
+### 为 PowerShell 7 子窗口指定时区和语言
+
+从普通 PowerShell 7 窗口执行 `xq_wintun shell -US` 或 `xq_wintun shell -SG`（服务尚未启动时先执行 `xq_wintun on`）。两个地区参数互斥；已在 `[TUN]` 窗口时，先输入 `exit` 返回原窗口再选择地区。
+
+| 参数 | 时区 | PowerShell 语言与区域 | `LANG`、`LC_ALL`、`LC_CTYPE` | 提示符与标题标签 |
+| --- | --- | --- | --- | --- |
+| `-US` | 洛杉矶，冬季 UTC−8、夏季 UTC−7 | `en-US` | `en_US.UTF-8` | `[TUN:US]` |
+| `-SG` | 新加坡，全年 UTC+8 | `zh-SG` | `zh_SG.UTF-8` | `[TUN:SG]` |
+
+进入会话时会显示所选地区的当前时间和偏移。地区选项只影响这次会话，不切换 Karing 节点，也不修改 Windows 系统设置。`xq_wintun shell -NoEnv -US` 会清除继承的代理变量并按所选地区设置 `TZ`。子会话结束或启动失败时，父窗口恢复本次临时修改的环境变量。
+
+子进程启动前会收到地区环境变量。首个交互式子窗口在加载 `$PROFILE` 后设置 `Culture` 和 `UICulture`。后续启动的 `pwsh` 只有在加载 `xq_wintun.ps1` 时才会按 `XQ_WINTUN_REGION` 应用相应的 PowerShell 语言设置。`pwsh -NoProfile` 仍会继承环境变量，线程语言可能使用系统默认值。需要同步时可在该进程内显式加载控制脚本。
+
+- `-US` 使用 `TZ=PST8PDT`。`-SG` 在 Windows 系统时区已为新加坡时清除旧 `TZ`，让程序直接使用系统时区。在其他系统时区下使用 `TZ=Asia/Singapore`，部分 Windows 程序（如本机 Python 和 Git）可能误读这一写法。
+- `Get-Date` 和 `Get-TimeZone` 仍反映 Windows 系统时区。可用 `Get-Culture` 和 `Get-UICulture` 核对 PowerShell 区域，用 `node -p "Intl.DateTimeFormat().resolvedOptions().timeZone"` 核对子进程时区。部分程序自行决定界面和格式化语言，本机 Node.js 的默认 Intl 语言仍为 `zh-CN`。
 
 ### 右下角状态托盘与一体化配置窗口
 
@@ -123,21 +151,24 @@ pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\uninstall.ps1 -RemoveDriver -
 
 ## 已知限制与边界
 
-- **无服务崩溃硬防直连（Kill-Switch）**：按 Windows 网络栈分层，Windows 防火墙（WFP `ALE_AUTH_CONNECT`）位于 NDIS LWF 驱动之前，无法用防火墙出站公网阻断为 ProxiFyre 做兜底（否则包在到达 NDIS 前即被丢弃）。若 `ProxiFyreService` 在会话运行中途崩溃或被强行停止，已在运行的子进程新发起的连接会回退直连（此时 PowerShell 提示符前缀由青色 `[TUN]` 变为红色 `[TUN-OFF]`，`xq_wintun status` 的当前窗口状态显示 `DIRECT`）；但若上游 Karing `127.0.0.1:3066` 断开而 `ProxiFyreService` 仍在运行，匹配的 TCP/UDP 流量会连接失败，**不会回退直连**。
+- **服务停止后，透明代理不再接管新连接**。本方案没有服务崩溃时自动阻断出站流量的机制。`xq_wintun off` 不关闭当前子会话，也不清除显式代理设置。此时新连接可能直连，也可能继续使用程序或环境变量指定的代理。提示符会变为红色 `[TUN-OFF]` 或带地区的 `[TUN:US-OFF]`、`[TUN:SG-OFF]`。`xq_wintun status` 在会话内显示 `OFF`，在会话外显示 `OUTSIDE`，两者都不代表实际公网出口。若仅上游 Karing 断开而服务仍在运行，匹配的 TCP/UDP 连接会失败。
 - **系统 DNS 缓存与 `Dnscache` 边界**：默认 `dns.mode: "Direct"` 下，不认代理环境变量的程序通过系统 `getaddrinfo()` 解析域名时，53 端口查询由 `svchost (Dnscache)` 直连发出，拿回 IP 后的实际 TCP/UDP 数据连接再由 ProxiFyre 透明转发走代理；若目标域名在本地 DNS 被污染为不可达/错误 IP，纯包层转发无法像 Fake IP 那样修正域名。需要代理端远程解析的工具应显式使用自身的代理参数。
 - **脱离进程树的外部守护进程**：通过 Windows 服务、计划任务、`explorer.exe` / COM 代理启动，或在 `xq_wintun` 之外早已启动的后台守护进程不在 `xq-tun-run.exe` 子进程树下，不会被自动接管。
 - **超大 IPv6 分片 UDP 包**：ProxiFyre 官方说明对分片 IPv6 数据报放行直通以避免改写残缺分片；常规 TCP 与遵循 Path MTU 的 QUIC 不受影响。
-- **全代理端口 `3066` 与显式环境变量边界**：本方案默认推荐对接 Karing 全代理端口 `127.0.0.1:3066` 且默认不注入代理环境变量——进程树外的宿主程序天然直连，进程树内的公网流量全走 `3066` 代理，私网流量（含 Node `undici`、Python `urllib` 等不识别 `NO_PROXY` CIDR 的客户端）统一由 ProxiFyre 内核包层 `bypassLan: true` 直连放行。若父窗口此前手工执行过 `xq_setproxy` 注入了 `HTTP_PROXY=http://127.0.0.1:3066`，上述不识别 CIDR 的客户端会经本机环回把私网请求交给全代理端口 `3066`；此时执行 `xq_unsetproxy` 或使用 `-NoEnv` 即可恢复包层局域网直连。
+- **显式代理可能改变局域网请求的路径**。默认配置用 `bypassLan: true` 放行发往私网的连接。若父窗口此前用 `xq_setproxy` 设置了 `HTTP_PROXY=http://127.0.0.1:3066`，不识别 `NO_PROXY` 中 CIDR 的程序可能把私网请求交给本机代理。可在进入会话时加 `-NoEnv`，或在会话内执行 `xq_unsetproxy`，让后续启动的程序不再继承这些代理变量。
 - **双驱动与游戏反作弊注意点**：不建议将 `ProxifierDrv`（WFP 驱动）与 `NDISRD`（NDIS LWF 驱动）长期同时启用拦截同一批流量。运行带强内核反作弊（如 ACE、Vanguard、EAC）的游戏前，建议执行 `xq_wintun off` 停止 `ProxiFyreService`；若特定反作弊对已加载的 `NDISRD` 驱动本身报警，可用 `uninstall.ps1 -RemoveDriver` 卸载驱动。
 
 ## 离线回归测试
 
-在仓库根目录运行以下命令。测试使用模拟服务与临时目录，覆盖配置校验、批处理和原生程序的参数传递。Windows PowerShell 5.1 还会在内存中编译托盘，测试列表编辑、端口输入和提示逻辑。
+在仓库根目录使用 PowerShell 7.3 或更高版本运行[离线测试](../../tests/test_win_proxifyre.ps1)。测试模拟服务，在临时目录编译启动壳与状态托盘，检查服务开关、地区会话和提示符、父窗口环境恢复以及批处理和原生命令的参数传递。[托盘行为测试](../../tests/test_win_tray.cs)与 PowerShell 共用配置样例，核对两端的校验结果，并检查端口、配置修复、列表编辑和启动壳保护等行为。
 
 ```powershell
-powershell.exe -NoProfile -File .\tests\test_win_proxifyre.ps1
 pwsh.exe -NoProfile -File .\tests\test_win_proxifyre.ps1
 ```
+
+## 地区会话验证（2026-12-14）
+
+在 PowerShell 7.6.11 下通过本机启动壳分别进入两个 TUN 会话。交互命令读到的 `Culture` 和 `UICulture` 分别为 `en-US`、`zh-SG`。Node.js 和 Python 对 1 月、7 月的洛杉矶偏移分别为 `-08:00`、`-07:00`，新加坡均为 `+08:00`。两次退出后，父窗口都保留了测试前设置的 `TZ=UTC` 和 `zh-CN`。此次检查未测试公网出口。
 
 ## 本机部署与验收记录（2026-12-12）
 

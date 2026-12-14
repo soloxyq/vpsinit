@@ -1,18 +1,17 @@
-# Windows PowerShell 窗口级代理
+# Windows PowerShell 7 窗口级代理
 
-这套方案用于 Windows 11 本机 PowerShell（同时支持 PowerShell 7 与 Windows PowerShell 5.1），按终端窗口按需开关，通过进程级环境变量把流量指向本机代理客户端（默认 Karing 混合端口 `http://127.0.0.1:3066`）。
+这套方案适用于 Windows 11 本机 **PowerShell 7.3 及以上版本**，按终端窗口按需开关，通过进程级环境变量把流量指向本机代理客户端（默认 Karing 混合端口 `http://127.0.0.1:3066`）。
 
 **它不是 TUN 方案**，不修改 Windows 系统代理、路由表、防火墙或系统时区，也不会影响其他已打开的窗口和桌面程序；新开终端默认关闭（OFF）。需要透明接管不认环境变量的程序或裸 UDP 时，在本机可直接使用 [Windows 单会话透明代理（ProxiFyre）](../WIN_PROXIFYRE/README.md)，或使用 Linux 侧的 [Docker TUN](../DOCKER_TUN/README.md)、[WSL 全局 TUN](../WSL_TUN/README.md)、[VPS 用户级 TUN](../VPS_TUN/README.md)；五套方案差异见 [TUN 方案对比](../TUN方案对比.md)。
 
 ## 文件布局与配套脚本
 
-PowerShell 7 与 Windows PowerShell 5.1 各自的 `$PROFILE` 都加载 `xq_common.ps1`。代理开关和 Codex 更新命令共用这份配置，换端口只需改 `$XqProxyPort` 一处。
+PowerShell 7 的 `$PROFILE` 加载同目录下的 `xq_common.ps1`。代理开关和 Codex 更新命令共用这份配置，换端口只需改 `$XqProxyPort` 一处（同时支持由 `xq_wintun` 状态托盘联动更新）。
 
-| 仓库模板 | 本机部署路径 | 编码要求 | 用途 |
-| --- | --- | --- | --- |
-| [scripts/xq_common.ps1](scripts/xq_common.ps1) | `Documents\PowerShell\xq_common.ps1` | **UTF-8 with BOM** | 共享变量（`$XqProxyHost`、`$XqProxyPort`、`$XqNoProxy`）、4 个代理开关函数和 `xq_codex_update` |
-| [scripts/profile.ps7.ps1](scripts/profile.ps7.ps1) | `Documents\PowerShell\Microsoft.PowerShell_profile.ps1` | UTF-8（有/无 BOM 均可） | PowerShell 7 入口，设置 UTF-8 编码，按需初始化 oh-my-posh 和 kiro，加载 `xq_common.ps1` |
-| [scripts/profile.ps5.ps1](scripts/profile.ps5.ps1) | `Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1` | **UTF-8 with BOM** | Windows PowerShell 5.1 入口：按系统“文档”目录定位并引入 `xq_common.ps1`，加载后清理临时变量 |
+| 仓库模板 | 本机部署路径 | 用途 |
+| --- | --- | --- |
+| [scripts/xq_common.ps1](scripts/xq_common.ps1) | `Documents\PowerShell\xq_common.ps1` | 共享变量（`$XqProxyHost`、`$XqProxyPort`、`$XqNoProxy`）、4 个代理开关函数和 `xq_codex_update` |
+| [scripts/profile.ps7.ps1](scripts/profile.ps7.ps1) | `Documents\PowerShell\Microsoft.PowerShell_profile.ps1` | PowerShell 7 入口，设置 UTF-8 编码，按需初始化 oh-my-posh 和 kiro，加载 `xq_common.ps1` |
 
 > 本机实际使用的 `xq_common.ps1` 另含若干个人本地目录跳转函数，仓库模板已剔除。
 
@@ -47,7 +46,7 @@ xq_proxyoff                     # 清除代理并原样还原时区与语言
 
 ### 3. 检查和更新 Codex CLI 与 daemon
 
-在 Windows PowerShell 5.1 或 PowerShell 7 中都可以运行。先启动 Karing 或指定可用的 HTTP 代理，无需先运行 `npm update -g` 或 `xq_proxyon`。**安装或升级 daemon 时需要 PowerShell 7**。从 5.1 调用时，脚本会查找 `pwsh.exe` 来执行安装器。
+在 PowerShell 7 中运行。先启动 Karing 或指定可用的 HTTP 代理，无需先运行 `npm update -g` 或 `xq_proxyon`。
 
 ```powershell
 xq_codex_update -Check           # 联网检查，不安装、不询问重启
@@ -69,9 +68,9 @@ xq_codex_update -proxyPort 7890  # 可临时覆盖代理端口
 
 更新时先查两个组件的目标版本，再依次处理 CLI 和 daemon。CLI 通过 `npm.cmd prefix -g` 定位，目标版本取自 `@openai/codex@latest`。CLI 安装或版本校验失败会中止后续操作。其他全局 npm 包保持原样。
 
-- 查询 daemon 稳定版时，若 OpenAI 请求失败、响应格式异常或缺少有效的版本标签（如 `rust-v0.177.4`），脚本会**改查 GitHub Releases**。两处都失败时分别显示原因并停止更新。
-- 下载[官方安装脚本](https://releases.openai.com/codex/install.ps1)失败时也会尝试 GitHub Releases。**OpenAI 签名校验失败会直接停止**。安装器只处理 daemon，结束后还原临时环境变量。安装锁被占用时可稍后重试。
-- 查询 daemon 状态时，脚本从标准输出解析 JSON，单独处理标准错误。错误摘要先隐藏常见凭据，再限制长度。JSON 无效、状态无法识别或重启后未通过版本校验时会报错。
+- 版本号必须包含完整的主、次、补丁三段数字，各段不允许多余的前导零。本机版本可以带预发布标签与构建信息。若 OpenAI 请求失败、响应异常或稳定版标签格式有误，脚本会**改查 GitHub Releases**。例如 `rust-v0.177.4` 有效，`rust-v0.177.04` 会触发回退。两个来源都失败时分别显示原因并停止更新。
+- 下载[官方安装脚本](https://releases.openai.com/codex/install.ps1)失败或未通过 OpenAI 签名校验时会自动尝试 GitHub Releases；**两处均未通过 OpenAI 签名校验则直接停止**。安装器只处理 daemon，结束后还原临时环境变量。安装锁被占用时可稍后重试。
+- 查询 daemon 状态时，成功后从标准输出解析 JSON。失败时显示退出码，有标准错误时附上摘要，避免回显原始响应。摘要保留普通 URL 和状态码，隐藏 URL 凭据及查询串。遇到 Cookie、授权头或常见密钥字段时，从标记处隐藏后续内容，再限制摘要长度。JSON 无效、状态无法识别或重启后未通过版本校验时会报错。
 - 脚本保留[官方稳定版自动更新机制](https://github.com/openai/codex/blob/main/codex-rs/app-server-daemon/README.md#managed-packages)。拒绝本次重启只影响当前命令，后台更新器仍可能在后续检查时重启服务。
 
 ## 关键设计依据（含实测结论）
@@ -82,8 +81,7 @@ xq_codex_update -proxyPort 7890  # 可临时覆盖代理端口
    - 设为 `America/Los_Angeles` 时，Node 与 Bun 正常识别为 `-08:00`，但原生 Windows Python（UCRT）与 Git 均回退成 UTC（`+00:00`）。
    - 设为 POSIX 写法 `PST8PDT` 时，Node、Bun、Python、Git 全部正确识别为 `-08:00`，且实测 `2026-03-15`（美国 2007 新规与旧规夏令时交界窗口）与 `2026-07-15` 均正确算为夏令时 `-07:00`。
    - 细微差异：Node 将 `Intl.DateTimeFormat().resolvedOptions().timeZone` 归一化为 `America/Los_Angeles`，而 Bun 返回字面量 `PST8PDT`（偏移量均正确）。
-4. **共享脚本与 PS 5.1 profile 必须保存为 UTF-8 with BOM**：Windows PowerShell 5.1 读取无 BOM 的 UTF-8 脚本时会按系统 ANSI 代码页（中文 Windows 为 GBK）解码，中文注释和提示字符串会乱码甚至破坏引号配对导致解析失败；UTF-8 with BOM 在 PS 5.1 与 PS 7 中均兼容。
-5. **不代理名单**：包含 `127.0.0.1,localhost,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12`，完整覆盖本机回环与 RFC 1918 三段私网。
+4. **不代理名单**：包含 `127.0.0.1,localhost,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12`，完整覆盖本机回环与 RFC 1918 三段私网。
 
 ## Node.js 与 npm 全局配置（`~/.npmrc`）
 
@@ -110,8 +108,8 @@ allow-scripts=@anthropic-ai/claude-code,@cometix/ccline,@iflow-ai/iflow-cli,@git
 
 ### 1. 前置检查
 
-- Windows 11 + PowerShell 7（推荐）+ 本地代理客户端（默认 Karing 监听 `127.0.0.1:3066`）。
-- 使用 `xq_codex_update` 时，请确认 Node.js 和 npm 可用，并核对全局安装目录。从 Windows PowerShell 5.1 安装或升级 daemon 前，另用 `Get-Command pwsh.exe` 确认能找到 PowerShell 7。
+- Windows 11 + PowerShell 7.3 或更高版本 + 本地代理客户端（默认 Karing 监听 `127.0.0.1:3066`）。
+- 使用 `xq_codex_update` 时，请确认 Node.js 和 npm 可用，并核对全局安装目录。
 
 ```powershell
 node --version
@@ -120,24 +118,23 @@ npm.cmd prefix -g
 
 ### 2. 部署脚本
 
-**升级已有配置时**，先备份两个 `$PROFILE` 和 `xq_common.ps1`，保留自定义代理地址、快捷函数及 `xq_wintun` 加载语句。将新版 `xq_codex_update` 合并到共享脚本，并删除旧 PowerShell 7 入口中同名的函数定义。只更新共享脚本会让旧入口在加载后再次覆盖该函数。
+**升级已有配置时**，先备份 `$PROFILE` 和 `xq_common.ps1`，保留自定义代理地址、快捷函数及 `xq_wintun` 加载语句。将新版 `xq_codex_update` 合并到 `xq_common.ps1`，并确保 `$PROFILE` 中没有同名的旧函数定义（否则加载后会覆盖共享函数）。
 
 **首次部署时**，在仓库根目录执行以下命令。`Copy-Item` 会覆盖同名文件，已有配置时请按上面的步骤合并。
 
 ```powershell
 $docs = [Environment]::GetFolderPath("MyDocuments")
-New-Item -ItemType Directory -Force -Path "$docs\PowerShell", "$docs\WindowsPowerShell" | Out-Null
+New-Item -ItemType Directory -Force -Path "$docs\PowerShell" | Out-Null
 
 Copy-Item "WIKI\WIN_PROXY\scripts\xq_common.ps1"   "$docs\PowerShell\xq_common.ps1"
 Copy-Item "WIKI\WIN_PROXY\scripts\profile.ps7.ps1" "$docs\PowerShell\Microsoft.PowerShell_profile.ps1"
-Copy-Item "WIKI\WIN_PROXY\scripts\profile.ps5.ps1" "$docs\WindowsPowerShell\Microsoft.PowerShell_profile.ps1"
 ```
 
-若代理端口不是 `3066`，修改 `Documents\PowerShell\xq_common.ps1` 中的 `$XqProxyPort` 即可（PS 7、PS 5.1 与 `xq_codex_update` 同步生效）。
+若代理端口不是 `3066`，修改 `Documents\PowerShell\xq_common.ps1` 中的 `$XqProxyPort` 即可（代理开关与 `xq_codex_update` 同步生效）。
 
 ### 3. 重载与本地自检
 
-在 PowerShell 7 和 Windows PowerShell 5.1 中分别执行：
+在 PowerShell 7 中执行：
 
 ```powershell
 . $PROFILE
@@ -153,17 +150,16 @@ Get-Culture
 
 ### 4. 验证 Codex 更新命令
 
-在两个版本的 PowerShell 中分别重载 `$PROFILE` 后执行以下命令。第一条输出应指向 `Documents\PowerShell\xq_common.ps1`。第二条需要可用的代理，检查期间不会安装组件或重启 daemon。
+在 PowerShell 7 中重载 `$PROFILE` 后执行以下命令。第一条输出应指向 `Documents\PowerShell\xq_common.ps1`。第二条需要可用的代理，检查期间不会安装组件或重启 daemon。
 
 ```powershell
 (Get-Command xq_codex_update).ScriptBlock.File
 xq_codex_update -Check
 ```
 
-修改模板后，可在仓库根目录运行[离线回归测试](../../tests/test_win_proxy.ps1)。测试模拟发布源、安装和重启，使用临时命令输出验证状态判断。
+修改模板后，可在仓库根目录运行[离线回归测试](../../tests/test_win_proxy.ps1)。测试模拟发布源、安装脚本验签回退、按需安装与重启确认，同时核对环境变量还原、版本格式校验和跨行凭据脱敏。
 
 ```powershell
-powershell.exe -NoProfile -NonInteractive -File .\tests\test_win_proxy.ps1
 pwsh.exe -NoProfile -NonInteractive -File .\tests\test_win_proxy.ps1
 ```
 
@@ -179,11 +175,9 @@ pwsh.exe -NoProfile -NonInteractive -File .\tests\test_win_proxy.ps1
 
 ## 本机验证记录
 
-### 2026-12-14 · Codex 更新命令
+### 2026-12-14 · 纯 PowerShell 7 精简与 Codex 更新命令
 
-在 Windows PowerShell `5.1.26100.9818` 和 PowerShell `7.6.11` 中直接加载仓库共享脚本，分别执行 `xq_codex_update -Check`。CLI、npm 最新版、已安装的 daemon、官方稳定版和运行版本均为 `0.177.4`。两个入口和共享脚本均通过语法及 BOM 检查，代理重复开启和关闭后的语言还原也通过了检查。
-
-两个版本均通过离线回归测试，覆盖发布源回退、按组件更新、跳过降级、重启确认、版本校验、标准错误与 JSON 分离及跨行凭据脱敏。安装和重启使用模拟命令，本次没有执行真实升级或重启。
+按 KISS 原则移除 Windows PowerShell 5.1 兼容分支与 `profile.ps5.ps1`，`xq_codex_update` 改用 PowerShell 7 原生 `[semver]` 与 `"$PSHOME\pwsh.exe"`。在 PowerShell `7.6.11` 中加载 `xq_common.ps1` 执行 `xq_codex_update -Check` 通过，离线测试覆盖代理开关快照还原、错误摘要脱敏、异常版本回退、模拟全新安装、安装脚本主源未签名回退 GitHub、重启确认与版本校验。
 
 ### 2026-12-12 · 窗口代理与初版更新命令
 

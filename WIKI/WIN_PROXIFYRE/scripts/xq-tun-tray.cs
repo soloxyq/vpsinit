@@ -112,12 +112,6 @@ namespace XqWinTunTray
             return Path.Combine(localApp, @"xq-wintun\xq-tun-run.exe");
         }
 
-        public static string GetXqCommonPs1Path()
-        {
-            string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-            return Path.Combine(docs, @"PowerShell\xq_common.ps1");
-        }
-
         public static string GetControlScriptPath()
         {
             string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -550,7 +544,6 @@ namespace XqWinTunTray
         private readonly TextBox _portBox;
         private readonly Button _probeBtn;
         private readonly Label _probeResultLabel;
-        private readonly CheckBox _syncPsCheck;
         private readonly TabControl _tabs;
         private readonly TabPage _appTab;
         private readonly TabPage _excludeTab;
@@ -609,7 +602,7 @@ namespace XqWinTunTray
             upGrid.Dock = DockStyle.Top;
             upGrid.AutoSize = true;
             upGrid.ColumnCount = 6;
-            upGrid.RowCount = 3;
+            upGrid.RowCount = 2;
             upGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             upGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 160F));
             upGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -681,14 +674,6 @@ namespace XqWinTunTray
             _probeResultLabel.Text = "可点击探测验证 SOCKS5 TCP / UDP ASSOCIATE 及当前节点出口 IP";
             _probeResultLabel.ForeColor = Color.DimGray;
             probeRow.Controls.Add(_probeResultLabel);
-
-            _syncPsCheck = new CheckBox();
-            _syncPsCheck.AutoSize = true;
-            _syncPsCheck.Checked = File.Exists(Program.GetXqCommonPs1Path());
-            _syncPsCheck.Enabled = File.Exists(Program.GetXqCommonPs1Path());
-            _syncPsCheck.Text = "保存时同步更新 PowerShell 共享配置 (xq_common.ps1 的 $XqProxyHost / $XqProxyPort)";
-            upGrid.SetColumnSpan(_syncPsCheck, 6);
-            upGrid.Controls.Add(_syncPsCheck, 0, 2);
 
             // 3. Rules group: 列表页按行编辑代理程序与排除列表，高级页保留完整 JSON
             GroupBox rulesGroup = new GroupBox();
@@ -1120,46 +1105,16 @@ namespace XqWinTunTray
                 return;
             }
 
-            string h;
-            int p;
-            bool epParsed = ConfigHelper.TrySplitEndpoint(validEp, out h, out p);
-
             _footerStatus.Text = "正在写入配置并重启 ProxiFyreService ...";
             string applyErr;
             if (ConfigHelper.SaveAndReloadElevated(_jsonEditor.Text, out applyErr))
             {
                 _savedText = _jsonEditor.Text;
-                string syncNote = string.Empty;
-                if (epParsed && _syncPsCheck.Checked && File.Exists(Program.GetXqCommonPs1Path()))
-                {
-                    ProbeResult cap = ConfigHelper.ProbeLocalCapabilities(h, p, 1500);
-                    if (cap.Socks5Tcp && cap.HttpProxy)
-                    {
-                        string psErr;
-                        if (ConfigHelper.TryUpdateXqCommonPs1(Program.GetXqCommonPs1Path(), h, p, out psErr))
-                        {
-                            syncNote = "\n已同步更新 xq_common.ps1 (新开终端自动生效，旧终端执行 . $PROFILE 生效)。";
-                        }
-                        else
-                        {
-                            MessageBox.Show("服务已重载，但同步更新 xq_common.ps1 失败:\n" + psErr, "警告", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                        }
-                    }
-                    else if (cap.Socks5Tcp && !cap.HttpProxy)
-                    {
-                        syncNote = "\n注意: 检测到 " + validEp + " 为纯 SOCKS5 端口（不支持 HTTP 代理），未覆盖 xq_common.ps1 以免影响普通窗口 xq_setproxy / xq_codex_update。";
-                    }
-                    else
-                    {
-                        syncNote = "\n注意: 当前未能连通 " + validEp + " 确认 HTTP 代理协议支持 (" + (cap.Error ?? "不可达") + ")，未覆盖 xq_common.ps1。";
-                    }
-                }
-
                 _ctx.RefreshCurrentEndpoint();
                 UpdateServiceStatusBanner(Program.IsServiceRunning(), validEp);
                 _footerStatus.Text = "已保存并成功重载 (" + DateTime.Now.ToString("HH:mm:ss") + ")";
                 MessageBox.Show(
-                    "app-config.json 已保存，ProxiFyreService 重载成功！" + syncNote,
+                    "app-config.json 已保存，ProxiFyreService 重载成功！",
                     "应用成功",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
@@ -2263,24 +2218,6 @@ namespace XqWinTunTray
             finally
             {
                 NativeMethods.CloseHandle(handle);
-            }
-        }
-
-        public static bool TryUpdateXqCommonPs1(string ps1Path, string host, int port, out string error)
-        {
-            error = null;
-            try
-            {
-                string text = File.ReadAllText(ps1Path, Encoding.UTF8);
-                text = Regex.Replace(text, "(?m)^(\\$XqProxyHost\\s*=\\s*\")([^\"]*)(\")", "${1}" + host + "${3}");
-                text = Regex.Replace(text, "(?m)^(\\$XqProxyPort\\s*=\\s*)(\\d+)", "${1}" + port.ToString());
-                File.WriteAllText(ps1Path, text, new UTF8Encoding(true));
-                return true;
-            }
-            catch (Exception ex)
-            {
-                error = ex.Message;
-                return false;
             }
         }
 

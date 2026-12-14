@@ -506,12 +506,19 @@ class Args {
             "$prefix-denied", [ref]$created, $security)
         $fake.LateName = $null
         $fake.Calls = 0
+        # Some sandboxes ignore the event's ACL; the case proves nothing where this session can still open it.
+        $probe = $null
+        # A denied open throws instead of returning false.
+        $deniedSkipped = try { [Threading.EventWaitHandle]::TryOpenExisting("$prefix-denied", [ref]$probe) } catch { $false }
+        if ($probe) { $probe.Dispose() }
         try {
-            try { $signalled = Invoke-ShowSignal "$prefix-denied" 5000 }
-            catch { throw "An event without access rights raised an error: $_" }
-            if ($signalled) { throw 'An event without access rights was reported as signalled' }
-            # Waiting cannot help here, so the script gives up at once: a wait would look at the process list.
-            if ($fake.Calls) { throw "An event without access rights was waited for ($($fake.Calls) checks)" }
+            if (-not $deniedSkipped) {
+                try { $signalled = Invoke-ShowSignal "$prefix-denied" 5000 }
+                catch { throw "An event without access rights raised an error: $_" }
+                if ($signalled) { throw 'An event without access rights was reported as signalled' }
+                # Waiting cannot help here, so the script gives up at once: a wait would look at the process list.
+                if ($fake.Calls) { throw "An event without access rights was waited for ($($fake.Calls) checks)" }
+            }
         } finally {
             $denied.Dispose()
         }
@@ -535,6 +542,7 @@ class Args {
         if ($readyEvent) { $readyEvent.Dispose() }
         if ($fake.LateEvent) { $fake.LateEvent.Dispose() }
     }
+    if ($deniedSkipped) { Write-Output 'SKIP denied show event (this session can open an event its ACL denies)' }
     Write-Output 'PASS tray show event name, default waits and result, late event, denied event, early stop after the tray exits, foreground rights first and no handle left'
 }
 

@@ -1,6 +1,6 @@
 ﻿#requires -Version 7.3
 # PowerShell 7 窗口级代理配置与 Codex 更新命令
-# 修改端口只需改下方 $XqProxyPort (与 xq_wintun 托盘同步功能兼容)
+# 修改端口只需改下方 $XqProxyPort
 
 # 本地代理 (Karing)，xq_setproxy / xq_proxyon / xq_codex_update 共用
 $XqProxyHost = "127.0.0.1"

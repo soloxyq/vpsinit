@@ -6,7 +6,7 @@
 
 ## 文件布局与配套脚本
 
-PowerShell 7 的 `$PROFILE` 加载同目录下的 `xq_common.ps1`。代理开关和 Codex 更新命令共用这份配置，换端口只需改 `$XqProxyPort` 一处（同时支持由 `xq_wintun` 状态托盘联动更新）。
+PowerShell 7 的 `$PROFILE` 加载同目录下的 `xq_common.ps1`。代理开关和 Codex 更新命令共用这份配置，换端口只需改 `$XqProxyPort` 一处。
 
 | 仓库模板 | 本机部署路径 | 用途 |
 | --- | --- | --- |

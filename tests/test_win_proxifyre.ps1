@@ -137,13 +137,23 @@ class Args {
         }
         & $compiler /nologo /warn:4 /target:exe /out:$exe (Join-Path $scripts 'xq-tun-run.cs')
         if ($LASTEXITCODE) { throw 'Launcher compilation failed' }
+        # The tray menu needs the control script; the installer must deploy it next to the two exe files.
+        $installer = Get-Content -LiteralPath (Join-Path $scripts 'install.ps1') -Raw
+        if ($installer -notmatch 'Copy-Item -LiteralPath \$sourceScript -Destination \$controlScript') {
+            throw 'install.ps1 no longer deploys xq_wintun.ps1'
+        }
+        # The launcher has no default shell; without a program it must refuse instead of starting one.
+        & $exe 2>$null
+        if ($LASTEXITCODE -ne 2) { throw "Launcher without a program returned $LASTEXITCODE" }
+        & $exe '--' 2>$null
+        if ($LASTEXITCODE -ne 2) { throw "Launcher with only -- returned $LASTEXITCODE" }
         # Use the Framework compiler for System.Web.Extensions. Never run the tray's UI entry point.
         & $compiler /nologo /warn:4 /target:exe /main:TrayTests `
             /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /r:System.Web.Extensions.dll `
             /out:$trayExe (Join-Path $scripts 'xq-tun-tray.cs') (Join-Path $PSScriptRoot 'test_win_tray.cs')
         if ($LASTEXITCODE) { throw 'Tray compilation failed' }
         [IO.File]::WriteAllText($casesFile, (ConvertTo-Json -InputObject $trayCases -Compress))
-        & $trayExe $casesFile
+        & $trayExe $casesFile (Join-Path $scripts 'xq_wintun.ps1')
         if ($LASTEXITCODE) { throw 'Tray behavior tests failed' }
         & $compiler /nologo /warn:4 /target:exe /out:$echoExe $source
         if ($LASTEXITCODE) { throw 'Argument helper compilation failed' }

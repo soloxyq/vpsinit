@@ -62,47 +62,27 @@ namespace XqWinTun
             return command.ToString();
         }
 
-        private static string ResolveDefaultShell()
-        {
-            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
-            foreach (string dir in pathEnv.Split(Path.PathSeparator))
-            {
-                if (string.IsNullOrWhiteSpace(dir)) continue;
-                try
-                {
-                    string candidate = Path.Combine(dir.Trim(), "pwsh.exe");
-                    if (File.Exists(candidate)) return candidate;
-                }
-                catch { }
-            }
-            return Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-        }
-
         private static int Main(string[] args)
         {
             // Keep parent anchor alive when Ctrl+C is pressed in interactive child tools.
             Console.CancelKeyPress += (sender, e) => { e.Cancel = true; };
 
             int start = (args.Length > 0 && args[0] == "--") ? 1 : 0;
-            string fileName;
-            string argString;
-
             if (args.Length <= start)
             {
-                fileName = ResolveDefaultShell();
-                argString = "-NoLogo";
+                // Callers always name the program, e.g. xq_wintun passes pwsh.exe explicitly.
+                Console.Error.WriteLine("Usage: xq-tun-run.exe [--] <program> [args...]");
+                return 2;
             }
-            else
+
+            string fileName = args[start];
+            var sb = new StringBuilder();
+            for (int i = start + 1; i < args.Length; ++i)
             {
-                fileName = args[start];
-                var sb = new StringBuilder();
-                for (int i = start + 1; i < args.Length; ++i)
-                {
-                    if (sb.Length > 0) sb.Append(' ');
-                    sb.Append(QuoteArg(args[i]));
-                }
-                argString = sb.ToString();
+                if (sb.Length > 0) sb.Append(' ');
+                sb.Append(QuoteArg(args[i]));
             }
+            string argString = sb.ToString();
 
             var psi = new ProcessStartInfo
             {

@@ -29,9 +29,9 @@ xq_wintun shell / run  ──▶ xq-tun-run.exe (驻留父进程，屏蔽自身 
 
 | 文件 | 用途 |
 | --- | --- |
-| [scripts/xq-tun-run.cs](scripts/xq-tun-run.cs) | 驻留启动壳明文 C# 源码；安装时由 Windows 内置 `.NET Framework csc.exe` 编译到 `%LOCALAPPDATA%\xq-wintun\xq-tun-run.exe`，注入 `XQ_WINTUN_ACTIVE=1` 与 `XQ_WINTUN_ROOT_PID` |
+| [scripts/xq-tun-run.cs](scripts/xq-tun-run.cs) | 驻留启动壳明文 C# 源码；安装时由 Windows 内置 `.NET Framework csc.exe` 编译到 `%LOCALAPPDATA%\xq-wintun\xq-tun-run.exe`，注入 `XQ_WINTUN_ACTIVE=1` 与 `XQ_WINTUN_ROOT_PID`。必须指定要启动的程序，不带参数时直接报错退出（退出码 `2`），不再自动打开默认 shell |
 | [scripts/xq-tun-tray.cs](scripts/xq-tun-tray.cs) | 托盘与配置窗口，提供代理程序、排除列表、高级 JSON 三个标签页，支持选择运行中的进程、程序文件或文件夹，保存时校验配置并重启服务 |
-| [scripts/install.ps1](scripts/install.ps1) | 安装与配置器：`-Check` 只读预检；正式运行经本地代理下载固定版本的 `Windows.Packet.Filter.3.6.2.1.x64.msi` 与 `ProxiFyre-2.10.0-win-x64.msi`，强制核对字节长度、固定 SHA-256 及 WinpkFilter 的 Authenticode 签名，编译启动壳与状态托盘并单次 UAC 提权完成安装与 `app-config.json` 写入 |
+| [scripts/install.ps1](scripts/install.ps1) | 安装与配置器：`-Check` 只读预检；正式运行经本地代理下载固定版本的 `Windows.Packet.Filter.3.6.2.1.x64.msi` 与 `ProxiFyre-2.10.0-win-x64.msi`，强制核对字节长度、固定 SHA-256 及 WinpkFilter 的 Authenticode 签名，编译启动壳与状态托盘、部署控制脚本 `xq_wintun.ps1`，并单次 UAC 提权完成安装与 `app-config.json` 写入 |
 | [scripts/xq_wintun.ps1](scripts/xq_wintun.ps1) | 日常控制函数 `xq_wintun`（PowerShell 7.3+），支持 `on` / `off`（仅开关后台服务）、`status`、`ui`、`shell [-US/-SG] [-NoEnv]`、`run [-NoEnv] <cmd>`、`start [-NoEnv] <exe>` |
 | [scripts/verify.ps1](scripts/verify.ps1) | 6 项真机对照验收脚本：强制校验单行合法 IPv4 响应防异常假阳性；只读对比普通进程与 `-NoEnv` 代理会话的裸 TCP 出口、裸 UDP STUN 出口、公网 IPv6 连通与阻断（宿主机本身无可用公网 IPv6 时标 `UNVERIFIED`）、对默认网关的 `bypassLan` 探测结果（网关既不回 HTTP 也不拒绝关闭端口时标 `UNVERIFIED`）及三级子进程树继承；公网 IP 自动脱敏显示 |
 | [scripts/uninstall.ps1](scripts/uninstall.ps1) | 一键卸载与回退：停止服务与托盘、卸载 `ProxiFyre` MSI（自动移除服务与 2 条入站防火墙规则）、清理本地启动壳与托盘编译产物，**默认保留 `C:\Program Files\ProxiFyre` 下的配置、备份与日志**（加 `-PurgeConfig` 才一并清除）；加 `-RemoveDriver` 一并卸载 `Windows Packet Filter`，加 `-RestoreProxifier` 恢复启动 `ProxifierDrv` |
@@ -65,15 +65,11 @@ pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\install.ps1 -StopProxifier -S
 pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\verify.ps1
 ```
 
-4. **（可选）接入日常 PowerShell `$PROFILE`**：
+4. **确认控制脚本并（可选）接入日常 PowerShell `$PROFILE`**：
 
-正式安装会把两个 exe 编译到 `%LOCALAPPDATA%\xq-wintun`。要让日常窗口也能加载控制函数，请另行复制脚本。已有同名文件时先核对本地改动。
+正式安装会把两个 exe 编译到 `%LOCALAPPDATA%\xq-wintun`，并把仓库中的 `xq_wintun.ps1` 复制到同一目录。托盘右键的终端菜单依赖这份脚本，不是可选项。目标位置已有内容不同的脚本时，安装器会先备份为 `xq_wintun.ps1.bak` 再覆盖。
 
-```powershell
-Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "$env:LOCALAPPDATA\xq-wintun\xq_wintun.ps1"
-```
-
-在 `$PROFILE` 或由它加载的 `Documents\PowerShell\xq_common.ps1` 末尾加入下列代码，放在 oh-my-posh 初始化之后。已有加载语句时只保留一处。
+接入 `$PROFILE` 是可选步骤，作用是让日常窗口也能直接使用 `xq_wintun` 命令。在 `$PROFILE` 或由它加载的 `Documents\PowerShell\xq_common.ps1` 末尾加入下列代码，放在 oh-my-posh 初始化之后。已有加载语句时只保留一处。
 
 ```powershell
 if (Test-Path -LiteralPath "$env:LOCALAPPDATA\xq-wintun\xq_wintun.ps1" -PathType Leaf) {
@@ -102,11 +98,15 @@ xq_wintun start "D:\...\Code.exe"       # 后台启动 GUI/IDE 进透明代理�
 
 运行 npm 命令时直接传命令名即可。对于 `.cmd` 和 `.bat`，`run`、`start` 都按独立参数传给批处理入口。在 PowerShell 中用单引号包住含特殊字符的参数，例如 `'https://example.com/?a=1&b=2'`。含内嵌双引号、换行或空字符的批处理参数会被拒绝，此时请直接调用目标 `.exe`。显式调用 `cmd.exe /c` 时，命令解释器仍按自己的语法解析命令。
 
-启动壳和托盘分别由 `xq-tun-run.cs` 和 `xq-tun-tray.cs` 编译。更新这两份源码后需部署对应的 exe。只更新控制函数时，按上面的加载路径更新 `xq_wintun.ps1` 并重载 `$PROFILE` 即可。
+启动壳和托盘分别由 `xq-tun-run.cs` 和 `xq-tun-tray.cs` 编译。托盘只接受带有匹配标记 `# xq_wintun-tray-api: 1` 的控制脚本，旧版脚本会静默忽略 `-US`/`-SG`，托盘遇到时会弹窗拒绝启动。因此更新托盘时，要把 `xq_wintun.ps1` 一并复制到 `%LOCALAPPDATA%\xq-wintun`。只更新控制函数时，复制脚本并重载 `$PROFILE` 即可。
+
+```powershell
+Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "$env:LOCALAPPDATA\xq-wintun\xq_wintun.ps1"
+```
 
 ### 为 PowerShell 7 子窗口指定时区和语言
 
-从普通 PowerShell 7 窗口执行 `xq_wintun shell -US` 或 `xq_wintun shell -SG`（服务尚未启动时先执行 `xq_wintun on`）。两个地区参数互斥；已在 `[TUN]` 窗口时，先输入 `exit` 返回原窗口再选择地区。
+从普通 PowerShell 7 窗口执行 `xq_wintun shell -US` 或 `xq_wintun shell -SG`（服务尚未启动时先执行 `xq_wintun on`），也可以在托盘右键「打开透明代理终端」子菜单中选择地区。两个地区参数互斥；已在 `[TUN]` 窗口时，先输入 `exit` 返回原窗口再选择地区。地区只决定时区和语言，出口 IP 所在国家仍由 Karing 当前节点决定。
 
 | 参数 | 时区 | PowerShell 语言与区域 | `LANG`、`LC_ALL`、`LC_CTYPE` | 提示符与标题标签 |
 | --- | --- | --- | --- | --- |
@@ -128,7 +128,7 @@ xq_wintun start "D:\...\Code.exe"       # 后台启动 GUI/IDE 进透明代理�
   2. **单规则编辑**。在「代理程序」或「排除列表」页点「添加程序文件...」「添加运行中的进程...」「添加文件夹...」，也可手动输入进程名、路径或通配模式。文件夹包含子目录。添加系统目录或可能匹配终端宿主的条目时会提示确认。「移除所选」会一并清除同一列表中仅大小写不同的重复项。启动壳必须保留。
   3. **校验与保存**。「高级 (JSON)」可编辑完整配置并单独校验。`excludes` 可省略或使用空数组，提供时必须是非空白字符串组成的数组，字段名须小写。普通页地址或端口无效时会阻止保存。关闭窗口或重新读取磁盘前会检查未保存的编辑，包括仍在输入中的端口。
   4. **应用改动**。点击「保存并刷新重加载」后，授权写入配置并重启 `ProxiFyreService`。服务重载失败时会报错，新配置可能已写入磁盘。成功后，仍匹配规则的进程新建连接时使用最新出口。已有连接、显式代理设置及父进程链已断开的会话可能需要重新启动。
-  5. **右键托盘菜单**：支持一键打开透明代理终端（与命令行共用完整的服务+规则+上游握手三道门禁）、仅重启服务重载、唤起官方完整 `ProxiFyreUI.exe`（查看实时日志流等）及一键关闭 `xq_wintun`。
+  5. **右键托盘菜单**：「打开透明代理终端」子菜单提供「默认」「US」「SG」三项，分别在新窗口执行 `xq_wintun shell`、`xq_wintun shell -US`、`xq_wintun shell -SG`，地区设置和启动前检查与命令行完全一致。托盘用 `pwsh.exe` 加载 `%LOCALAPPDATA%\xq-wintun\xq_wintun.ps1`，找不到 PowerShell 7、找不到该脚本或脚本版本不匹配时会弹窗报错。新窗口不继承托盘进程可能带有的会话标记和地区变量，子会话结束后窗口随之关闭。另有仅重启服务重载、唤起官方完整 `ProxiFyreUI.exe`（查看实时日志流等）及一键关闭 `xq_wintun`。
 
 ### 让 VS Code 或其他 IDE 整个进入 `xq_wintun`
 
@@ -160,7 +160,7 @@ pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\uninstall.ps1 -RemoveDriver -
 
 ## 离线回归测试
 
-在仓库根目录使用 PowerShell 7.3 或更高版本运行[离线测试](../../tests/test_win_proxifyre.ps1)。测试模拟服务，在临时目录编译启动壳与状态托盘，检查服务开关、地区会话和提示符、父窗口环境恢复以及批处理和原生命令的参数传递。[托盘行为测试](../../tests/test_win_tray.cs)与 PowerShell 共用配置样例，核对两端的校验结果，并检查端口、配置修复、列表编辑和启动壳保护等行为。
+在仓库根目录使用 PowerShell 7.3 或更高版本运行[离线测试](../../tests/test_win_proxifyre.ps1)。测试模拟服务，在临时目录编译启动壳与状态托盘，检查服务开关、地区会话和提示符、父窗口环境恢复以及批处理和原生命令的参数传递。[托盘行为测试](../../tests/test_win_tray.cs)与 PowerShell 共用配置样例，核对两端的校验结果，并检查端口、配置修复、列表编辑和启动壳保护等行为；还会用真实 `pwsh` 执行右键子菜单拼出的命令行（脚本路径含空格、直单引号和 `‘ ’ ‚ ‛` 等弯单引号），核对地区参数、环境变量清理和脚本版本标记。
 
 ```powershell
 pwsh.exe -NoProfile -File .\tests\test_win_proxifyre.ps1

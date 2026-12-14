@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -116,6 +117,68 @@ namespace XqWinTunTray
             string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
             return Path.Combine(docs, @"PowerShell\xq_common.ps1");
         }
+
+        public static string GetControlScriptPath()
+        {
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            return Path.Combine(localApp, @"xq-wintun\xq_wintun.ps1");
+        }
+
+        public static string FindPwsh()
+        {
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+            foreach (string dir in pathEnv.Split(Path.PathSeparator))
+            {
+                if (string.IsNullOrWhiteSpace(dir)) continue;
+                try
+                {
+                    string candidate = Path.Combine(dir.Trim(), "pwsh.exe");
+                    if (File.Exists(candidate)) return candidate;
+                }
+                catch { }
+            }
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string fallback = Path.Combine(programFiles, @"PowerShell\7\pwsh.exe");
+            return File.Exists(fallback) ? fallback : null;
+        }
+
+        // 托盘只拼命令，地区设置与启动前检查都由 xq_wintun shell 完成。
+        public static string BuildShellArguments(string scriptPath, string region)
+        {
+            if (region != "" && region != "US" && region != "SG")
+                throw new ArgumentException("Unsupported region: " + region);
+            // PowerShell 把 ' ‘ ’ ‚ ‛ 都当作单引号，每个都要加倍转义。
+            string quoted = Regex.Replace(scriptPath, "['\u2018\u2019\u201A\u201B]", "$0$0");
+            string command = ". '" + quoted + "'; xq_wintun shell";
+            if (region != "") command += " -" + region;
+            return "-NoLogo -NoProfile -Command \"" + command + "\"";
+        }
+
+        // 旧版脚本会静默忽略 -US/-SG，只接受带匹配标记的脚本。
+        public const string TrayApiMarker = "# xq_wintun-tray-api: 1";
+
+        public static bool IsControlScriptCompatible(string path)
+        {
+            try
+            {
+                foreach (string line in File.ReadAllLines(path))
+                    if (line.Trim() == TrayApiMarker) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        // 托盘可能是从 [TUN] 会话里启动的，新终端不能继承会话标记和地区变量。
+        public static void PrepareShellEnvironment(StringDictionary env)
+        {
+            env.Remove("XQ_WINTUN_ACTIVE");
+            env.Remove("XQ_WINTUN_ROOT_PID");
+            if (env.ContainsKey("XQ_WINTUN_REGION"))
+            {
+                foreach (string name in new[] { "XQ_WINTUN_REGION", "TZ", "LANG", "LC_ALL", "LC_CTYPE" })
+                    env.Remove(name);
+            }
+        }
     }
 
     internal sealed class TrayApplicationContext : ApplicationContext
@@ -147,7 +210,11 @@ namespace XqWinTunTray
             editItem.Font = new Font(menu.Font, FontStyle.Bold);
             menu.Items.Add(editItem);
 
-            menu.Items.Add(new ToolStripMenuItem("打开透明代理终端 (xq_wintun shell)", null, OnOpenShell));
+            ToolStripMenuItem shellMenu = new ToolStripMenuItem("打开透明代理终端 (xq_wintun shell)");
+            shellMenu.DropDownItems.Add(new ToolStripMenuItem("默认 (继承当前时区与语言)", null, OnOpenShellDefault));
+            shellMenu.DropDownItems.Add(new ToolStripMenuItem("US · 洛杉矶时区 · 英文 (-US)", null, OnOpenShellUS));
+            shellMenu.DropDownItems.Add(new ToolStripMenuItem("SG · 新加坡时区 · 中文 (-SG)", null, OnOpenShellSG));
+            menu.Items.Add(shellMenu);
             menu.Items.Add(new ToolStripMenuItem("刷新重加载配置 (Restart Service)", null, OnReloadService));
             menu.Items.Add(new ToolStripMenuItem("官方可视化管理器 (ProxiFyreUI)...", null, OnOpenOfficialUi));
             menu.Items.Add(new ToolStripSeparator());
@@ -281,7 +348,11 @@ namespace XqWinTunTray
             _configForm.Activate();
         }
 
-        private void OnOpenShell(object sender, EventArgs e)
+        private void OnOpenShellDefault(object sender, EventArgs e) { OpenShell(""); }
+        private void OnOpenShellUS(object sender, EventArgs e) { OpenShell("US"); }
+        private void OnOpenShellSG(object sender, EventArgs e) { OpenShell("SG"); }
+
+        private void OpenShell(string region)
         {
             string launcher = Program.GetLauncherPath();
             if (!File.Exists(launcher))
@@ -322,13 +393,33 @@ namespace XqWinTunTray
                 return;
             }
 
+            string pwsh = Program.FindPwsh();
+            if (pwsh == null)
+            {
+                MessageBox.Show("未找到 PowerShell 7 (pwsh.exe)，无法打开代理终端。", "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            string script = Program.GetControlScriptPath();
+            if (!File.Exists(script))
+            {
+                MessageBox.Show("未找到控制脚本: " + script + "\n请重新运行 install.ps1，或从仓库复制 xq_wintun.ps1 后重试。", "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            if (!Program.IsControlScriptCompatible(script))
+            {
+                MessageBox.Show("控制脚本与托盘版本不匹配（旧版脚本不支持 -US/-SG）: " + script + "\n请重新运行 install.ps1，或从仓库复制最新的 xq_wintun.ps1 后重试。", "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
             try
             {
                 _lastEndpoint = liveEp;
                 RefreshCurrentEndpoint();
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = launcher;
+                psi.FileName = pwsh;
+                psi.Arguments = Program.BuildShellArguments(script, region);
                 psi.UseShellExecute = false;
+                Program.PrepareShellEnvironment(psi.EnvironmentVariables);
                 // 上游探测期间服务可能重启，启动终端前再次读取实际状态。
                 if (!Program.IsServiceRunning())
                 {

@@ -124,7 +124,7 @@ foreach ($pkg in @($WinpkMsi, $ProxiFyreMsi)) {
     }
 }
 
-Write-Host "=== 3. 编译驻留启动壳 xq-tun-run.exe 与状态托盘 xq-tun-tray.exe ===" -ForegroundColor Cyan
+Write-Host "=== 3. 编译驻留启动壳与状态托盘，部署控制脚本 xq_wintun.ps1 ===" -ForegroundColor Cyan
 $launcherDir = Join-Path $env:LOCALAPPDATA "xq-wintun"
 New-Item -ItemType Directory -Force -Path $launcherDir | Out-Null
 $launcherExe = Join-Path $launcherDir "xq-tun-run.exe"
@@ -148,6 +148,17 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $trayExe)) {
     throw "编译 xq-tun-tray.exe 失败 (exit code $LASTEXITCODE)"
 }
 Write-Host "  [PASS] 已生成: $trayExe"
+
+# 托盘的终端菜单要加载这份脚本，必须和刚编译的托盘同步更新。
+$sourceScript  = Join-Path $PSScriptRoot "xq_wintun.ps1"
+$controlScript = Join-Path $launcherDir "xq_wintun.ps1"
+if ((Test-Path -LiteralPath $controlScript) -and
+    (Get-FileHash -LiteralPath $controlScript).Hash -ne (Get-FileHash -LiteralPath $sourceScript).Hash) {
+    Copy-Item -LiteralPath $controlScript -Destination "$controlScript.bak" -Force
+    Write-Host "  [INFO] 原控制脚本与仓库版本不同，已备份到: $controlScript.bak"
+}
+Copy-Item -LiteralPath $sourceScript -Destination $controlScript -Force
+Write-Host "  [PASS] 已部署: $controlScript"
 
 Write-Host "=== 4. 生成 app-config.json 并执行提权安装 ===" -ForegroundColor Cyan
 $configObj = [ordered]@{

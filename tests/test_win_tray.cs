@@ -1,8 +1,10 @@
 // Compiled together with xq-tun-tray.cs so the offline tests use the real Framework helpers.
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using XqWinTunTray;
 
@@ -89,6 +91,63 @@ internal static class TrayTests
               ConfigHelper.FindShellHostMatch("editor.exe", false) == null, "Unexpected shell warning");
     }
 
+    // Run the exact command line the tray builds against a stub control script.
+    private static void CheckShellLaunch(string realScript)
+    {
+        bool rejected = false;
+        try { Program.BuildShellArguments("x.ps1", "JP"); } catch (ArgumentException) { rejected = true; }
+        Check(rejected, "Unsupported region accepted");
+        Check(Program.IsControlScriptCompatible(realScript), "Repository xq_wintun.ps1 lacks " + Program.TrayApiMarker);
+
+        string pwsh = Program.FindPwsh();
+        Check(pwsh != null, "pwsh.exe not found");
+        // PowerShell treats ' \u2018 \u2019 \u201a \u201b as single quotes; the path must survive all of them.
+        string dir = Path.Combine(Path.GetTempPath(),
+            "xq tray 'a' O\u2019Brien \u2018b\u2019 \u201ac\u201b " + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string stub = Path.Combine(dir, "xq_wintun.ps1");
+            File.WriteAllText(stub, "function xq_wintun { 'ARGS|' + ($args -join ' ') + '|' + $env:XQ_WINTUN_ACTIVE + '|' + $env:XQ_WINTUN_REGION + '|' + $env:TZ }");
+            Check(!Program.IsControlScriptCompatible(stub), "Script without the tray marker accepted");
+            // From a regional session: session markers and region variables must not leak.
+            Check(RunShell(pwsh, stub, "US", true) == "ARGS|shell -US|||", "US launch from a regional session");
+            Check(RunShell(pwsh, stub, "SG", true) == "ARGS|shell -SG|||", "SG launch from a regional session");
+            // Default launch from a plain tray keeps the inherited timezone.
+            Check(RunShell(pwsh, stub, "", false) == "ARGS|shell|||UTC", "Default launch keeps inherited TZ");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    private static string RunShell(string pwsh, string stub, string region, bool fromRegionalSession)
+    {
+        var psi = new ProcessStartInfo(pwsh, Program.BuildShellArguments(stub, region));
+        psi.UseShellExecute = false;
+        psi.RedirectStandardOutput = true;
+        psi.EnvironmentVariables["XQ_WINTUN_ACTIVE"] = "1";
+        psi.EnvironmentVariables["XQ_WINTUN_ROOT_PID"] = "1234";
+        psi.EnvironmentVariables["TZ"] = fromRegionalSession ? "PST8PDT" : "UTC";
+        if (fromRegionalSession) psi.EnvironmentVariables["XQ_WINTUN_REGION"] = "US";
+        else psi.EnvironmentVariables.Remove("XQ_WINTUN_REGION");
+        Program.PrepareShellEnvironment(psi.EnvironmentVariables);
+        using (Process p = Process.Start(psi))
+        {
+            // Read asynchronously so a hung pwsh cannot block before the timeout applies.
+            Task<string> output = p.StandardOutput.ReadToEndAsync();
+            if (!p.WaitForExit(30000))
+            {
+                try { p.Kill(); } catch { }
+                throw new Exception("pwsh timed out for region '" + region + "'");
+            }
+            string text = output.Result.Trim();
+            Check(p.ExitCode == 0, "pwsh failed for region '" + region + "': " + text);
+            return text;
+        }
+    }
+
     public static int Main(string[] args)
     {
         try
@@ -100,6 +159,8 @@ internal static class TrayTests
             CheckListEdits(serializer);
             CheckForm();
             Console.WriteLine("PASS tray list edits, launcher protection, endpoint, pending edits and shell warnings");
+            CheckShellLaunch(args[1]);
+            Console.WriteLine("PASS tray terminal submenu command lines and environment cleanup");
             return 0;
         }
         catch (Exception e)

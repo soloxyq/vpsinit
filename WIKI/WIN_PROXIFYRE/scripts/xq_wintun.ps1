@@ -1,4 +1,6 @@
 ﻿#requires -Version 7.3
+# xq_wintun-tray-api: 1
+# (上一行供托盘确认脚本支持 shell -US/-SG；托盘与本脚本的调用约定变化时同步修改两处)
 # ProxiFyre 单终端进程树透明代理控制函数 (Windows 11 原生，PowerShell 7.3+)
 # 用法:
 #   xq_wintun on                             # 开启后台 ProxiFyreService 与右下角托盘 (不自动进入子会话)

@@ -523,6 +523,13 @@ class Args {
     if (-not $trayEvent -or $nameParam.DefaultValue.Value -cne $trayEvent) {
         throw "Show event names differ: script '$($nameParam.DefaultValue.Value)', tray '$trayEvent'"
     }
+    $stopParam = (Get-Command Send-XqTrayStopNotice).ScriptBlock.Ast.Body.ParamBlock.Parameters |
+        Where-Object { $_.Name.VariablePath.UserPath -eq 'EventName' }
+    $trayStopEvent = [regex]::Match([IO.File]::ReadAllText((Join-Path $scripts 'xq-tun-tray.cs')),
+        'StopNoticeEventName\s*=\s*@"([^"]+)"').Groups[1].Value
+    if (-not $trayStopEvent -or $stopParam.DefaultValue.Value -cne $trayStopEvent) {
+        throw "Stop notice event names differ: script '$($stopParam.DefaultValue.Value)', tray '$trayStopEvent'"
+    }
     # The callers rely on the default wait, which the README gives as 3 seconds; the calls below all pass their own.
     foreach ($command in 'Send-XqTrayShowSignal', 'Start-XqDesktopProcess') {
         $timeout = (Get-Command $command).ScriptBlock.Ast.Body.ParamBlock.Parameters |
@@ -813,4 +820,205 @@ class Probe {
             if (Test-Path -LiteralPath $dir) { Start-Sleep -Milliseconds 200 }
         }
     }
+}
+
+# Verify stale-config detection (status & on), stop-notice event signaling on off, and Tab completion.
+& {
+    # 1. StopNotice single-boolean return, zero-wait when absent, and no leaked handle
+    $stopPrefix = 'Local\XqWinTunStopTest_' + [guid]::NewGuid().ToString('N')
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $absent = @(Send-XqTrayStopNotice -EventName "$stopPrefix-none")
+    if ($absent.Count -ne 1 -or $absent[0] -isnot [bool] -or $absent[0] -or $sw.ElapsedMilliseconds -gt 1000) {
+        throw "Unexpected absent stop-notice behavior: $($absent -join ',') ($($sw.ElapsedMilliseconds) ms)"
+    }
+    $stopEv = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, "$stopPrefix-live")
+    try {
+        $present = @(Send-XqTrayStopNotice -EventName "$stopPrefix-live")
+        if ($present.Count -ne 1 -or $present[0] -isnot [bool] -or -not $present[0] -or -not $stopEv.WaitOne(0)) {
+            throw 'Send-XqTrayStopNotice failed to signal live event'
+        }
+    } finally {
+        $stopEv.Dispose()
+    }
+    $leakedHandle = $null
+    if ([Threading.EventWaitHandle]::TryOpenExisting("$stopPrefix-live", [ref]$leakedHandle)) {
+        $leakedHandle.Dispose()
+        throw 'Send-XqTrayStopNotice leaked an open event handle'
+    }
+
+    # xq_wintun off signals stop notice before stopping a running service, AND still signals notice when already Stopped
+    # so a tray latched after an unexpected crash dismisses cleanly when the user runs xq_wintun off.
+    & {
+        $stopCalls = [System.Collections.Generic.List[string]]::new()
+        $svcState = [pscustomobject]@{ Status = 'Running' }
+        $svcState | Add-Member -MemberType ScriptMethod -Name Refresh -Value {}
+        $svcState | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value { param($t, $to) }
+        function Get-Service { $svcState }
+        function Send-XqTrayStopNotice { $stopCalls.Add('Notice'); $true }
+        function Invoke-XqServiceControl { param($Operation) $stopCalls.Add($Operation); if ($Operation -eq 'Stop') { $svcState.Status = 'Stopped' } }
+        $null = xq_wintun off 6>&1
+        if (($stopCalls -join ',') -cne 'Notice,Stop') { throw "Expected Notice,Stop when stopping running service, got $($stopCalls -join ',')" }
+        $null = xq_wintun off 6>&1
+        if (($stopCalls -join ',') -cne 'Notice,Stop,Notice') { throw "Already-stopped service must still send StopNotice to dismiss a latched tray, got $($stopCalls -join ',')" }
+    }
+
+    # Real Session 0 service creation time lookup via CIM (when CIM is accessible outside sandbox)
+    $cimRpc = try { Get-CimInstance -ClassName Win32_Service -Filter "Name='RpcSs'" -ErrorAction Stop } catch { $null }
+    if ($cimRpc -and $cimRpc.ProcessId -gt 0) {
+        $rpcStart = Get-XqServiceStartUtc -ServiceName 'RpcSs'
+        if ($null -eq $rpcStart -or $rpcStart -lt [datetime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)) {
+            throw "Get-XqServiceStartUtc failed on real Session 0 service RpcSs: $rpcStart"
+        }
+    }
+
+    # 2. Stale-config timestamp threshold & status / on reporting
+    $t0 = [datetime]::new(2026, 12, 15, 10, 0, 0, [DateTimeKind]::Utc)
+    if ((Test-XqConfigStale -ConfigWriteUtc $null -ServiceStartUtc $t0) -or
+        (Test-XqConfigStale -ConfigWriteUtc $t0 -ServiceStartUtc $null) -or
+        (Test-XqConfigStale -ConfigWriteUtc $t0 -ServiceStartUtc $t0) -or
+        (Test-XqConfigStale -ConfigWriteUtc $t0.AddMilliseconds(400) -ServiceStartUtc $t0) -or
+        -not (Test-XqConfigStale -ConfigWriteUtc $t0.AddMilliseconds(600) -ServiceStartUtc $t0)) {
+        throw 'Test-XqConfigStale threshold check failed'
+    }
+
+    # Real disk file gives ConfigWriteUtc in Test-XqProxiFyreConfig
+    $tmpCfg = Join-Path ([IO.Path]::GetTempPath()) ('xq-stale-' + [guid]::NewGuid().ToString('N') + '.json')
+    $tmpLauncher = Join-Path ([IO.Path]::GetTempPath()) ('xq-launcher-' + [guid]::NewGuid().ToString('N') + '.exe')
+    try {
+        [IO.File]::WriteAllText($tmpLauncher, '')
+        $validObj = [ordered]@{
+            bypassLan = $true
+            proxies = @([ordered]@{
+                enabled = $true
+                includeChildren = $true
+                appNames = @($tmpLauncher)
+                socks5ProxyEndpoint = '127.0.0.1:3066'
+                supportedProtocols = @('TCP', 'UDP')
+                supportedAddressFamilies = @('IPv4')
+            })
+        }
+        [IO.File]::WriteAllText($tmpCfg, (ConvertTo-Json -InputObject $validObj -Depth 5))
+        $realCheck = Test-XqProxiFyreConfig -ConfigPath $tmpCfg -LauncherPath $tmpLauncher
+        if (-not $realCheck.Valid -or $null -eq $realCheck.ConfigWriteUtc) {
+            throw 'Test-XqProxiFyreConfig did not populate ConfigWriteUtc for an existing file'
+        }
+    } finally {
+        Remove-Item -LiteralPath $tmpCfg, $tmpLauncher -Force -ErrorAction SilentlyContinue
+    }
+
+    & {
+        $mockSvcStatus = 'Running'
+        $mockSvcStart = $t0
+        $mockCfgWrite = $t0.AddSeconds(10)
+        function Get-Service {
+            param($Name)
+            if ($Name -eq 'ProxiFyreService') {
+                $s = [pscustomobject]@{ Status = $mockSvcStatus; StartType = 'Manual' }
+                $s | Add-Member -MemberType ScriptMethod -Name Refresh -Value {}
+                $s | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value {}
+                return $s
+            }
+            $null
+        }
+        function logman.exe {}
+        function Get-XqSessionProcess {}
+        function Start-XqTrayIfAvailable {}
+        function Get-XqServiceStartUtc { $mockSvcStart }
+        function Test-XqProxiFyreConfig {
+            [pscustomobject]@{
+                Valid = $true; Host = '127.0.0.1'; Port = 3066; Endpoint = '127.0.0.1:3066'
+                AddressFamilies = 'IPv4'; DnsMode = 'Direct'; AppCount = 1; ConfigWriteUtc = $mockCfgWrite
+            }
+        }
+        function Test-XqSocks5Upstream { [pscustomobject]@{ Socks5Tcp = $true; UdpAssociate = $true; RelayEndpoint = '127.0.0.1:3066' } }
+
+        $staleStatus = xq_wintun status 6>&1 | Out-String
+        if ($staleStatus -notmatch '规则配置\s*:\s*WARN.*需重启服务重载') {
+            throw "status failed to flag stale config: $staleStatus"
+        }
+        $staleOn = xq_wintun on 6>&1 | Out-String
+        if ($staleOn -notmatch '\[!\].*服务启动后已修改') {
+            throw "on failed to warn on stale running config: $staleOn"
+        }
+        function Enter-XqWinTunSubShell { throw 'shell must refuse when running service has not reloaded modified config' }
+        function Invoke-XqWinTunProcess { throw 'run/start must refuse when running service has not reloaded modified config' }
+        foreach ($blockedCmd in @(@('shell'), @('run', 'cmd.exe', '/c', 'echo'), @('start', 'cmd.exe'))) {
+            $blockedOut = xq_wintun @blockedCmd 6>&1 | Out-String
+            if ($blockedOut -notmatch '\[X\].*尚未重载') {
+                throw "Expected stale config refusal for $($blockedCmd -join ' '), got: $blockedOut"
+            }
+        }
+
+        # Freshly reloaded service (service started after config write) -> PASS and no warning
+        $mockCfgWrite = $t0.AddSeconds(-5)
+        $freshStatus = xq_wintun status 6>&1 | Out-String
+        if ($freshStatus -notmatch '规则配置\s*:\s*PASS' -or $freshStatus -match '需重启服务重载') {
+            throw "status falsely flagged fresh config: $freshStatus"
+        }
+        $freshOn = xq_wintun on 6>&1 | Out-String
+        if ($freshOn -match '\[!\]') {
+            throw "on falsely warned on fresh config: $freshOn"
+        }
+
+        # Stopped service -> even if config was just edited, status should report PASS (not WARN)
+        $mockSvcStatus = 'Stopped'
+        $mockCfgWrite = $t0.AddSeconds(30)
+        $stoppedStatus = xq_wintun status 6>&1 | Out-String
+        if ($stoppedStatus -notmatch '规则配置\s*:\s*PASS') {
+            throw "status flagged stale config while service is Stopped: $stoppedStatus"
+        }
+    }
+    Write-Output 'PASS stale-config detection in status/on and stop-notice signaling in off'
+
+    # 3. Tab completion via CommandCompletion::CompleteInput (end-of-line, mid-line cursor, quoted tokens, and .\ path fallback)
+    function Get-XqCompletions([string]$Line, [int]$Cursor = -1) {
+        $pos = if ($Cursor -ge 0) { $Cursor } else { $Line.Length }
+        $comp = [System.Management.Automation.CommandCompletion]::CompleteInput($Line, $pos, $null)
+        @($comp.CompletionMatches | Where-Object ResultType -eq 'ParameterValue' | ForEach-Object CompletionText)
+    }
+    $rootComps = Get-XqCompletions 'xq_wintun '
+    if (($rootComps -join ',') -cne 'status,on,off,ui,tray,shell,run,start') {
+        throw "Unexpected root completions: $($rootComps -join ',')"
+    }
+    if (((Get-XqCompletions 'xq_wintun sh') -join ',') -cne 'shell') {
+        throw 'Prefix completion for sh failed'
+    }
+    # Mid-word / mid-line cursor completion (cursor right after 'sh' while ' -US' sits to the right)
+    if (((Get-XqCompletions 'xq_wintun sh -US' 12) -join ',') -cne 'shell') {
+        throw 'Mid-line cursor completion before trailing arguments failed'
+    }
+    # Quoted token completion & mutual exclusion with quotes
+    if (((Get-XqCompletions "xq_wintun 'sh") -join ',') -cne "'shell'") {
+        throw 'Single-quoted subcommand completion failed'
+    }
+    if (((Get-XqCompletions "xq_wintun 'shell' '-US' ") -join ',') -cne '-NoEnv') {
+        throw 'Quoted region argument failed mutual-exclusion filtering'
+    }
+    if (((Get-XqCompletions 'xq_wintun shell ') -join ',') -cne '-US,-SG,-NoEnv') {
+        throw 'Unexpected shell completions'
+    }
+    if (((Get-XqCompletions 'xq_wintun shell -US ') -join ',') -cne '-NoEnv') {
+        throw 'Mutually exclusive region was not filtered out in shell completion'
+    }
+    if ((Get-XqCompletions 'xq_wintun shell -sg -noenv ').Count -ne 0) {
+        throw 'Exhausted shell options should return no completions'
+    }
+    # run / start: empty word leaves room for PowerShell's native file/command fallback; '-' offers flags
+    if ((Get-XqCompletions 'xq_wintun run ').Count -ne 0) {
+        throw 'Empty word after run should yield to native file fallback instead of forcing flags'
+    }
+    $pathFallback = [System.Management.Automation.CommandCompletion]::CompleteInput('xq_wintun run .\', 16, $null)
+    if (-not ($pathFallback.CompletionMatches | Where-Object { $_.ResultType -in 'ProviderItem', 'ProviderContainer' })) {
+        throw 'Native relative file path fallback after xq_wintun run .\ was broken'
+    }
+    if (((Get-XqCompletions 'xq_wintun run -') -join ',') -cne '-NoEnv,--') {
+        throw 'Unexpected run flag completions'
+    }
+    if ((Get-XqCompletions 'xq_wintun run curl.exe -').Count -ne 0) {
+        throw 'Options after target executable should not complete xq_wintun flags'
+    }
+    if ((Get-XqCompletions 'xq_wintun on ').Count -ne 0) {
+        throw 'Subcommand on should not offer extra flag completions'
+    }
+    Write-Output 'PASS xq_wintun PowerShell Tab completion'
 }

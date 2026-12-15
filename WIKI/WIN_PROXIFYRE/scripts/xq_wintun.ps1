@@ -234,6 +234,10 @@ function Test-XqProxiFyreConfig {
         return [pscustomobject]@{ Valid = $false; Reason = 'supportedAddressFamilies 必须固定为 ["IPv4"] 以防 IPv6 泄漏' }
     }
 
+    $writeUtc = try {
+        if ([System.IO.File]::Exists($ConfigPath)) { [System.IO.File]::GetLastWriteTimeUtc($ConfigPath) } else { $null }
+    } catch { $null }
+
     return [pscustomobject]@{
         Valid           = $true
         Reason          = "OK"
@@ -243,7 +247,30 @@ function Test-XqProxiFyreConfig {
         AddressFamilies = ($rule.supportedAddressFamilies -join ",")
         DnsMode         = $(if ($cfg.PSObject.Properties['dns'] -and $cfg.dns -and $cfg.dns.PSObject.Properties['mode'] -and $cfg.dns.mode) { $cfg.dns.mode } else { "Direct" })
         AppCount        = $rule.appNames.Count
+        ConfigWriteUtc  = $writeUtc
     }
+}
+
+# ProxiFyre.exe 运行在 Session 0 (LocalSystem)，普通用户调 OpenProcess/Process.StartTime 会被拒绝；
+# 经 CIM 查询 Win32_Service.ProcessId 与 Win32_Process.CreationDate 可免提权读取服务启动时刻。
+function Get-XqServiceStartUtc {
+    param([string]$ServiceName = "ProxiFyreService")
+    try {
+        $escaped = $ServiceName.Replace('\', '\\').Replace("'", "\'")
+        $svcInfo = Get-CimInstance -ClassName Win32_Service -Filter "Name='$escaped'" -ErrorAction Stop
+        if (-not $svcInfo -or $svcInfo.ProcessId -le 0) { return $null }
+        $procInfo = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$([uint32]$svcInfo.ProcessId)" -ErrorAction Stop
+        if (-not $procInfo -or $null -eq $procInfo.CreationDate) { return $null }
+        return ([datetime]$procInfo.CreationDate).ToUniversalTime()
+    } catch {
+        return $null
+    }
+}
+
+function Test-XqConfigStale {
+    param($ConfigWriteUtc, $ServiceStartUtc)
+    if ($null -eq $ConfigWriteUtc -or $null -eq $ServiceStartUtc) { return $false }
+    return ([datetime]$ConfigWriteUtc -gt ([datetime]$ServiceStartUtc).AddMilliseconds(500))
 }
 
 # 只有前台终端能把切到前台的权限交给其他进程；ASFW_ANY 在用户下一次输入后失效。
@@ -321,6 +348,22 @@ function Send-XqTrayShowSignal {
         if (-not (Get-XqSessionProcess -Name "xq-tun-tray")) { return $false }
         Start-Sleep -Milliseconds 100
     } while ([Environment]::TickCount64 -lt $deadline)
+    return $false
+}
+
+# xq_wintun off 主动停服前通知托盘，以便托盘区分用户主动关闭与服务意外停止。
+function Send-XqTrayStopNotice {
+    param([string]$EventName = "Local\XqWinTunTray_StopNotice_v1")
+    $stopEvent = $null
+    try {
+        if ([Threading.EventWaitHandle]::TryOpenExisting($EventName, [ref]$stopEvent)) {
+            return $stopEvent.Set()
+        }
+    } catch {
+        return $false
+    } finally {
+        if ($stopEvent) { $stopEvent.Dispose() }
+    }
     return $false
 }
 
@@ -606,13 +649,21 @@ function xq_wintun {
             } else {
                 "OFF (在 $tunTag 进程树内, RootPID=$($env:XQ_WINTUN_ROOT_PID)，透明代理未运行，显式代理仍可能生效)"
             }
+            $configStale = $false
+            if ($cfgCheck.Valid -and $svc -and $svc.Status -eq "Running" -and $null -ne $cfgCheck.ConfigWriteUtc) {
+                $configStale = Test-XqConfigStale -ConfigWriteUtc $cfgCheck.ConfigWriteUtc -ServiceStartUtc (Get-XqServiceStartUtc)
+            }
             Write-Host "=== xq_wintun 状态检查 ===" -ForegroundColor Cyan
             Write-Host ("  NDISRD 驱动     : {0} (ndisrd.sys: {1})" -f $(if ($ndis) { "$($ndis.Status) [$($ndis.StartType)]" } else { "未注册" }), $drvVer)
             Write-Host ("  ProxiFyreService: {0}" -f $(if ($svc) { "$($svc.Status) [$($svc.StartType)]" } else { "未安装" }))
             Write-Host ("  右下角状态托盘  : {0}" -f $(if ($trayProc) { "Running (PID $($trayProc.Id))" } else { "未运行" }))
             Write-Host ("  ETW 进程树会话  : {0}" -f $etwText)
             Write-Host ("  启动壳          : {0} ({1})" -f $launcher, $(if (Test-Path $launcher) { "已就绪" } else { "缺失" }))
-            Write-Host ("  规则配置        : {0}" -f $(if ($cfgCheck.Valid) { "PASS ($($cfgCheck.Endpoint), Addr=$($cfgCheck.AddressFamilies), DNS=$($cfgCheck.DnsMode), Apps=$($cfgCheck.AppCount))" } else { "FAIL - $($cfgCheck.Reason)" }))
+            if ($cfgCheck.Valid -and $configStale) {
+                Write-Host ("  规则配置        : WARN ({0}, Addr={1}, DNS={2}, Apps={3}) - 磁盘配置晚于服务启动时间，需重启服务重载" -f $cfgCheck.Endpoint, $cfgCheck.AddressFamilies, $cfgCheck.DnsMode, $cfgCheck.AppCount) -ForegroundColor Yellow
+            } else {
+                Write-Host ("  规则配置        : {0}" -f $(if ($cfgCheck.Valid) { "PASS ($($cfgCheck.Endpoint), Addr=$($cfgCheck.AddressFamilies), DNS=$($cfgCheck.DnsMode), Apps=$($cfgCheck.AppCount))" } else { "FAIL - $($cfgCheck.Reason)" }))
+            }
             Write-Host "  上游握手        : $handshake"
             Write-Host ("  当前窗口状态    : {0}" -f $windowText)
             if ($pxf) {
@@ -673,6 +724,10 @@ function xq_wintun {
             $serviceText = if ($wasRunning) { "已在运行，本次未重载磁盘配置" } else { "已启动" }
             $trayText = if ($trayProc) { "托盘进程 PID $($trayProc.Id)" } else { "当前会话未检测到托盘进程" }
             Write-Host "[OK] ProxiFyreService $serviceText。$trayText。运行 xq_wintun shell 进入代理会话。" -ForegroundColor Green
+            if ($wasRunning -and $null -ne $cfgCheck.ConfigWriteUtc -and
+                (Test-XqConfigStale -ConfigWriteUtc $cfgCheck.ConfigWriteUtc -ServiceStartUtc (Get-XqServiceStartUtc))) {
+                Write-Host "[!] 检测到 app-config.json 在服务启动后已修改，当前仍运行旧配置；如需应用新配置请通过托盘重载或先 off 再 on。" -ForegroundColor Yellow
+            }
         }
 
         "off" {
@@ -681,6 +736,8 @@ function xq_wintun {
                 Write-Host "[!] ProxiFyreService 未安装" -ForegroundColor Yellow
                 return
             }
+            # 即使服务此前已意外停止，也发一次通知让因告警留驻的托盘立即收起退出。
+            $null = Send-XqTrayStopNotice
             if ($svc.Status -ne "Stopped") {
                 try {
                     Invoke-XqServiceControl -Operation "Stop"
@@ -712,6 +769,11 @@ function xq_wintun {
             $cfgCheck = Test-XqProxiFyreConfig -ConfigPath $cfgPath -LauncherPath $launcher
             if (-not $cfgCheck.Valid) {
                 Write-Host "[X] 配置校验失败，拒绝启动: $($cfgCheck.Reason)" -ForegroundColor Red
+                return
+            }
+            if ($null -ne $cfgCheck.ConfigWriteUtc -and
+                (Test-XqConfigStale -ConfigWriteUtc $cfgCheck.ConfigWriteUtc -ServiceStartUtc (Get-XqServiceStartUtc))) {
+                Write-Host "[X] 检测到 app-config.json 在服务启动后已修改，运行中的服务尚未重载最新配置（防止规则不符或静默直连）。请先通过托盘“刷新重加载配置”，或执行 xq_wintun off 后再 xq_wintun on。" -ForegroundColor Red
                 return
             }
             $proxyHost = $cfgCheck.Host
@@ -754,6 +816,11 @@ function xq_wintun {
             $cfgCheck = Test-XqProxiFyreConfig -ConfigPath $cfgPath -LauncherPath $launcher
             if (-not $cfgCheck.Valid) {
                 Write-Host "[X] 配置校验失败，拒绝启动: $($cfgCheck.Reason)" -ForegroundColor Red
+                return
+            }
+            if ($null -ne $cfgCheck.ConfigWriteUtc -and
+                (Test-XqConfigStale -ConfigWriteUtc $cfgCheck.ConfigWriteUtc -ServiceStartUtc (Get-XqServiceStartUtc))) {
+                Write-Host "[X] 检测到 app-config.json 在服务启动后已修改，运行中的服务尚未重载最新配置（防止规则不符或静默直连）。请先通过托盘“刷新重加载配置”，或执行 xq_wintun off 后再 xq_wintun on。" -ForegroundColor Red
                 return
             }
             $proxyHost = $cfgCheck.Host
@@ -801,6 +868,71 @@ function xq_wintun {
                     Write-Host ("[OK] 已在透明代理进程树后台启动 (RootPID={0}) -> {1}" -f $bgProc.Id, ($CommandArgs -join " ")) -ForegroundColor Green
                 }
             }
+        }
+    }
+}
+
+Register-ArgumentCompleter -CommandName 'xq_wintun' -Native:$false -ScriptBlock {
+    param([string]$wordToComplete = '', $commandAst, $cursorPosition)
+    $elements = @($commandAst.CommandElements)
+    $tokens = @()
+    for ($i = 1; $i -lt $elements.Count; $i++) {
+        $el = $elements[$i]
+        if ($cursorPosition -ge $el.Extent.StartOffset -and $cursorPosition -le $el.Extent.EndOffset) { continue }
+        if ($el.Extent.StartOffset -ge $cursorPosition) { continue }
+        $val = if ($el -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+            $el.Value
+        } else {
+            $el.Extent.Text.Trim('"', "'", [char]0x2018, [char]0x2019, [char]0x201A, [char]0x201B)
+        }
+        $tokens += $val
+    }
+
+    $quote = ''
+    $cleanWord = $wordToComplete
+    if ($cleanWord.Length -gt 0 -and $cleanWord[0] -in @("'", '"', [char]0x2018, [char]0x2019)) {
+        $quote = if ($cleanWord[0] -eq '"') { '"' } else { "'" }
+        $cleanWord = $cleanWord.Substring(1)
+        if ($cleanWord.EndsWith($quote, [System.StringComparison]::Ordinal)) {
+            $cleanWord = $cleanWord.Substring(0, $cleanWord.Length - 1)
+        }
+    }
+
+    $candidates = @()
+    if ($tokens.Count -eq 0) {
+        $candidates = @('status', 'on', 'off', 'ui', 'tray', 'shell', 'run', 'start')
+    } else {
+        $sub = $tokens[0].ToLowerInvariant()
+        $rest = if ($tokens.Count -gt 1) { @($tokens[1..($tokens.Count - 1)]) } else { @() }
+        switch ($sub) {
+            'shell' {
+                $hasRegion = [bool]($rest | Where-Object { $_ -ieq '-US' -or $_ -ieq '-SG' })
+                $hasNoEnv  = [bool]($rest | Where-Object { $_ -ieq '-NoEnv' })
+                if (-not $hasRegion) { $candidates += '-US', '-SG' }
+                if (-not $hasNoEnv)  { $candidates += '-NoEnv' }
+            }
+            { $_ -in 'run', 'start' } {
+                $afterTarget = $false
+                $hasNoEnv = $false
+                foreach ($t in $rest) {
+                    if ($t -eq '--') { $afterTarget = $true; break }
+                    if ($t -ieq '-NoEnv') { $hasNoEnv = $true; continue }
+                    $afterTarget = $true
+                    break
+                }
+                # 仅在用户输入 '-' 前缀时补全选项，空词时留给 PowerShell 原生文件路径/命令补全回退
+                if (-not $afterTarget -and $cleanWord.StartsWith('-', [System.StringComparison]::Ordinal)) {
+                    if (-not $hasNoEnv) { $candidates += '-NoEnv' }
+                    $candidates += '--'
+                }
+            }
+        }
+    }
+
+    foreach ($item in $candidates) {
+        if ($item.StartsWith($cleanWord, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $completionText = if ($quote) { "${quote}${item}${quote}" } else { $item }
+            [System.Management.Automation.CompletionResult]::new($completionText, $item, 'ParameterValue', $item)
         }
     }
 }

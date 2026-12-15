@@ -21,7 +21,7 @@ xq_wintun shell / run  ──▶ xq-tun-run.exe (驻留父进程，屏蔽自身 
 2. **为什么需要独立驻留壳 `xq-tun-run.exe`**：
    - 直接对 `pwsh.exe` 设置 `includeChildren: true` 会把全机所有 PowerShell 窗口全部代理（并触发官方 `INCLUDE_CHILDREN_BROAD_ROOT` 警告）。
    - 按 ProxiFyre 2.10.0 规范，秒退的启动器在进程启动最初几秒或服务重启时会丢失父子继承链。`xq-tun-run.exe`（由系统内置 `csc.exe` 从明文 [`scripts/xq-tun-run.cs`](scripts/xq-tun-run.cs) 本地编译）全程 `WaitForExit()` 驻留到子进程结束，并忽略父进程自身的 `Ctrl+C` 终止，确保整棵进程树稳定继承。
-3. **启动前检查**。`on`、`shell`、`run`、`start` 均检查 `app-config.json` 和其中指定的 SOCKS5 上游。认证与 `UDP ASSOCIATE` 共用一次握手超时，支持分段回包。握手通过只说明代理接受了请求，公网可用性需另行验证。等待托盘启动后，四个入口再次确认 `ProxiFyreService` 处于 `Running`，服务停止时取消启动。托盘本身缺失或启动失败不阻止正常会话。
+3. **启动前检查**。`on`、`shell`、`run`、`start` 均检查 `app-config.json` 和其中指定的 SOCKS5 上游。认证与 `UDP ASSOCIATE` 共用一次握手超时，支持分段回包。握手通过只说明代理接受了请求，公网可用性需另行验证。若服务已在运行且磁盘 `app-config.json` 修改时间晚于服务进程启动时间（配置待重载），`shell`、`run`、`start` 会拒绝启动并提示先重载服务，防止会话按旧规则或错误出口运行（`on` 给出黄色提醒，`status` 标 `[WARN]`）。等待托盘启动后，四个入口再次确认 `ProxiFyreService` 处于 `Running`，服务停止时取消启动。托盘本身缺失或启动失败不阻止正常会话。
 4. **防本机公网 IPv6 泄漏**：规则限定 `"supportedAddressFamilies": ["IPv4"]`。根据 ProxiFyre 2.10.0 机制，匹配进程发往不支持地址族（IPv6）的流量会被直接丢弃（日志记录 `Blocking IPv6 TCP traffic`），绝不回退直连，应用程序随即回落到 IPv4 经代理出站。
 5. Windows 的常规域名查询由系统共享的 `Dnscache` 服务发出，默认使用 `"dns": { "mode": "Direct" }`。`xq_wintun shell`、`run`、`start` 默认继承当前窗口的代理变量和 `TZ`。托盘由桌面 `explorer.exe` 启动，托盘菜单打开的终端使用桌面登录环境，不带启动托盘的那个窗口里临时设置的变量（explorer 启动失败、改由终端启动时例外，见“托盘不随终端退出”）。`-NoEnv` 可在启动时清除继承的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 和 `TZ`。如需指定子窗口的时区和语言，可用 `xq_wintun shell -US` 或 `xq_wintun shell -SG`。
 
@@ -30,9 +30,9 @@ xq_wintun shell / run  ──▶ xq-tun-run.exe (驻留父进程，屏蔽自身 
 | 文件 | 用途 |
 | --- | --- |
 | [scripts/xq-tun-run.cs](scripts/xq-tun-run.cs) | 驻留启动壳明文 C# 源码；安装时由 Windows 内置 `.NET Framework csc.exe` 编译到 `%LOCALAPPDATA%\xq-wintun\xq-tun-run.exe`，注入 `XQ_WINTUN_ACTIVE=1` 与 `XQ_WINTUN_ROOT_PID`。必须指定要启动的程序，不带参数时直接报错退出（退出码 `2`），不再自动打开默认 shell |
-| [scripts/xq-tun-tray.cs](scripts/xq-tun-tray.cs) | 托盘与配置窗口，提供代理程序、排除列表、高级 JSON 三个标签页，支持选择运行中的进程、程序文件或文件夹，保存时校验配置并重启服务 |
+| [scripts/xq-tun-tray.cs](scripts/xq-tun-tray.cs) | 右下角状态托盘与现代化配置窗口（跟随 Win11 系统深浅色与高 DPI），提供「概览与上游」「代理程序」「排除列表」「高级 JSON」四页导航，支持公网出口 IP 与国家探测、进程/文件/文件夹选择与拖放、配置待重载检测、窗口内启停重载服务及服务意外停摆留驻告警 |
 | [scripts/install.ps1](scripts/install.ps1) | `-Check` 只读预检。正式运行下载并核对两份固定版本 MSI 的字节长度、SHA-256 及 WinpkFilter 签名，编译启动壳与托盘，部署 `xq_wintun.ps1`，调用 [install-admin.ps1](scripts/install-admin.ps1) 完成提权安装。重装默认保留配置 |
-| [scripts/xq_wintun.ps1](scripts/xq_wintun.ps1) | 日常控制函数 `xq_wintun`（PowerShell 7.3+），支持 `on` / `off`（仅开关后台服务）、`status`、`ui`、`shell [-US/-SG] [-NoEnv]`、`run [-NoEnv] <cmd>`、`start [-NoEnv] <exe>` |
+| [scripts/xq_wintun.ps1](scripts/xq_wintun.ps1) | 日常控制函数 `xq_wintun`（PowerShell 7.3+，内置 `Tab` 参数自动补全），支持 `on` / `off`（开关后台服务并通知托盘）、`status`（含配置未重载检测）、`ui`、`shell [-US/-SG] [-NoEnv]`、`run [-NoEnv] <cmd>`、`start [-NoEnv] <exe>` |
 | [scripts/verify.ps1](scripts/verify.ps1) | 6 项真机对照验收脚本：强制校验单行合法 IPv4 响应防异常假阳性；只读对比普通进程与 `-NoEnv` 代理会话的裸 TCP 出口、裸 UDP STUN 出口、公网 IPv6 连通与阻断（宿主机本身无可用公网 IPv6 时标 `UNVERIFIED`）、对默认网关的 `bypassLan` 探测结果（网关既不回 HTTP 也不拒绝关闭端口时标 `UNVERIFIED`）及三级子进程树继承；公网 IP 自动脱敏显示 |
 | [scripts/uninstall.ps1](scripts/uninstall.ps1) | 一键卸载与回退：停止服务与托盘、卸载 `ProxiFyre` MSI（自动移除服务与 2 条入站防火墙规则）、清理本地启动壳与托盘编译产物，**默认保留 `C:\Program Files\ProxiFyre` 下的配置、备份与日志**（加 `-PurgeConfig` 才一并清除）；加 `-RemoveDriver` 一并卸载 `Windows Packet Filter`，加 `-RestoreProxifier` 恢复启动 `ProxifierDrv` |
 
@@ -112,6 +112,10 @@ xq_wintun start "D:\...\Code.exe"       # 后台启动 GUI/IDE 进透明代理�
 
 运行 npm 命令时直接传命令名即可。对于 `.cmd` 和 `.bat`，`run`、`start` 都按独立参数传给批处理入口。在 PowerShell 中用单引号包住含特殊字符的参数，例如 `'https://example.com/?a=1&b=2'`。含内嵌双引号、换行或空字符的批处理参数会被拒绝，此时请直接调用目标 `.exe`。显式调用 `cmd.exe /c` 时，命令解释器仍按自己的语法解析命令。
 
+加载 `xq_wintun.ps1` 后自动注册 **PowerShell `Tab` 参数补全**：输入 `xq_wintun ` 按 `Tab` 可补全全部子命令；`shell` 后可补全 `-US`、`-SG`（已选其一时自动过滤互斥项）与 `-NoEnv`；`run` 和 `start` 在输入 `-` 前缀时补全 `-NoEnv` 与 `--`，在空词或路径前缀（如 `.\`）下保留 PowerShell 原生文件路径补全。
+
+手工或外部工具直接修改 `C:\Program Files\ProxiFyre\app-config.json` 而未重启 `ProxiFyreService` 时，控制脚本与托盘均会通过免提权比对配置文件修改时间与 Session 0 服务进程启动时间（500 ms 容差）识别出**配置待重载**状态：`xq_wintun status` 输出黄色 `[WARN]`，`xq_wintun shell` / `run` / `start` 拒绝启动新会话，托盘右键打开终端时则会弹窗支持一键重载服务后再打开终端。
+
 启动壳和托盘分别由 `xq-tun-run.cs` 和 `xq-tun-tray.cs` 编译。托盘只接受带有匹配标记 `# xq_wintun-tray-api: 1` 的控制脚本，旧版脚本会静默忽略 `-US`/`-SG`，托盘遇到时会弹窗拒绝启动。因此更新托盘时，要把 `xq_wintun.ps1` 一并复制到 `%LOCALAPPDATA%\xq-wintun`。只更新控制函数时，复制脚本并重载 `$PROFILE` 即可。
 
 ```powershell
@@ -136,7 +140,9 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
 
 ### 右下角状态托盘与一体化配置窗口
 
-- **状态严格同步**：`xq_wintun on` 时以当前普通用户启动托盘（无需额外 UAC），图标为青绿渐变 `XQ` 徽标（服务停止但配置窗口仍打开时切换为灰蓝琥珀态 `XQ`）。Win11 首次出现若收在任务栏右下角 `^` 溢出面板中，拖出一次即可常驻外显；`ProxiFyreService` 停止后 2 秒内托盘自动退出（配置窗口打开编辑中除外，避免编辑丢失）。
+- **状态严格同步与意外停服守护**：`xq_wintun on` 时以当前普通用户启动托盘（无需额外 UAC），正常运行图标为青绿渐变 `XQ` 徽标（Windows 11 首次出现若收在任务栏右下角 `^` 溢出面板中，拖出一次即可常驻外显）；服务运行中但磁盘 `app-config.json` 尚未重载时，配置窗口左上角状态卡片变为琥珀色「配置待重载」。托盘严格区分**主动停服**与**意外停摆**：
+  - 执行 `xq_wintun off`（或在托盘右键菜单、配置窗口内点击停止服务）时，会通过会话内命名事件通知托盘在服务停下后安静退出（配置窗口正打开编辑时除外，此时切换为灰蓝琥珀 `XQ` 图标以避免未保存编辑丢失）。
+  - 若 `ProxiFyreService` 非预期停止（如服务崩溃或被外部强杀）且当前登录会话仍有存活的 `[TUN]` 进程树（`xq-tun-run.exe`），托盘经 1 个轮询周期（2 秒，过滤外部命令行瞬态重启）后**自动锁定留驻**，切换为灰蓝琥珀 `XQ` 图标并弹出一次 Windows 原生告警气泡，同时将右键菜单切换为「重新启动服务」与「退出托盘」，直到服务重新运行、所有 `[TUN]` 会话全部退出或用户执行 `xq_wintun off` 才收起。
 - **托盘不随终端退出**。`xq_wintun on`、`ui`、`tray`、`shell`、`run`、`start` 和 `install.ps1` 用同一个函数启动托盘，由桌面 `explorer.exe` 创建进程，托盘不是当前终端的子进程。部分 IDE 集成终端、AI CLI 和自动化会话关闭时会结束自己 Job Object 中的全部进程，托盘不受影响。在 `[TUN]` 会话中执行时，托盘也不会进入透明代理进程树，不继承该窗口的临时环境变量。
   - **启动条件**：只认当前登录会话里的托盘进程。`ui` 以外的命令在已有托盘时不做任何事；`ProxiFyreService` 不在运行或启动中时，也不启动托盘，因为不带 `--open` 的托盘会立即退出。`ui` 不看服务状态，可在服务停止时打开配置窗口。
   - **唤醒已运行的托盘**：托盘已运行时，`ui` 通过命名事件唤醒配置窗口。事件没有应答机制，托盘建立事件后即使界面卡住，命令也照常结束。托盘进程还在、3 秒内却打不开唤醒事件时（例如托盘卡在启动或退出阶段，或它以管理员身份运行而当前终端没有），只给出提示，不再另起一个，因为新托盘会被单实例保护挡下并立即退出。托盘在等待期间退出的，就重新启动。`ui` 启动托盘后（经 explorer 或从终端）也会再发一次唤醒信号：另一个命令同时启动的托盘若先拿到单实例保护，本次带 `--open` 的副本会立即退出，配置窗口仍由这次信号打开。信号落空且已没有托盘进程时，说明托盘启动后随即退出，命令会给出提示。托盘正在退出时（例如刚执行过 `xq_wintun off`），信号可能落空，`ui` 以外的命令也可能把它当成仍在运行而不启动新托盘；这段时间很短，再执行一次即可。
@@ -170,8 +176,8 @@ pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\uninstall.ps1 -RemoveDriver -
 
 ## 已知限制与边界
 
-- **服务停止后，透明代理不再接管新连接**。本方案没有服务崩溃时自动阻断出站流量的机制。`xq_wintun off` 不关闭当前子会话，也不清除显式代理设置。此时新连接可能直连，也可能继续使用程序或环境变量指定的代理。提示符会变为红色 `[TUN-OFF]` 或带地区的 `[TUN:US-OFF]`、`[TUN:SG-OFF]`。`xq_wintun status` 在会话内显示 `OFF`，在会话外显示 `OUTSIDE`，两者都不代表实际公网出口。若仅上游 Karing 断开而服务仍在运行，匹配的 TCP/UDP 连接会失败。
-- **系统 DNS 缓存与 `Dnscache` 边界**：默认 `dns.mode: "Direct"` 下，不认代理环境变量的程序通过系统 `getaddrinfo()` 解析域名时，53 端口查询由 `svchost (Dnscache)` 直连发出，拿回 IP 后的实际 TCP/UDP 数据连接再由 ProxiFyre 透明转发走代理；若目标域名在本地 DNS 被污染为不可达/错误 IP，纯包层转发无法像 Fake IP 那样修正域名。需要代理端远程解析的工具应显式使用自身的代理参数。
+- **服务停止后，透明代理不再接管新连接**。本方案没有服务崩溃时在防火墙层自动阻断出站流量的机制（WFP 在 NDIS 之前，不能叠加防火墙出站封锁）。2026-12-15 真机强杀 `ProxiFyre.exe` 实测：原有经本地重定向监听器建立的 TCP 连接不会静默转为直连，而是因本地代理对端消失报错断开；服务停摆期间新建连接不再经 NDIS 接管（按宿主直连或应用/环境变量指定的显式代理发出）。若当前会话仍有 `xq-tun-run.exe` 存活，右下角托盘会留驻变更为琥珀色 `XQ` 图标并弹出原生告警气泡，终端下次渲染提示符变为红色 `[TUN-OFF]`（或 `[TUN:US-OFF]`、`[TUN:SG-OFF]`）。`xq_wintun off` 不关闭已打开的子会话，也不清除显式代理设置；`xq_wintun status` 在会话内显示 `OFF`，在会话外显示 `OUTSIDE`，两者都不代表实际公网出口。若仅上游 Karing 断开而服务仍在运行，匹配的 TCP/UDP 连接会失败。
+- **系统 DNS 缓存与 `Dnscache` 边界**：默认 `dns.mode: "Direct"` 下，不认代理环境变量的程序通过系统 `getaddrinfo()` 解析域名时，53 端口查询由 `svchost (Dnscache)` 直连发出，拿回 IP 后的实际 TCP/UDP 数据连接再由 ProxiFyre 透明转发走代理。2026-12-15 真机双态对照实测：若目标域名在本地 DNS 被污染为**不可达/错误公网 IPv4**，HTTPS 流量经包层送达 Karing 后可由上游 TLS SNI 嗅探自动修正目标域名并正常返回（以不可达公网测试地址 `198.51.100.1:443` + `SNI=icanhazip.com` 实测返回 `200 OK`）；但若被污染为 **`127.0.0.1` / `0.0.0.0` / 私网地址**（命中本地或 `bypassLan` 直接拒绝，数据包不送达 Karing）或本地直接返回 **`NXDOMAIN`**（应用程序不发起连接），纯包层转发无法救回，此时需配合工具自身的显式代理参数走代理端远程解析。
 - **脱离进程树的外部守护进程**：通过 Windows 服务、计划任务、`explorer.exe` / COM 代理启动，或在 `xq_wintun` 之外早已启动的后台守护进程不在 `xq-tun-run.exe` 子进程树下，不会被自动接管。
 - **超大 IPv6 分片 UDP 包**：ProxiFyre 官方说明对分片 IPv6 数据报放行直通以避免改写残缺分片；常规 TCP 与遵循 Path MTU 的 QUIC 不受影响。
 - **显式代理可能改变局域网请求的路径**。默认配置用 `bypassLan: true` 放行私网连接。TUN 无需设置代理环境变量。父窗口若已有这些变量，可用 `xq_wintun shell -NoEnv` 启动新会话。
@@ -179,7 +185,7 @@ pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\uninstall.ps1 -RemoveDriver -
 
 ## 离线回归测试
 
-在仓库根目录使用 PowerShell 7.3 或更高版本运行[离线测试](../../tests/test_win_proxifyre.ps1)。测试模拟服务，在临时目录编译启动壳与状态托盘，检查服务开关、地区会话和提示符、父窗口环境恢复以及批处理和原生命令的参数传递。[托盘行为测试](../../tests/test_win_tray.cs)与 PowerShell 共用配置样例，核对两端的校验结果，并检查端口、配置修复、列表编辑和启动壳保护等行为；还会用真实 `pwsh` 执行右键子菜单拼出的命令行（脚本路径含空格、直单引号和 `‘ ’ ‚ ‛` 等弯单引号），核对地区参数、环境变量清理和脚本版本标记。
+在仓库根目录使用 PowerShell 7.3 或更高版本运行[离线测试](../../tests/test_win_proxifyre.ps1)。测试模拟服务，在临时目录编译启动壳与状态托盘，检查服务开关、配置未重载（Stale Config）警告与启动拦截、`off` 主动停服通知事件、PowerShell `Tab` 参数补全（含词中光标、引号包裹与 `run` 文件路径回退）、地区会话和提示符、父窗口环境恢复以及批处理和原生命令的参数传递。[托盘行为测试](../../tests/test_win_tray.cs)与 PowerShell 共用配置样例，核对两端的校验结果，并检查端口、配置修复、JSON 格式化、拖放路径规范化、出口国家解析、列表编辑、启动壳保护、Session 0 服务进程启动时间免提权查询（含 PID 复用自愈）与意外停服防抖留驻状态机等行为；还会用真实 `pwsh` 执行右键子菜单拼出的命令行（脚本路径含空格、直单引号和 `‘ ’ ‚ ‛` 等弯单引号），核对地区参数、环境变量清理和脚本版本标记。
 
 [安装回归](../../tests/test_win_install.ps1) 在临时目录执行安装脚本，用替身模拟下载、MSI、托盘和服务操作，检查配置保留、重置、备份，以及 MSI 失败或被 Ctrl+C 中断后的恢复。[SOCKS5 回归](../../tests/test_win_socks.ps1) 在本机回环上测试分段响应、截断、超时、HTTP 混合端口判断以及 CONNECT 后的数据边界，不访问公网。
 
@@ -231,7 +237,7 @@ pwsh.exe -NoProfile -File .\tests\test_win_proxifyre.ps1
 - 用测试程序代替托盘重复检查：经桌面 explorer 启动的进程以用户目录为工作目录，不带 `XQ_WINTUN_ACTIVE`、`TZ` 和测试设置的变量。它所在的 Job 只设置了 `JOB_OBJECT_LIMIT_BREAKAWAY_OK`，没有 `KILL_ON_JOB_CLOSE`。
 - 让 explorer 启动不存在的文件时，explorer 会弹出错误提示，调用要等提示关闭后才返回。因此脚本先确认托盘文件存在，再以完整的磁盘路径交给 explorer 启动。
 - 部署前已打开的终端仍在用旧函数，由它启动的托盘父进程是该终端的 `pwsh.exe`。重开终端后，日常使用中启动的托盘父进程为 `explorer.exe`。
-- 未测试：从管理员 PowerShell 执行时的启动结果，以及 `xq_wintun ui` 打开的配置窗口能否切到前台。
+- 2026-12-15 补测管理员终端与前台唤醒：在提权管理员 PowerShell 7 中调用 `Start-XqDesktopProcess` 时，新进程由桌面 `explorer.exe` 创建并自动降权为普通非管理员令牌（`IsAdmin=False`）；随后在普通非管理员窗口调用 `Send-XqTrayShowSignal`（先 `AllowSetForegroundWindow` 再触发 `Local\` 命名事件），目标窗口无权限阻碍地收到信号并成功切到系统前台（`ForegroundAcquired=True`）。
 
 ## 本机部署与验收记录（2026-12-12）
 
@@ -252,10 +258,14 @@ pwsh.exe -NoProfile -File .\tests\test_win_proxifyre.ps1
    - **`xq_wintun start -NoEnv`**：含空格路径下后台启动测试脚本，约 130 ms 立即返回终端，子进程裸 HTTPS 出口为 `<代理出口 IP>`（`XQ_WINTUN_ACTIVE=1`），子进程结束后后台隐藏的 `xq-tun-run.exe` 自动退出（残留进程数 `0`）。
    - **右下角状态托盘与配置引擎**：验证单实例互斥保护（重复调用保持单进程）、`ProbeSocks5AndEgress` 探测 `127.0.0.1:3066` 返回 `TCP=True, UDP=True` 与 `<代理出口 IP>`、添加带空格路径 `Code.exe` 与切换端口 JSON 二次校验通过、同步更新 `xq_common.ps1` 保持 `UTF-8 with BOM`（该同步功能已于 2026-12-14 移除）。
 
+4. **状态诚实性与异常边界补测（2026-12-15）**：
+   - **会话中途强杀 `ProxiFyreService`**：在存在活跃 `xq-tun-run.exe` 且持有已连通代理 TCP 连接时强杀 `ProxiFyre.exe`（`Stop-Process -Force`），服务变为 `Stopped`（MSI 默认未设 SCM 崩溃自启），原有代理 TCP 连接发包报错断开（`SocketException`，不静默转直连）；跨越 4.4 秒（>2 个轮询周期）后托盘进程全程留驻未退出，服务恢复启动后同一托盘自动恢复正常态。
+   - **管理员终端降权启动与跨窗口切前台**：提权管理员窗口经桌面 `explorer.exe` 拉起的进程实测 `IsAdmin=False`，普通窗口触发唤醒事件实测 `SignaledByNonAdmin=True`、`ForegroundAcquired=True`。
+   - **DNS 污染双态对照**：`-NoEnv` 代理会话内直连不可达测试公网 IP `198.51.100.1:443` 并发送 `TLS SNI = icanhazip.com`，经本机 Karing `127.0.0.1:3066` 嗅探修正后实测返回 `HTTP/1.1 200 OK`；而目标为回环 `127.0.0.1:1` 时直接在本地拒绝（`SocketException`），包不送达 Karing。
+
 未覆盖项（尚未在本次验收中实测）：
 
 - `ProxiFyreService` 运行期间与本机内核反作弊游戏（如 WeGame/LOL、Steam EAC 游戏）同开兼容性。
 - Windows 完整重启后 `ProxiFyreService` 默认保持 `Stopped`（`Manual`）及再次 `xq_wintun on` 的冷启动实测。
-- 会话运行中途强杀 `ProxiFyreService` 时的连接中断与回退表现。
 
 记录中的 `<直连出口 IP>` 与 `<代理出口 IP>` 为实测公网地址的脱敏占位符，无需填写。时区、语言和代理设置不会改变实际所在地，也不保证第三方账号的地区资格或风控结果。服务使用地区应以提供方的规则和真实使用情况为准。

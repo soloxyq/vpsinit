@@ -47,6 +47,60 @@ namespace XqWinTunTray
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool CloseHandle(IntPtr handle);
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SERVICE_STATUS_PROCESS
+        {
+            public int dwServiceType;
+            public int dwCurrentState;
+            public int dwControlsAccepted;
+            public int dwWin32ExitCode;
+            public int dwServiceSpecificExitCode;
+            public int dwCheckPoint;
+            public int dwWaitHint;
+            public int dwProcessId;
+            public int dwServiceFlags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct UNICODE_STRING
+        {
+            public ushort Length;
+            public ushort MaximumLength;
+            public IntPtr Buffer;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEM_PROCESS_INFORMATION_HEAD
+        {
+            public uint NextEntryOffset;
+            public uint NumberOfThreads;
+            public long WorkingSetPrivateSize;
+            public uint HardFaultCount;
+            public uint NumberOfThreadsHighWatermark;
+            public ulong CycleTime;
+            public long CreateTime;
+            public long UserTime;
+            public long KernelTime;
+            public UNICODE_STRING ImageName;
+            public int BasePriority;
+            public IntPtr UniqueProcessId;
+        }
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr OpenSCManager(string machineName, string databaseName, uint dwAccess);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr OpenService(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool QueryServiceStatusEx(IntPtr hService, int infoLevel, out SERVICE_STATUS_PROCESS lpBuffer, int cbBufSize, out int pcbBytesNeeded);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool CloseServiceHandle(IntPtr hSCObject);
+
+        [DllImport("ntdll.dll")]
+        public static extern int NtQuerySystemInformation(int systemInformationClass, IntPtr systemInformation, int systemInformationLength, out int returnLength);
+
         public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
         public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
         public const int DWMWA_CAPTION_COLOR = 35;
@@ -72,6 +126,7 @@ namespace XqWinTunTray
         public const string OfficialUiPath = @"C:\Program Files\ProxiFyre\ProxiFyreUI.exe";
         private const string MutexName = @"Local\XqWinTunTray_Singleton_v1";
         private const string ShowEventName = @"Local\XqWinTunTray_ShowEvent_v1";
+        private const string StopNoticeEventName = @"Local\XqWinTunTray_StopNotice_v1";
 
         [STAThread]
         private static void Main(string[] args)
@@ -111,7 +166,7 @@ namespace XqWinTunTray
                 NativeMethods.EnableDpiAwareness();
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                using (TrayApplicationContext ctx = new TrayApplicationContext(openNow, ShowEventName))
+                using (TrayApplicationContext ctx = new TrayApplicationContext(openNow, ShowEventName, StopNoticeEventName))
                 {
                     Application.Run(ctx);
                 }
@@ -168,6 +223,7 @@ namespace XqWinTunTray
         // 托盘只拼命令，地区设置与启动前检查都由 xq_wintun shell 完成。
         public static string BuildShellArguments(string scriptPath, string region)
         {
+            if (region == null) region = "";
             if (region != "" && region != "US" && region != "SG")
                 throw new ArgumentException("Unsupported region: " + region);
             // PowerShell 把 ' ‘ ’ ‚ ‛ 都当作单引号，每个都要加倍转义。
@@ -209,70 +265,93 @@ namespace XqWinTunTray
         private readonly NotifyIcon _tray;
         private readonly Icon _activeIcon;
         private readonly Icon _stoppedIcon;
+        private readonly ContextMenuStrip _menu;
+        private readonly Font _menuFont;
+        private readonly Font _menuBoldFont;
         private bool _trayIconActive = true;
+        private bool _wasServiceRunning;
+        private bool _unexpectedStopLatched;
+        private int _consecutiveStoppedPolls;
+        private int _serviceOpDepth;
+        private long _expectedStopDeadlineTicks;
         private readonly System.Windows.Forms.Timer _pollTimer;
         private readonly ToolStripMenuItem _statusItem;
-        private readonly EventWaitHandle _showEvent;
+        private readonly ToolStripMenuItem _reloadItem;
+        private readonly ToolStripMenuItem _stopItem;
+        private readonly object _ipcSync = new object();
+        private EventWaitHandle _showEvent;
+        private EventWaitHandle _stopNoticeEvent;
         private readonly Thread _ipcThread;
         private volatile bool _disposing;
         private ConfigForm _configForm;
         private string _lastEndpoint = "127.0.0.1:3066";
+        private bool _configStale;
 
-        public TrayApplicationContext(bool openNow, string showEventName)
+        public TrayApplicationContext(bool openNow, string showEventName, string stopNoticeEventName)
         {
             _activeIcon = CreateBadgeIcon(true);
             _stoppedIcon = CreateBadgeIcon(false);
-            _trayIconActive = Program.IsServiceRunning();
-            RefreshCurrentEndpoint();
+            bool initialRunning = Program.IsServiceRunning();
+            _trayIconActive = initialRunning;
+            _wasServiceRunning = initialRunning;
 
-            ContextMenuStrip menu = new ContextMenuStrip();
-            menu.Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Regular);
-            menu.ShowImageMargin = false;
-            menu.Padding = new Padding(4, 5, 4, 5);
-            ApplyMenuTheme(menu);
-            menu.Opening += delegate { ApplyMenuTheme(menu); };
+            _menu = new ContextMenuStrip();
+            _menuFont = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Regular);
+            _menuBoldFont = new Font(_menuFont, FontStyle.Bold);
+            _menu.Font = _menuFont;
+            _menu.ShowImageMargin = false;
+            _menu.Padding = new Padding(4, 5, 4, 5);
 
-            _statusItem = new ToolStripMenuItem(GetStatusText());
+            _statusItem = new ToolStripMenuItem();
             _statusItem.Enabled = false;
             _statusItem.Padding = new Padding(4, 3, 4, 3);
-            menu.Items.Add(_statusItem);
-            menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(_statusItem);
+            _menu.Items.Add(new ToolStripSeparator());
 
             ToolStripMenuItem editItem = new ToolStripMenuItem("配置代理出口与规则...", null, OnOpenConfig);
-            editItem.Font = new Font(menu.Font, FontStyle.Bold);
+            editItem.Font = _menuBoldFont;
             editItem.Padding = new Padding(4, 4, 4, 4);
-            menu.Items.Add(editItem);
+            _menu.Items.Add(editItem);
 
             ToolStripMenuItem shellMenu = new ToolStripMenuItem("打开透明代理终端 (xq_wintun shell)");
             shellMenu.Padding = new Padding(4, 4, 4, 4);
             shellMenu.DropDownItems.Add(new ToolStripMenuItem("默认 (继承当前时区与语言)", null, OnOpenShellDefault));
             shellMenu.DropDownItems.Add(new ToolStripMenuItem("US · 洛杉矶时区 · 英文 (-US)", null, OnOpenShellUS));
             shellMenu.DropDownItems.Add(new ToolStripMenuItem("SG · 新加坡时区 · 中文 (-SG)", null, OnOpenShellSG));
-            menu.Items.Add(shellMenu);
-            ToolStripMenuItem reloadItem = new ToolStripMenuItem("刷新重加载配置 (Restart Service)", null, OnReloadService);
-            reloadItem.Padding = new Padding(4, 4, 4, 4);
-            menu.Items.Add(reloadItem);
+            _menu.Items.Add(shellMenu);
+            _reloadItem = new ToolStripMenuItem("刷新重加载配置 (Restart Service)", null, OnReloadService);
+            _reloadItem.Padding = new Padding(4, 4, 4, 4);
+            _menu.Items.Add(_reloadItem);
             ToolStripMenuItem uiItem = new ToolStripMenuItem("官方可视化管理器 (ProxiFyreUI)...", null, OnOpenOfficialUi);
             uiItem.Padding = new Padding(4, 4, 4, 4);
-            menu.Items.Add(uiItem);
-            menu.Items.Add(new ToolStripSeparator());
-            ToolStripMenuItem stopItem = new ToolStripMenuItem("关闭 xq_wintun (停止服务)", null, OnStopServiceAndExit);
-            stopItem.Padding = new Padding(4, 4, 4, 4);
-            menu.Items.Add(stopItem);
+            _menu.Items.Add(uiItem);
+            _menu.Items.Add(new ToolStripSeparator());
+            _stopItem = new ToolStripMenuItem("关闭 xq_wintun (停止服务)", null, OnStopServiceAndExit);
+            _stopItem.Padding = new Padding(4, 4, 4, 4);
+            _menu.Items.Add(_stopItem);
+
+            ApplyMenuTheme(_menu);
+            _menu.Opening += delegate
+            {
+                bool svcUp = Program.IsServiceRunning();
+                _reloadItem.Text = svcUp ? "刷新重加载配置 (Restart Service)" : "重新启动服务 (Start Service)";
+                _stopItem.Text = svcUp ? "关闭 xq_wintun (停止服务)" : "退出托盘";
+                RefreshCurrentEndpoint();
+                ApplyMenuTheme(_menu);
+            };
 
             _tray = new NotifyIcon();
             _tray.Icon = _trayIconActive ? _activeIcon : _stoppedIcon;
-            _tray.ContextMenuStrip = menu;
-            _tray.Text = ClipTooltip(_trayIconActive
-                ? ("xq_wintun: 运行中 (" + _lastEndpoint + ")")
-                : "xq_wintun: 已停止");
+            _tray.ContextMenuStrip = _menu;
             _tray.Visible = true;
             _tray.DoubleClick += OnOpenConfig;
+            RefreshCurrentEndpoint();
 
             // WaitShowSignalLoop 借菜单句柄切回界面线程；该句柄默认到首次右键弹出菜单才创建，这里提前创建
-            IntPtr menuHandle = menu.Handle;
+            IntPtr menuHandle = _menu.Handle;
 
             _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, showEventName);
+            _stopNoticeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, stopNoticeEventName);
             _ipcThread = new Thread(WaitShowSignalLoop);
             _ipcThread.IsBackground = true;
             _ipcThread.Start();
@@ -288,22 +367,92 @@ namespace XqWinTunTray
             }
         }
 
+        internal void MarkExpectedStop()
+        {
+            Interlocked.Exchange(ref _expectedStopDeadlineTicks, DateTime.UtcNow.AddSeconds(20).Ticks);
+        }
+
+        private void ClearExpectedStop()
+        {
+            Interlocked.Exchange(ref _expectedStopDeadlineTicks, 0);
+        }
+
+        private bool IsExpectedStopWindow()
+        {
+            return DateTime.UtcNow.Ticks <= Interlocked.Read(ref _expectedStopDeadlineTicks);
+        }
+
+        internal void BeginServiceOperation()
+        {
+            _serviceOpDepth++;
+        }
+
+        internal void EndServiceOperation()
+        {
+            if (_serviceOpDepth > 0) _serviceOpDepth--;
+            ConfigHelper.InvalidateServiceCache();
+            bool nowUp = Program.IsServiceRunning();
+            if (nowUp)
+            {
+                ClearExpectedStop();
+                _wasServiceRunning = true;
+                _unexpectedStopLatched = false;
+                _consecutiveStoppedPolls = 0;
+            }
+            else
+            {
+                // 托盘或配置窗自身执行的启停/重载若失败，已由模态框直接报错，此处同步状态避免重复叠弹意外崩溃气泡
+                _wasServiceRunning = false;
+                _consecutiveStoppedPolls = 0;
+                _unexpectedStopLatched = !IsExpectedStopWindow() && ConfigHelper.CountActiveSessionLaunchers() > 0;
+            }
+            RefreshCurrentEndpoint();
+        }
+
         private void WaitShowSignalLoop()
         {
             while (!_disposing)
             {
                 try
                 {
-                    if (_showEvent.WaitOne(1000))
+                    EventWaitHandle showEv;
+                    EventWaitHandle stopEv;
+                    lock (_ipcSync)
                     {
-                        if (_disposing) break;
+                        showEv = _showEvent;
+                        stopEv = _stopNoticeEvent;
+                    }
+                    if (showEv == null || stopEv == null) break;
+                    int idx = WaitHandle.WaitAny(new WaitHandle[] { showEv, stopEv }, 1000);
+                    if (_disposing) break;
+                    if (idx == 0)
+                    {
                         if (_tray != null && _tray.ContextMenuStrip != null && _tray.ContextMenuStrip.IsHandleCreated)
                         {
                             _tray.ContextMenuStrip.BeginInvoke(new MethodInvoker(ShowConfigDialog));
                         }
                     }
+                    else if (idx == 1)
+                    {
+                        MarkExpectedStop();
+                        if (_tray != null && _tray.ContextMenuStrip != null && _tray.ContextMenuStrip.IsHandleCreated)
+                        {
+                            _tray.ContextMenuStrip.BeginInvoke(new MethodInvoker(OnRemoteStopNotice));
+                        }
+                    }
                 }
                 catch { break; }
+            }
+        }
+
+        private void OnRemoteStopNotice()
+        {
+            if (_disposing) return;
+            _unexpectedStopLatched = false;
+            _consecutiveStoppedPolls = 0;
+            if (!Program.IsServiceRunning(includeStarting: true) && (_configForm == null || _configForm.IsDisposed))
+            {
+                ExitCleanly();
             }
         }
 
@@ -313,12 +462,22 @@ namespace XqWinTunTray
             return s.Length > 63 ? s.Substring(0, 63) : s;
         }
 
-        private string GetStatusText()
+        private string GetStatusText(bool running)
         {
-            bool running = Program.IsServiceRunning();
-            return running
-                ? string.Format("● xq_wintun: 运行中 ({0})", _lastEndpoint)
-                : "○ xq_wintun: 已停止";
+            if (running)
+            {
+                return _configStale
+                    ? string.Format("● xq_wintun: 运行中 ({0} · 配置待重载)", _lastEndpoint)
+                    : string.Format("● xq_wintun: 运行中 ({0})", _lastEndpoint);
+            }
+            if (_unexpectedStopLatched)
+            {
+                int count = ConfigHelper.CountActiveSessionLaunchers();
+                return count > 0
+                    ? string.Format("⚠ xq_wintun: 服务已意外停止 ({0} 个 TUN 会话未受保护)", count)
+                    : "○ xq_wintun: 已停止";
+            }
+            return "○ xq_wintun: 已停止";
         }
 
         public void RefreshCurrentEndpoint()
@@ -336,34 +495,82 @@ namespace XqWinTunTray
             catch { }
 
             bool running = Program.IsServiceRunning();
+            _configStale = running && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath);
             if (_statusItem != null)
-                _statusItem.Text = GetStatusText();
+                _statusItem.Text = GetStatusText(running);
             if (_tray != null)
             {
-                if (running != _trayIconActive)
+                bool showActiveIcon = running && !_configStale;
+                if (showActiveIcon != _trayIconActive)
                 {
-                    _trayIconActive = running;
-                    _tray.Icon = running ? _activeIcon : _stoppedIcon;
+                    _trayIconActive = showActiveIcon;
+                    _tray.Icon = showActiveIcon ? _activeIcon : _stoppedIcon;
                 }
-                _tray.Text = ClipTooltip(running
-                    ? ("xq_wintun: 运行中 (" + _lastEndpoint + ")")
-                    : "xq_wintun: 已停止");
+                string tip;
+                if (running)
+                {
+                    tip = _configStale
+                        ? ("xq_wintun: 配置待重载 (" + _lastEndpoint + ")")
+                        : ("xq_wintun: 运行中 (" + _lastEndpoint + ")");
+                }
+                else
+                {
+                    tip = _unexpectedStopLatched ? "xq_wintun: 服务已意外停止 (TUN 会话未受保护)" : "xq_wintun: 已停止";
+                }
+                _tray.Text = ClipTooltip(tip);
             }
         }
 
         private void OnPollTick(object sender, EventArgs e)
         {
+            if (_disposing || _serviceOpDepth > 0) return;
+
             bool running = Program.IsServiceRunning();
+            bool runningOrStarting = running || Program.IsServiceRunning(includeStarting: true);
+            if (running)
+            {
+                ClearExpectedStop();
+                _consecutiveStoppedPolls = 0;
+            }
+            else if (!runningOrStarting)
+            {
+                if (_consecutiveStoppedPolls < 10) _consecutiveStoppedPolls++;
+            }
+
+            int activeLaunchers = (!runningOrStarting) ? ConfigHelper.CountActiveSessionLaunchers() : 0;
+            bool nextLatched;
+            bool triggerAlert;
+            bool holdTray = ConfigHelper.EvaluateUnexpectedStopState(
+                _wasServiceRunning,
+                runningOrStarting,
+                IsExpectedStopWindow(),
+                activeLaunchers,
+                _consecutiveStoppedPolls,
+                _unexpectedStopLatched,
+                out nextLatched,
+                out triggerAlert);
+            _unexpectedStopLatched = nextLatched;
+            if (running) _wasServiceRunning = true;
+            else if (!holdTray || _unexpectedStopLatched) _wasServiceRunning = false;
+
             RefreshCurrentEndpoint();
+
+            if (triggerAlert && _tray != null)
+            {
+                _tray.ShowBalloonTip(
+                    5000,
+                    "xq_wintun 透明代理已中断",
+                    string.Format("ProxiFyreService 已意外停止！当前仍有 {0} 个 [TUN] 会话在运行，新连接将不再受透明代理保护。", activeLaunchers),
+                    ToolTipIcon.Warning);
+            }
 
             if (_configForm != null && !_configForm.IsDisposed)
             {
-                _configForm.UpdateServiceStatusBanner(running, _lastEndpoint);
+                _configForm.UpdateServiceStatusBanner(running, _lastEndpoint, _configStale);
             }
 
-            // 仅在服务停止且配置窗未打开时自动隐藏并退出，避免用户正在编辑配置时窗口突然关闭
-            if (!running && (_configForm == null || _configForm.IsDisposed) &&
-                !Program.IsServiceRunning(includeStarting: true))
+            // 服务停止且既无打开的配置窗、也无意外停服观察/守护时自动收起退出
+            if (!runningOrStarting && !holdTray && (_configForm == null || _configForm.IsDisposed))
             {
                 ExitCleanly();
             }
@@ -376,6 +583,7 @@ namespace XqWinTunTray
 
         private void ShowConfigDialog()
         {
+            if (_disposing) return;
             if (_configForm != null && !_configForm.IsDisposed)
             {
                 if (_configForm.WindowState == FormWindowState.Minimized)
@@ -390,7 +598,7 @@ namespace XqWinTunTray
             _configForm.FormClosed += (s, args) =>
             {
                 _configForm = null;
-                if (!Program.IsServiceRunning(includeStarting: true))
+                if (!Program.IsServiceRunning(includeStarting: true) && !_unexpectedStopLatched)
                     ExitCleanly();
             };
             _configForm.Show();
@@ -422,6 +630,33 @@ namespace XqWinTunTray
             {
                 MessageBox.Show("规则配置校验未通过，已拒绝打开代理终端（防止静默直连）:\n" + cfgErr, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
+            }
+
+            if (ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath))
+            {
+                DialogResult dr = MessageBox.Show(
+                    "检测到 app-config.json 在服务启动后已修改，运行中的服务尚未重载最新配置。\n\n是否立即重启服务重载配置后再打开终端？",
+                    "xq_wintun 配置待重载",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+                if (dr != DialogResult.Yes) return;
+                string reloadErr;
+                bool reloaded;
+                BeginServiceOperation();
+                try
+                {
+                    reloaded = ConfigHelper.RestartServiceElevated(out reloadErr);
+                }
+                finally
+                {
+                    EndServiceOperation();
+                }
+                if (!reloaded)
+                {
+                    if (!string.IsNullOrEmpty(reloadErr))
+                        MessageBox.Show("重载服务失败，已取消打开终端:\n" + reloadErr, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
             }
 
             string host;
@@ -486,15 +721,37 @@ namespace XqWinTunTray
 
         private void OnReloadService(object sender, EventArgs e)
         {
+            bool wasUp = Program.IsServiceRunning();
             string err;
-            if (ConfigHelper.RestartServiceElevated(out err))
+            bool ok;
+            BeginServiceOperation();
+            try
             {
-                RefreshCurrentEndpoint();
-                _tray.ShowBalloonTip(2000, "xq_wintun", "ProxiFyreService 已刷新重载 (" + _lastEndpoint + ")", ToolTipIcon.Info);
+                ok = wasUp
+                    ? ConfigHelper.RestartServiceElevated(out err)
+                    : ConfigHelper.StartServiceElevated(out err);
+            }
+            finally
+            {
+                EndServiceOperation();
+            }
+            if (ok)
+            {
+                if (_configForm != null && !_configForm.IsDisposed)
+                {
+                    _configForm.UpdateServiceStatusBanner(Program.IsServiceRunning(), _lastEndpoint, _configStale);
+                }
+                _tray.ShowBalloonTip(2000, "xq_wintun",
+                    (wasUp ? "ProxiFyreService 已刷新重载 (" : "ProxiFyreService 已重新启动 (") + _lastEndpoint + ")",
+                    ToolTipIcon.Info);
             }
             else if (!string.IsNullOrEmpty(err))
             {
-                MessageBox.Show("刷新重载服务失败:\n" + err, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (_configForm != null && !_configForm.IsDisposed)
+                {
+                    _configForm.UpdateServiceStatusBanner(Program.IsServiceRunning(), _lastEndpoint, _configStale);
+                }
+                MessageBox.Show((wasUp ? "刷新重载" : "启动") + "服务失败:\n" + err, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -519,8 +776,24 @@ namespace XqWinTunTray
 
         private void OnStopServiceAndExit(object sender, EventArgs e)
         {
+            if (!Program.IsServiceRunning(includeStarting: true))
+            {
+                ExitCleanly();
+                return;
+            }
+            MarkExpectedStop();
             string err;
-            if (ConfigHelper.StopServiceElevated(out err))
+            bool stopped;
+            BeginServiceOperation();
+            try
+            {
+                stopped = ConfigHelper.StopServiceElevated(out err);
+            }
+            finally
+            {
+                EndServiceOperation();
+            }
+            if (stopped)
             {
                 ExitCleanly();
             }
@@ -530,9 +803,28 @@ namespace XqWinTunTray
             }
         }
 
+        private void CloseIpcEvents()
+        {
+            lock (_ipcSync)
+            {
+                if (_showEvent != null)
+                {
+                    try { _showEvent.Dispose(); } catch { }
+                    _showEvent = null;
+                }
+                if (_stopNoticeEvent != null)
+                {
+                    try { _stopNoticeEvent.Dispose(); } catch { }
+                    _stopNoticeEvent = null;
+                }
+            }
+        }
+
         private void ExitCleanly()
         {
             _disposing = true;
+            // 立即释放命名唤醒事件句柄，防止退出排空期间外部 xq_wintun ui 误以为已唤醒成功而丢失开窗请求
+            CloseIpcEvents();
             if (_pollTimer != null) _pollTimer.Stop();
             if (_tray != null) _tray.Visible = false;
             ExitThread();
@@ -543,25 +835,18 @@ namespace XqWinTunTray
             _disposing = true;
             if (disposing)
             {
+                CloseIpcEvents();
                 if (_pollTimer != null) _pollTimer.Dispose();
                 if (_tray != null)
                 {
                     _tray.Visible = false;
                     _tray.Dispose();
                 }
-                if (_activeIcon != null)
-                {
-                    IntPtr h = _activeIcon.Handle;
-                    _activeIcon.Dispose();
-                    try { NativeMethods.DestroyIcon(h); } catch { }
-                }
-                if (_stoppedIcon != null)
-                {
-                    IntPtr hs = _stoppedIcon.Handle;
-                    _stoppedIcon.Dispose();
-                    try { NativeMethods.DestroyIcon(hs); } catch { }
-                }
-                if (_showEvent != null) _showEvent.Dispose();
+                if (_menu != null) _menu.Dispose();
+                if (_menuBoldFont != null) _menuBoldFont.Dispose();
+                if (_menuFont != null) _menuFont.Dispose();
+                if (_activeIcon != null) _activeIcon.Dispose();
+                if (_stoppedIcon != null) _stoppedIcon.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -596,7 +881,18 @@ namespace XqWinTunTray
                     GdiHelper.DrawBrandBadge(g, new RectangleF(1f, 1f, 30f, 30f), 8f, active);
                 }
                 IntPtr hIcon = bmp.GetHicon();
-                return Icon.FromHandle(hIcon);
+                try
+                {
+                    // Clone() 生成由 Icon 自身托管生命周期的副本，Dispose() 时自动释放底层 HICON。
+                    using (Icon borrowed = Icon.FromHandle(hIcon))
+                    {
+                        return (Icon)borrowed.Clone();
+                    }
+                }
+                finally
+                {
+                    try { NativeMethods.DestroyIcon(hIcon); } catch { }
+                }
             }
         }
     }
@@ -1841,6 +2137,7 @@ namespace XqWinTunTray
         private int _activePage;
         private bool _serviceBannerInitialized;
         private bool _serviceRunning;
+        private bool _serviceConfigStale;
         private string _liveEndpoint = "127.0.0.1:3066";
         private string _lastEgressIp;
         private string _lastEgressCountry;
@@ -2209,7 +2506,7 @@ namespace XqWinTunTray
 
             _openShellBtn = new FluentButton("打开终端", ButtonVariant.Secondary, _theme, _fonts);
             _openShellBtn.Margin = new Padding(0, 0, 6, 0);
-            _openShellBtn.Click += delegate { if (_ctx != null) _ctx.OpenShell(null); };
+            _openShellBtn.Click += delegate { if (_ctx != null) _ctx.OpenShell(""); };
             _toolTip.SetToolTip(_openShellBtn, "打开默认 [TUN] 透明代理终端");
             sumActions.Controls.Add(_openShellBtn);
 
@@ -2356,7 +2653,11 @@ namespace XqWinTunTray
             ApplyTheme(_theme);
             SelectPage(0);
             LoadConfigFromDisk();
-            UpdateServiceStatusBanner(Program.IsServiceRunning(), _hostBox.Text + ":" + _portBox.Text);
+            bool svcUp = Program.IsServiceRunning();
+            string initEp = (!string.IsNullOrEmpty(_hostBox.Text) && !string.IsNullOrEmpty(_portBox.Text))
+                ? (_hostBox.Text + ":" + _portBox.Text)
+                : null;
+            UpdateServiceStatusBanner(svcUp, initEp, svcUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -2626,8 +2927,9 @@ namespace XqWinTunTray
 
             float pad = 4f * s;
             RectangleF rect = new RectangleF(pad, pad, _serviceCard.Width - pad * 2f - 1f, _serviceCard.Height - pad * 2f - 1f);
-            Color fillCol = _serviceRunning ? _theme.SuccessBg : _theme.WarningBg;
-            Color accentCol = _serviceRunning ? _theme.SuccessFg : _theme.WarningFg;
+            bool healthy = _serviceRunning && !_serviceConfigStale;
+            Color fillCol = healthy ? _theme.SuccessBg : _theme.WarningBg;
+            Color accentCol = healthy ? _theme.SuccessFg : _theme.WarningFg;
             using (GraphicsPath path = GdiHelper.CreateRoundRect(rect, 9f * s))
             using (SolidBrush fill = new SolidBrush(fillCol))
             using (Pen border = new Pen(Color.FromArgb(70, accentCol), 1f))
@@ -2640,8 +2942,8 @@ namespace XqWinTunTray
             using (SolidBrush dot = new SolidBrush(accentCol))
                 g.FillEllipse(dot, (int)Math.Round(16 * s), (int)Math.Round(17 * s), dotSize, dotSize);
 
-            string title = _serviceRunning ? "服务运行中" : "服务已停止";
-            string sub = _serviceRunning ? _liveEndpoint : "点击“启动服务”或保存重载";
+            string title = !_serviceRunning ? "服务已停止" : (_serviceConfigStale ? "配置待重载" : "服务运行中");
+            string sub = !_serviceRunning ? "点击“启动服务”或保存重载" : (_serviceConfigStale ? "磁盘已更改 · 点重启生效" : _liveEndpoint);
             int titleLeft = (int)Math.Round(29 * s);
             TextRenderer.DrawText(g, title, _fonts.BodyBold, new Rectangle(titleLeft, (int)Math.Round(11 * s), Math.Max(20, _serviceCard.Width - titleLeft - (int)Math.Round(11 * s)), (int)Math.Round(20 * s)), accentCol,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
@@ -2694,6 +2996,7 @@ namespace XqWinTunTray
                 _toolTip.Dispose();
                 _icons.Dispose();
                 _fonts.Dispose();
+                if (Icon != null) Icon.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -2721,13 +3024,16 @@ namespace XqWinTunTray
                 e.Cancel = true;
         }
 
-        public void UpdateServiceStatusBanner(bool running, string endpoint)
+        public void UpdateServiceStatusBanner(bool running, string endpoint, bool configStale = false)
         {
             string nextEp = string.IsNullOrEmpty(endpoint) ? _liveEndpoint : endpoint;
-            if (_serviceBannerInitialized && running == _serviceRunning && string.Equals(nextEp, _liveEndpoint, StringComparison.Ordinal))
+            bool nextStale = running && configStale;
+            if (_serviceBannerInitialized && running == _serviceRunning && nextStale == _serviceConfigStale &&
+                string.Equals(nextEp, _liveEndpoint, StringComparison.Ordinal))
                 return;
             _serviceBannerInitialized = true;
             _serviceRunning = running;
+            _serviceConfigStale = nextStale;
             _liveEndpoint = nextEp;
             _toggleServiceBtn.Text = running ? "停止服务" : "启动服务";
             _toggleServiceBtn.Variant = running ? ButtonVariant.Danger : ButtonVariant.Primary;
@@ -2738,15 +3044,26 @@ namespace XqWinTunTray
         private void OnToggleService(object sender, EventArgs e)
         {
             bool stopping = _serviceRunning;
+            if (stopping && _ctx != null) _ctx.MarkExpectedStop();
             _footerStatus.Text = stopping ? "正在停止 ProxiFyreService ..." : "正在启动 ProxiFyreService ...";
             string err;
-            bool ok = stopping
-                ? ConfigHelper.StopServiceElevated(out err)
-                : ConfigHelper.StartServiceElevated(out err);
+            bool ok;
+            if (_ctx != null) _ctx.BeginServiceOperation();
+            try
+            {
+                ok = stopping
+                    ? ConfigHelper.StopServiceElevated(out err)
+                    : ConfigHelper.StartServiceElevated(out err);
+            }
+            finally
+            {
+                if (_ctx != null) _ctx.EndServiceOperation();
+                else ConfigHelper.InvalidateServiceCache();
+            }
             if (ok)
             {
-                if (_ctx != null) _ctx.RefreshCurrentEndpoint();
-                UpdateServiceStatusBanner(Program.IsServiceRunning(), _liveEndpoint);
+                bool nowUp = Program.IsServiceRunning();
+                UpdateServiceStatusBanner(nowUp, _liveEndpoint, nowUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
                 _footerStatus.Text = string.Format("ProxiFyreService 已{0} ({1})", stopping ? "停止" : "启动", DateTime.Now.ToString("HH:mm:ss"));
             }
             else if (!string.IsNullOrEmpty(err))
@@ -3094,14 +3411,27 @@ namespace XqWinTunTray
         {
             _footerStatus.Text = "正在重启 ProxiFyreService ...";
             string err;
-            if (ConfigHelper.RestartServiceElevated(out err))
+            bool ok;
+            if (_ctx != null) _ctx.BeginServiceOperation();
+            try
             {
-                if (_ctx != null) _ctx.RefreshCurrentEndpoint();
-                UpdateServiceStatusBanner(Program.IsServiceRunning(), ConfigHelper.ExtractPrimaryEndpoint(_savedText));
+                ok = ConfigHelper.RestartServiceElevated(out err);
+            }
+            finally
+            {
+                if (_ctx != null) _ctx.EndServiceOperation();
+                else ConfigHelper.InvalidateServiceCache();
+            }
+            if (ok)
+            {
+                bool nowUp = Program.IsServiceRunning();
+                UpdateServiceStatusBanner(nowUp, ConfigHelper.ExtractPrimaryEndpoint(_savedText), nowUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
                 _footerStatus.Text = "服务已重启重载 (" + DateTime.Now.ToString("HH:mm:ss") + ")";
             }
             else if (!string.IsNullOrEmpty(err))
             {
+                bool nowUp = Program.IsServiceRunning();
+                UpdateServiceStatusBanner(nowUp, ConfigHelper.ExtractPrimaryEndpoint(_savedText), nowUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
                 _footerStatus.Text = "重启失败";
                 MessageBox.Show(this, "重启服务失败:\n" + err, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
@@ -3128,11 +3458,22 @@ namespace XqWinTunTray
 
             _footerStatus.Text = "正在写入配置并重启 ProxiFyreService ...";
             string applyErr;
-            if (ConfigHelper.SaveAndReloadElevated(_jsonEditor.Text, out applyErr))
+            bool applied;
+            if (_ctx != null) _ctx.BeginServiceOperation();
+            try
+            {
+                applied = ConfigHelper.SaveAndReloadElevated(_jsonEditor.Text, out applyErr);
+            }
+            finally
+            {
+                if (_ctx != null) _ctx.EndServiceOperation();
+                else ConfigHelper.InvalidateServiceCache();
+            }
+            if (applied)
             {
                 _savedText = _jsonEditor.Text;
-                if (_ctx != null) _ctx.RefreshCurrentEndpoint();
-                UpdateServiceStatusBanner(Program.IsServiceRunning(), validEp);
+                bool nowUp = Program.IsServiceRunning();
+                UpdateServiceStatusBanner(nowUp, validEp, nowUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
                 _footerStatus.Text = "已保存并成功重载 (" + DateTime.Now.ToString("HH:mm:ss") + ")";
                 UpdateDirtyIndicator();
                 MessageBox.Show(
@@ -3144,7 +3485,6 @@ namespace XqWinTunTray
             }
             else if (!string.IsNullOrEmpty(applyErr))
             {
-                if (_ctx != null) _ctx.RefreshCurrentEndpoint();
                 UpdateServiceStatusBanner(Program.IsServiceRunning(), "未确认");
                 _footerStatus.Text = "保存或重载失败";
                 MessageBox.Show(this, "保存或重载失败:\n" + applyErr, "应用失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -3887,6 +4227,7 @@ namespace XqWinTunTray
             {
                 _icons.Dispose();
                 _fonts.Dispose();
+                if (Icon != null) Icon.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -4684,18 +5025,21 @@ namespace XqWinTunTray
                 using (TcpClient ch = new TcpClient())
                 {
                     IAsyncResult arh = ch.BeginConnect(host, port, null, null);
-                    if (arh.AsyncWaitHandle.WaitOne(httpTimeout))
+                    using (WaitHandle wh = arh.AsyncWaitHandle)
                     {
-                        ch.EndConnect(arh);
-                        NetworkStream sh = ch.GetStream();
-                        sh.ReadTimeout = httpTimeout;
-                        sh.WriteTimeout = httpTimeout;
-                        byte[] req = Encoding.ASCII.GetBytes("CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n");
-                        sh.Write(req, 0, req.Length);
-                        byte[] hbuf = new byte[16];
-                        int hr = sh.Read(hbuf, 0, hbuf.Length);
-                        if (hr >= 7 && Encoding.ASCII.GetString(hbuf, 0, 7) == "HTTP/1.")
-                            res.HttpProxy = true;
+                        if (wh.WaitOne(httpTimeout))
+                        {
+                            ch.EndConnect(arh);
+                            NetworkStream sh = ch.GetStream();
+                            sh.ReadTimeout = httpTimeout;
+                            sh.WriteTimeout = httpTimeout;
+                            byte[] req = Encoding.ASCII.GetBytes("CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n");
+                            sh.Write(req, 0, req.Length);
+                            byte[] hbuf = new byte[16];
+                            int hr = sh.Read(hbuf, 0, hbuf.Length);
+                            if (hr >= 7 && Encoding.ASCII.GetString(hbuf, 0, 7) == "HTTP/1.")
+                                res.HttpProxy = true;
+                        }
                     }
                 }
             }
@@ -4818,6 +5162,210 @@ namespace XqWinTunTray
             return res;
         }
 
+        private static readonly object ServiceCacheLock = new object();
+        private static int _cachedServicePid;
+        private static DateTime _cachedServiceStartUtc;
+
+        public static void InvalidateServiceCache()
+        {
+            lock (ServiceCacheLock)
+            {
+                _cachedServicePid = 0;
+                _cachedServiceStartUtc = DateTime.MinValue;
+            }
+        }
+
+        public static bool IsConfigTimestampStale(DateTime configWriteUtc, DateTime serviceStartUtc)
+        {
+            return configWriteUtc > serviceStartUtc.AddMilliseconds(500);
+        }
+
+        public static bool TryGetServiceProcessId(string serviceName, out int processId)
+        {
+            processId = 0;
+            if (string.IsNullOrEmpty(serviceName)) return false;
+            IntPtr scm = NativeMethods.OpenSCManager(null, null, 0x0001 /* SC_MANAGER_CONNECT */);
+            if (scm == IntPtr.Zero) return false;
+            try
+            {
+                IntPtr svc = NativeMethods.OpenService(scm, serviceName, 0x0004 /* SERVICE_QUERY_STATUS */);
+                if (svc == IntPtr.Zero) return false;
+                try
+                {
+                    NativeMethods.SERVICE_STATUS_PROCESS ssp;
+                    int needed;
+                    if (!NativeMethods.QueryServiceStatusEx(svc, 0 /* SC_STATUS_PROCESS_INFO */, out ssp,
+                        Marshal.SizeOf(typeof(NativeMethods.SERVICE_STATUS_PROCESS)), out needed))
+                        return false;
+                    if (ssp.dwCurrentState != 4 /* SERVICE_RUNNING */ || ssp.dwProcessId <= 0)
+                        return false;
+                    processId = ssp.dwProcessId;
+                    return true;
+                }
+                finally
+                {
+                    NativeMethods.CloseServiceHandle(svc);
+                }
+            }
+            finally
+            {
+                NativeMethods.CloseServiceHandle(scm);
+            }
+        }
+
+        public static bool TryGetProcessCreateTimeUtc(int processId, out DateTime createTimeUtc)
+        {
+            createTimeUtc = DateTime.MinValue;
+            if (processId <= 0) return false;
+            int size = 512 * 1024;
+            IntPtr buf = IntPtr.Zero;
+            try
+            {
+                buf = Marshal.AllocHGlobal(size);
+                int needed;
+                int status = NativeMethods.NtQuerySystemInformation(5 /* SystemProcessInformation */, buf, size, out needed);
+                int guard = 0;
+                while (status == unchecked((int)0xC0000004) && guard++ < 4)
+                {
+                    Marshal.FreeHGlobal(buf);
+                    buf = IntPtr.Zero;
+                    size = Math.Max(size * 2, Math.Max(size, needed) + 65536);
+                    buf = Marshal.AllocHGlobal(size);
+                    status = NativeMethods.NtQuerySystemInformation(5, buf, size, out needed);
+                }
+                if (status != 0) return false;
+
+                int headSize = Marshal.SizeOf(typeof(NativeMethods.SYSTEM_PROCESS_INFORMATION_HEAD));
+                int validBytes = (needed > 0 && needed <= size) ? needed : size;
+                long offset = 0;
+                long baseAddr = buf.ToInt64();
+                while (offset >= 0 && offset <= validBytes - headSize)
+                {
+                    IntPtr cur = new IntPtr(baseAddr + offset);
+                    NativeMethods.SYSTEM_PROCESS_INFORMATION_HEAD head =
+                        (NativeMethods.SYSTEM_PROCESS_INFORMATION_HEAD)Marshal.PtrToStructure(
+                            cur, typeof(NativeMethods.SYSTEM_PROCESS_INFORMATION_HEAD));
+                    if (head.UniqueProcessId.ToInt64() == processId && head.CreateTime > 0)
+                    {
+                        createTimeUtc = DateTime.FromFileTimeUtc(head.CreateTime);
+                        return true;
+                    }
+                    if (head.NextEntryOffset == 0 || head.NextEntryOffset < (uint)headSize ||
+                        offset + head.NextEntryOffset > validBytes)
+                        break;
+                    offset += head.NextEntryOffset;
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+            }
+        }
+
+        // 按服务 PID 与单调时间性质缓存启动时刻；若发现文件时间戳晚于缓存启动时刻，
+        // 强制重查一次内核进程创建时间以防 Windows 快速复用旧 PID 造成永久误报。
+        public static bool IsServiceConfigStaleForPid(
+            int pid,
+            DateTime configWriteUtc,
+            Func<int, DateTime> queryProcessStartUtc)
+        {
+            if (pid <= 0 || queryProcessStartUtc == null) return false;
+            DateTime cachedStart;
+            bool hit;
+            lock (ServiceCacheLock)
+            {
+                hit = (pid == _cachedServicePid && _cachedServiceStartUtc != DateTime.MinValue);
+                cachedStart = _cachedServiceStartUtc;
+            }
+            if (hit && !IsConfigTimestampStale(configWriteUtc, cachedStart))
+                return false;
+
+            DateTime freshStart = queryProcessStartUtc(pid);
+            if (freshStart == DateTime.MinValue) return false;
+            lock (ServiceCacheLock)
+            {
+                _cachedServicePid = pid;
+                _cachedServiceStartUtc = freshStart;
+            }
+            return IsConfigTimestampStale(configWriteUtc, freshStart);
+        }
+
+        public static bool IsRunningServiceConfigStale(string configPath)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(configPath) || !File.Exists(configPath)) return false;
+                int pid;
+                if (!TryGetServiceProcessId(Program.ServiceName, out pid))
+                {
+                    InvalidateServiceCache();
+                    return false;
+                }
+                DateTime writeUtc = File.GetLastWriteTimeUtc(configPath);
+                return IsServiceConfigStaleForPid(pid, writeUtc, delegate (int p)
+                {
+                    DateTime dt;
+                    return TryGetProcessCreateTimeUtc(p, out dt) ? dt : DateTime.MinValue;
+                });
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static int CountActiveSessionLaunchers()
+        {
+            int count = 0;
+            int mySession;
+            try { mySession = Process.GetCurrentProcess().SessionId; }
+            catch { return 0; }
+            Process[] procs;
+            try { procs = Process.GetProcessesByName("xq-tun-run"); }
+            catch { return 0; }
+            foreach (Process p in procs)
+            {
+                try { if (p.SessionId == mySession) count++; }
+                catch { }
+                finally { p.Dispose(); }
+            }
+            return count;
+        }
+
+        public static bool EvaluateUnexpectedStopState(
+            bool wasRunning,
+            bool nowRunningOrStarting,
+            bool expectedStop,
+            int activeLaunchers,
+            int consecutiveStoppedPolls,
+            bool currentlyLatched,
+            out bool nextLatched,
+            out bool triggerAlert)
+        {
+            nextLatched = false;
+            triggerAlert = false;
+            if (nowRunningOrStarting || expectedStop || activeLaunchers <= 0)
+                return false;
+            if (currentlyLatched)
+            {
+                nextLatched = true;
+                return true;
+            }
+            if (!wasRunning)
+                return false;
+            if (consecutiveStoppedPolls >= 2)
+            {
+                nextLatched = true;
+                triggerAlert = true;
+            }
+            return true;
+        }
+
         public static bool StartServiceElevated(out string error)
         {
             string script = @"
@@ -4841,6 +5389,11 @@ $ErrorActionPreference = 'Stop'
 Restart-Service -Name 'ProxiFyreService' -Force
 $svc = Get-Service -Name 'ProxiFyreService'
 $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
+Start-Sleep -Milliseconds 400
+$svc.Refresh()
+if ($svc.Status -ne 'Running') {
+    throw ('ProxiFyreService 未能保持 Running 状态 (当前: ' + $svc.Status + ')，请检查配置。')
+}
 ";
             return RunElevatedPowerShell(script, out error);
         }
@@ -4881,20 +5434,21 @@ try {
         public static bool SaveAndReloadElevated(string newJsonContent, out string error)
         {
             error = null;
-            string tempDir = Path.Combine(Path.GetTempPath(), "xq-wintun-ui");
-            Directory.CreateDirectory(tempDir);
-            string stagedPath = Path.Combine(tempDir, "app-config.staged.json");
-            string errLogPath = Path.Combine(tempDir, "apply-error.txt");
-            if (File.Exists(errLogPath)) File.Delete(errLogPath);
-
-            File.WriteAllText(stagedPath, newJsonContent, new UTF8Encoding(false));
-
-            string psPath = Path.Combine(tempDir, "apply-config.ps1");
-            string psCode = BuildSaveAndReloadScript();
-            File.WriteAllText(psPath, psCode, new UTF8Encoding(true));
-
+            string token = Guid.NewGuid().ToString("N");
+            string stagedPath = null;
+            string errLogPath = null;
+            string psPath = null;
             try
             {
+                string tempDir = Path.Combine(Path.GetTempPath(), "xq-wintun-ui");
+                Directory.CreateDirectory(tempDir);
+                stagedPath = Path.Combine(tempDir, "app-config." + token + ".json");
+                errLogPath = Path.Combine(tempDir, "apply-error." + token + ".txt");
+                psPath = Path.Combine(tempDir, "apply-config." + token + ".ps1");
+
+                File.WriteAllText(stagedPath, newJsonContent, new UTF8Encoding(false));
+                File.WriteAllText(psPath, BuildSaveAndReloadScript(), new UTF8Encoding(true));
+
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = "powershell.exe";
                 psi.Verb = "runas";
@@ -4938,26 +5492,29 @@ try {
             }
             finally
             {
-                try { if (File.Exists(stagedPath)) File.Delete(stagedPath); } catch { }
-                try { if (File.Exists(psPath)) File.Delete(psPath); } catch { }
+                try { if (stagedPath != null && File.Exists(stagedPath)) File.Delete(stagedPath); } catch { }
+                try { if (psPath != null && File.Exists(psPath)) File.Delete(psPath); } catch { }
+                try { if (errLogPath != null && File.Exists(errLogPath)) File.Delete(errLogPath); } catch { }
             }
         }
 
         private static bool RunElevatedPowerShell(string commandBody, out string error)
         {
             error = null;
-            string tempDir = Path.Combine(Path.GetTempPath(), "xq-wintun-ui");
-            Directory.CreateDirectory(tempDir);
-            string psPath = Path.Combine(tempDir, "svc-op.ps1");
-            string errFile = Path.Combine(tempDir, "svc-err.txt");
-            if (File.Exists(errFile)) File.Delete(errFile);
-
-            string wrapped = string.Format("try {{\r\n{0}\r\n}} catch {{\r\n[System.IO.File]::WriteAllText('{1}', $_.Exception.Message)\r\nexit 1\r\n}}",
-                commandBody, errFile.Replace("'", "''"));
-            File.WriteAllText(psPath, wrapped, new UTF8Encoding(true));
-
+            string token = Guid.NewGuid().ToString("N");
+            string psPath = null;
+            string errFile = null;
             try
             {
+                string tempDir = Path.Combine(Path.GetTempPath(), "xq-wintun-ui");
+                Directory.CreateDirectory(tempDir);
+                psPath = Path.Combine(tempDir, "svc-op." + token + ".ps1");
+                errFile = Path.Combine(tempDir, "svc-err." + token + ".txt");
+
+                string wrapped = string.Format("try {{\r\n{0}\r\n}} catch {{\r\n[System.IO.File]::WriteAllText('{1}', $_.Exception.Message)\r\nexit 1\r\n}}",
+                    commandBody, errFile.Replace("'", "''"));
+                File.WriteAllText(psPath, wrapped, new UTF8Encoding(true));
+
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = "powershell.exe";
                 psi.Verb = "runas";
@@ -4989,7 +5546,8 @@ try {
             }
             finally
             {
-                try { if (File.Exists(psPath)) File.Delete(psPath); } catch { }
+                try { if (psPath != null && File.Exists(psPath)) File.Delete(psPath); } catch { }
+                try { if (errFile != null && File.Exists(errFile)) File.Delete(errFile); } catch { }
             }
         }
     }

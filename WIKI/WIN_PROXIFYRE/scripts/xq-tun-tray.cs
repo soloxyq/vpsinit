@@ -1812,7 +1812,6 @@ namespace XqWinTunTray
         private readonly FluentButton _openShellSgBtn;
         private readonly FluentButton _toggleServiceBtn;
         private readonly FluentButton _openOfficialBtn;
-        private readonly FluentButton _openConfigDirBtn;
 
         // 规则列表页与高级 JSON 页
         private readonly CardPanel _appsCard;
@@ -2237,16 +2236,10 @@ namespace XqWinTunTray
             sumActions.Controls.Add(_toggleServiceBtn);
 
             _openOfficialBtn = new FluentButton("ProxiFyreUI", ButtonVariant.Secondary, _theme, _fonts);
-            _openOfficialBtn.Margin = new Padding(0, 0, 8, 0);
+            _openOfficialBtn.Margin = new Padding(0);
             _openOfficialBtn.Click += delegate { OpenOfficialUi(); };
             _toolTip.SetToolTip(_openOfficialBtn, "打开 ProxiFyre 官方图形界面");
             sumActions.Controls.Add(_openOfficialBtn);
-
-            _openConfigDirBtn = new FluentButton("定位配置", ButtonVariant.Secondary, _theme, _fonts);
-            _openConfigDirBtn.Margin = new Padding(0);
-            _openConfigDirBtn.Click += delegate { OpenConfigFolder(); };
-            _toolTip.SetToolTip(_openConfigDirBtn, "在资源管理器中定位 app-config.json");
-            sumActions.Controls.Add(_openConfigDirBtn);
 
             sumBody.Controls.Add(sumActions, 0, 2);
 
@@ -2582,7 +2575,6 @@ namespace XqWinTunTray
             _openShellSgBtn.ApplyTheme(theme);
             _toggleServiceBtn.ApplyTheme(theme);
             _openOfficialBtn.ApplyTheme(theme);
-            _openConfigDirBtn.ApplyTheme(theme);
 
             _appPanel.ApplyTheme(theme);
             _excludePanel.ApplyTheme(theme);

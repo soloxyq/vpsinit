@@ -20,6 +20,7 @@ function Get-Service($Name) {
 function Start-Service($Name) {
     if ($Name -ne 'ProxiFyreService') { throw "Unexpected service $Name" }
     $events.Add('Start')
+    if ($sim.FailStart) { throw 'Simulated start failure' }
     $sim.Service = 'Running'
 }
 function Restart-Service($Name, [switch]$Force) {
@@ -119,6 +120,9 @@ function Get-XqSessionProcess { if ($sim.Tray) { $fakeTray } }
 function Start-XqTrayIfAvailable { $events.Add('Tray') }
 function xq_wintun { $events.Add('Status') }
 '@
+    Test-XqInstall 'empty cache' @{Check=$true; CacheDir=''} '' 'CacheDir'
+    Test-XqInstall 'whitespace cache' @{Check=$true; CacheDir='   '} '' 'CacheDir'
+    Test-XqInstall 'registry cache' @{Check=$true; CacheDir='HKCU:\Software\xq'} '' 'CacheDir'
     Test-XqInstall 'preflight' @{Check=$true} 'Probe'
     if ((Test-Path -LiteralPath $cache) -or (Test-Path -LiteralPath $deployed)) { throw '-Check changed disk' }
     Test-XqInstall 'first' @{} 'Probe,MSI,Tray,Status'
@@ -153,6 +157,15 @@ function xq_wintun { $events.Add('Status') }
     $sim.MsiExit = 1603
     Test-XqInstall 'failed MSI' @{} 'Probe,StopTray,MSI,Tray' '1603'
     if ([IO.File]::ReadAllText($config) -cne $custom) { throw 'MSI failure lost settings' }
+    # If a failing MSI stopped the previously running service, the helper restarts it before reporting the MSI error.
+    $sim.MsiStops = $true
+    Test-XqInstall 'failed MSI stopped service' @{} 'Probe,StopTray,MSI,Start,Tray' '1603'
+    if ($sim.Service -ne 'Running') { throw 'Service stopped by failed MSI was not restarted' }
+    $sim.FailStart = $true
+    Test-XqInstall 'failed MSI and service restart' @{} 'Probe,StopTray,MSI,Start,Tray' '1603.*恢复启动'
+    $sim.FailStart = $false
+    $sim.MsiStops = $false
+    $sim.Service = 'Running'
     # A relative cache folder: neither .NET nor the elevated helper uses the PowerShell location.
     Push-Location -LiteralPath $root
     try { Test-XqInstall 'relative cache' @{CacheDir='packages'} 'Probe,StopTray,MSI,Tray' '1603' } finally { Pop-Location }
@@ -231,7 +244,11 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Go); $i++) { Start-Sleep -
 
     [IO.File]::WriteAllText((Join-Path $pfDir 'ProxiFyre.exe'), '')
     $before = [IO.File]::GetLastWriteTimeUtc($config)
+    [IO.File]::WriteAllText((Join-Path $cache 'install-admin-stale.err'), 'left after Ctrl+C')
+    Test-XqInstall 'check keeps stale err' @{Check=$true} 'Probe'
+    if (-not (Test-Path -LiteralPath (Join-Path $cache 'install-admin-stale.err'))) { throw '-Check deleted stale err' }
     Test-XqInstall 'scripts only' @{} 'Probe,StopTray,Tray,Status'
+    if (Test-Path -LiteralPath (Join-Path $cache 'install-admin-stale.err')) { throw 'Stale err file not cleaned' }
     if ([IO.File]::GetLastWriteTimeUtc($config) -ne $before -or [IO.File]::ReadAllText("$config.bak") -ne 'prior backup') {
         throw 'Updating only scripts modified config or backup'
     }

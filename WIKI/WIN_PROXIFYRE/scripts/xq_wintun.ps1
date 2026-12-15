@@ -722,6 +722,10 @@ function xq_wintun {
                 return
             }
             if ($env:XQ_WINTUN_ACTIVE -eq "1") {
+                if ((Get-Service -Name "ProxiFyreService" -ErrorAction SilentlyContinue).Status -ne "Running") {
+                    Write-Host "[X] ProxiFyreService 当前未运行，拒绝启动 (防止静默直连)。请先运行: xq_wintun on" -ForegroundColor Red
+                    return
+                }
                 $curTag = if ($env:XQ_WINTUN_REGION) { "[TUN:$($env:XQ_WINTUN_REGION)]" } else { "[TUN]" }
                 if ($Region) {
                     Write-Host "[!] 已在 $curTag 会话内，地区设置未改变。请先 exit 返回原窗口，再执行 xq_wintun shell -$Region。" -ForegroundColor Yellow

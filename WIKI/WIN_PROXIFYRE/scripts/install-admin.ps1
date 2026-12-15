@@ -43,17 +43,20 @@ try {
         # 卸载后可能仍留有用户配置。MSI 写入示例文件、安装失败或被 Ctrl+C 中断时都要保留原始内容。
         if (-not $firstInstall) { $original = [IO.File]::ReadAllBytes($destCfg) }
         $msiError = $null
+        $msiCompleted = $false
         try {
             $msiArgs2 = "/i `"$PfPath`" /qn /norestart"
             # Ctrl+C 会打断 Start-Process -Wait，MSI 却继续运行；WaitForExit() 不会被打断，MSI 退出后才轮到 finally 写回。
             $p2 = Start-Process -FilePath "msiexec.exe" -ArgumentList $msiArgs2 -PassThru
             $p2.WaitForExit()
             if ($p2.ExitCode -notin @(0, 3010)) { throw "ProxiFyre MSI 安装失败: $($p2.ExitCode)" }
+            $msiCompleted = $true
         } catch {
             $msiError = $_.Exception.Message
         } finally {
             # 写回放在 finally：Ctrl+C 打断命令时会跳过 catch 及其后的语句，只执行 finally。落在 WaitForExit() 期间的 Ctrl+C
             # 要等到之后的第一个命令（cmdlet 或函数）才生效，在那之前的语句和 .NET 调用照常执行。
+            $restoreError = $null
             if (-not $firstInstall) {
                 try {
                     if (-not (Test-Path -LiteralPath $destCfg) -or (Get-FileHash -LiteralPath $destCfg).Hash -ne $OriginalHash) {
@@ -61,9 +64,23 @@ try {
                         $restoredConfig = $true
                     }
                 } catch {
-                    # 写回失败时同时报出 MSI 的错误，免得原因被覆盖。
-                    throw "恢复 app-config.json 失败: $($_.Exception.Message)$(if ($msiError) { "；$msiError" })"
+                    $restoreError = "恢复 app-config.json 失败: $($_.Exception.Message)"
                 }
+            }
+            # MSI 失败或被 Ctrl+C 中断时不会走到末尾的服务控制；若原服务在运行且被 MSI 停掉，尽力恢复启动。
+            if (-not $msiCompleted -and $wasRunning) {
+                $svcAfter = Get-Service -Name 'ProxiFyreService' -ErrorAction SilentlyContinue
+                if ($svcAfter -and $svcAfter.Status -ne 'Running') {
+                    try { Start-Service -Name 'ProxiFyreService' }
+                    catch {
+                        $svcErr = "恢复启动 ProxiFyreService 失败: $($_.Exception.Message)"
+                        if ($msiError) { $msiError += "；$svcErr" } elseif (-not $restoreError) { $restoreError = $svcErr }
+                    }
+                }
+            }
+            if ($restoreError) {
+                # 写回失败时同时报出 MSI 的错误，免得原因被覆盖。
+                throw "$restoreError$(if ($msiError) { "；$msiError" })"
             }
         }
         if ($msiError) { throw $msiError }

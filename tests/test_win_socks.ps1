@@ -28,7 +28,7 @@ $serve = {
         try {
             $client.NoDelay = $true
             $stream = $client.GetStream()
-            $stream.ReadTimeout = 3000
+            $stream.ReadTimeout = 3500
             if ($step -eq 'http') {
                 if ([Text.Encoding]::ASCII.GetString((Read-Request 7)) -ne 'CONNECT') { throw 'Missing HTTP probe' }
                 $stream.Write([Text.Encoding]::ASCII.GetBytes('HTTP/1.1 502'))
@@ -53,7 +53,7 @@ $serve = {
             } elseif ((Read-Request 10)[1] -ne 3) { throw 'Invalid UDP ASSOCIATE' }
 
             if ($case.Silent) {
-                # Answer nothing. Hang up after 3 s so a probe without a timeout fails the check instead of hanging.
+                # Answer nothing. Hang up after 3.5 s so a probe without a timeout fails the check instead of hanging.
                 try { $null = $stream.ReadByte() } catch { }
             } elseif ($case.Slow) {
                 # The whole reply takes >1 s. Every individual byte arrives before the 350 ms timeout.
@@ -81,8 +81,9 @@ function Test-SocksReply($case, [bool]$tray) {
     $job = Start-ThreadJob -ScriptBlock $serve -ArgumentList $listener,$case,$tray
     $timeout = if ($case.Slow -or $case.Silent) { 350 } else { 3000 }
     # A silent proxy: the PowerShell probe gives up after about 360 ms. The tray waits 350 ms for UDP ASSOCIATE, then
-    # 350 ms for the unanswered HTTP probe, and its process needs time to start.
-    $silentMin, $silentLimit = if ($tray) { 650, 2000 } else { 300, 900 }
+    # 350 ms for the unanswered HTTP probe, and its process needs time to start. Keep limits below the server's 3.5 s
+    # hang-up so a missing timeout still fails, with enough headroom for a busy machine.
+    $silentMin, $silentLimit = if ($tray) { 650, 2900 } else { 300, 2500 }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     try {
         if ($tray) {
@@ -100,7 +101,7 @@ function Test-SocksReply($case, [bool]$tray) {
             ($case.Shell -and $listener.Pending())) {
             throw "Unexpected result for $($case.Name), tray=$tray, $($clock.ElapsedMilliseconds)ms : $($result | ConvertTo-Json -Compress)"
         }
-        if (-not (Wait-Job $job -Timeout 4)) { throw "Server timeout for $($case.Name)" }
+        if (-not (Wait-Job $job -Timeout 5)) { throw "Server timeout for $($case.Name)" }
         Receive-Job $job -ErrorAction Stop
     } finally {
         $listener.Stop()

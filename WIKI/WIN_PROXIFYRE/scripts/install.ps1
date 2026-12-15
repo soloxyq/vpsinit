@@ -17,8 +17,17 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
-# 提权子进程的工作目录是 System32，传给它和 .NET 的路径必须是绝对路径。
-$CacheDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CacheDir)
+# 提权子进程的工作目录是 System32，传给它和 .NET 的路径必须是绝对路径，且只能是文件系统路径。
+if ([string]::IsNullOrWhiteSpace($CacheDir)) { throw "CacheDir 不能为空。" }
+$cacheProvider = $null
+try {
+    $CacheDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CacheDir, [ref]$cacheProvider, [ref]$null)
+} catch {
+    throw "CacheDir 路径无效 ($CacheDir): $($_.Exception.Message)"
+}
+if ($cacheProvider.Name -ne 'FileSystem') {
+    throw "CacheDir 必须为文件系统路径: $CacheDir"
+}
 
 . (Join-Path $PSScriptRoot "xq_wintun.ps1")
 
@@ -114,6 +123,7 @@ if ($Check) {
 
 Write-Host "=== 2. 下载并校验固定版本 MSI 安装包 ===" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
+Remove-Item -Path (Join-Path $CacheDir 'install-admin-*.err') -Force -ErrorAction SilentlyContinue
 $proxyUrl = "socks5://${ProxyHost}:${ProxyPort}"
 
 foreach ($pkg in @($WinpkMsi, $ProxiFyreMsi)) {

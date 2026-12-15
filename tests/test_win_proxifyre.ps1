@@ -476,6 +476,18 @@ class Args {
     if (($calls -join ',') -ne 'Service[Start]' -or $log -notmatch '\[OK\] ProxiFyreService 已启动') {
         throw "on trusted a stale service status: calls=$($calls -join ',') log=$log"
     }
+    # Nested shell must also recheck the service after probing, instead of reporting [OK] on a stale snapshot.
+    $savedActive = $env:XQ_WINTUN_ACTIVE
+    try {
+        $env:XQ_WINTUN_ACTIVE = '1'
+        $state = @{ Service='Running'; Exists=$false }
+        $log = xq_wintun shell 6>&1 | Out-String
+        if ($log -notmatch '\[X\] ProxiFyreService' -or $log -match '\[OK\]') {
+            throw "Nested shell trusted a stale service status: $log"
+        }
+    } finally {
+        $env:XQ_WINTUN_ACTIVE = $savedActive
+    }
     function Test-XqSocks5Upstream { [pscustomobject]@{Socks5Tcp=$true; UdpAssociate=$true} }
     function Invoke-XqServiceControl { throw 'Already running service should not be restarted' }
     $savedActive = $env:XQ_WINTUN_ACTIVE

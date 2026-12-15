@@ -3,13 +3,15 @@
 # 用法:
 #   pwsh -File .\install.ps1 -Check                             # 只读预检，不下载不修改系统
 #   pwsh -File .\install.ps1 -StopProxifier -StartService       # 下载校验、停用 ProxifierDrv、单次 UAC 安装并启动服务
+#   pwsh -File .\install.ps1 -ResetConfig -ProxyPort 3066       # 备份并重建已有配置，服务运行时重载
 
 param(
     [switch]$Check,
     [switch]$StopProxifier,
     [switch]$StartService,
+    [switch]$ResetConfig,
     [string]$ProxyHost = "127.0.0.1",
-    [int]$ProxyPort = 3066,
+    [ValidateRange(1, 65535)][int]$ProxyPort = 3066,
     [string]$CacheDir = (Join-Path ([System.IO.Path]::GetTempPath()) "xq-wintun-pkgs")
 )
 
@@ -61,41 +63,52 @@ $cscPath = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path -LiteralPath $cscPath)) { throw "未找到内置 C# 编译器: $cscPath" }
 Write-Host "  [PASS] 内置 C# 编译器: $cscPath"
 
+# 在下载和 MSI 安装前确定配置来源，避免把 MSI 随附的初始文件当成用户配置。
+$launcherDir = Join-Path $env:LOCALAPPDATA "xq-wintun"
+$launcherExe = Join-Path $launcherDir "xq-tun-run.exe"
+$configPath = Join-Path $env:ProgramFiles 'ProxiFyre\app-config.json'
+$configHash = 'Missing'
+if (Test-Path -LiteralPath $configPath) {
+    $configHash = (Get-FileHash -LiteralPath $configPath).Hash
+    if ($ResetConfig) {
+        Write-Host "  [INFO] 将备份并重建 $configPath" -ForegroundColor Yellow
+    } else {
+        if ($PSBoundParameters.ContainsKey('ProxyHost') -or $PSBoundParameters.ContainsKey('ProxyPort')) {
+            throw "已有 app-config.json。保留配置请省略 -ProxyHost 和 -ProxyPort，重建请显式加 -ResetConfig。"
+        }
+        $existing = Test-XqProxiFyreConfig -ConfigPath $configPath -LauncherPath $launcherExe -BeforeInstall
+        if (-not $existing.Valid) {
+            throw "原配置无效，安装已停止。请修复或使用 -ResetConfig 重建。$($existing.Reason)"
+        }
+        $ProxyHost = $existing.Host
+        $ProxyPort = $existing.Port
+        Write-Host "  [INFO] 保留 $configPath，沿用上游 $($existing.Endpoint)"
+    }
+} else {
+    Write-Host "  [INFO] 将创建 $configPath"
+}
+
 $up = Test-XqSocks5Upstream -ProxyHost $ProxyHost -ProxyPort $ProxyPort
 if (-not ($up.Socks5Tcp -and $up.UdpAssociate)) {
     throw "上游 ${ProxyHost}:${ProxyPort} 探测失败: $($up.Error)"
 }
-Write-Host "  [PASS] 上游 SOCKS5 TCP + UDP ASSOCIATE 正常 (relay=$($up.RelayEndpoint))"
+Write-Host "  [PASS] 上游 ${ProxyHost}:${ProxyPort} SOCKS5 认证与 UDP ASSOCIATE 握手成功 (relay=$($up.RelayEndpoint)，未测试公网)"
 
 if ($Check) {
     Write-Host "[OK] 只读预检全部通过 (-Check 模式未做任何更改)。" -ForegroundColor Green
     exit 0
 }
 
-function Get-FileSha256Hex([string]$Path) {
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $fs = [System.IO.File]::OpenRead($Path)
-        try {
-            return ([BitConverter]::ToString($sha.ComputeHash($fs)).Replace("-", "").ToLowerInvariant())
-        } finally {
-            $fs.Dispose()
-        }
-    } finally {
-        $sha.Dispose()
-    }
-}
-
 Write-Host "=== 2. 下载并校验固定版本 MSI 安装包 ===" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
-$proxyUrl = "http://${ProxyHost}:${ProxyPort}"
+$proxyUrl = "socks5://${ProxyHost}:${ProxyPort}"
 
 foreach ($pkg in @($WinpkMsi, $ProxiFyreMsi)) {
     $dest = Join-Path $CacheDir $pkg.Name
     $needDownload = $true
     if (Test-Path -LiteralPath $dest) {
         $len = (Get-Item -LiteralPath $dest).Length
-        $hash = Get-FileSha256Hex $dest
+        $hash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash
         if ($len -eq $pkg.Bytes -and $hash -eq $pkg.Sha256) {
             $needDownload = $false
             Write-Host "  [CACHE] 已存在且哈希一致: $($pkg.Name)"
@@ -106,7 +119,7 @@ foreach ($pkg in @($WinpkMsi, $ProxiFyreMsi)) {
         Write-Host "  正在经 $proxyUrl 下载 $($pkg.Name) ..."
         Invoke-WebRequest -Uri $pkg.Url -OutFile $tmp -Proxy $proxyUrl -TimeoutSec 120
         $len = (Get-Item -LiteralPath $tmp).Length
-        $hash = Get-FileSha256Hex $tmp
+        $hash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
         if ($len -ne $pkg.Bytes -or $hash -ne $pkg.Sha256) {
             Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
             throw "$($pkg.Name) 校验失败! 大小=$len (预期 $($pkg.Bytes)), SHA256=$hash (预期 $($pkg.Sha256))"
@@ -125,140 +138,87 @@ foreach ($pkg in @($WinpkMsi, $ProxiFyreMsi)) {
 }
 
 Write-Host "=== 3. 编译驻留启动壳与状态托盘，部署控制脚本 xq_wintun.ps1 ===" -ForegroundColor Cyan
-$launcherDir = Join-Path $env:LOCALAPPDATA "xq-wintun"
 New-Item -ItemType Directory -Force -Path $launcherDir | Out-Null
-$launcherExe = Join-Path $launcherDir "xq-tun-run.exe"
 $trayExe     = Join-Path $launcherDir "xq-tun-tray.exe"
 $csSource    = Join-Path $PSScriptRoot "xq-tun-run.cs"
 $traySource  = Join-Path $PSScriptRoot "xq-tun-tray.cs"
 
-Get-Process -Name "xq-tun-tray" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 200
-
+# 编译启动壳失败时无需退出旧托盘。只关闭本次要更新的当前会话托盘。
 & $cscPath /nologo /target:exe /optimize+ /out:$launcherExe $csSource
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $launcherExe)) {
     throw "编译 xq-tun-run.exe 失败 (exit code $LASTEXITCODE)"
 }
 Write-Host "  [PASS] 已生成: $launcherExe"
 
-& $cscPath /nologo /target:winexe /optimize+ `
-    /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /r:System.Web.Extensions.dll `
-    /out:$trayExe $traySource
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $trayExe)) {
-    throw "编译 xq-tun-tray.exe 失败 (exit code $LASTEXITCODE)"
-}
-Write-Host "  [PASS] 已生成: $trayExe"
-
-# 托盘的终端菜单要加载这份脚本，必须和刚编译的托盘同步更新。
-$sourceScript  = Join-Path $PSScriptRoot "xq_wintun.ps1"
-$controlScript = Join-Path $launcherDir "xq_wintun.ps1"
-if ((Test-Path -LiteralPath $controlScript) -and
-    (Get-FileHash -LiteralPath $controlScript).Hash -ne (Get-FileHash -LiteralPath $sourceScript).Hash) {
-    Copy-Item -LiteralPath $controlScript -Destination "$controlScript.bak" -Force
-    Write-Host "  [INFO] 原控制脚本与仓库版本不同，已备份到: $controlScript.bak"
-}
-Copy-Item -LiteralPath $sourceScript -Destination $controlScript -Force
-Write-Host "  [PASS] 已部署: $controlScript"
-
-Write-Host "=== 4. 生成 app-config.json 并执行提权安装 ===" -ForegroundColor Cyan
-$configObj = [ordered]@{
-    logLevel  = "Info"
-    bypassLan = $true
-    dns       = [ordered]@{
-        mode = "Direct"
+$oldTray = @(Get-XqSessionProcess -Name 'xq-tun-tray')
+$installed = $false
+try {
+    foreach ($tray in $oldTray) {
+        Stop-Process -InputObject $tray -Force
+        if (-not $tray.WaitForExit(3000)) { throw "等待旧托盘退出超时" }
     }
-    proxies   = @(
-        [ordered]@{
-            id                       = "karing-local"
-            enabled                  = $true
-            appNames                 = @($launcherExe)
-            includeChildren          = $true
-            socks5ProxyEndpoint      = "${ProxyHost}:${ProxyPort}"
-            socks5Transport          = "TCP"
-            supportedProtocols       = @("TCP", "UDP")
-            supportedAddressFamilies = @("IPv4")
+
+    & $cscPath /nologo /target:winexe /optimize+ `
+        /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /r:System.Web.Extensions.dll `
+        /out:$trayExe $traySource
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $trayExe)) {
+        throw "编译 xq-tun-tray.exe 失败 (exit code $LASTEXITCODE)"
+    }
+    Write-Host "  [PASS] 已生成: $trayExe"
+
+    # 托盘的终端菜单要加载这份脚本，必须和刚编译的托盘同步更新。
+    $sourceScript  = Join-Path $PSScriptRoot "xq_wintun.ps1"
+    $controlScript = Join-Path $launcherDir "xq_wintun.ps1"
+    if ((Test-Path -LiteralPath $controlScript) -and
+        (Get-FileHash -LiteralPath $controlScript).Hash -ne (Get-FileHash -LiteralPath $sourceScript).Hash) {
+        Copy-Item -LiteralPath $controlScript -Destination "$controlScript.bak" -Force
+        Write-Host "  [INFO] 原控制脚本与仓库版本不同，已备份到: $controlScript.bak"
+    }
+    Copy-Item -LiteralPath $sourceScript -Destination $controlScript -Force
+    Write-Host "  [PASS] 已部署: $controlScript"
+
+    Write-Host "=== 4. 执行提权安装 ===" -ForegroundColor Cyan
+    $adminScript = Join-Path $PSScriptRoot 'install-admin.ps1'
+    $options = @{
+        WinpkPath = Join-Path $CacheDir $WinpkMsi.Name
+        PfPath = Join-Path $CacheDir $ProxiFyreMsi.Name
+        LauncherPath = $launcherExe
+        Endpoint = ("{0}:{1}" -f $ProxyHost, $ProxyPort)
+        OriginalHash = $configHash
+        ResetConfig = [int]$ResetConfig.IsPresent
+        StopProxifier = [int]$StopProxifier.IsPresent
+        StartService = [int]$StartService.IsPresent
+    }
+    if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        & $adminScript @options
+    } else {
+        Write-Host "  即将请求管理员权限 (UAC) 完成安装 ..." -ForegroundColor Yellow
+        $errorFile = Join-Path $CacheDir ("install-admin-{0}.err" -f [guid]::NewGuid().ToString('N'))
+        $options.ErrorFile = $errorFile
+        try {
+            $argList = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $adminScript))
+            foreach ($item in $options.GetEnumerator()) {
+                $argList += "-$($item.Key)", ('"{0}"' -f $item.Value)
+            }
+            $proc = Start-Process -FilePath "$PSHOME\pwsh.exe" -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList $argList
+            if ($proc.ExitCode -ne 0) {
+                $detail = if (Test-Path -LiteralPath $errorFile) { [IO.File]::ReadAllText($errorFile).Trim() }
+                if ($detail) { throw $detail }
+                $message = "提权安装失败 (exit code $($proc.ExitCode))，配置和服务状态未确认。"
+                if ($ResetConfig -and $configHash -ne 'Missing') { $message += "如已重置，原配置备份位于 $configPath.bak。" }
+                throw $message
+            }
+        } finally {
+            Remove-Item -LiteralPath $errorFile -Force -ErrorAction SilentlyContinue
         }
-    )
-    excludes  = @("karingService.exe", "karing.exe", "xray.exe", "v2rayN.exe")
-}
-$stagedConfig = Join-Path $CacheDir "app-config.staged.json"
-[System.IO.File]::WriteAllText($stagedConfig, ($configObj | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
-
-$winpkPath = Join-Path $CacheDir $WinpkMsi.Name
-$pfPath    = Join-Path $CacheDir $ProxiFyreMsi.Name
-$adminScript = Join-Path $CacheDir "elevated-install.ps1"
-
-$adminTemplate = @'
-param(
-    [string]$WinpkPath,
-    [string]$PfPath,
-    [string]$StagedConfig,
-    [int]$DoStopProxifier,
-    [int]$DoStartService
-)
-$ErrorActionPreference = "Stop"
-
-if ($DoStopProxifier -eq 1) {
-    Get-Process -Name "Proxifier" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    if (Get-Service -Name "ProxifierDrv" -ErrorAction SilentlyContinue) {
-        Stop-Service -Name "ProxifierDrv" -Force -ErrorAction SilentlyContinue
     }
-}
-
-$ndis = Get-Service -Name "NDISRD" -ErrorAction SilentlyContinue
-$drvFile = Join-Path $env:WINDIR "System32\drivers\ndisrd.sys"
-$needWinpk = (-not $ndis) -or (-not (Test-Path -LiteralPath $drvFile)) -or ([Version]((Get-Item -LiteralPath $drvFile).VersionInfo.FileVersion -split ' ')[0] -lt [Version]"3.6.1.0")
-if ($needWinpk) {
-    $msiArgs1 = "/i `"$WinpkPath`" /qn /norestart"
-    $p1 = Start-Process -FilePath "msiexec.exe" -ArgumentList $msiArgs1 -Wait -PassThru
-    if ($p1.ExitCode -notin @(0, 3010)) { throw "WinpkFilter MSI 安装失败: $($p1.ExitCode)" }
-}
-
-$pfExe = "C:\Program Files\ProxiFyre\ProxiFyre.exe"
-$needPf = (-not (Test-Path -LiteralPath $pfExe)) -or ([Version]((Get-Item -LiteralPath $pfExe).VersionInfo.FileVersion -split ' ')[0] -lt [Version]"2.10.0")
-if ($needPf) {
-    $msiArgs2 = "/i `"$PfPath`" /qn /norestart"
-    $p2 = Start-Process -FilePath "msiexec.exe" -ArgumentList $msiArgs2 -Wait -PassThru
-    if ($p2.ExitCode -notin @(0, 3010)) { throw "ProxiFyre MSI 安装失败: $($p2.ExitCode)" }
-}
-
-$destCfg = "C:\Program Files\ProxiFyre\app-config.json"
-if (Test-Path -LiteralPath $destCfg) {
-    Copy-Item -LiteralPath $destCfg -Destination "$destCfg.bak" -Force
-}
-Copy-Item -LiteralPath $StagedConfig -Destination $destCfg -Force
-
-if ($DoStartService -eq 1) {
-    Restart-Service -Name "ProxiFyreService" -Force
-}
-'@
-
-[System.IO.File]::WriteAllText($adminScript, $adminTemplate, [System.Text.UTF8Encoding]::new($true))
-
-$stopFlag  = if ($StopProxifier) { 1 } else { 0 }
-$startFlag = if ($StartService)  { 1 } else { 0 }
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if ($isAdmin) {
-    & $adminScript -WinpkPath $winpkPath -PfPath $pfPath -StagedConfig $stagedConfig -DoStopProxifier $stopFlag -DoStartService $startFlag
-} else {
-    Write-Host "  即将请求管理员权限 (UAC) 完成 MSI 安装与配置写入，请在弹窗点击'是' ..." -ForegroundColor Yellow
-    $argList = @(
-        "-NoProfile",
-        "-ExecutionPolicy", "Bypass",
-        "-File", "`"$adminScript`"",
-        "-WinpkPath", "`"$winpkPath`"",
-        "-PfPath", "`"$pfPath`"",
-        "-StagedConfig", "`"$stagedConfig`"",
-        "-DoStopProxifier", "$stopFlag",
-        "-DoStartService", "$startFlag"
-    )
-    $proc = Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -PassThru -ArgumentList $argList
-    if ($proc.ExitCode -ne 0) {
-        throw "提权安装步骤失败 (exit code $($proc.ExitCode))"
+    $installed = $true
+} finally {
+    if ($installed -or $oldTray.Count) {
+        try { Start-XqTrayIfAvailable }
+        catch { Write-Warning "未能恢复托盘。可在服务运行后执行 xq_wintun tray。$($_.Exception.Message)" }
     }
 }
 
 Write-Host "[OK] 部署完成!" -ForegroundColor Green
-# 第 3 步为替换 exe 结束了旧托盘；服务仍在运行时 (含 -StartService) 恢复托盘，否则直接返回。
-Start-XqTrayIfAvailable
 xq_wintun status

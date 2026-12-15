@@ -77,6 +77,10 @@ foreach ($file in 'profile.ps7.ps1', 'xq_common.ps1') {
     if ($plain1 -notmatch 'https://releases\.openai\.com/.*502 Bad Gateway') { throw "Over-redacted URL status: $plain1" }
     $plain2 = Format-XqDiagnostic 'Unexpected token } in JSON? Check daemon port 3066'
     if ($plain2 -notmatch 'Unexpected token \} in JSON\? Check daemon port 3066') { throw "Over-redacted token/?: $plain2" }
+    $plain3 = Format-XqDiagnostic "Retry?`r`nhttps://example.invalid:3066`n502 Bad Gateway"
+    if ($plain3 -ne 'Retry? https://example.invalid:3066 502 Bad Gateway') { throw "Over-redacted multiline status: $plain3" }
+    $plain4 = Format-XqDiagnostic "https://example.invalid:3066`r`nRetry?`n502 Bad Gateway"
+    if ($plain4 -ne 'https://example.invalid:3066 Retry? 502 Bad Gateway') { throw "Over-redacted question after URL: $plain4" }
 
     $sec1 = Format-XqDiagnostic "https://user:myPass123@proxy.local:3066/api?token=SECRET_Q&a=1 failed: 407"
     if ($sec1 -match 'myPass123|SECRET_Q' -or $sec1 -notmatch 'failed: 407') { throw "URL credential redaction failed: $sec1" }
@@ -89,6 +93,17 @@ foreach ($file in 'profile.ps7.ps1', 'xq_common.ps1') {
         Cookie = 'Cookie: a=1; b=2; session=PRIVATE_VALUE'
         Multiline = "Authorization: Bearer abcdef`r`nPRIVATE_VALUE"
         Query = "GET https://example.invalid/?token=abc`r`nPRIVATE_VALUE"
+        EmptyQueryLine = "GET https://example.invalid/path?`r`nsig=PRIVATE_VALUE"
+        RelativeEmptyQuery = "GET /codex/channels/latest?`r`nsig=PRIVATE_VALUE"
+        WrappedPathEmptyQuery = "GET https://releases.example.invalid/very/long/download/`r`n  subpath/file?`r`n  sig=PRIVATE_VALUE"
+        WrappedSlashFileEmptyQuery = "GET https://releases.example.invalid/very/long/download/`r`n  manifest.json?`r`n  PRIVATE_VALUE"
+        WrappedMidWordEmptyQuery = "GET https://releases.example.invalid/very/long/download/manif`r`n  est.json?`r`n  sig=PRIVATE_VALUE"
+        QueryWithAt = "GET https://example.invalid?`r`nsig=a@PRIVATE_VALUE"
+        WrappedScheme = "https:`r`n//user:PRIVATE_VALUE@example.invalid/"
+        WrappedSchemeSlashes = "https:/`r`n  /user:PRIVATE_VALUE@example.invalid/"
+        WrappedName = "https://PRIVATE_VALUE`n:user@example.invalid/"
+        WrappedPassword = "https://user:`r`n  PRIVATE_VALUE@example.invalid/"
+        WrappedSeparator = "https://user:PRIVATE_VALUE`n@example.invalid/"
     }
     foreach ($kind in $samples.Keys) {
         if ((Format-XqDiagnostic $samples[$kind]) -match 'PRIVATE_VALUE') { throw "$kind credential exposed" }
@@ -317,6 +332,8 @@ try {
     Test-XqUpdateCase 'stderr warning before JSON' @{Stderr='warning'} -Messages '正常运行'
     Test-XqUpdateCase 'unknown state, redacted stderr' @{ExitCode=7; Stderr="socket error: Bearer`r`nPRIVATE_VALUE"} `
         -Messages '运行状态未知','退出码 7','socket error','已脱敏'
+    Test-XqUpdateCase 'wrapped URL in native stderr' @{ExitCode=7; Stderr="proxy https://user:PRIVATE_VALUE`r`n  abc@example.invalid/ failed: 407"} `
+        -Messages '运行状态未知','退出码 7','proxy','已脱敏','failed: 407'
     Test-XqUpdateCase 'nonzero exit without stderr' @{ExitCode=9; Stdout='{"detail":"PRIVATE_VALUE"}'} `
         -Messages '运行状态未知','退出码 9'
     Test-XqUpdateCase 'invalid JSON' @{Stdout='{broken'} -Failure '无法解析.*JSON'

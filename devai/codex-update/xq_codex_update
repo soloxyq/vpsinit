@@ -151,9 +151,13 @@ def cmp_semver(a_str, b_str):
 
 def format_diagnostic(message):
     text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", message)
+    wrap = r"(?:[ \t]*[\r\n]\s*)"
+    text = re.sub(rf"([a-zA-Z][a-zA-Z0-9+.-]*):{wrap}?/{wrap}?/", r"\1://", text)
+    text = re.sub(rf"://{wrap}?(?:[^/?\s]+{wrap}?)+@", "://[已脱敏]@", text)
+    text = re.sub(rf"(/(?:{wrap})?[^\s/?]*\?)[ \t]*[\r\n].*", r"\1[已脱敏]", text, flags=re.S)
+    text = re.sub(r"\?[ \t]*[\r\n]\s*[a-zA-Z0-9_.%-]+=.*", "?[已脱敏]", text, flags=re.S)
     text = re.sub(r"\?\S+(?:[ \t]*[\r\n].*)?", "?[已脱敏]", text, flags=re.S)
     text = re.sub(r"[\s\x00-\x1f\x7f-\x9f]+", " ", text).strip()
-    text = re.sub(r"://[^/\s]+@", "://[已脱敏]@", text)
     field = r'(?:authorization|cookie|token|api[-_ ]?key|secret|passw(?:or)?d|pwd)(?:\\?["\'])?\s*[:=]'
     text = re.sub(
         rf"(?:{field}|\b(?:bearer|basic)\s+|sk-[a-z0-9_-]{{6,}}|-----BEGIN ).*",

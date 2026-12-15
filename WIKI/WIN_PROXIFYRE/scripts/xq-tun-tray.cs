@@ -2243,6 +2243,64 @@ namespace XqWinTunTray
             return ValidateSingleRuleJson(json, launcherPath, out matchedEndpoint, out error);
         }
 
+        private static int RemainingMs(Stopwatch clock, int timeoutMs)
+        {
+            long remaining = timeoutMs - clock.ElapsedMilliseconds;
+            if (remaining <= 0) throw new System.TimeoutException("SOCKS5 握手超时");
+            return (int)remaining;
+        }
+
+        private static byte[] ReadSocksBytes(NetworkStream stream, int count, Stopwatch clock, int timeoutMs)
+        {
+            byte[] buffer = new byte[count];
+            int offset = 0;
+            while (offset < count)
+            {
+                stream.ReadTimeout = RemainingMs(clock, timeoutMs);
+                int read = stream.Read(buffer, offset, count - offset);
+                if (read == 0) throw new EndOfStreamException("SOCKS5 响应不完整");
+                offset += read;
+            }
+            return buffer;
+        }
+
+        // 连接、认证和命令共用一次握手的超时预算。CONNECT 之后由 TLS 接手，不能多读或少读。
+        internal static bool SendSocksRequest(TcpClient client, string host, int port, int timeoutMs,
+                                              byte[] request, ProbeResult res)
+        {
+            Stopwatch clock = Stopwatch.StartNew();
+            IAsyncResult ar = client.BeginConnect(host, port, null, null);
+            using (WaitHandle wait = ar.AsyncWaitHandle)
+            {
+                if (!wait.WaitOne(RemainingMs(clock, timeoutMs))) throw new System.TimeoutException("TCP 连接超时");
+                client.EndConnect(ar);
+            }
+            NetworkStream stream = client.GetStream();
+            stream.WriteTimeout = RemainingMs(clock, timeoutMs);
+            stream.Write(new byte[] { 5, 1, 0 }, 0, 3);
+            byte[] auth = ReadSocksBytes(stream, 2, clock, timeoutMs);
+            if (auth[0] != 5 || auth[1] != 0) throw new IOException("SOCKS5 无认证握手被拒绝");
+            res.Socks5Tcp = true;
+
+            stream.WriteTimeout = RemainingMs(clock, timeoutMs);
+            stream.Write(request, 0, request.Length);
+            byte[] header = ReadSocksBytes(stream, 4, clock, timeoutMs);
+            if (header[0] != 5 || header[1] != 0 || header[2] != 0) return false;
+            int length;
+            switch (header[3])
+            {
+                case 1: length = 4; break;
+                case 4: length = 16; break;
+                case 3:
+                    length = ReadSocksBytes(stream, 1, clock, timeoutMs)[0];
+                    if (length == 0) return false;
+                    break;
+                default: return false;
+            }
+            ReadSocksBytes(stream, length + 2, clock, timeoutMs);
+            return true;
+        }
+
         public static ProbeResult ProbeLocalCapabilities(string host, int port, int timeoutMs)
         {
             ProbeResult res = new ProbeResult();
@@ -2250,31 +2308,8 @@ namespace XqWinTunTray
             {
                 using (TcpClient c1 = new TcpClient())
                 {
-                    IAsyncResult ar = c1.BeginConnect(host, port, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
-                    {
-                        res.Error = "TCP 连接超时";
-                        return res;
-                    }
-                    c1.EndConnect(ar);
-                    NetworkStream s1 = c1.GetStream();
-                    s1.ReadTimeout = timeoutMs;
-                    s1.WriteTimeout = timeoutMs;
-
-                    s1.Write(new byte[] { 0x05, 0x01, 0x00 }, 0, 3);
-                    byte[] gResp = new byte[2];
-                    if (s1.Read(gResp, 0, 2) < 2 || gResp[0] != 0x05 || gResp[1] != 0x00)
-                    {
-                        res.Error = "SOCKS5 无认证握手被拒绝";
-                        return res;
-                    }
-                    res.Socks5Tcp = true;
-
                     byte[] udpReq = new byte[] { 0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0 };
-                    s1.Write(udpReq, 0, udpReq.Length);
-                    byte[] uResp = new byte[32];
-                    int ur = s1.Read(uResp, 0, uResp.Length);
-                    res.UdpAssociate = (ur >= 10 && uResp[0] == 0x05 && uResp[1] == 0x00);
+                    res.UdpAssociate = SendSocksRequest(c1, host, port, timeoutMs, udpReq, res);
                     if (!res.UdpAssociate) res.Error = "UDP ASSOCIATE 不支持或被拒绝";
                 }
 
@@ -2315,26 +2350,12 @@ namespace XqWinTunTray
             if (!res.Socks5Tcp)
                 return res;
 
+            res.Error = null;
             try
             {
                 // 2. Query egress public IP via SOCKS5 CONNECT -> icanhazip.com:443
                 using (TcpClient c2 = new TcpClient())
                 {
-                    IAsyncResult ar2 = c2.BeginConnect(host, port, null, null);
-                    if (!ar2.AsyncWaitHandle.WaitOne(timeoutMs))
-                    {
-                        res.Error = "出口探测连接超时";
-                        return res;
-                    }
-                    c2.EndConnect(ar2);
-                    NetworkStream s2 = c2.GetStream();
-                    s2.ReadTimeout = timeoutMs;
-                    s2.WriteTimeout = timeoutMs;
-
-                    s2.Write(new byte[] { 0x05, 0x01, 0x00 }, 0, 3);
-                    byte[] r2 = new byte[2];
-                    s2.Read(r2, 0, 2);
-
                     string targetHost = "icanhazip.com";
                     byte[] hostBytes = Encoding.ASCII.GetBytes(targetHost);
                     byte[] connReq = new byte[7 + hostBytes.Length];
@@ -2346,16 +2367,15 @@ namespace XqWinTunTray
                     Buffer.BlockCopy(hostBytes, 0, connReq, 5, hostBytes.Length);
                     connReq[5 + hostBytes.Length] = 0x01; // port 443 = 0x01BB
                     connReq[6 + hostBytes.Length] = 0xBB;
-                    s2.Write(connReq, 0, connReq.Length);
-
-                    byte[] cResp = new byte[64];
-                    int cr = s2.Read(cResp, 0, cResp.Length);
-                    if (cr < 4 || cResp[0] != 0x05 || cResp[1] != 0x00)
+                    if (!SendSocksRequest(c2, host, port, timeoutMs, connReq, res))
                     {
                         res.Error = "SOCKS5 CONNECT icanhazip.com:443 失败";
                         return res;
                     }
 
+                    NetworkStream s2 = c2.GetStream();
+                    s2.ReadTimeout = timeoutMs;
+                    s2.WriteTimeout = timeoutMs;
                     using (SslStream ssl = new SslStream(s2, false))
                     {
                         ssl.AuthenticateAsClient(targetHost);
@@ -2373,6 +2393,8 @@ namespace XqWinTunTray
                             }
                         }
                     }
+                    if (string.IsNullOrEmpty(res.EgressIp))
+                        res.Error = "出口响应为空";
                 }
             }
             catch (Exception ex)

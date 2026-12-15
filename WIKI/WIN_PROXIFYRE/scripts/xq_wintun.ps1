@@ -51,45 +51,64 @@ function Test-XqSocks5Upstream {
         RelayEndpoint = $null
         Error         = $null
     }
+    # TCP 可分段返回。连接、认证和 UDP ASSOCIATE 共用一次握手的超时预算。
+    function Get-XqRemainingMs {
+        $remaining = $TimeoutMs - $clock.ElapsedMilliseconds
+        if ($remaining -le 0) { throw "SOCKS5 handshake timeout ($($TimeoutMs)ms)" }
+        return [int]$remaining
+    }
+    function Read-XqSocksBytes([int]$Length) {
+        $buffer = [byte[]]::new($Length)
+        $offset = 0
+        while ($offset -lt $Length) {
+            $stream.ReadTimeout = Get-XqRemainingMs
+            $read = $stream.Read($buffer, $offset, $Length - $offset)
+            if ($read -eq 0) { throw "Truncated SOCKS5 reply" }
+            $offset += $read
+        }
+        return ,$buffer
+    }
+
     $client = [System.Net.Sockets.TcpClient]::new()
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     try {
-        if (-not $client.ConnectAsync($ProxyHost, $ProxyPort).Wait($TimeoutMs)) {
+        if (-not $client.ConnectAsync($ProxyHost, $ProxyPort).Wait((Get-XqRemainingMs))) {
             $result.Error = "TCP connect timeout (${TimeoutMs}ms)"
             return [pscustomobject]$result
         }
         $result.Reachable = $true
         $stream = $client.GetStream()
-        $stream.ReadTimeout = $TimeoutMs
-        $stream.WriteTimeout = $TimeoutMs
-
         # 1. SOCKS5 greeting (no-auth: 0x05 0x01 0x00)
         $greet = [byte[]](0x05, 0x01, 0x00)
+        $stream.WriteTimeout = Get-XqRemainingMs
         $stream.Write($greet, 0, $greet.Length)
-        $resp = New-Object byte[] 2
-        $read = $stream.Read($resp, 0, 2)
-        if ($read -lt 2 -or $resp[0] -ne 0x05 -or $resp[1] -ne 0x00) {
-            $result.Error = "SOCKS5 auth handshake rejected"
-            return [pscustomobject]$result
-        }
+        $resp = Read-XqSocksBytes 2
+        if ($resp[0] -ne 5 -or $resp[1] -ne 0) { throw "SOCKS5 auth handshake rejected" }
         $result.Socks5Tcp = $true
 
         # 2. SOCKS5 UDP ASSOCIATE (0x05 0x03 0x00 0x01 0.0.0.0:0)
         $udpReq = [byte[]](0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0)
+        $stream.WriteTimeout = Get-XqRemainingMs
         $stream.Write($udpReq, 0, $udpReq.Length)
-        $udpResp = New-Object byte[] 32
-        $uRead = $stream.Read($udpResp, 0, $udpResp.Length)
-        if ($uRead -ge 10 -and $udpResp[0] -eq 0x05 -and $udpResp[1] -eq 0x00) {
-            $result.UdpAssociate = $true
-            if ($udpResp[3] -eq 0x01) {
-                $ip = "$($udpResp[4]).$($udpResp[5]).$($udpResp[6]).$($udpResp[7])"
-                $port = ([int]$udpResp[8] -shl 8) -bor [int]$udpResp[9]
-                $result.RelayEndpoint = "${ip}:${port}"
-            }
-        } else {
-            $result.Error = "UDP ASSOCIATE unsupported or rejected"
+        $header = Read-XqSocksBytes 4
+        if ($header[0] -ne 5 -or $header[1] -ne 0 -or $header[2] -ne 0) {
+            throw "UDP ASSOCIATE unsupported or rejected"
         }
+        $relay = switch ($header[3]) {
+            1 { [Net.IPAddress]::new((Read-XqSocksBytes 4)).ToString() }
+            4 { '[{0}]' -f [Net.IPAddress]::new((Read-XqSocksBytes 16)) }
+            3 {
+                $length = (Read-XqSocksBytes 1)[0]
+                if (-not $length) { throw "Empty SOCKS5 relay domain" }
+                [Text.Encoding]::ASCII.GetString((Read-XqSocksBytes $length))
+            }
+            default { throw "Invalid SOCKS5 reply address type" }
+        }
+        $port = Read-XqSocksBytes 2
+        $result.RelayEndpoint = '{0}:{1}' -f $relay, (([int]$port[0] -shl 8) -bor $port[1])
+        $result.UdpAssociate = $true
     } catch {
-        $result.Error = $_.Exception.Message
+        $result.Error = $_.Exception.GetBaseException().Message
     } finally {
         $client.Dispose()
     }
@@ -99,12 +118,14 @@ function Test-XqSocks5Upstream {
 function Test-XqProxiFyreConfig {
     param(
         [string]$ConfigPath = "C:\Program Files\ProxiFyre\app-config.json",
-        [string]$LauncherPath = (Join-Path $env:LOCALAPPDATA "xq-wintun\xq-tun-run.exe")
+        [string]$LauncherPath = (Join-Path $env:LOCALAPPDATA "xq-wintun\xq-tun-run.exe"),
+        [switch]$BeforeInstall
     )
     if (-not (Test-Path -LiteralPath $ConfigPath)) {
         return [pscustomobject]@{ Valid = $false; Reason = "配置文件不存在: $ConfigPath" }
     }
-    if (-not (Test-Path -LiteralPath $LauncherPath)) {
+    # 卸载可保留配置。重装预检仍核对规则中的目标路径，启动壳稍后才会编译。
+    if (-not $BeforeInstall -and -not (Test-Path -LiteralPath $LauncherPath -PathType Leaf)) {
         return [pscustomobject]@{ Valid = $false; Reason = "启动壳不存在: $LauncherPath" }
     }
     try {
@@ -548,22 +569,26 @@ function xq_wintun {
     $trayExe  = Join-Path $env:LOCALAPPDATA "xq-wintun\xq-tun-tray.exe"
     $cfgPath  = "C:\Program Files\ProxiFyre\app-config.json"
 
-    $fallbackHost = if ($XqProxyHost) { $XqProxyHost } else { "127.0.0.1" }
-    $fallbackPort = if ($XqProxyPort) { [int]$XqProxyPort } else { 3066 }
-
     switch ($Action) {
         "status" {
+            $cfgCheck = Test-XqProxiFyreConfig -ConfigPath $cfgPath -LauncherPath $launcher
+            $handshake = if ($cfgCheck.Valid) {
+                $upCheck = Test-XqSocks5Upstream -ProxyHost $cfgCheck.Host -ProxyPort $cfgCheck.Port
+                if ($upCheck.Socks5Tcp -and $upCheck.UdpAssociate) {
+                    "PASS ($($cfgCheck.Endpoint) SOCKS5 认证与 UDP ASSOCIATE, relay=$($upCheck.RelayEndpoint)，未测试公网)"
+                } else {
+                    "FAIL ($($cfgCheck.Endpoint)) - $($upCheck.Error)"
+                }
+            } else {
+                "SKIP (配置校验未通过)"
+            }
+
             $ndis = Get-Service -Name "NDISRD" -ErrorAction SilentlyContinue
             $svc  = Get-Service -Name "ProxiFyreService" -ErrorAction SilentlyContinue
             $pxf  = Get-Service -Name "ProxifierDrv" -ErrorAction SilentlyContinue
-            $trayProc = Get-Process -Name "xq-tun-tray" -ErrorAction SilentlyContinue | Select-Object -First 1
+            $trayProc = Get-XqSessionProcess -Name "xq-tun-tray" | Select-Object -First 1
             $drvFile = Join-Path $env:WINDIR "System32\drivers\ndisrd.sys"
             $drvVer = if (Test-Path $drvFile) { (Get-Item $drvFile).VersionInfo.FileVersion } else { "未安装" }
-
-            $cfgCheck  = Test-XqProxiFyreConfig -ConfigPath $cfgPath -LauncherPath $launcher
-            $proxyHost = if ($cfgCheck.Valid) { $cfgCheck.Host } else { $fallbackHost }
-            $proxyPort = if ($cfgCheck.Valid) { $cfgCheck.Port } else { $fallbackPort }
-            $upCheck   = Test-XqSocks5Upstream -ProxyHost $proxyHost -ProxyPort $proxyPort
 
             $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
             $etwText = "UNVERIFIED (需管理员权限查询 ETW)"
@@ -588,7 +613,7 @@ function xq_wintun {
             Write-Host ("  ETW 进程树会话  : {0}" -f $etwText)
             Write-Host ("  启动壳          : {0} ({1})" -f $launcher, $(if (Test-Path $launcher) { "已就绪" } else { "缺失" }))
             Write-Host ("  规则配置        : {0}" -f $(if ($cfgCheck.Valid) { "PASS ($($cfgCheck.Endpoint), Addr=$($cfgCheck.AddressFamilies), DNS=$($cfgCheck.DnsMode), Apps=$($cfgCheck.AppCount))" } else { "FAIL - $($cfgCheck.Reason)" }))
-            Write-Host ("  上游连通性      : {0}" -f $(if ($upCheck.Socks5Tcp -and $upCheck.UdpAssociate) { "PASS (${proxyHost}:${proxyPort} SOCKS5 TCP+UDP, relay=$($upCheck.RelayEndpoint))" } else { "FAIL (${proxyHost}:${proxyPort}) - $($upCheck.Error)" }))
+            Write-Host "  上游握手        : $handshake"
             Write-Host ("  当前窗口状态    : {0}" -f $windowText)
             if ($pxf) {
                 Write-Host ("  ProxifierDrv    : {0} [{1}]" -f $pxf.Status, $pxf.StartType) -ForegroundColor DarkGray
@@ -625,25 +650,27 @@ function xq_wintun {
                 Write-Host "[X] 上游 ${proxyHost}:${proxyPort} 不可用 ($($upCheck.Error))，拒绝开启" -ForegroundColor Red
                 return
             }
-            if ($svc.Status -ne "Running") {
+            $wasRunning = $svc.Status -eq "Running"
+            if (-not $wasRunning) {
                 try {
                     Invoke-XqServiceControl -Operation "Start"
                     $svc.Refresh()
                     $svc.WaitForStatus("Running", [TimeSpan]::FromSeconds(10))
                     Start-Sleep -Milliseconds 300
-                    $svc.Refresh()
                 } catch {
                     Write-Host "[X] 启动 ProxiFyreService 失败或超时: $($_.Exception.Message)" -ForegroundColor Red
                     return
                 }
             }
-            $svc.Refresh()
-            if ($svc.Status -ne "Running") {
-                Write-Host "[X] ProxiFyreService 未处于 Running 状态 (当前: $($svc.Status))" -ForegroundColor Red
+            Start-XqTrayIfAvailable
+            $trayProc = Get-XqSessionProcess -Name "xq-tun-tray" | Select-Object -First 1
+            if ((Get-Service -Name "ProxiFyreService" -ErrorAction SilentlyContinue).Status -ne "Running") {
+                Write-Host "[X] ProxiFyreService 未处于 Running 状态，请运行 xq_wintun status 检查。" -ForegroundColor Red
                 return
             }
-            Start-XqTrayIfAvailable
-            Write-Host "[OK] ProxiFyreService 已在后台开启 -> ${proxyHost}:${proxyPort} (右下角托盘已就绪；运行 xq_wintun shell 进入代理会话)" -ForegroundColor Green
+            $serviceText = if ($wasRunning) { "已在运行，本次未重载磁盘配置" } else { "已启动" }
+            $trayText = if ($trayProc) { "托盘进程 PID $($trayProc.Id)" } else { "当前会话未检测到托盘进程" }
+            Write-Host "[OK] ProxiFyreService $serviceText。$trayText。运行 xq_wintun shell 进入代理会话。" -ForegroundColor Green
         }
 
         "off" {
@@ -697,17 +724,18 @@ function xq_wintun {
                 if ($Region) {
                     Write-Host "[!] 已在 $curTag 会话内，地区设置未改变。请先 exit 返回原窗口，再执行 xq_wintun shell -$Region。" -ForegroundColor Yellow
                 } elseif ($NoEnv) {
-                    Write-Host "[!] 当前窗口已在 $curTag 会话内 (RootPID=$($env:XQ_WINTUN_ROOT_PID))，无法对已运行的当前 Shell 追溯应用 -NoEnv；如需清除当前窗口显式代理变量请运行 xq_proxyoff / xq_unsetproxy，或 exit 后重新执行 xq_wintun shell -NoEnv" -ForegroundColor Yellow
+                    Write-Host "[!] 当前窗口已在 $curTag 会话内，-NoEnv 仅在启动时生效。请先 exit 返回原窗口，再执行 xq_wintun shell -NoEnv。" -ForegroundColor Yellow
                 } else {
                     Write-Host "[OK] 当前窗口已在 $curTag 透明代理会话内 (RootPID=$($env:XQ_WINTUN_ROOT_PID))" -ForegroundColor Green
                 }
                 return
             }
+            # 等待桌面启动托盘可能耗时数秒，在交给启动壳前复核服务状态。
+            Start-XqTrayIfAvailable
             if ((Get-Service -Name "ProxiFyreService" -ErrorAction SilentlyContinue).Status -ne "Running") {
                 Write-Host "[X] ProxiFyreService 尚未就绪，已取消启动终端。" -ForegroundColor Red
                 return
             }
-            Start-XqTrayIfAvailable
             Enter-XqWinTunSubShell -LauncherPath $launcher -ProxyHost $proxyHost -ProxyPort $proxyPort -NoEnv $NoEnv -Region $Region
         }
 
@@ -748,11 +776,11 @@ function xq_wintun {
                 }
             }
 
+            Start-XqTrayIfAvailable
             if ((Get-Service -Name "ProxiFyreService" -ErrorAction SilentlyContinue).Status -ne "Running") {
                 Write-Host "[X] ProxiFyreService 尚未就绪，已取消启动程序。" -ForegroundColor Red
                 return
             }
-            Start-XqTrayIfAvailable
 
             Invoke-XqWinTunProcess -NoEnv $NoEnv -Command {
                 if ($Action -eq "run") {

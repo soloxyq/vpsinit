@@ -112,11 +112,15 @@ function xq_codex_update {
     }
 
     function Format-XqDiagnostic([string]$Message) {
-        # 保留普通 URL 和状态码。查询串在行尾时可能还有续行，合并前一并隐藏。
         $text = $Message -replace '\x1b\[[0-?]*[ -/]*[@-~]', ''
+        $wrap = '(?:[ \t]*[\r\n]\s*)'
+        # 长 URL 可能在 :// 内部、用户信息或路径与 ? 之间多次折行。保留普通词间空格和普通问句。
+        $text = $text -replace "([a-zA-Z][a-zA-Z0-9+.-]*):${wrap}?/${wrap}?/", '$1://'
+        $text = $text -replace "://${wrap}?(?:[^/?\s]+${wrap}?)+@", '://[已脱敏]@'
+        $text = $text -replace "(?s)(/(?:${wrap})?[^\s/?]*\?)[ \t]*[\r\n].*", '$1[已脱敏]'
+        $text = $text -replace '(?s)\?[ \t]*[\r\n]\s*[a-zA-Z0-9_.%-]+=.*', '?[已脱敏]'
         $text = $text -replace '(?s)\?\S+(?:[ \t]*[\r\n].*)?', '?[已脱敏]'
         $text = ($text -replace '[\s\p{Cc}\p{Cf}]+', ' ').Trim()
-        $text = $text -replace '://[^/\s]+@', '://[已脱敏]@'
         # JSON、环境变量及请求头中的凭据可能含空格或换行，隐藏从标记起的余文。
         $field = '(?:authorization|cookie|token|api[-_ ]?key|secret|passw(?:or)?d|pwd)(?:\\?["''])?\s*[:=]'
         $text = $text -replace "(?:$field|\b(?:bearer|basic)\s+|sk-[a-z0-9_-]{6,}|-----BEGIN ).*", '[已脱敏]'

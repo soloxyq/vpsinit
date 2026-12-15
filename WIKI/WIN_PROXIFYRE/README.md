@@ -21,7 +21,7 @@ xq_wintun shell / run  ──▶ xq-tun-run.exe (驻留父进程，屏蔽自身 
 2. **为什么需要独立驻留壳 `xq-tun-run.exe`**：
    - 直接对 `pwsh.exe` 设置 `includeChildren: true` 会把全机所有 PowerShell 窗口全部代理（并触发官方 `INCLUDE_CHILDREN_BROAD_ROOT` 警告）。
    - 按 ProxiFyre 2.10.0 规范，秒退的启动器在进程启动最初几秒或服务重启时会丢失父子继承链。`xq-tun-run.exe`（由系统内置 `csc.exe` 从明文 [`scripts/xq-tun-run.cs`](scripts/xq-tun-run.cs) 本地编译）全程 `WaitForExit()` 驻留到子进程结束，并忽略父进程自身的 `Ctrl+C` 终止，确保整棵进程树稳定继承。
-3. **启动前门禁防呆**：`xq_wintun on`、`xq_wintun shell` 和 `xq_wintun run` 均先核验 `app-config.json` 规则与上游 `127.0.0.1:3066` 的 **SOCKS5 TCP + `UDP ASSOCIATE` 握手**；`shell`/`run` 还要求 `ProxiFyreService` 处于 `Running`，任一不满足立即拒绝执行，避免“误以为已进代理实际在静默直连”。
+3. **启动前检查**。`on`、`shell`、`run`、`start` 均检查 `app-config.json` 和其中指定的 SOCKS5 上游。认证与 `UDP ASSOCIATE` 共用一次握手超时，支持分段回包。握手通过只说明代理接受了请求，公网可用性需另行验证。等待托盘启动后，四个入口再次确认 `ProxiFyreService` 处于 `Running`，服务停止时取消启动。托盘本身缺失或启动失败不阻止正常会话。
 4. **防本机公网 IPv6 泄漏**：规则限定 `"supportedAddressFamilies": ["IPv4"]`。根据 ProxiFyre 2.10.0 机制，匹配进程发往不支持地址族（IPv6）的流量会被直接丢弃（日志记录 `Blocking IPv6 TCP traffic`），绝不回退直连，应用程序随即回落到 IPv4 经代理出站。
 5. Windows 的常规域名查询由系统共享的 `Dnscache` 服务发出，默认使用 `"dns": { "mode": "Direct" }`。`xq_wintun shell`、`run`、`start` 默认继承当前窗口的代理变量和 `TZ`。托盘由桌面 `explorer.exe` 启动，托盘菜单打开的终端使用桌面登录环境，不带启动托盘的那个窗口里临时设置的变量（explorer 启动失败、改由终端启动时例外，见“托盘不随终端退出”）。`-NoEnv` 可在启动时清除继承的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 和 `TZ`。如需指定子窗口的时区和语言，可用 `xq_wintun shell -US` 或 `xq_wintun shell -SG`。
 
@@ -31,7 +31,7 @@ xq_wintun shell / run  ──▶ xq-tun-run.exe (驻留父进程，屏蔽自身 
 | --- | --- |
 | [scripts/xq-tun-run.cs](scripts/xq-tun-run.cs) | 驻留启动壳明文 C# 源码；安装时由 Windows 内置 `.NET Framework csc.exe` 编译到 `%LOCALAPPDATA%\xq-wintun\xq-tun-run.exe`，注入 `XQ_WINTUN_ACTIVE=1` 与 `XQ_WINTUN_ROOT_PID`。必须指定要启动的程序，不带参数时直接报错退出（退出码 `2`），不再自动打开默认 shell |
 | [scripts/xq-tun-tray.cs](scripts/xq-tun-tray.cs) | 托盘与配置窗口，提供代理程序、排除列表、高级 JSON 三个标签页，支持选择运行中的进程、程序文件或文件夹，保存时校验配置并重启服务 |
-| [scripts/install.ps1](scripts/install.ps1) | 安装与配置器：`-Check` 只读预检；正式运行经本地代理下载固定版本的 `Windows.Packet.Filter.3.6.2.1.x64.msi` 与 `ProxiFyre-2.10.0-win-x64.msi`，强制核对字节长度、固定 SHA-256 及 WinpkFilter 的 Authenticode 签名，编译启动壳与状态托盘、部署控制脚本 `xq_wintun.ps1`，并单次 UAC 提权完成安装与 `app-config.json` 写入 |
+| [scripts/install.ps1](scripts/install.ps1) | `-Check` 只读预检。正式运行下载并核对两份固定版本 MSI 的字节长度、SHA-256 及 WinpkFilter 签名，编译启动壳与托盘，部署 `xq_wintun.ps1`，调用 [install-admin.ps1](scripts/install-admin.ps1) 完成提权安装。重装默认保留配置 |
 | [scripts/xq_wintun.ps1](scripts/xq_wintun.ps1) | 日常控制函数 `xq_wintun`（PowerShell 7.3+），支持 `on` / `off`（仅开关后台服务）、`status`、`ui`、`shell [-US/-SG] [-NoEnv]`、`run [-NoEnv] <cmd>`、`start [-NoEnv] <exe>` |
 | [scripts/verify.ps1](scripts/verify.ps1) | 6 项真机对照验收脚本：强制校验单行合法 IPv4 响应防异常假阳性；只读对比普通进程与 `-NoEnv` 代理会话的裸 TCP 出口、裸 UDP STUN 出口、公网 IPv6 连通与阻断（宿主机本身无可用公网 IPv6 时标 `UNVERIFIED`）、对默认网关的 `bypassLan` 探测结果（网关既不回 HTTP 也不拒绝关闭端口时标 `UNVERIFIED`）及三级子进程树继承；公网 IP 自动脱敏显示 |
 | [scripts/uninstall.ps1](scripts/uninstall.ps1) | 一键卸载与回退：停止服务与托盘、卸载 `ProxiFyre` MSI（自动移除服务与 2 条入站防火墙规则）、清理本地启动壳与托盘编译产物，**默认保留 `C:\Program Files\ProxiFyre` 下的配置、备份与日志**（加 `-PurgeConfig` 才一并清除）；加 `-RemoveDriver` 一并卸载 `Windows Packet Filter`，加 `-RestoreProxifier` 恢复启动 `ProxifierDrv` |
@@ -78,6 +78,18 @@ if (Test-Path -LiteralPath "$env:LOCALAPPDATA\xq-wintun\xq_wintun.ps1" -PathType
 ```
 
 脚本只在窗口启动时加载一次，重新部署后，已打开的窗口仍在用旧版本。新开窗口或执行 `. $PROFILE` 后，用 `(Get-Command xq_wintun).ScriptBlock.File` 核对实际加载的文件。若原配置直接加载仓库中的脚本，更新仓库后重载即可。
+
+## 重装与重置
+
+- 直接重跑 `install.ps1` 默认保留已有 `app-config.json` 和 `.bak`，沿用配置中的上游进行预检和下载。已经运行的服务无需为脚本更新而重启。缺少启动壳时会重新编译，配置中的目标路径仍须匹配当前用户。
+- 现有配置损坏、规则无效或路径不匹配时，安装器在下载和关闭托盘前停止。预检后配置发生变化时请重新执行安装。
+- **只有明确需要重建规则时才加 `-ResetConfig`**。这会将原文件备份到同目录的 `app-config.json.bak`，替换上一次备份，再按默认规则重建。已有配置时，指定 `-ProxyHost` 或 `-ProxyPort` 也必须加 `-ResetConfig`。仅修改出口可用托盘设置。
+- 重置时运行中的服务重载一次，已停止的服务仅在指定 `-StartService` 时启动。重载失败请检查服务状态和备份，新文件可能已写入，安装器不会自动回滚。
+
+```powershell
+# 预览重置，仍然只读
+pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\install.ps1 -Check -ResetConfig -ProxyPort 3066
+```
 
 ## 日常使用、右下角托盘 UI 与 IDE 整体接入
 
@@ -127,7 +139,7 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
   - **启动条件**：只认当前登录会话里的托盘进程。`ui` 以外的命令在已有托盘时不做任何事；`ProxiFyreService` 不在运行或启动中时，也不启动托盘，因为不带 `--open` 的托盘会立即退出。`ui` 不看服务状态，可在服务停止时打开配置窗口。
   - **唤醒已运行的托盘**：托盘已运行时，`ui` 通过命名事件唤醒配置窗口。事件没有应答机制，托盘建立事件后即使界面卡住，命令也照常结束。托盘进程还在、3 秒内却打不开唤醒事件时（例如托盘卡在启动或退出阶段，或它以管理员身份运行而当前终端没有），只给出提示，不再另起一个，因为新托盘会被单实例保护挡下并立即退出。托盘在等待期间退出的，就重新启动。`ui` 启动托盘后（经 explorer 或从终端）也会再发一次唤醒信号：另一个命令同时启动的托盘若先拿到单实例保护，本次带 `--open` 的副本会立即退出，配置窗口仍由这次信号打开。信号落空且已没有托盘进程时，说明托盘启动后随即退出，命令会给出提示。托盘正在退出时（例如刚执行过 `xq_wintun off`），信号可能落空，`ui` 以外的命令也可能把它当成仍在运行而不启动新托盘；这段时间很短，再执行一次即可。
   - **explorer 启动失败时**：explorer 不可用、调用出错，或 3 秒内没看到新的托盘进程，都算启动失败。如果这期间另一个命令已经启动了托盘，就沿用它，`ui` 会唤醒它的配置窗口，唤不醒时同样只提示。`ui` 以外的命令在服务已经停止时就此结束。其余情况（包括那个托盘在 `ui` 唤醒期间退出）改由当前终端在用户目录下启动，并提示三点：关闭终端可能连带结束托盘，托盘会继承该窗口的环境变量，在 `[TUN]` 窗口中还会进入透明代理进程树。这一步也失败时只给出提示，不中断 `shell`、`run` 或安装。
-  - **重新运行 `install.ps1`**：先结束旧托盘以替换 exe；服务仍在运行时，部署完成后自动恢复托盘。部署中途失败则不会恢复，可在服务运行后执行 `xq_wintun tray`。
+  - **重新运行 `install.ps1`** 会在替换托盘前结束当前会话的旧托盘。安装成功或中途失败后，只要服务仍在运行，安装器都会尝试恢复由它关闭的托盘。若没有恢复，可执行 `xq_wintun tray`。
 - **双击托盘图标（或运行 `xq_wintun ui`）** 打开一体化配置窗口：
   1. **上游代理出口配置**：可自由填写或下拉选择预设端口（如 Karing 全代理混合端口 `127.0.0.1:3066`、Karing 规则分流混合端口 `127.0.0.1:16789`、v2rayN `127.0.0.1:16880`、局域网 `IP:Port`），点击 **「探测连通性与出口 IP」** 异步测试 SOCKS5 TCP、`UDP ASSOCIATE`、HTTP 混合代理能力并经该代理查询当前公网出口 IP。
   2. **单规则编辑**。在「代理程序」或「排除列表」页点「添加程序文件...」「添加运行中的进程...」「添加文件夹...」，也可手动输入进程名、路径或通配模式。文件夹包含子目录。添加系统目录或可能匹配终端宿主的条目时会提示确认。「移除所选」会一并清除同一列表中仅大小写不同的重复项。启动壳必须保留。
@@ -160,12 +172,14 @@ pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\uninstall.ps1 -RemoveDriver -
 - **系统 DNS 缓存与 `Dnscache` 边界**：默认 `dns.mode: "Direct"` 下，不认代理环境变量的程序通过系统 `getaddrinfo()` 解析域名时，53 端口查询由 `svchost (Dnscache)` 直连发出，拿回 IP 后的实际 TCP/UDP 数据连接再由 ProxiFyre 透明转发走代理；若目标域名在本地 DNS 被污染为不可达/错误 IP，纯包层转发无法像 Fake IP 那样修正域名。需要代理端远程解析的工具应显式使用自身的代理参数。
 - **脱离进程树的外部守护进程**：通过 Windows 服务、计划任务、`explorer.exe` / COM 代理启动，或在 `xq_wintun` 之外早已启动的后台守护进程不在 `xq-tun-run.exe` 子进程树下，不会被自动接管。
 - **超大 IPv6 分片 UDP 包**：ProxiFyre 官方说明对分片 IPv6 数据报放行直通以避免改写残缺分片；常规 TCP 与遵循 Path MTU 的 QUIC 不受影响。
-- **显式代理可能改变局域网请求的路径**。默认配置用 `bypassLan: true` 放行发往私网的连接。若父窗口此前用 `xq_setproxy` 设置了 `HTTP_PROXY=http://127.0.0.1:3066`，不识别 `NO_PROXY` 中 CIDR 的程序可能把私网请求交给本机代理。可在进入会话时加 `-NoEnv`，或在会话内执行 `xq_unsetproxy`，让后续启动的程序不再继承这些代理变量。
+- **显式代理可能改变局域网请求的路径**。默认配置用 `bypassLan: true` 放行私网连接。TUN 无需设置代理环境变量。父窗口若已有这些变量，可用 `xq_wintun shell -NoEnv` 启动新会话。
 - **双驱动与游戏反作弊注意点**：不建议将 `ProxifierDrv`（WFP 驱动）与 `NDISRD`（NDIS LWF 驱动）长期同时启用拦截同一批流量。运行带强内核反作弊（如 ACE、Vanguard、EAC）的游戏前，建议执行 `xq_wintun off` 停止 `ProxiFyreService`；若特定反作弊对已加载的 `NDISRD` 驱动本身报警，可用 `uninstall.ps1 -RemoveDriver` 卸载驱动。
 
 ## 离线回归测试
 
 在仓库根目录使用 PowerShell 7.3 或更高版本运行[离线测试](../../tests/test_win_proxifyre.ps1)。测试模拟服务，在临时目录编译启动壳与状态托盘，检查服务开关、地区会话和提示符、父窗口环境恢复以及批处理和原生命令的参数传递。[托盘行为测试](../../tests/test_win_tray.cs)与 PowerShell 共用配置样例，核对两端的校验结果，并检查端口、配置修复、列表编辑和启动壳保护等行为；还会用真实 `pwsh` 执行右键子菜单拼出的命令行（脚本路径含空格、直单引号和 `‘ ’ ‚ ‛` 等弯单引号），核对地区参数、环境变量清理和脚本版本标记。
+
+[安装回归](../../tests/test_win_install.ps1) 在临时目录执行安装脚本，用替身模拟下载、MSI、托盘和服务操作，检查配置保留、重置、备份与失败恢复。[SOCKS5 回归](../../tests/test_win_socks.ps1) 在本机回环上测试分段响应、截断、超时以及 CONNECT 后的数据边界，不访问公网。
 
 托盘启动部分模拟服务和进程，检查以下情况：
 - `ui` 在托盘已运行时直接唤醒，其他命令什么都不做；

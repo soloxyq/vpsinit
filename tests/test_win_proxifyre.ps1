@@ -70,6 +70,8 @@ function Test-XqConfigCase([string]$Label, [bool]$Expected, [scriptblock]$Change
     Test-XqConfigCase 'missing apps' $false { $rule.Remove('appNames') } -Repair
 }
 
+& (Join-Path $PSScriptRoot 'test_win_install.ps1')
+
 # Exercise C# compilation, service-only on/off semantics, regional shells and argument passing.
 & {
     $svcState = [pscustomobject]@{ Status = 'Running' }
@@ -86,10 +88,11 @@ function Test-XqConfigCase([string]$Label, [bool]$Expected, [scriptblock]$Change
     function Test-XqProxiFyreConfig { [pscustomobject]@{Valid=$true; Host='127.0.0.1'; Port=3066} }
     function Test-XqSocks5Upstream { [pscustomobject]@{Socks5Tcp=$true; UdpAssociate=$true} }
     function Start-XqTrayIfAvailable { $serviceEvents.Add('Tray') }
+    function Get-XqSessionProcess {}
 
     $oldPath = $env:Path
     $savedEnv = @{}
-    foreach ($name in 'XQ_WINTUN_ACTIVE','XQ_WINTUN_REGION','TZ','LANG','LC_ALL','LC_CTYPE','HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY') {
+    foreach ($name in 'XQ_WINTUN_ACTIVE','XQ_WINTUN_REGION','XQ_TEST_WINTUN_SCRIPT','TZ','LANG','LC_ALL','LC_CTYPE','HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY') {
         $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name)
     }
     $temp = Join-Path ([IO.Path]::GetTempPath()) ('xq test ' + [guid]::NewGuid().ToString('N'))
@@ -137,11 +140,6 @@ class Args {
         }
         & $compiler /nologo /warn:4 /target:exe /out:$exe (Join-Path $scripts 'xq-tun-run.cs')
         if ($LASTEXITCODE) { throw 'Launcher compilation failed' }
-        # The tray menu needs the control script; the installer must deploy it next to the two exe files.
-        $installer = Get-Content -LiteralPath (Join-Path $scripts 'install.ps1') -Raw
-        if ($installer -notmatch 'Copy-Item -LiteralPath \$sourceScript -Destination \$controlScript') {
-            throw 'install.ps1 no longer deploys xq_wintun.ps1'
-        }
         # The launcher has no default shell; without a program it must refuse instead of starting one.
         & $exe 2>$null
         if ($LASTEXITCODE -ne 2) { throw "Launcher without a program returned $LASTEXITCODE" }
@@ -155,6 +153,7 @@ class Args {
         [IO.File]::WriteAllText($casesFile, (ConvertTo-Json -InputObject $trayCases -Compress))
         & $trayExe $casesFile (Join-Path $scripts 'xq_wintun.ps1')
         if ($LASTEXITCODE) { throw 'Tray behavior tests failed' }
+        & (Join-Path $PSScriptRoot 'test_win_socks.ps1') -TrayExe $trayExe
         & $compiler /nologo /warn:4 /target:exe /out:$echoExe $source
         if ($LASTEXITCODE) { throw 'Argument helper compilation failed' }
         Write-Output 'PASS C# launcher and tray compilation'
@@ -202,7 +201,9 @@ class Args {
 
         # Exercise interactive regional shells, nested pwsh culture inheritance and prompt tags.
         & {
-            $wintunScript = Join-Path $scripts 'xq_wintun.ps1'
+            # Pass the path as data even to the nested pwsh.
+            $env:XQ_TEST_WINTUN_SCRIPT = Join-Path $bin "xq ' $([char]0x2019) test.ps1"
+            Copy-Item -LiteralPath (Join-Path $scripts 'xq_wintun.ps1') -Destination $env:XQ_TEST_WINTUN_SCRIPT
             $testLauncher = 'Invoke-XqTestShell'
             function Invoke-XqTestShell {
                 if ($args[0] -ne '--') { throw 'Missing launcher separator' }
@@ -211,8 +212,8 @@ class Args {
                 if (($options -join ' ') -match "`r|`n") { throw 'Multiline script leaked into command line' }
                 $probe = @(
                     '"RESULT|" + (@($env:XQ_WINTUN_ACTIVE,$env:XQ_WINTUN_REGION,$env:TZ,$env:HTTP_PROXY,$env:LANG,$env:LC_ALL,$env:LC_CTYPE,(Get-Culture).Name,(Get-UICulture).Name) -join "|")',
-                    "function global:Get-Service { [pscustomobject]@{Status='Running'} }; function global:prompt { 'P>' }; . '$wintunScript'; 'PROMPT|' + (prompt)",
-                    "& '$shell' -NoLogo -NoProfile -Command "". '$wintunScript'; 'CHILD|' + (Get-Culture).Name + '|' + (Get-UICulture).Name""",
+                    'function global:Get-Service { [pscustomobject]@{Status="Running"} }; function global:prompt { "P>" }; . $env:XQ_TEST_WINTUN_SCRIPT; "PROMPT|" + (prompt)',
+                    '& "$PSHOME\pwsh.exe" -NoLogo -NoProfile -Command ''. $env:XQ_TEST_WINTUN_SCRIPT; "CHILD|" + (Get-Culture).Name + "|" + (Get-UICulture).Name''',
                     'exit'
                 )
                 $probe | & $exe '--' $shell -NoProfile @options
@@ -255,6 +256,8 @@ class Args {
                 $env:XQ_WINTUN_ACTIVE = '1'
                 $nested = xq_wintun shell -US 6>&1 | Out-String
                 if ($nested -notmatch 'exit' -or $nested -match 'RESULT') { throw 'Unexpected nested shell' }
+                $nested = xq_wintun shell -NoEnv 6>&1 | Out-String
+                if ($nested -notmatch 'exit' -or $nested -match 'xq_proxyoff|xq_unsetproxy|RESULT') { throw 'Unexpected nested -NoEnv advice' }
                 $after = @($env:LANG,$env:LC_ALL,$env:LC_CTYPE,(Get-Culture).Name,(Get-UICulture).Name) -join '|'
                 if ($after -cne $parent -or $null -ne $env:XQ_WINTUN_REGION) {
                     throw 'Shell settings leaked to parent'
@@ -324,6 +327,20 @@ class Args {
         }
         $found = @(Get-XqSessionProcess -Name 'xq-tun-tray')
         if ($found.Count -ne 1 -or $found[0].Id -ne 2) { throw 'Processes from other sessions were not ignored' }
+
+        function Get-Service {}
+        function logman.exe {}
+        function Test-XqProxiFyreConfig { [pscustomobject]@{Valid=$true; Host='127.0.0.1'; Port=3066; Endpoint='127.0.0.1:3066'} }
+        function Test-XqSocks5Upstream { [pscustomobject]@{Socks5Tcp=$true; UdpAssociate=$true} }
+        $log = xq_wintun status 6>&1 | Out-String
+        if ($log -notmatch 'Running \(PID 2\)' -or $log -notmatch 'PASS .*3066.*未测试公网') { throw "Wrong tray or handshake status: $log" }
+
+        $fakeProcesses = @($fakeProcesses[0])
+        function Test-XqProxiFyreConfig { [pscustomobject]@{Valid=$false; Reason='invalid config'} }
+        function Test-XqSocks5Upstream { throw 'Invalid config must not probe an unrelated proxy' }
+        $log = xq_wintun status 6>&1 | Out-String
+        if ($log -notmatch '托盘\s*: 未运行' -or $log -notmatch '握手\s*: SKIP') { throw "Unexpected status: $log" }
+        Write-Output 'PASS status uses the current session and only probes the configured upstream'
     }
 
     $calls = [System.Collections.Generic.List[string]]::new()
@@ -428,6 +445,36 @@ class Args {
         }
     }
     Write-Output 'PASS tray wake-up, unresponsive tray, desktop launch, service gate, concurrent start, service stop, quick exit and terminal fallback'
+
+    function Test-XqProxiFyreConfig { [pscustomobject]@{Valid=$true; Host='127.0.0.1'; Port=3066} }
+    function Test-XqSocks5Upstream { [pscustomobject]@{Socks5Tcp=$true; UdpAssociate=$true} }
+    function Invoke-XqServiceControl { throw 'Already running service should not be restarted' }
+    function Enter-XqWinTunSubShell { throw 'Shell launched after service stop' }
+    function Invoke-XqWinTunProcess { throw 'Program launched after service stop' }
+    foreach ($exists in $false, $true) {
+        $state = @{ Service='Running'; Exists=$exists; Desktop=$false; TerminalFails=$true }
+        $calls.Clear()
+        $log = xq_wintun on 6>&1 | Out-String
+        $expected = if ($exists) { 'Desktop[],Terminal[]' } else { '' }
+        if (($calls -join ',') -ne $expected -or $log -notmatch '\[OK\].*未重载.*未检测到托盘进程' -or $log -match '已就绪') {
+            throw "Unexpected on result without a tray: $log"
+        }
+    }
+    $savedActive = $env:XQ_WINTUN_ACTIVE
+    try {
+        $env:XQ_WINTUN_ACTIVE = $null
+        foreach ($command in @(@('on'), @('shell'), @('run','pwsh.exe'), @('start','pwsh.exe'))) {
+            $state = @{ Service='Running'; Exists=$true; Desktop=$false; StopsDuringLaunch=$true }
+            $calls.Clear()
+            $log = xq_wintun @command 6>&1 | Out-String
+            if (($calls -join ',') -ne 'Desktop[]' -or $log -notmatch '\[X\] ProxiFyreService' -or $log -match '\[OK\]') {
+                throw "Service stopped while waiting for the tray during $command, got $log"
+            }
+        }
+    } finally {
+        $env:XQ_WINTUN_ACTIVE = $savedActive
+    }
+    Write-Output 'PASS optional tray for on and service stop during tray launch for on, shell, run and start'
 }
 
 # A unique event name keeps a tray running on this machine out of the test.
@@ -543,7 +590,8 @@ class Args {
         if ($fake.LateEvent) { $fake.LateEvent.Dispose() }
     }
     if ($deniedSkipped) { Write-Output 'SKIP denied show event (this session can open an event its ACL denies)' }
-    Write-Output 'PASS tray show event name, default waits and result, late event, denied event, early stop after the tray exits, foreground rights first and no handle left'
+    else { Write-Output 'PASS denied show event' }
+    Write-Output 'PASS tray show event name, default waits and result, late event, early stop after the tray exits, foreground rights first and no handle left'
 }
 
 # Some IDE terminals and AI CLIs kill every process in their job when they close. A program started from the
@@ -601,7 +649,7 @@ public static class XqTestJob {
     $probeName = 'xq-detach-probe-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
     $probe = Join-Path $dir "$probeName.exe"
     $source = Join-Path $dir 'probe.cs'
-    $quote = { param($text) "'" + $text.Replace("'", "''") + "'" }
+    $quote = { param($text) "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($text) + "'" }
     $null = [IO.Directory]::CreateDirectory($dir)
     try {
         [IO.File]::WriteAllText($source, @'

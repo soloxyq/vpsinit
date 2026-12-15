@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.Sockets;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using XqWinTunTray;
@@ -153,6 +154,30 @@ internal static class TrayTests
         try
         {
             var serializer = new JavaScriptSerializer();
+            if (args[0] == "--socks")
+            {
+                int port = int.Parse(args[1]);
+                int timeout = int.Parse(args[2]);
+                if (args[3] == "connect")
+                {
+                    // A byte after the split reply must belong to the tunneled stream, even when coalesced.
+                    using (var client = new TcpClient())
+                    {
+                        var probe = new ProbeResult();
+                        byte[] request = { 5, 1, 0, 3, 1, 97, 1, 187 };
+                        Check(ConfigHelper.SendSocksRequest(client, "127.0.0.1", port, timeout, request, probe),
+                              "Split CONNECT rejected");
+                        Check(client.GetStream().ReadByte() == 42, "CONNECT overread or left trailing bytes");
+                        Console.WriteLine(serializer.Serialize(probe));
+                    }
+                    return 0;
+                }
+                var result = args[3] == "reject"
+                    ? ConfigHelper.ProbeSocks5AndEgress("127.0.0.1", port, timeout)
+                    : ConfigHelper.ProbeLocalCapabilities("127.0.0.1", port, timeout);
+                Console.WriteLine(serializer.Serialize(result));
+                return 0;
+            }
             var cases = serializer.Deserialize<Fixture[]>(File.ReadAllText(args[0]));
             foreach (var test in cases) CheckConfig(test);
             Console.WriteLine("PASS tray validation and repair for {0} shared cases", cases.Length);

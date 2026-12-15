@@ -5,6 +5,8 @@ using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -15,6 +17,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace XqWinTunTray
 {
@@ -23,8 +26,17 @@ namespace XqWinTunTray
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
 
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern bool DestroyIcon(IntPtr handle);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        public static extern int SetWindowTheme(IntPtr hWnd, string pszSubAppName, string pszSubIdList);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern IntPtr OpenProcess(int desiredAccess, bool inheritHandle, int processId);
@@ -34,6 +46,23 @@ namespace XqWinTunTray
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool CloseHandle(IntPtr handle);
+
+        public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        public const int DWMWA_CAPTION_COLOR = 35;
+        public const int DWMWA_TEXT_COLOR = 36;
+        public const int DWMWCP_ROUND = 2;
+
+        public static void EnableDpiAwareness()
+        {
+            try
+            {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (IntPtr)(-4)
+                if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+            }
+            catch { }
+            try { SetProcessDPIAware(); } catch { }
+        }
     }
 
     internal static class Program
@@ -79,7 +108,7 @@ namespace XqWinTunTray
                 if (!openNow && !IsServiceRunning(includeStarting: true))
                     return;
 
-                try { NativeMethods.SetProcessDPIAware(); } catch { }
+                NativeMethods.EnableDpiAwareness();
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 using (TrayApplicationContext ctx = new TrayApplicationContext(openNow, ShowEventName))
@@ -179,6 +208,8 @@ namespace XqWinTunTray
     {
         private readonly NotifyIcon _tray;
         private readonly Icon _activeIcon;
+        private readonly Icon _stoppedIcon;
+        private bool _trayIconActive = true;
         private readonly System.Windows.Forms.Timer _pollTimer;
         private readonly ToolStripMenuItem _statusItem;
         private readonly EventWaitHandle _showEvent;
@@ -189,35 +220,52 @@ namespace XqWinTunTray
 
         public TrayApplicationContext(bool openNow, string showEventName)
         {
-            _activeIcon = CreateBadgeIcon();
+            _activeIcon = CreateBadgeIcon(true);
+            _stoppedIcon = CreateBadgeIcon(false);
+            _trayIconActive = Program.IsServiceRunning();
             RefreshCurrentEndpoint();
 
             ContextMenuStrip menu = new ContextMenuStrip();
-            menu.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
+            menu.Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Regular);
+            menu.ShowImageMargin = false;
+            menu.Padding = new Padding(4, 5, 4, 5);
+            ApplyMenuTheme(menu);
+            menu.Opening += delegate { ApplyMenuTheme(menu); };
 
             _statusItem = new ToolStripMenuItem(GetStatusText());
             _statusItem.Enabled = false;
+            _statusItem.Padding = new Padding(4, 3, 4, 3);
             menu.Items.Add(_statusItem);
             menu.Items.Add(new ToolStripSeparator());
 
-            ToolStripMenuItem editItem = new ToolStripMenuItem("配置代理出口与 app-config.json...", null, OnOpenConfig);
+            ToolStripMenuItem editItem = new ToolStripMenuItem("配置代理出口与规则...", null, OnOpenConfig);
             editItem.Font = new Font(menu.Font, FontStyle.Bold);
+            editItem.Padding = new Padding(4, 4, 4, 4);
             menu.Items.Add(editItem);
 
             ToolStripMenuItem shellMenu = new ToolStripMenuItem("打开透明代理终端 (xq_wintun shell)");
+            shellMenu.Padding = new Padding(4, 4, 4, 4);
             shellMenu.DropDownItems.Add(new ToolStripMenuItem("默认 (继承当前时区与语言)", null, OnOpenShellDefault));
             shellMenu.DropDownItems.Add(new ToolStripMenuItem("US · 洛杉矶时区 · 英文 (-US)", null, OnOpenShellUS));
             shellMenu.DropDownItems.Add(new ToolStripMenuItem("SG · 新加坡时区 · 中文 (-SG)", null, OnOpenShellSG));
             menu.Items.Add(shellMenu);
-            menu.Items.Add(new ToolStripMenuItem("刷新重加载配置 (Restart Service)", null, OnReloadService));
-            menu.Items.Add(new ToolStripMenuItem("官方可视化管理器 (ProxiFyreUI)...", null, OnOpenOfficialUi));
+            ToolStripMenuItem reloadItem = new ToolStripMenuItem("刷新重加载配置 (Restart Service)", null, OnReloadService);
+            reloadItem.Padding = new Padding(4, 4, 4, 4);
+            menu.Items.Add(reloadItem);
+            ToolStripMenuItem uiItem = new ToolStripMenuItem("官方可视化管理器 (ProxiFyreUI)...", null, OnOpenOfficialUi);
+            uiItem.Padding = new Padding(4, 4, 4, 4);
+            menu.Items.Add(uiItem);
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(new ToolStripMenuItem("关闭 xq_wintun (停止服务)", null, OnStopServiceAndExit));
+            ToolStripMenuItem stopItem = new ToolStripMenuItem("关闭 xq_wintun (停止服务)", null, OnStopServiceAndExit);
+            stopItem.Padding = new Padding(4, 4, 4, 4);
+            menu.Items.Add(stopItem);
 
             _tray = new NotifyIcon();
-            _tray.Icon = _activeIcon;
+            _tray.Icon = _trayIconActive ? _activeIcon : _stoppedIcon;
             _tray.ContextMenuStrip = menu;
-            _tray.Text = ClipTooltip("xq_wintun: 运行中 (" + _lastEndpoint + ")");
+            _tray.Text = ClipTooltip(_trayIconActive
+                ? ("xq_wintun: 运行中 (" + _lastEndpoint + ")")
+                : "xq_wintun: 已停止");
             _tray.Visible = true;
             _tray.DoubleClick += OnOpenConfig;
 
@@ -287,12 +335,20 @@ namespace XqWinTunTray
             }
             catch { }
 
+            bool running = Program.IsServiceRunning();
             if (_statusItem != null)
                 _statusItem.Text = GetStatusText();
             if (_tray != null)
-                _tray.Text = ClipTooltip(Program.IsServiceRunning()
+            {
+                if (running != _trayIconActive)
+                {
+                    _trayIconActive = running;
+                    _tray.Icon = running ? _activeIcon : _stoppedIcon;
+                }
+                _tray.Text = ClipTooltip(running
                     ? ("xq_wintun: 运行中 (" + _lastEndpoint + ")")
                     : "xq_wintun: 已停止");
+            }
         }
 
         private void OnPollTick(object sender, EventArgs e)
@@ -346,7 +402,7 @@ namespace XqWinTunTray
         private void OnOpenShellUS(object sender, EventArgs e) { OpenShell("US"); }
         private void OnOpenShellSG(object sender, EventArgs e) { OpenShell("SG"); }
 
-        private void OpenShell(string region)
+        internal void OpenShell(string region)
         {
             string launcher = Program.GetLauncherPath();
             if (!File.Exists(launcher))
@@ -499,35 +555,45 @@ namespace XqWinTunTray
                     _activeIcon.Dispose();
                     try { NativeMethods.DestroyIcon(h); } catch { }
                 }
+                if (_stoppedIcon != null)
+                {
+                    IntPtr hs = _stoppedIcon.Handle;
+                    _stoppedIcon.Dispose();
+                    try { NativeMethods.DestroyIcon(hs); } catch { }
+                }
                 if (_showEvent != null) _showEvent.Dispose();
             }
             base.Dispose(disposing);
         }
 
-        public static Icon CreateBadgeIcon()
+        private static void ApplyMenuTheme(ContextMenuStrip menu)
+        {
+            UiTheme theme = UiTheme.Detect();
+            menu.BackColor = theme.Card;
+            menu.ForeColor = theme.TextPrimary;
+            menu.Renderer = new FluentMenuRenderer(theme);
+            foreach (ToolStripItem item in menu.Items)
+            {
+                item.ForeColor = item.Enabled ? theme.TextPrimary : theme.TextMuted;
+                ToolStripMenuItem parent = item as ToolStripMenuItem;
+                if (parent != null && parent.HasDropDownItems)
+                {
+                    parent.DropDown.BackColor = theme.Card;
+                    parent.DropDown.ForeColor = theme.TextPrimary;
+                    parent.DropDown.Renderer = menu.Renderer;
+                    foreach (ToolStripItem sub in parent.DropDownItems)
+                        sub.ForeColor = theme.TextPrimary;
+                }
+            }
+        }
+
+        public static Icon CreateBadgeIcon(bool active = true)
         {
             using (Bitmap bmp = new Bitmap(32, 32))
             {
                 using (Graphics g = Graphics.FromImage(bmp))
                 {
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.Clear(Color.Transparent);
-
-                    using (SolidBrush bg = new SolidBrush(Color.FromArgb(255, 15, 118, 110)))
-                    using (Pen border = new Pen(Color.FromArgb(255, 45, 212, 191), 2.2f))
-                    {
-                        g.FillEllipse(bg, 2, 2, 28, 28);
-                        g.DrawEllipse(border, 2, 2, 28, 28);
-                    }
-
-                    using (Font f = new Font("Segoe UI", 14F, FontStyle.Bold, GraphicsUnit.Pixel))
-                    using (SolidBrush fg = new SolidBrush(Color.White))
-                    {
-                        StringFormat sf = new StringFormat();
-                        sf.Alignment = StringAlignment.Center;
-                        sf.LineAlignment = StringAlignment.Center;
-                        g.DrawString("T", f, fg, new RectangleF(0, 1, 32, 31), sf);
-                    }
+                    GdiHelper.DrawBrandBadge(g, new RectangleF(1f, 1f, 30f, 30f), 8f, active);
                 }
                 IntPtr hIcon = bmp.GetHicon();
                 return Icon.FromHandle(hIcon);
@@ -535,24 +601,1250 @@ namespace XqWinTunTray
         }
     }
 
+    // Win11 Fluent 浅色 / 深色主题与原生窗口外观
+    internal sealed class UiTheme
+    {
+        public bool IsDark;
+        public Color SidebarBg;
+        public Color CanvasBg;
+        public Color Card;
+        public Color CardSubtle;
+        public Color FooterBg;
+        public Color Border;
+        public Color BorderStrong;
+        public Color TextPrimary;
+        public Color TextSecondary;
+        public Color TextMuted;
+        public Color Accent;
+        public Color AccentHover;
+        public Color AccentPress;
+        public Color AccentText;
+        public Color AccentSoft;
+        public Color NavHover;
+        public Color NavSelected;
+        public Color InputBg;
+        public Color InputBorder;
+        public Color CodeBg;
+        public Color SuccessBg;
+        public Color SuccessFg;
+        public Color WarningBg;
+        public Color WarningFg;
+        public Color DangerBg;
+        public Color DangerFg;
+        public Color DangerBorder;
+        public Color ListHover;
+        public Color ListSelected;
+        public Color ListHeaderBg;
+        public Color PillBg;
+        public Color PillFg;
+
+        public static bool IsSystemDarkMode()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+                {
+                    if (key != null)
+                    {
+                        object val = key.GetValue("AppsUseLightTheme");
+                        if (val is int) return ((int)val) == 0;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static UiTheme Detect()
+        {
+            return IsSystemDarkMode() ? CreateDark() : CreateLight();
+        }
+
+        public static UiTheme CreateLight()
+        {
+            UiTheme t = new UiTheme();
+            t.IsDark = false;
+            t.SidebarBg = Color.FromArgb(238, 242, 246);
+            t.CanvasBg = Color.FromArgb(245, 247, 250);
+            t.Card = Color.FromArgb(255, 255, 255);
+            t.CardSubtle = Color.FromArgb(248, 250, 252);
+            t.FooterBg = Color.FromArgb(252, 253, 255);
+            t.Border = Color.FromArgb(226, 232, 240);
+            t.BorderStrong = Color.FromArgb(203, 213, 225);
+            t.TextPrimary = Color.FromArgb(15, 23, 42);
+            t.TextSecondary = Color.FromArgb(71, 85, 105);
+            t.TextMuted = Color.FromArgb(120, 134, 152);
+            t.Accent = Color.FromArgb(0, 103, 192);
+            t.AccentHover = Color.FromArgb(0, 90, 170);
+            t.AccentPress = Color.FromArgb(0, 76, 145);
+            t.AccentText = Color.White;
+            t.AccentSoft = Color.FromArgb(230, 243, 255);
+            t.NavHover = Color.FromArgb(228, 234, 241);
+            t.NavSelected = Color.FromArgb(255, 255, 255);
+            t.InputBg = Color.FromArgb(255, 255, 255);
+            t.InputBorder = Color.FromArgb(203, 213, 225);
+            t.CodeBg = Color.FromArgb(248, 250, 252);
+            t.SuccessBg = Color.FromArgb(220, 252, 231);
+            t.SuccessFg = Color.FromArgb(21, 128, 61);
+            t.WarningBg = Color.FromArgb(254, 243, 199);
+            t.WarningFg = Color.FromArgb(180, 83, 9);
+            t.DangerBg = Color.FromArgb(254, 226, 226);
+            t.DangerFg = Color.FromArgb(185, 28, 28);
+            t.DangerBorder = Color.FromArgb(248, 180, 180);
+            t.ListHover = Color.FromArgb(241, 245, 249);
+            t.ListSelected = Color.FromArgb(224, 240, 255);
+            t.ListHeaderBg = Color.FromArgb(248, 250, 252);
+            t.PillBg = Color.FromArgb(238, 242, 246);
+            t.PillFg = Color.FromArgb(71, 85, 105);
+            return t;
+        }
+
+        public static UiTheme CreateDark()
+        {
+            UiTheme t = new UiTheme();
+            t.IsDark = true;
+            t.SidebarBg = Color.FromArgb(24, 27, 32);
+            t.CanvasBg = Color.FromArgb(30, 34, 40);
+            t.Card = Color.FromArgb(38, 43, 51);
+            t.CardSubtle = Color.FromArgb(33, 38, 45);
+            t.FooterBg = Color.FromArgb(27, 31, 37);
+            t.Border = Color.FromArgb(54, 61, 72);
+            t.BorderStrong = Color.FromArgb(74, 83, 98);
+            t.TextPrimary = Color.FromArgb(241, 245, 249);
+            t.TextSecondary = Color.FromArgb(176, 188, 204);
+            t.TextMuted = Color.FromArgb(128, 141, 158);
+            t.Accent = Color.FromArgb(76, 194, 255);
+            t.AccentHover = Color.FromArgb(105, 206, 255);
+            t.AccentPress = Color.FromArgb(56, 174, 236);
+            t.AccentText = Color.FromArgb(15, 23, 34);
+            t.AccentSoft = Color.FromArgb(30, 58, 78);
+            t.NavHover = Color.FromArgb(36, 41, 49);
+            t.NavSelected = Color.FromArgb(44, 50, 60);
+            t.InputBg = Color.FromArgb(28, 32, 38);
+            t.InputBorder = Color.FromArgb(66, 75, 88);
+            t.CodeBg = Color.FromArgb(24, 28, 34);
+            t.SuccessBg = Color.FromArgb(22, 54, 38);
+            t.SuccessFg = Color.FromArgb(74, 222, 128);
+            t.WarningBg = Color.FromArgb(66, 46, 18);
+            t.WarningFg = Color.FromArgb(251, 191, 36);
+            t.DangerBg = Color.FromArgb(68, 28, 32);
+            t.DangerFg = Color.FromArgb(248, 113, 113);
+            t.DangerBorder = Color.FromArgb(120, 48, 54);
+            t.ListHover = Color.FromArgb(46, 52, 62);
+            t.ListSelected = Color.FromArgb(34, 62, 86);
+            t.ListHeaderBg = Color.FromArgb(33, 38, 45);
+            t.PillBg = Color.FromArgb(52, 59, 70);
+            t.PillFg = Color.FromArgb(203, 213, 225);
+            return t;
+        }
+
+        public static void ApplyWindowChrome(Form form, UiTheme theme)
+        {
+            if (form == null || !form.IsHandleCreated) return;
+            try
+            {
+                int dark = theme.IsDark ? 1 : 0;
+                NativeMethods.DwmSetWindowAttribute(form.Handle, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, Marshal.SizeOf(typeof(int)));
+                int corner = NativeMethods.DWMWCP_ROUND;
+                NativeMethods.DwmSetWindowAttribute(form.Handle, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, Marshal.SizeOf(typeof(int)));
+                int captionColor = ColorToColorRef(theme.SidebarBg);
+                NativeMethods.DwmSetWindowAttribute(form.Handle, NativeMethods.DWMWA_CAPTION_COLOR, ref captionColor, Marshal.SizeOf(typeof(int)));
+                int textColor = ColorToColorRef(theme.TextPrimary);
+                NativeMethods.DwmSetWindowAttribute(form.Handle, NativeMethods.DWMWA_TEXT_COLOR, ref textColor, Marshal.SizeOf(typeof(int)));
+            }
+            catch { }
+        }
+
+        public static void ApplyScrollTheme(Control control, UiTheme theme)
+        {
+            if (control == null || !control.IsHandleCreated) return;
+            try
+            {
+                NativeMethods.SetWindowTheme(control.Handle, theme.IsDark ? "DarkMode_Explorer" : "Explorer", null);
+            }
+            catch { }
+        }
+
+        private static int ColorToColorRef(Color c)
+        {
+            return c.R | (c.G << 8) | (c.B << 16);
+        }
+    }
+
+    internal static class GdiHelper
+    {
+        public static GraphicsPath CreateRoundRect(RectangleF rect, float radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            float r = Math.Min(radius, Math.Min(rect.Width, rect.Height) / 2f);
+            if (r <= 0.5f)
+            {
+                path.AddRectangle(rect);
+                return path;
+            }
+            float d = r * 2f;
+            path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+            path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
+            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+            path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        public static Font CreateCodeFont(float size)
+        {
+            string[] preferred = new[] { "Cascadia Mono", "Cascadia Code", "Consolas" };
+            foreach (string name in preferred)
+            {
+                try
+                {
+                    using (Font probe = new Font(name, size, FontStyle.Regular))
+                    {
+                        if (string.Equals(probe.Name, name, StringComparison.OrdinalIgnoreCase))
+                            return new Font(name, size, FontStyle.Regular);
+                    }
+                }
+                catch { }
+            }
+            return new Font(FontFamily.GenericMonospace, size, FontStyle.Regular);
+        }
+
+        public static void DrawBrandBadge(Graphics g, RectangleF rect, float radius, bool active = true)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            Color c1 = active ? Color.FromArgb(15, 118, 110) : Color.FromArgb(71, 85, 105);
+            Color c2 = active ? Color.FromArgb(13, 148, 136) : Color.FromArgb(100, 116, 139);
+            Color bd = active ? Color.FromArgb(94, 234, 212) : Color.FromArgb(251, 191, 36);
+            using (GraphicsPath path = CreateRoundRect(rect, radius))
+            using (LinearGradientBrush bg = new LinearGradientBrush(rect, c1, c2, LinearGradientMode.ForwardDiagonal))
+            using (Pen border = new Pen(bd, Math.Max(1.2f, rect.Width * 0.05f)))
+            {
+                g.FillPath(bg, path);
+                g.DrawPath(border, path);
+            }
+
+            float fontSize = rect.Width * 0.40f;
+            using (Font f = new Font("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (SolidBrush fg = new SolidBrush(Color.White))
+            using (StringFormat sf = new StringFormat())
+            {
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Center;
+                RectangleF textRect = new RectangleF(rect.X, rect.Y + rect.Height * 0.03f, rect.Width, rect.Height);
+                g.DrawString("XQ", f, fg, textRect, sf);
+            }
+        }
+
+        public static float GetDpiScale(Control control)
+        {
+            try
+            {
+                using (Graphics g = control.CreateGraphics())
+                    return Math.Max(1.0f, g.DpiX / 96.0f);
+            }
+            catch
+            {
+                return 1.0f;
+            }
+        }
+
+        public static int Scale(Control control, int px)
+        {
+            return (int)Math.Round(px * GetDpiScale(control));
+        }
+
+        public static float ScaleF(Control control, float px)
+        {
+            return px * GetDpiScale(control);
+        }
+    }
+
+    // 集中缓存窗体与自绘控件使用的字体，统一释放，避免在 OnPaint 中反复分配 Font 句柄。
+    internal sealed class UiFonts : IDisposable
+    {
+        public readonly Font Title;
+        public readonly Font Brand;
+        public readonly Font CardTitle;
+        public readonly Font MetricValue;
+        public readonly Font Nav;
+        public readonly Font NavBold;
+        public readonly Font Body;
+        public readonly Font BodyBold;
+        public readonly Font Small;
+        public readonly Font SmallBold;
+        public readonly Font Caption;
+        public readonly Font Badge;
+        public readonly Font Code;
+
+        public UiFonts()
+        {
+            Title = new Font("Microsoft YaHei UI", 14F, FontStyle.Bold);
+            Brand = new Font("Microsoft YaHei UI", 12F, FontStyle.Bold);
+            CardTitle = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
+            MetricValue = new Font("Microsoft YaHei UI", 10.2F, FontStyle.Bold);
+            Nav = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Regular);
+            NavBold = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold);
+            Body = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
+            BodyBold = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
+            Small = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular);
+            SmallBold = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Bold);
+            Caption = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular);
+            Badge = new Font("Microsoft YaHei UI", 7.8F, FontStyle.Bold);
+            Code = GdiHelper.CreateCodeFont(10F);
+        }
+
+        public void Dispose()
+        {
+            Title.Dispose();
+            Brand.Dispose();
+            CardTitle.Dispose();
+            MetricValue.Dispose();
+            Nav.Dispose();
+            NavBold.Dispose();
+            Body.Dispose();
+            BodyBold.Dispose();
+            Small.Dispose();
+            SmallBold.Dispose();
+            Caption.Dispose();
+            Badge.Dispose();
+            Code.Dispose();
+        }
+    }
+
+    internal enum ButtonVariant
+    {
+        Primary,
+        Secondary,
+        Subtle,
+        Danger,
+        Chip,
+        ChipActive
+    }
+
+    internal sealed class FluentButton : Control
+    {
+        private UiTheme _theme;
+        private ButtonVariant _variant = ButtonVariant.Secondary;
+        private Font _ownedFont;
+        private bool _hover;
+        private bool _pressed;
+        private int _cornerRadius = 6;
+
+        public ButtonVariant Variant
+        {
+            get { return _variant; }
+            set { if (_variant == value) return; _variant = value; Invalidate(); }
+        }
+
+        public int CornerRadius
+        {
+            get { return _cornerRadius; }
+            set { if (_cornerRadius == value) return; _cornerRadius = value; Invalidate(); }
+        }
+
+        public FluentButton(string text, ButtonVariant variant, UiTheme theme, UiFonts fonts = null)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+            Text = text;
+            _variant = variant;
+            _theme = theme;
+            Cursor = Cursors.Hand;
+            Padding = new Padding(14, 6, 14, 6);
+            if (fonts != null)
+            {
+                Font = variant == ButtonVariant.Primary ? fonts.BodyBold : fonts.Body;
+            }
+            else
+            {
+                _ownedFont = new Font("Microsoft YaHei UI", 9F, variant == ButtonVariant.Primary ? FontStyle.Bold : FontStyle.Regular);
+                Font = _ownedFont;
+            }
+            AutoSize = false;
+            Height = 34;
+            UpdatePreferredWidth();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _ownedFont != null)
+            {
+                _ownedFont.Dispose();
+                _ownedFont = null;
+            }
+            base.Dispose(disposing);
+        }
+
+        public void ApplyTheme(UiTheme theme)
+        {
+            _theme = theme;
+            Invalidate();
+        }
+
+        public void UpdatePreferredWidth()
+        {
+            Size sz = TextRenderer.MeasureText(Text ?? string.Empty, Font);
+            Width = Math.Max(68, sz.Width + Padding.Horizontal + 6);
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            UpdatePreferredWidth();
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; _pressed = false; Invalidate(); }
+        protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left) { _pressed = true; Focus(); Invalidate(); } }
+        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); _pressed = false; Invalidate(); }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                OnClick(EventArgs.Empty);
+                e.Handled = true;
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            Color bg;
+            Color fg;
+            Color border = Color.Transparent;
+
+            if (!Enabled)
+            {
+                bg = _variant == ButtonVariant.Subtle ? Color.Transparent : _theme.CardSubtle;
+                fg = _theme.TextMuted;
+                border = _variant == ButtonVariant.Subtle ? Color.Transparent : _theme.Border;
+            }
+            else if (_variant == ButtonVariant.Primary)
+            {
+                bg = _pressed ? _theme.AccentPress : (_hover ? _theme.AccentHover : _theme.Accent);
+                fg = _theme.AccentText;
+            }
+            else if (_variant == ButtonVariant.Danger)
+            {
+                bg = _pressed ? _theme.DangerBorder : (_hover ? _theme.DangerBg : _theme.Card);
+                fg = _theme.DangerFg;
+                border = _theme.DangerBorder;
+            }
+            else if (_variant == ButtonVariant.Subtle)
+            {
+                bg = _pressed ? _theme.Border : (_hover ? _theme.NavHover : Color.Transparent);
+                fg = _theme.TextSecondary;
+            }
+            else if (_variant == ButtonVariant.ChipActive)
+            {
+                bg = _theme.AccentSoft;
+                fg = _theme.Accent;
+                border = _theme.Accent;
+            }
+            else if (_variant == ButtonVariant.Chip)
+            {
+                bg = _pressed ? _theme.Border : (_hover ? _theme.NavHover : _theme.CardSubtle);
+                fg = _theme.TextSecondary;
+                border = _hover ? _theme.BorderStrong : _theme.Border;
+            }
+            else
+            {
+                bg = _pressed ? _theme.Border : (_hover ? _theme.ListHover : _theme.Card);
+                fg = _theme.TextPrimary;
+                border = _hover ? _theme.BorderStrong : _theme.Border;
+            }
+
+            float s = GdiHelper.GetDpiScale(this);
+            float r = _cornerRadius * s;
+            RectangleF rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (GraphicsPath path = GdiHelper.CreateRoundRect(rect, r))
+            {
+                if (bg != Color.Transparent)
+                {
+                    using (SolidBrush br = new SolidBrush(bg)) g.FillPath(br, path);
+                }
+                if (border != Color.Transparent)
+                {
+                    using (Pen p = new Pen(border, 1f)) g.DrawPath(p, path);
+                }
+                if (Focused && Enabled)
+                {
+                    RectangleF focusRect = new RectangleF(1.5f, 1.5f, Width - 3.5f, Height - 3.5f);
+                    using (GraphicsPath fp = GdiHelper.CreateRoundRect(focusRect, Math.Max(2f, r - 1f)))
+                    using (Pen p = new Pen(_theme.Accent, 1.2f))
+                        g.DrawPath(p, fp);
+                }
+            }
+
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle, fg,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+        }
+    }
+
+    internal sealed class DoubleBufferedPanel : Panel
+    {
+        public DoubleBufferedPanel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            UpdateStyles();
+        }
+    }
+
+    internal sealed class CardPanel : Panel
+    {
+        private UiTheme _theme;
+        private int _radius = 10;
+        private bool _useSubtleBg;
+
+        public CardPanel(UiTheme theme, bool subtleBg = false, int radius = 10)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            _theme = theme;
+            _useSubtleBg = subtleBg;
+            _radius = radius;
+            BackColor = subtleBg ? theme.CardSubtle : theme.Card;
+            Padding = new Padding(18, 16, 18, 16);
+        }
+
+        public void ApplyTheme(UiTheme theme)
+        {
+            _theme = theme;
+            BackColor = _useSubtleBg ? theme.CardSubtle : theme.Card;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Color parentBg = Parent != null ? Parent.BackColor : _theme.CanvasBg;
+            using (SolidBrush clear = new SolidBrush(parentBg)) g.FillRectangle(clear, ClientRectangle);
+
+            RectangleF rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (GraphicsPath path = GdiHelper.CreateRoundRect(rect, _radius * GdiHelper.GetDpiScale(this)))
+            using (SolidBrush fill = new SolidBrush(_useSubtleBg ? _theme.CardSubtle : _theme.Card))
+            using (Pen border = new Pen(_theme.Border, 1f))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(border, path);
+            }
+        }
+    }
+
+    internal sealed class FluentTextBox : Panel
+    {
+        private UiTheme _theme;
+        private readonly TextBox _inner;
+        private readonly string _placeholder;
+        private readonly Font _cueFont;
+        private Font _ownedInnerFont;
+        private Font _ownedCueFont;
+        private bool _focused;
+
+        public TextBox Inner { get { return _inner; } }
+
+        public new string Text
+        {
+            get { return _inner.Text; }
+            set { _inner.Text = value; UpdateCueVisible(); }
+        }
+
+        public FluentTextBox(UiTheme theme, string placeholder = "", UiFonts fonts = null)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            _theme = theme;
+            _placeholder = placeholder ?? string.Empty;
+            Height = 34;
+            Padding = new Padding(10, 7, 10, 7);
+            Cursor = Cursors.IBeam;
+
+            _inner = new TextBox();
+            _inner.BorderStyle = BorderStyle.None;
+            _inner.Dock = DockStyle.Fill;
+            if (fonts != null)
+            {
+                _inner.Font = fonts.Nav;
+                _cueFont = fonts.Body;
+            }
+            else
+            {
+                _ownedInnerFont = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Regular);
+                _ownedCueFont = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
+                _inner.Font = _ownedInnerFont;
+                _cueFont = _ownedCueFont;
+            }
+            _inner.GotFocus += delegate { _focused = true; TabStop = false; Invalidate(); };
+            _inner.LostFocus += delegate { _focused = false; UpdateCueVisible(); };
+            _inner.TextChanged += delegate { UpdateCueVisible(); };
+            Controls.Add(_inner);
+
+            ApplyTheme(theme);
+            UpdateCueVisible();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_ownedInnerFont != null) { _ownedInnerFont.Dispose(); _ownedInnerFont = null; }
+                if (_ownedCueFont != null) { _ownedCueFont.Dispose(); _ownedCueFont = null; }
+            }
+            base.Dispose(disposing);
+        }
+
+        public void FocusInput(bool selectAll = false)
+        {
+            if (!Enabled) return;
+            if (!_inner.Visible) _inner.Visible = true;
+            TabStop = false;
+            if (!_inner.Focused) _inner.Focus();
+            if (selectAll && _inner.TextLength > 0) _inner.SelectAll();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            FocusInput();
+        }
+
+        protected override void OnEnter(EventArgs e)
+        {
+            base.OnEnter(e);
+            FocusInput();
+        }
+
+        private void UpdateCueVisible()
+        {
+            bool showCue = !_focused && string.IsNullOrEmpty(_inner.Text) && !string.IsNullOrEmpty(_placeholder);
+            _inner.Visible = !showCue;
+            TabStop = showCue;
+            Invalidate();
+        }
+
+        public void ApplyTheme(UiTheme theme)
+        {
+            _theme = theme;
+            Color bg = Enabled ? theme.InputBg : theme.CardSubtle;
+            BackColor = bg;
+            _inner.BackColor = bg;
+            _inner.ForeColor = theme.TextPrimary;
+            Invalidate();
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            _inner.Enabled = Enabled;
+            ApplyTheme(_theme);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            Color parentBg = Parent != null ? Parent.BackColor : _theme.Card;
+            using (SolidBrush clear = new SolidBrush(parentBg)) g.FillRectangle(clear, ClientRectangle);
+
+            float s = GdiHelper.GetDpiScale(this);
+            RectangleF rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            Color fillCol = Enabled ? _theme.InputBg : _theme.CardSubtle;
+            using (GraphicsPath path = GdiHelper.CreateRoundRect(rect, 6f * s))
+            using (SolidBrush fill = new SolidBrush(fillCol))
+            using (Pen border = new Pen(_focused ? _theme.Accent : _theme.InputBorder, 1f))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(border, path);
+            }
+            if (_focused && Enabled)
+            {
+                using (Pen accent = new Pen(_theme.Accent, Math.Max(2f, 2f * s)))
+                {
+                    g.DrawLine(accent, 6f * s, Height - 1.5f, Width - 6f * s, Height - 1.5f);
+                }
+            }
+            if (!_inner.Visible && !string.IsNullOrEmpty(_placeholder))
+            {
+                Rectangle textRect = new Rectangle(Padding.Left, 0, Math.Max(4, Width - Padding.Horizontal), Height);
+                TextRenderer.DrawText(g, _placeholder, _cueFont, textRect, _theme.TextMuted,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+            }
+        }
+    }
+
+    internal sealed class NavButton : Control
+    {
+        private UiTheme _theme;
+        private readonly UiFonts _fonts;
+        private bool _selected;
+        private bool _hover;
+        private string _glyph;
+        private string _badge;
+
+        public bool Selected
+        {
+            get { return _selected; }
+            set { if (_selected == value) return; _selected = value; Invalidate(); }
+        }
+
+        public string Badge
+        {
+            get { return _badge; }
+            set { if (_badge == value) return; _badge = value; Invalidate(); }
+        }
+
+        public NavButton(string glyph, string title, UiTheme theme, UiFonts fonts)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            _glyph = glyph;
+            Text = title;
+            _theme = theme;
+            _fonts = fonts;
+            Height = 40;
+            Cursor = Cursors.Hand;
+            Font = fonts.Nav;
+        }
+
+        public void ApplyTheme(UiTheme theme)
+        {
+            _theme = theme;
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; Invalidate(); }
+        protected override void OnClick(EventArgs e) { Focus(); base.OnClick(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            float s = GdiHelper.GetDpiScale(this);
+
+            Color parentBg = Parent != null ? Parent.BackColor : _theme.SidebarBg;
+            using (SolidBrush clear = new SolidBrush(parentBg)) g.FillRectangle(clear, ClientRectangle);
+
+            float mx = 4f * s;
+            float my = 2f * s;
+            RectangleF rect = new RectangleF(mx, my, Width - mx * 2f, Height - my * 2f);
+            if (_selected || _hover)
+            {
+                using (GraphicsPath path = GdiHelper.CreateRoundRect(rect, 7f * s))
+                using (SolidBrush br = new SolidBrush(_selected ? _theme.NavSelected : _theme.NavHover))
+                {
+                    g.FillPath(br, path);
+                    if (_selected)
+                    {
+                        using (Pen p = new Pen(_theme.Border, 1f)) g.DrawPath(p, path);
+                    }
+                }
+            }
+
+            if (_selected)
+            {
+                RectangleF bar = new RectangleF(6f * s, Height * 0.27f, 3.5f * s, Height * 0.46f);
+                using (GraphicsPath bp = GdiHelper.CreateRoundRect(bar, 2f * s))
+                using (SolidBrush br = new SolidBrush(_theme.Accent))
+                    g.FillPath(br, bp);
+            }
+
+            Color fg = _selected ? _theme.TextPrimary : _theme.TextSecondary;
+            Font textFont = _selected ? _fonts.NavBold : _fonts.Nav;
+            int gx = (int)Math.Round(15 * s);
+            int gw = (int)Math.Round(22 * s);
+            Rectangle glyphRect = new Rectangle(gx, 0, gw, Height);
+            TextRenderer.DrawText(g, _glyph, _fonts.Nav, glyphRect, _selected ? _theme.Accent : _theme.TextMuted,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+
+            int textLeft = (int)Math.Round(42 * s);
+            int rightPad = string.IsNullOrEmpty(_badge) ? (int)Math.Round(12 * s) : (int)Math.Round(48 * s);
+            Rectangle textRect = new Rectangle(textLeft, 0, Math.Max(20, Width - textLeft - rightPad), Height);
+            TextRenderer.DrawText(g, Text, textFont, textRect, fg,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+
+            if (!string.IsNullOrEmpty(_badge))
+            {
+                Size bsz = TextRenderer.MeasureText(_badge, _fonts.Badge);
+                int bw = Math.Max((int)Math.Round(24 * s), bsz.Width + (int)Math.Round(10 * s));
+                int bh = Math.Max((int)Math.Round(20 * s), bsz.Height + (int)Math.Round(4 * s));
+                Rectangle pillRect = new Rectangle(Width - bw - (int)Math.Round(14 * s), (Height - bh) / 2, bw, bh);
+                using (GraphicsPath pp = GdiHelper.CreateRoundRect(pillRect, bh / 2f))
+                using (SolidBrush pb = new SolidBrush(_selected ? _theme.AccentSoft : _theme.PillBg))
+                    g.FillPath(pb, pp);
+                TextRenderer.DrawText(g, _badge, _fonts.Badge, pillRect, _selected ? _theme.Accent : _theme.PillFg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            }
+        }
+    }
+
+    internal enum MetricTone
+    {
+        Neutral,
+        Success,
+        Warning,
+        Danger
+    }
+
+    internal sealed class MetricCard : Control
+    {
+        private UiTheme _theme;
+        private readonly UiFonts _fonts;
+        private string _label;
+        private string _value;
+        private string _badge;
+        private MetricTone _tone;
+        private bool _clickable;
+        private bool _hover;
+
+        public bool Clickable
+        {
+            get { return _clickable; }
+            set
+            {
+                if (_clickable == value) return;
+                _clickable = value;
+                Cursor = value ? Cursors.Hand : Cursors.Default;
+                Invalidate();
+            }
+        }
+
+        public MetricCard(string label, string value, UiTheme theme, UiFonts fonts)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            _label = label;
+            _value = value;
+            _tone = MetricTone.Neutral;
+            _theme = theme;
+            _fonts = fonts;
+            Height = 72;
+        }
+
+        public void SetValue(string value, MetricTone tone, string badge = null)
+        {
+            _value = value ?? string.Empty;
+            _tone = tone;
+            _badge = badge;
+            Invalidate();
+        }
+
+        public void ApplyTheme(UiTheme theme)
+        {
+            _theme = theme;
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; if (_clickable) Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; if (_clickable) Invalidate(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            float s = GdiHelper.GetDpiScale(this);
+
+            Color parentBg = Parent != null ? Parent.BackColor : _theme.Card;
+            using (SolidBrush clear = new SolidBrush(parentBg)) g.FillRectangle(clear, ClientRectangle);
+
+            RectangleF rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            Color bgCol = (_clickable && _hover) ? _theme.ListHover : _theme.CardSubtle;
+            Color bdCol = (_clickable && _hover) ? _theme.Accent : _theme.Border;
+            using (GraphicsPath path = GdiHelper.CreateRoundRect(rect, 8f * s))
+            using (SolidBrush fill = new SolidBrush(bgCol))
+            using (Pen border = new Pen(bdCol, 1f))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(border, path);
+            }
+
+            Color dotColor = _theme.TextMuted;
+            Color valColor = _theme.TextPrimary;
+            Color badgeBg = _theme.PillBg;
+            Color badgeFg = _theme.PillFg;
+            if (_tone == MetricTone.Success) { dotColor = _theme.SuccessFg; valColor = _theme.SuccessFg; badgeBg = _theme.SuccessBg; badgeFg = _theme.SuccessFg; }
+            else if (_tone == MetricTone.Warning) { dotColor = _theme.WarningFg; valColor = _theme.WarningFg; badgeBg = _theme.WarningBg; badgeFg = _theme.WarningFg; }
+            else if (_tone == MetricTone.Danger) { dotColor = _theme.DangerFg; valColor = _theme.DangerFg; badgeBg = _theme.DangerBg; badgeFg = _theme.DangerFg; }
+
+            int dotSize = Math.Max(6, (int)Math.Round(7 * s));
+            int topRowY = (int)Math.Round(10 * s);
+            int topRowH = (int)Math.Round(20 * s);
+            using (SolidBrush dot = new SolidBrush(dotColor))
+                g.FillEllipse(dot, (int)Math.Round(12 * s), topRowY + (topRowH - dotSize) / 2, dotSize, dotSize);
+
+            int badgeReserve = 0;
+            if (!string.IsNullOrEmpty(_badge))
+            {
+                Size bsz = TextRenderer.MeasureText(_badge, _fonts.Badge);
+                int pad = (int)Math.Round(10 * s);
+                int bw = Math.Min(Math.Max((int)Math.Round(34 * s), bsz.Width + pad), Math.Max((int)Math.Round(44 * s), Width - (int)Math.Round(76 * s)));
+                int bh = Math.Max((int)Math.Round(19 * s), bsz.Height + (int)Math.Round(4 * s));
+                Rectangle br = new Rectangle(Width - bw - (int)Math.Round(10 * s), topRowY + (topRowH - bh) / 2, bw, bh);
+                using (GraphicsPath bp = GdiHelper.CreateRoundRect(br, 5f * s))
+                using (SolidBrush bb = new SolidBrush(badgeBg))
+                    g.FillPath(bb, bp);
+                TextRenderer.DrawText(g, _badge, _fonts.Badge, br, badgeFg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                badgeReserve = bw + (int)Math.Round(14 * s);
+            }
+
+            int lx = (int)Math.Round(24 * s);
+            Rectangle lRect = new Rectangle(lx, topRowY, Math.Max(10, Width - lx - (int)Math.Round(6 * s) - badgeReserve), topRowH);
+            TextRenderer.DrawText(g, _label, _fonts.Caption, lRect, _theme.TextMuted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+
+            int vy = topRowY + topRowH + (int)Math.Round(4 * s);
+            Rectangle vRect = new Rectangle((int)Math.Round(12 * s), vy, Math.Max(10, Width - (int)Math.Round(20 * s)), Math.Max(20, Height - vy - (int)Math.Round(8 * s)));
+            TextRenderer.DrawText(g, _value, _fonts.MetricValue, vRect, valColor,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+        }
+    }
+
+    internal sealed class ModernListView : ListView
+    {
+        private UiTheme _theme;
+        private readonly UiFonts _fonts;
+        private readonly ImageList _rowSpacer = new ImageList();
+        private int _hoverIndex = -1;
+        public Func<ListViewItem, Bitmap> IconProvider;
+        public int PillColumnIndex = -1;
+
+        public ModernListView(UiTheme theme, UiFonts fonts)
+        {
+            _theme = theme;
+            _fonts = fonts;
+            View = View.Details;
+            FullRowSelect = true;
+            HideSelection = false;
+            MultiSelect = true;
+            ShowItemToolTips = true;
+            BorderStyle = BorderStyle.None;
+            HeaderStyle = ColumnHeaderStyle.Nonclickable;
+            OwnerDraw = true;
+            Font = fonts.Body;
+
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.EnableNotifyMessage, true);
+
+            _rowSpacer.ColorDepth = ColorDepth.Depth32Bit;
+            _rowSpacer.ImageSize = new Size(1, 36);
+            SmallImageList = _rowSpacer;
+
+            ApplyTheme(theme);
+        }
+
+        public void ApplyTheme(UiTheme theme)
+        {
+            _theme = theme;
+            BackColor = theme.Card;
+            ForeColor = theme.TextPrimary;
+            UiTheme.ApplyScrollTheme(this, theme);
+            Invalidate();
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            int rowHeight = GdiHelper.Scale(this, 36);
+            if (_rowSpacer.ImageSize.Height != rowHeight)
+            {
+                _rowSpacer.ImageSize = new Size(1, Math.Max(30, rowHeight));
+                SmallImageList = _rowSpacer;
+            }
+            UiTheme.ApplyScrollTheme(this, _theme);
+        }
+
+        protected override void OnNotifyMessage(Message m)
+        {
+            if (m.Msg != 0x14) base.OnNotifyMessage(m);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            ListViewHitTestInfo hit = HitTest(e.Location);
+            int idx = hit.Item != null ? hit.Item.Index : -1;
+            if (idx != _hoverIndex)
+            {
+                int prev = _hoverIndex;
+                _hoverIndex = idx;
+                InvalidateRow(prev);
+                InvalidateRow(_hoverIndex);
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hoverIndex >= 0)
+            {
+                int prev = _hoverIndex;
+                _hoverIndex = -1;
+                InvalidateRow(prev);
+            }
+        }
+
+        private void InvalidateRow(int index)
+        {
+            if (index >= 0 && index < Items.Count)
+            {
+                try { Invalidate(GetItemRect(index, ItemBoundsPortion.Entire)); } catch { }
+            }
+        }
+
+        protected override void OnDrawColumnHeader(DrawListViewColumnHeaderEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            float s = GdiHelper.GetDpiScale(this);
+            using (SolidBrush bg = new SolidBrush(_theme.ListHeaderBg)) g.FillRectangle(bg, e.Bounds);
+            using (Pen line = new Pen(_theme.Border, 1f))
+                g.DrawLine(line, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+
+            int pad = (int)Math.Round(10 * s);
+            Rectangle tr = new Rectangle(e.Bounds.Left + pad, e.Bounds.Top, Math.Max(4, e.Bounds.Width - pad - (int)Math.Round(6 * s)), e.Bounds.Height);
+            TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine;
+            if (e.Header.TextAlign == HorizontalAlignment.Right) flags |= TextFormatFlags.Right;
+            else flags |= TextFormatFlags.Left;
+            TextRenderer.DrawText(g, e.Header.Text, _fonts.SmallBold, tr, _theme.TextMuted, flags);
+        }
+
+        protected override void OnDrawItem(DrawListViewItemEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float s = GdiHelper.GetDpiScale(this);
+            using (SolidBrush baseBg = new SolidBrush(_theme.Card)) g.FillRectangle(baseBg, e.Bounds);
+
+            bool selected = e.Item.Selected;
+            bool hovered = e.ItemIndex == _hoverIndex;
+            if (selected || hovered)
+            {
+                float mx = 4f * s;
+                float my = 2f * s;
+                RectangleF rowRect = new RectangleF(e.Bounds.Left + mx, e.Bounds.Top + my, Math.Max(4f, e.Bounds.Width - mx * 2f), Math.Max(4f, e.Bounds.Height - my * 2f));
+                using (GraphicsPath rp = GdiHelper.CreateRoundRect(rowRect, 6f * s))
+                using (SolidBrush br = new SolidBrush(selected ? _theme.ListSelected : _theme.ListHover))
+                    g.FillPath(br, rp);
+            }
+        }
+
+        protected override void OnDrawSubItem(DrawListViewSubItemEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            float s = GdiHelper.GetDpiScale(this);
+            bool locked = e.Item.ForeColor == SystemColors.GrayText;
+
+            if (e.ColumnIndex == 0)
+            {
+                int left = e.Bounds.Left + (int)Math.Round(12 * s);
+                Bitmap icon = IconProvider != null ? IconProvider(e.Item) : null;
+                if (icon != null)
+                {
+                    int iconSize = Math.Min((int)Math.Round(20 * s), Math.Max((int)Math.Round(16 * s), e.Bounds.Height - (int)Math.Round(14 * s)));
+                    int top = e.Bounds.Top + (e.Bounds.Height - iconSize) / 2;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.DrawImage(icon, new Rectangle(left, top, iconSize, iconSize));
+                    left += iconSize + (int)Math.Round(10 * s);
+                }
+                Rectangle textRect = new Rectangle(left, e.Bounds.Top, Math.Max(10, e.Bounds.Right - left - (int)Math.Round(8 * s)), e.Bounds.Height);
+                Color fg = !Enabled ? _theme.TextMuted : (locked ? _theme.TextSecondary : _theme.TextPrimary);
+                TextRenderer.DrawText(g, e.SubItem.Text, Font, textRect, fg,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.PathEllipsis | TextFormatFlags.SingleLine);
+                return;
+            }
+
+            if (e.ColumnIndex == PillColumnIndex)
+            {
+                string label = e.SubItem.Text;
+                Font pf = locked ? _fonts.SmallBold : _fonts.Caption;
+                Size sz = TextRenderer.MeasureText(label, pf);
+                int pw = Math.Min(e.Bounds.Width - (int)Math.Round(12 * s), sz.Width + (int)Math.Round(14 * s));
+                int ph = Math.Max((int)Math.Round(22 * s), sz.Height + (int)Math.Round(5 * s));
+                Rectangle pr = new Rectangle(e.Bounds.Left + (int)Math.Round(8 * s), e.Bounds.Top + (e.Bounds.Height - ph) / 2, Math.Max((int)Math.Round(20 * s), pw), ph);
+                Color pbg = locked ? _theme.AccentSoft : _theme.PillBg;
+                Color pfg = locked ? _theme.Accent : _theme.PillFg;
+                using (GraphicsPath pp = GdiHelper.CreateRoundRect(pr, 5f * s))
+                using (SolidBrush br = new SolidBrush(pbg)) g.FillPath(br, pp);
+                TextRenderer.DrawText(g, label, pf, pr, pfg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                return;
+            }
+
+            int subPad = (int)Math.Round(8 * s);
+            Rectangle subRect = new Rectangle(e.Bounds.Left + subPad, e.Bounds.Top, Math.Max(4, e.Bounds.Width - subPad * 2), e.Bounds.Height);
+            TextFormatFlags subFlags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine;
+            if (e.Header.TextAlign == HorizontalAlignment.Right) subFlags |= TextFormatFlags.Right;
+            else subFlags |= TextFormatFlags.Left;
+            TextRenderer.DrawText(g, e.SubItem.Text, Font, subRect, _theme.TextSecondary, subFlags);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _rowSpacer.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
+    internal sealed class FluentMenuRenderer : ToolStripProfessionalRenderer
+    {
+        private readonly UiTheme _theme;
+
+        public FluentMenuRenderer(UiTheme theme)
+            : base(new FluentMenuColorTable(theme))
+        {
+            _theme = theme;
+            RoundedEdges = false;
+        }
+
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+        {
+            using (SolidBrush br = new SolidBrush(_theme.Card))
+                e.Graphics.FillRectangle(br, e.AffectedBounds);
+        }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            Rectangle r = new Rectangle(0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
+            using (Pen p = new Pen(_theme.Border, 1f))
+                e.Graphics.DrawRectangle(p, r);
+        }
+
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            if (!e.Item.Enabled) return;
+            if (e.Item.Selected)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                RectangleF r = new RectangleF(4f, 1f, e.Item.Width - 8f, e.Item.Height - 2f);
+                using (GraphicsPath path = GdiHelper.CreateRoundRect(r, 5f))
+                using (SolidBrush br = new SolidBrush(_theme.ListHover))
+                    e.Graphics.FillPath(br, path);
+            }
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            int y = e.Item.Height / 2;
+            using (Pen p = new Pen(_theme.Border, 1f))
+                e.Graphics.DrawLine(p, 10, y, e.Item.Width - 10, y);
+        }
+
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            e.ArrowColor = _theme.TextSecondary;
+            base.OnRenderArrow(e);
+        }
+
+        private sealed class FluentMenuColorTable : ProfessionalColorTable
+        {
+            private readonly UiTheme _t;
+            public FluentMenuColorTable(UiTheme t) { _t = t; }
+            public override Color ToolStripDropDownBackground { get { return _t.Card; } }
+            public override Color MenuBorder { get { return _t.Border; } }
+            public override Color MenuItemBorder { get { return Color.Transparent; } }
+            public override Color MenuItemSelected { get { return _t.ListHover; } }
+            public override Color SeparatorDark { get { return _t.Border; } }
+            public override Color SeparatorLight { get { return _t.Border; } }
+            public override Color ImageMarginGradientBegin { get { return _t.Card; } }
+            public override Color ImageMarginGradientMiddle { get { return _t.Card; } }
+            public override Color ImageMarginGradientEnd { get { return _t.Card; } }
+        }
+    }
+
     internal sealed class ConfigForm : Form
     {
+        private const string DefaultJsonHint = "完整 app-config.json 原文；日志级别、DNS 等其余字段在这里修改";
+
         private readonly TrayApplicationContext _ctx;
-        private readonly Label _statusBanner;
-        private readonly ComboBox _presetBox;
-        private readonly TextBox _hostBox;
-        private readonly TextBox _portBox;
-        private readonly Button _probeBtn;
-        private readonly Label _probeResultLabel;
-        private readonly TabControl _tabs;
-        private readonly TabPage _appTab;
-        private readonly TabPage _excludeTab;
-        private readonly TabPage _jsonTab;
+        private readonly UiFonts _fonts = new UiFonts();
+        private readonly ToolTip _toolTip = new ToolTip();
+        private readonly System.Windows.Forms.Timer _copyTimer = new System.Windows.Forms.Timer();
+        private UiTheme _theme;
+
+        // 左侧导航与状态
+        private readonly Panel _sidebar;
+        private readonly Panel _brandBox;
+        private readonly Panel _serviceCard;
+        private readonly Panel _sidebarDivider;
+        private readonly NavButton _navOverview;
+        private readonly NavButton _navApps;
+        private readonly NavButton _navExcludes;
+        private readonly NavButton _navJson;
+        private readonly FluentButton _sideOpenDirBtn;
+        private readonly Label _sidePathLabel;
+
+        // 右侧页眉与页面容器
+        private readonly Panel _contentRoot;
+        private readonly Label _pageTitle;
+        private readonly Label _pageSubtitle;
+        private readonly Panel _pageHost;
+        private readonly Panel _overviewPage;
+        private readonly Panel _appsPage;
+        private readonly Panel _excludesPage;
+        private readonly Panel _jsonPage;
+
+        // 概览与上游页
+        private readonly CardPanel _upstreamCard;
+        private readonly CardPanel _probeCard;
+        private readonly CardPanel _summaryCard;
+        private readonly FluentTextBox _hostBox;
+        private readonly FluentTextBox _portBox;
+        private readonly FluentButton _probeBtn;
+        private readonly List<FluentButton> _presetChips = new List<FluentButton>();
+        private readonly List<string> _presetEndpoints = new List<string>();
+        private readonly MetricCard _metricTcp;
+        private readonly MetricCard _metricUdp;
+        private readonly MetricCard _metricHttp;
+        private readonly MetricCard _metricIp;
+        private readonly Label _probeDetailLabel;
+        private readonly Label _summaryLabel;
+        private readonly FluentButton _openShellBtn;
+        private readonly FluentButton _openShellUsBtn;
+        private readonly FluentButton _openShellSgBtn;
+        private readonly FluentButton _toggleServiceBtn;
+        private readonly FluentButton _openOfficialBtn;
+        private readonly FluentButton _openConfigDirBtn;
+
+        // 规则列表页与高级 JSON 页
+        private readonly CardPanel _appsCard;
+        private readonly CardPanel _excludesCard;
+        private readonly CardPanel _jsonCard;
         private readonly EntryListPanel _appPanel;
         private readonly EntryListPanel _excludePanel;
         private readonly EntryIconCache _icons = new EntryIconCache();
+        private readonly FluentButton _formatJsonBtn;
+        private readonly FluentButton _validateBtn;
+        private readonly Label _jsonHintLabel;
+        private readonly Panel _jsonEditorFrame;
         private readonly TextBox _jsonEditor;
+
+        // 底部固定操作栏
+        private readonly Panel _footerBar;
+        private readonly Panel _footerDivider;
+        private readonly Panel _dirtyIndicator;
         private readonly Label _footerStatus;
+        private readonly FluentButton _reloadDiskBtn;
+        private readonly FluentButton _restartOnlyBtn;
+        private readonly FluentButton _saveReloadBtn;
+
+        // 状态与数据同步
+        private readonly List<Label> _cardTitleLabels = new List<Label>();
+        private readonly List<Label> _fieldLabels = new List<Label>();
+        private int _activePage;
+        private bool _serviceBannerInitialized;
+        private bool _serviceRunning;
+        private string _liveEndpoint = "127.0.0.1:3066";
+        private string _lastEgressIp;
+        private string _lastEgressCountry;
         private string _savedText = string.Empty;
         // 区分手动修改的 JSON 与列表或输入框写入的 JSON，避免切页时覆盖尚未同步的输入。
         private string _visualText = string.Empty;
@@ -562,256 +1854,855 @@ namespace XqWinTunTray
         public ConfigForm(TrayApplicationContext ctx)
         {
             _ctx = ctx;
+            _theme = UiTheme.Detect();
+
             Text = "xq_wintun 配置与热重载 (ProxiFyre)";
-            Size = new Size(800, 680);
-            MinimumSize = new Size(700, 560);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            Size = new Size(940, 680);
+            MinimumSize = new Size(780, 600);
             StartPosition = FormStartPosition.CenterScreen;
-            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
+            Font = _fonts.Body;
             Icon = TrayApplicationContext.CreateBadgeIcon();
+            DoubleBuffered = true;
 
-            TableLayoutPanel root = new TableLayoutPanel();
-            root.Dock = DockStyle.Fill;
-            root.Padding = new Padding(12);
-            root.ColumnCount = 1;
-            root.RowCount = 4;
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            Controls.Add(root);
+            _copyTimer.Interval = 1500;
+            _copyTimer.Tick += OnCopyTimerTick;
 
-            // 1. Top status banner
-            _statusBanner = new Label();
-            _statusBanner.AutoSize = false;
-            _statusBanner.Dock = DockStyle.Top;
-            _statusBanner.Height = 30;
-            _statusBanner.TextAlign = ContentAlignment.MiddleLeft;
-            _statusBanner.Padding = new Padding(8, 0, 8, 0);
-            _statusBanner.Font = new Font(Font, FontStyle.Bold);
-            root.Controls.Add(_statusBanner, 0, 0);
+            // 1. 底部常驻操作栏（先 Dock.Bottom，保证全宽贴底）
+            _footerBar = new Panel();
+            _footerBar.Dock = DockStyle.Bottom;
+            _footerBar.Height = 58;
+            _footerBar.Padding = new Padding(18, 0, 22, 0);
 
-            // 2. Upstream proxy endpoint group
-            GroupBox upGroup = new GroupBox();
-            upGroup.Text = "1. 上游代理出口配置 (SOCKS5 / 混合端口)";
-            upGroup.Dock = DockStyle.Top;
-            upGroup.AutoSize = true;
-            upGroup.Padding = new Padding(10, 8, 10, 8);
-            root.Controls.Add(upGroup, 0, 1);
+            _footerDivider = new Panel();
+            _footerDivider.Dock = DockStyle.Top;
+            _footerDivider.Height = 1;
+            _footerBar.Controls.Add(_footerDivider);
 
-            TableLayoutPanel upGrid = new TableLayoutPanel();
-            upGrid.Dock = DockStyle.Top;
-            upGrid.AutoSize = true;
-            upGrid.ColumnCount = 6;
-            upGrid.RowCount = 2;
-            upGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            upGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 160F));
-            upGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            upGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 80F));
-            upGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            upGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            upGroup.Controls.Add(upGrid);
+            TableLayoutPanel footerGrid = new TableLayoutPanel();
+            footerGrid.Dock = DockStyle.Fill;
+            footerGrid.ColumnCount = 5;
+            footerGrid.RowCount = 1;
+            footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            _footerBar.Controls.Add(footerGrid);
 
-            Label hostLbl = new Label();
-            hostLbl.Text = "代理地址:";
-            hostLbl.Anchor = AnchorStyles.Left;
-            hostLbl.AutoSize = true;
-            upGrid.Controls.Add(hostLbl, 0, 0);
+            _dirtyIndicator = new DoubleBufferedPanel();
+            _dirtyIndicator.Size = new Size(10, 10);
+            _dirtyIndicator.Anchor = AnchorStyles.Left;
+            _dirtyIndicator.Margin = new Padding(2, 0, 6, 0);
+            _dirtyIndicator.Paint += OnPaintDirtyDot;
+            footerGrid.Controls.Add(_dirtyIndicator, 0, 0);
 
-            _hostBox = new TextBox();
+            _footerStatus = new Label();
+            _footerStatus.AutoSize = true;
+            _footerStatus.Anchor = AnchorStyles.Left;
+            _footerStatus.Font = _fonts.Body;
+            _footerStatus.Text = "就绪";
+            footerGrid.Controls.Add(_footerStatus, 1, 0);
+
+            _reloadDiskBtn = new FluentButton("重新读取", ButtonVariant.Subtle, _theme, _fonts);
+            _reloadDiskBtn.Anchor = AnchorStyles.Right;
+            _reloadDiskBtn.Margin = new Padding(0, 0, 6, 0);
+            _reloadDiskBtn.Click += delegate
+            {
+                if (ConfirmDiscard("重新读取磁盘配置")) LoadConfigFromDisk();
+            };
+            _toolTip.SetToolTip(_reloadDiskBtn, "重新读取磁盘配置 (F5)");
+            footerGrid.Controls.Add(_reloadDiskBtn, 2, 0);
+
+            _restartOnlyBtn = new FluentButton("仅重启服务", ButtonVariant.Secondary, _theme, _fonts);
+            _restartOnlyBtn.Anchor = AnchorStyles.Right;
+            _restartOnlyBtn.Margin = new Padding(0, 0, 8, 0);
+            _restartOnlyBtn.Click += OnRestartOnly;
+            footerGrid.Controls.Add(_restartOnlyBtn, 3, 0);
+
+            _saveReloadBtn = new FluentButton("保存并刷新重加载", ButtonVariant.Primary, _theme, _fonts);
+            _saveReloadBtn.Anchor = AnchorStyles.Right;
+            _saveReloadBtn.Padding = new Padding(18, 6, 18, 6);
+            _saveReloadBtn.UpdatePreferredWidth();
+            _saveReloadBtn.Click += OnSaveAndReload;
+            _toolTip.SetToolTip(_saveReloadBtn, "校验、写入配置并重启 ProxiFyreService (Ctrl+S)");
+            footerGrid.Controls.Add(_saveReloadBtn, 4, 0);
+
+            // 2. 左侧边栏
+            _sidebar = new Panel();
+            _sidebar.Dock = DockStyle.Left;
+            _sidebar.Width = 224;
+            _sidebar.Padding = new Padding(10, 12, 10, 12);
+
+            _brandBox = new DoubleBufferedPanel();
+            _brandBox.Dock = DockStyle.Top;
+            _brandBox.Height = 56;
+            _brandBox.Paint += OnPaintBrandHeader;
+
+            _serviceCard = new DoubleBufferedPanel();
+            _serviceCard.Dock = DockStyle.Top;
+            _serviceCard.Height = 64;
+            _serviceCard.Margin = new Padding(0, 6, 0, 14);
+            _serviceCard.Paint += OnPaintServiceCard;
+
+            Panel navSpacerTop = new Panel();
+            navSpacerTop.Dock = DockStyle.Top;
+            navSpacerTop.Height = 14;
+
+            _navOverview = new NavButton("◎", "概览与上游", _theme, _fonts);
+            _navOverview.Dock = DockStyle.Top;
+            _navOverview.Click += delegate { SelectPage(0); };
+            _toolTip.SetToolTip(_navOverview, "概览与上游 (Ctrl+1)");
+
+            _navApps = new NavButton("▤", "代理程序", _theme, _fonts);
+            _navApps.Dock = DockStyle.Top;
+            _navApps.Click += delegate { SelectPage(1); };
+            _toolTip.SetToolTip(_navApps, "代理程序 (Ctrl+2)");
+
+            _navExcludes = new NavButton("⊘", "排除列表", _theme, _fonts);
+            _navExcludes.Dock = DockStyle.Top;
+            _navExcludes.Click += delegate { SelectPage(2); };
+            _toolTip.SetToolTip(_navExcludes, "排除列表 (Ctrl+3)");
+
+            _navJson = new NavButton("{}", "高级 JSON", _theme, _fonts);
+            _navJson.Dock = DockStyle.Top;
+            _navJson.Click += delegate { SelectPage(3); };
+            _toolTip.SetToolTip(_navJson, "高级 JSON (Ctrl+4)");
+
+            Panel sideBottom = new Panel();
+            sideBottom.Dock = DockStyle.Bottom;
+            sideBottom.Height = 66;
+            sideBottom.Padding = new Padding(4, 4, 4, 0);
+
+            _sideOpenDirBtn = new FluentButton("打开配置所在目录", ButtonVariant.Subtle, _theme, _fonts);
+            _sideOpenDirBtn.Dock = DockStyle.Top;
+            _sideOpenDirBtn.Height = 32;
+            _sideOpenDirBtn.Click += delegate { OpenConfigFolder(); };
+
+            _sidePathLabel = new Label();
+            _sidePathLabel.Dock = DockStyle.Bottom;
+            _sidePathLabel.Height = 24;
+            _sidePathLabel.Font = _fonts.Caption;
+            _sidePathLabel.Text = "ProxiFyre\\app-config.json";
+            _sidePathLabel.TextAlign = ContentAlignment.MiddleCenter;
+
+            sideBottom.Controls.Add(_sideOpenDirBtn);
+            sideBottom.Controls.Add(_sidePathLabel);
+
+            // DockStyle.Top 的控件后添加者排在更上面，因此按从下到上添加
+            _sidebar.Controls.Add(sideBottom);
+            _sidebar.Controls.Add(_navJson);
+            _sidebar.Controls.Add(_navExcludes);
+            _sidebar.Controls.Add(_navApps);
+            _sidebar.Controls.Add(_navOverview);
+            _sidebar.Controls.Add(navSpacerTop);
+            _sidebar.Controls.Add(_serviceCard);
+            _sidebar.Controls.Add(_brandBox);
+
+            _sidebarDivider = new Panel();
+            _sidebarDivider.Dock = DockStyle.Left;
+            _sidebarDivider.Width = 1;
+
+            // 3. 右侧主内容区
+            _contentRoot = new Panel();
+            _contentRoot.Dock = DockStyle.Fill;
+            _contentRoot.Padding = new Padding(24, 14, 24, 12);
+
+            Panel pageHeader = new Panel();
+            pageHeader.Dock = DockStyle.Top;
+            pageHeader.Height = 52;
+
+            _pageTitle = new Label();
+            _pageTitle.Dock = DockStyle.Top;
+            _pageTitle.Height = 30;
+            _pageTitle.Font = _fonts.Title;
+            _pageTitle.TextAlign = ContentAlignment.MiddleLeft;
+
+            _pageSubtitle = new Label();
+            _pageSubtitle.Dock = DockStyle.Top;
+            _pageSubtitle.Height = 22;
+            _pageSubtitle.Font = _fonts.Body;
+            _pageSubtitle.TextAlign = ContentAlignment.MiddleLeft;
+
+            pageHeader.Controls.Add(_pageSubtitle);
+            pageHeader.Controls.Add(_pageTitle);
+
+            _pageHost = new Panel();
+            _pageHost.Dock = DockStyle.Fill;
+            _pageHost.Padding = new Padding(0, 6, 0, 0);
+
+            _contentRoot.Controls.Add(_pageHost);
+            _contentRoot.Controls.Add(pageHeader);
+
+            // ===== 页面 0：概览与上游 =====
+            _overviewPage = new Panel();
+            _overviewPage.Dock = DockStyle.Fill;
+            _overviewPage.AutoScroll = true;
+
+            TableLayoutPanel ovStack = new TableLayoutPanel();
+            ovStack.Dock = DockStyle.Top;
+            ovStack.AutoSize = true;
+            ovStack.ColumnCount = 1;
+            ovStack.RowCount = 3;
+            ovStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            ovStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            ovStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            ovStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            _overviewPage.Controls.Add(ovStack);
+
+            // 卡片 A：上游代理出口
+            _upstreamCard = new CardPanel(_theme);
+            _upstreamCard.Dock = DockStyle.Top;
+            _upstreamCard.AutoSize = true;
+            _upstreamCard.Padding = new Padding(16, 11, 16, 11);
+            _upstreamCard.Margin = new Padding(0, 0, 0, 8);
+            ovStack.Controls.Add(_upstreamCard, 0, 0);
+
+            TableLayoutPanel upBody = new TableLayoutPanel();
+            upBody.Dock = DockStyle.Top;
+            upBody.AutoSize = true;
+            upBody.ColumnCount = 1;
+            upBody.RowCount = 3;
+            upBody.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            _upstreamCard.Controls.Add(upBody);
+
+            upBody.Controls.Add(MakeCardTitle("上游代理出口 (SOCKS5 / 混合端口)"), 0, 0);
+
+            TableLayoutPanel epRow = new TableLayoutPanel();
+            epRow.Dock = DockStyle.Top;
+            epRow.AutoSize = true;
+            epRow.ColumnCount = 5;
+            epRow.RowCount = 1;
+            epRow.Margin = new Padding(0, 8, 0, 8);
+            epRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            epRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            epRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            epRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96F));
+            epRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            upBody.Controls.Add(epRow, 0, 1);
+
+            epRow.Controls.Add(MakeFieldLabel("代理地址"), 0, 0);
+
+            _hostBox = new FluentTextBox(_theme, "127.0.0.1 或局域网主机", _fonts);
             _hostBox.Dock = DockStyle.Fill;
+            _hostBox.Margin = new Padding(6, 0, 14, 0);
             _hostBox.Text = _syncedHost;
-            _hostBox.Leave += OnEndpointBoxLeave;
-            upGrid.Controls.Add(_hostBox, 1, 0);
+            _hostBox.Inner.TextChanged += OnEndpointTextChanged;
+            epRow.Controls.Add(_hostBox, 1, 0);
 
-            Label portLbl = new Label();
-            portLbl.Text = "端口:";
-            portLbl.Anchor = AnchorStyles.Left;
-            portLbl.AutoSize = true;
-            upGrid.Controls.Add(portLbl, 2, 0);
+            epRow.Controls.Add(MakeFieldLabel("端口"), 2, 0);
 
-            _portBox = new TextBox();
+            _portBox = new FluentTextBox(_theme, "3066", _fonts);
             _portBox.Dock = DockStyle.Fill;
+            _portBox.Margin = new Padding(6, 0, 14, 0);
             _portBox.Text = _syncedPort;
-            _portBox.Leave += OnEndpointBoxLeave;
-            upGrid.Controls.Add(_portBox, 3, 0);
+            _portBox.Inner.TextChanged += OnEndpointTextChanged;
+            epRow.Controls.Add(_portBox, 3, 0);
 
-            Label presetLbl = new Label();
-            presetLbl.Text = "快捷预设:";
-            presetLbl.Anchor = AnchorStyles.Left;
-            presetLbl.AutoSize = true;
-            upGrid.Controls.Add(presetLbl, 4, 0);
-
-            _presetBox = new ComboBox();
-            _presetBox.Dock = DockStyle.Fill;
-            _presetBox.DropDownStyle = ComboBoxStyle.DropDownList;
-            _presetBox.Items.Add("选择常用端口预设...");
-            _presetBox.Items.Add("127.0.0.1:3066 (Karing 全代理混合端口)");
-            _presetBox.Items.Add("127.0.0.1:16789 (Karing 规则分流混合端口)");
-            _presetBox.Items.Add("127.0.0.1:16880 (v2rayN 本地混合端口)");
-            _presetBox.SelectedIndex = 0;
-            _presetBox.SelectedIndexChanged += OnPresetSelected;
-            upGrid.Controls.Add(_presetBox, 5, 0);
-
-            FlowLayoutPanel probeRow = new FlowLayoutPanel();
-            probeRow.Dock = DockStyle.Fill;
-            probeRow.AutoSize = true;
-            probeRow.FlowDirection = FlowDirection.LeftToRight;
-            probeRow.Margin = new Padding(0, 6, 0, 2);
-            upGrid.SetColumnSpan(probeRow, 6);
-            upGrid.Controls.Add(probeRow, 0, 1);
-
-            _probeBtn = new Button();
-            _probeBtn.Text = "探测连通性与出口 IP";
-            _probeBtn.AutoSize = true;
-            _probeBtn.Padding = new Padding(6, 2, 6, 2);
+            _probeBtn = new FluentButton("立即探测", ButtonVariant.Primary, _theme, _fonts);
+            _probeBtn.Anchor = AnchorStyles.Right;
+            _probeBtn.Padding = new Padding(16, 6, 16, 6);
+            _probeBtn.UpdatePreferredWidth();
             _probeBtn.Click += OnProbeClicked;
-            probeRow.Controls.Add(_probeBtn);
+            epRow.Controls.Add(_probeBtn, 4, 0);
 
-            _probeResultLabel = new Label();
-            _probeResultLabel.AutoSize = true;
-            _probeResultLabel.Anchor = AnchorStyles.Left;
-            _probeResultLabel.Padding = new Padding(6, 6, 0, 0);
-            _probeResultLabel.Text = "可点击探测验证 SOCKS5 TCP / UDP ASSOCIATE 及当前节点出口 IP";
-            _probeResultLabel.ForeColor = Color.DimGray;
-            probeRow.Controls.Add(_probeResultLabel);
+            FlowLayoutPanel chipRow = new FlowLayoutPanel();
+            chipRow.Dock = DockStyle.Top;
+            chipRow.AutoSize = true;
+            chipRow.WrapContents = true;
+            chipRow.Margin = new Padding(0, 2, 0, 0);
+            Label presetLbl = MakeFieldLabel("填入预设");
+            presetLbl.Margin = new Padding(0, 6, 10, 0);
+            chipRow.Controls.Add(presetLbl);
+            AddPresetChip(chipRow, "Karing 全代理 · 3066", "127.0.0.1:3066");
+            AddPresetChip(chipRow, "Karing 规则分流 · 16789", "127.0.0.1:16789");
+            AddPresetChip(chipRow, "v2rayN 混合 · 16880", "127.0.0.1:16880");
+            upBody.Controls.Add(chipRow, 0, 2);
 
-            // 3. Rules group: 列表页按行编辑代理程序与排除列表，高级页保留完整 JSON
-            GroupBox rulesGroup = new GroupBox();
-            rulesGroup.Text = "2. ProxiFyre 规则配置 (C:\\Program Files\\ProxiFyre\\app-config.json)";
-            rulesGroup.Dock = DockStyle.Fill;
-            rulesGroup.Padding = new Padding(10, 8, 10, 8);
-            root.Controls.Add(rulesGroup, 0, 2);
+            // 卡片 B：连通性与出口探测仪表盘
+            _probeCard = new CardPanel(_theme);
+            _probeCard.Dock = DockStyle.Top;
+            _probeCard.AutoSize = true;
+            _probeCard.Padding = new Padding(16, 11, 16, 11);
+            _probeCard.Margin = new Padding(0, 0, 0, 8);
+            ovStack.Controls.Add(_probeCard, 0, 1);
 
-            _tabs = new TabControl();
-            _tabs.Dock = DockStyle.Fill;
-            rulesGroup.Controls.Add(_tabs);
+            TableLayoutPanel probeBody = new TableLayoutPanel();
+            probeBody.Dock = DockStyle.Top;
+            probeBody.AutoSize = true;
+            probeBody.ColumnCount = 1;
+            probeBody.RowCount = 3;
+            probeBody.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            _probeCard.Controls.Add(probeBody);
 
-            _appPanel = new EntryListPanel("这些程序及它们启动的子进程都走代理。启动壳是 xq_wintun 会话的入口，不能移除。", false, _icons);
+            probeBody.Controls.Add(MakeCardTitle("链路连通性与公网出口探测"), 0, 0);
+
+            TableLayoutPanel metricsGrid = new TableLayoutPanel();
+            metricsGrid.Dock = DockStyle.Top;
+            metricsGrid.Height = 70;
+            metricsGrid.ColumnCount = 4;
+            metricsGrid.RowCount = 1;
+            metricsGrid.Margin = new Padding(0, 7, 0, 6);
+            metricsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20F));
+            metricsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 24F));
+            metricsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 22F));
+            metricsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 34F));
+
+            _metricTcp = new MetricCard("SOCKS5 TCP", "未探测", _theme, _fonts);
+            _metricTcp.Dock = DockStyle.Fill;
+            _metricTcp.Margin = new Padding(0, 0, 10, 0);
+            metricsGrid.Controls.Add(_metricTcp, 0, 0);
+
+            _metricUdp = new MetricCard("UDP ASSOCIATE", "未探测", _theme, _fonts);
+            _metricUdp.Dock = DockStyle.Fill;
+            _metricUdp.Margin = new Padding(0, 0, 10, 0);
+            metricsGrid.Controls.Add(_metricUdp, 1, 0);
+
+            _metricHttp = new MetricCard("HTTP 混合端口", "未探测", _theme, _fonts);
+            _metricHttp.Dock = DockStyle.Fill;
+            _metricHttp.Margin = new Padding(0, 0, 10, 0);
+            metricsGrid.Controls.Add(_metricHttp, 2, 0);
+
+            _metricIp = new MetricCard("当前出口 IP", "未探测", _theme, _fonts);
+            _metricIp.Dock = DockStyle.Fill;
+            _metricIp.Margin = new Padding(0);
+            _metricIp.Click += OnMetricIpClicked;
+            metricsGrid.Controls.Add(_metricIp, 3, 0);
+            probeBody.Controls.Add(metricsGrid, 0, 1);
+
+            _probeDetailLabel = new Label();
+            _probeDetailLabel.Dock = DockStyle.Top;
+            _probeDetailLabel.AutoSize = true;
+            _probeDetailLabel.Font = _fonts.Small;
+            _probeDetailLabel.Text = "点击「立即探测」异步验证 SOCKS5 TCP / UDP ASSOCIATE、HTTP 混合能力与公网出口 IP";
+            probeBody.Controls.Add(_probeDetailLabel, 0, 2);
+
+            // 卡片 C：规则摘要与快捷操作
+            _summaryCard = new CardPanel(_theme);
+            _summaryCard.Dock = DockStyle.Top;
+            _summaryCard.AutoSize = true;
+            _summaryCard.Padding = new Padding(16, 11, 16, 11);
+            _summaryCard.Margin = new Padding(0);
+            ovStack.Controls.Add(_summaryCard, 0, 2);
+
+            TableLayoutPanel sumBody = new TableLayoutPanel();
+            sumBody.Dock = DockStyle.Top;
+            sumBody.AutoSize = true;
+            sumBody.ColumnCount = 1;
+            sumBody.RowCount = 3;
+            sumBody.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            _summaryCard.Controls.Add(sumBody);
+
+            sumBody.Controls.Add(MakeCardTitle("规则摘要与快捷操作"), 0, 0);
+
+            _summaryLabel = new Label();
+            _summaryLabel.Dock = DockStyle.Top;
+            _summaryLabel.AutoSize = true;
+            _summaryLabel.Margin = new Padding(0, 5, 0, 8);
+            _summaryLabel.Font = _fonts.Body;
+            _summaryLabel.Text = "正在读取规则摘要...";
+            sumBody.Controls.Add(_summaryLabel, 0, 1);
+
+            FlowLayoutPanel sumActions = new FlowLayoutPanel();
+            sumActions.Dock = DockStyle.Top;
+            sumActions.AutoSize = true;
+            sumActions.WrapContents = true;
+
+            _openShellBtn = new FluentButton("打开终端", ButtonVariant.Secondary, _theme, _fonts);
+            _openShellBtn.Margin = new Padding(0, 0, 6, 0);
+            _openShellBtn.Click += delegate { if (_ctx != null) _ctx.OpenShell(null); };
+            _toolTip.SetToolTip(_openShellBtn, "打开默认 [TUN] 透明代理终端");
+            sumActions.Controls.Add(_openShellBtn);
+
+            _openShellUsBtn = new FluentButton("TUN:US", ButtonVariant.Secondary, _theme, _fonts);
+            _openShellUsBtn.Padding = new Padding(10, 6, 10, 6);
+            _openShellUsBtn.UpdatePreferredWidth();
+            _openShellUsBtn.Margin = new Padding(0, 0, 6, 0);
+            _openShellUsBtn.Click += delegate { if (_ctx != null) _ctx.OpenShell("US"); };
+            _toolTip.SetToolTip(_openShellUsBtn, "打开 [TUN:US] 透明代理终端");
+            sumActions.Controls.Add(_openShellUsBtn);
+
+            _openShellSgBtn = new FluentButton("TUN:SG", ButtonVariant.Secondary, _theme, _fonts);
+            _openShellSgBtn.Padding = new Padding(10, 6, 10, 6);
+            _openShellSgBtn.UpdatePreferredWidth();
+            _openShellSgBtn.Margin = new Padding(0, 0, 12, 0);
+            _openShellSgBtn.Click += delegate { if (_ctx != null) _ctx.OpenShell("SG"); };
+            _toolTip.SetToolTip(_openShellSgBtn, "打开 [TUN:SG] 透明代理终端");
+            sumActions.Controls.Add(_openShellSgBtn);
+
+            _toggleServiceBtn = new FluentButton("停止服务", ButtonVariant.Danger, _theme, _fonts);
+            _toggleServiceBtn.Margin = new Padding(0, 0, 8, 0);
+            _toggleServiceBtn.Click += OnToggleService;
+            _toolTip.SetToolTip(_toggleServiceBtn, "启动或停止 ProxiFyreService（需要 UAC 提权）");
+            sumActions.Controls.Add(_toggleServiceBtn);
+
+            _openOfficialBtn = new FluentButton("ProxiFyreUI", ButtonVariant.Secondary, _theme, _fonts);
+            _openOfficialBtn.Margin = new Padding(0, 0, 8, 0);
+            _openOfficialBtn.Click += delegate { OpenOfficialUi(); };
+            _toolTip.SetToolTip(_openOfficialBtn, "打开 ProxiFyre 官方图形界面");
+            sumActions.Controls.Add(_openOfficialBtn);
+
+            _openConfigDirBtn = new FluentButton("定位配置", ButtonVariant.Secondary, _theme, _fonts);
+            _openConfigDirBtn.Margin = new Padding(0);
+            _openConfigDirBtn.Click += delegate { OpenConfigFolder(); };
+            _toolTip.SetToolTip(_openConfigDirBtn, "在资源管理器中定位 app-config.json");
+            sumActions.Controls.Add(_openConfigDirBtn);
+
+            sumBody.Controls.Add(sumActions, 0, 2);
+
+            // ===== 页面 1：代理程序 =====
+            _appsPage = new Panel();
+            _appsPage.Dock = DockStyle.Fill;
+            _appsCard = new CardPanel(_theme);
+            _appsCard.Dock = DockStyle.Fill;
+            _appsCard.Padding = new Padding(16, 14, 16, 14);
+            _appPanel = new EntryListPanel(false, _icons, _theme, _fonts);
             _appPanel.AddRequested += delegate (IList<string> entries) { EditEntries(entries, false, true); };
             _appPanel.RemoveRequested += delegate (IList<string> entries) { EditEntries(entries, false, false); };
-            _appTab = new TabPage("代理程序");
-            _appTab.Padding = new Padding(6);
-            _appTab.UseVisualStyleBackColor = true;
-            _appTab.Controls.Add(_appPanel);
-            _tabs.TabPages.Add(_appTab);
+            _appPanel.FixJsonRequested += delegate { SelectPage(3); };
+            _appsCard.Controls.Add(_appPanel);
+            _appsPage.Controls.Add(_appsCard);
 
-            _excludePanel = new EntryListPanel("这些程序始终直连，经它们启动的子进程也不再走代理。名称按“包含”匹配。", true, _icons);
+            // ===== 页面 2：排除列表 =====
+            _excludesPage = new Panel();
+            _excludesPage.Dock = DockStyle.Fill;
+            _excludesCard = new CardPanel(_theme);
+            _excludesCard.Dock = DockStyle.Fill;
+            _excludesCard.Padding = new Padding(16, 14, 16, 14);
+            _excludePanel = new EntryListPanel(true, _icons, _theme, _fonts);
             _excludePanel.AddRequested += delegate (IList<string> entries) { EditEntries(entries, true, true); };
             _excludePanel.RemoveRequested += delegate (IList<string> entries) { EditEntries(entries, true, false); };
-            _excludeTab = new TabPage("排除列表");
-            _excludeTab.Padding = new Padding(6);
-            _excludeTab.UseVisualStyleBackColor = true;
-            _excludeTab.Controls.Add(_excludePanel);
-            _tabs.TabPages.Add(_excludeTab);
+            _excludePanel.FixJsonRequested += delegate { SelectPage(3); };
+            _excludesCard.Controls.Add(_excludePanel);
+            _excludesPage.Controls.Add(_excludesCard);
 
-            _jsonTab = new TabPage("高级 (JSON)");
-            _jsonTab.Padding = new Padding(6);
-            _jsonTab.UseVisualStyleBackColor = true;
-            _tabs.TabPages.Add(_jsonTab);
-            _tabs.Deselecting += delegate (object s, TabControlCancelEventArgs e)
-            {
-                if (e.TabPage == _jsonTab) RefreshAfterJsonEdit();
-                else if (EndpointEdited) SyncEndpointBoxesIntoEditor(false);
-            };
+            // ===== 页面 3：高级 JSON =====
+            _jsonPage = new Panel();
+            _jsonPage.Dock = DockStyle.Fill;
+            _jsonCard = new CardPanel(_theme);
+            _jsonCard.Dock = DockStyle.Fill;
+            _jsonCard.Padding = new Padding(16, 14, 16, 14);
+            _jsonPage.Controls.Add(_jsonCard);
 
             TableLayoutPanel jsonLayout = new TableLayoutPanel();
             jsonLayout.Dock = DockStyle.Fill;
             jsonLayout.ColumnCount = 1;
             jsonLayout.RowCount = 2;
+            jsonLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             jsonLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             jsonLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            _jsonTab.Controls.Add(jsonLayout);
+            _jsonCard.Controls.Add(jsonLayout);
 
-            FlowLayoutPanel toolRow = new FlowLayoutPanel();
-            toolRow.Dock = DockStyle.Fill;
-            toolRow.AutoSize = true;
+            FlowLayoutPanel jsonTools = new FlowLayoutPanel();
+            jsonTools.Dock = DockStyle.Top;
+            jsonTools.AutoSize = true;
+            jsonTools.Margin = new Padding(0, 0, 0, 10);
 
-            Button validateBtn = new Button();
-            validateBtn.Text = "仅校验 JSON";
-            validateBtn.AutoSize = true;
-            validateBtn.Click += OnValidateOnly;
-            toolRow.Controls.Add(validateBtn);
+            _formatJsonBtn = new FluentButton("格式化 JSON", ButtonVariant.Secondary, _theme, _fonts);
+            _formatJsonBtn.Margin = new Padding(0, 0, 8, 0);
+            _formatJsonBtn.Click += OnFormatJson;
+            jsonTools.Controls.Add(_formatJsonBtn);
 
-            Label jsonHint = new Label();
-            jsonHint.AutoSize = true;
-            jsonHint.Anchor = AnchorStyles.Left;
-            jsonHint.Padding = new Padding(6, 6, 0, 0);
-            jsonHint.ForeColor = Color.DimGray;
-            jsonHint.Text = "完整配置原文；日志级别、DNS 等其余字段在这里改";
-            toolRow.Controls.Add(jsonHint);
+            _validateBtn = new FluentButton("仅校验 JSON", ButtonVariant.Secondary, _theme, _fonts);
+            _validateBtn.Margin = new Padding(0, 0, 12, 0);
+            _validateBtn.Click += OnValidateOnly;
+            jsonTools.Controls.Add(_validateBtn);
 
-            jsonLayout.Controls.Add(toolRow, 0, 0);
+            _jsonHintLabel = new Label();
+            _jsonHintLabel.AutoSize = true;
+            _jsonHintLabel.Anchor = AnchorStyles.Left;
+            _jsonHintLabel.Font = _fonts.Small;
+            _jsonHintLabel.Padding = new Padding(0, 7, 0, 0);
+            _jsonHintLabel.Text = DefaultJsonHint;
+            jsonTools.Controls.Add(_jsonHintLabel);
+            jsonLayout.Controls.Add(jsonTools, 0, 0);
+
+            _jsonEditorFrame = new DoubleBufferedPanel();
+            _jsonEditorFrame.Dock = DockStyle.Fill;
+            _jsonEditorFrame.Padding = new Padding(8, 8, 4, 8);
+            _jsonEditorFrame.Paint += OnPaintEditorFrame;
 
             _jsonEditor = new TextBox();
+            _jsonEditor.BorderStyle = BorderStyle.None;
             _jsonEditor.Multiline = true;
             _jsonEditor.ScrollBars = ScrollBars.Both;
             _jsonEditor.WordWrap = false;
             _jsonEditor.AcceptsTab = true;
             _jsonEditor.Dock = DockStyle.Fill;
-            _jsonEditor.Font = new Font("Consolas", 10F, FontStyle.Regular);
+            _jsonEditor.Font = _fonts.Code;
             _jsonEditor.Leave += delegate { RefreshAfterJsonEdit(); };
-            jsonLayout.Controls.Add(_jsonEditor, 0, 1);
+            _jsonEditor.TextChanged += delegate { UpdateDirtyIndicator(); };
+            _jsonEditorFrame.Controls.Add(_jsonEditor);
+            jsonLayout.Controls.Add(_jsonEditorFrame, 0, 1);
 
-            // 4. Bottom action bar
-            TableLayoutPanel bottomBar = new TableLayoutPanel();
-            bottomBar.Dock = DockStyle.Fill;
-            bottomBar.AutoSize = true;
-            bottomBar.ColumnCount = 5;
-            bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            root.Controls.Add(bottomBar, 0, 3);
+            _pageHost.Controls.Add(_overviewPage);
+            _pageHost.Controls.Add(_appsPage);
+            _pageHost.Controls.Add(_excludesPage);
+            _pageHost.Controls.Add(_jsonPage);
 
-            _footerStatus = new Label();
-            _footerStatus.AutoSize = true;
-            _footerStatus.Anchor = AnchorStyles.Left;
-            _footerStatus.ForeColor = Color.DimGray;
-            _footerStatus.Text = "就绪";
-            bottomBar.Controls.Add(_footerStatus, 0, 0);
+            // 组装顶层容器（Dock 优先级：先加入 Fill，再加入左右分隔与底部栏，确保 Fill 居中心）
+            Controls.Add(_contentRoot);
+            Controls.Add(_sidebarDivider);
+            Controls.Add(_sidebar);
+            Controls.Add(_footerBar);
 
-            Button reloadDiskBtn = new Button();
-            reloadDiskBtn.Text = "重新读取磁盘配置";
-            reloadDiskBtn.AutoSize = true;
-            reloadDiskBtn.Padding = new Padding(8, 4, 8, 4);
-            reloadDiskBtn.Click += delegate
+            HandleCreated += delegate
             {
-                if (ConfirmDiscard("重新读取磁盘配置")) LoadConfigFromDisk();
+                UiTheme.ApplyWindowChrome(this, _theme);
+                UiTheme.ApplyScrollTheme(_jsonEditor, _theme);
+                UiTheme.ApplyScrollTheme(_overviewPage, _theme);
             };
-            bottomBar.Controls.Add(reloadDiskBtn, 1, 0);
-
-            Button restartOnlyBtn = new Button();
-            restartOnlyBtn.Text = "仅重启服务重载";
-            restartOnlyBtn.AutoSize = true;
-            restartOnlyBtn.Padding = new Padding(8, 4, 8, 4);
-            restartOnlyBtn.Click += OnRestartOnly;
-            bottomBar.Controls.Add(restartOnlyBtn, 2, 0);
-
-            Button saveReloadBtn = new Button();
-            saveReloadBtn.Text = "保存并刷新重加载";
-            saveReloadBtn.AutoSize = true;
-            saveReloadBtn.Padding = new Padding(10, 4, 10, 4);
-            saveReloadBtn.Font = new Font(Font, FontStyle.Bold);
-            saveReloadBtn.Click += OnSaveAndReload;
-            bottomBar.Controls.Add(saveReloadBtn, 3, 0);
-
-            Button closeBtn = new Button();
-            closeBtn.Text = "关闭窗口";
-            closeBtn.AutoSize = true;
-            closeBtn.Padding = new Padding(8, 4, 8, 4);
-            closeBtn.Click += (s, e) => Close();
-            bottomBar.Controls.Add(closeBtn, 4, 0);
-
+            Shown += delegate
+            {
+                _hostBox.Inner.SelectionLength = 0;
+                _navOverview.Focus();
+            };
             FormClosing += OnFormClosingConfirm;
+            SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
 
+            ApplyTheme(_theme);
+            SelectPage(0);
             LoadConfigFromDisk();
             UpdateServiceStatusBanner(Program.IsServiceRunning(), _hostBox.Text + ":" + _portBox.Text);
         }
 
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == (Keys.Control | Keys.S))
+            {
+                OnSaveAndReload(this, EventArgs.Empty);
+                return true;
+            }
+            if (keyData == Keys.F5)
+            {
+                if (ConfirmDiscard("重新读取磁盘配置")) LoadConfigFromDisk();
+                return true;
+            }
+            if (keyData == (Keys.Control | Keys.D1)) { SelectPage(0); return true; }
+            if (keyData == (Keys.Control | Keys.D2)) { SelectPage(1); return true; }
+            if (keyData == (Keys.Control | Keys.D3)) { SelectPage(2); return true; }
+            if (keyData == (Keys.Control | Keys.D4)) { SelectPage(3); return true; }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        private Label MakeCardTitle(string text)
+        {
+            Label lbl = new Label();
+            lbl.Dock = DockStyle.Top;
+            lbl.AutoSize = true;
+            lbl.Font = _fonts.CardTitle;
+            lbl.Text = text;
+            _cardTitleLabels.Add(lbl);
+            return lbl;
+        }
+
+        private Label MakeFieldLabel(string text)
+        {
+            Label lbl = new Label();
+            lbl.AutoSize = true;
+            lbl.Anchor = AnchorStyles.Left;
+            lbl.Font = _fonts.Body;
+            lbl.Text = text;
+            _fieldLabels.Add(lbl);
+            return lbl;
+        }
+
+        private void AddPresetChip(FlowLayoutPanel row, string title, string endpoint)
+        {
+            FluentButton chip = new FluentButton(title, ButtonVariant.Chip, _theme, _fonts);
+            chip.Height = 28;
+            chip.CornerRadius = 14;
+            chip.Padding = new Padding(12, 3, 12, 3);
+            chip.Font = _fonts.Small;
+            chip.UpdatePreferredWidth();
+            chip.Margin = new Padding(0, 2, 8, 2);
+            chip.Click += delegate { ApplyPreset(endpoint); };
+            _presetChips.Add(chip);
+            _presetEndpoints.Add(endpoint);
+            row.Controls.Add(chip);
+        }
+
+        // 点击预设仅把地址与端口填入输入框，不改写配置也不立即生效；需用户点击“保存并刷新重加载”才会应用。
+        private void ApplyPreset(string ep)
+        {
+            string h;
+            int p;
+            if (ConfigHelper.TrySplitEndpoint(ep, out h, out p))
+            {
+                _hostBox.Text = h;
+                _portBox.Text = p.ToString();
+                if (EndpointEdited)
+                    _footerStatus.Text = "已填入 " + ep + "（尚未生效，可先探测或点击“保存并刷新重加载”应用）";
+                else if (_jsonEditor.Text == _savedText)
+                    _footerStatus.Text = "已恢复当前生效出口 (" + ep + ")";
+                UpdateDirtyIndicator();
+            }
+        }
+
+        private void OnEndpointTextChanged(object sender, EventArgs e)
+        {
+            if (EndpointEdited)
+            {
+                string h;
+                int p;
+                if (TryReadEndpointInput(_hostBox.Text, _portBox.Text, out h, out p))
+                    _footerStatus.Text = "待应用出口: " + h + ":" + p + "（尚未生效，点击“保存并刷新重加载”应用）";
+                else
+                    _footerStatus.Text = "代理地址或端口格式待修正（尚未生效）";
+            }
+            else if (_jsonEditor.Text == _savedText && _footerStatus.Text.IndexOf("尚未生效", StringComparison.Ordinal) >= 0)
+            {
+                _footerStatus.Text = "当前无未保存修改";
+            }
+            UpdateDirtyIndicator();
+        }
+
+        // 仅标注当前实际生效的磁盘上游，避免用户点击其他预设时误以为已切换生效。
+        private void UpdatePresetChipStates()
+        {
+            for (int i = 0; i < _presetChips.Count; i++)
+            {
+                bool active = string.Equals(_liveEndpoint, _presetEndpoints[i], StringComparison.OrdinalIgnoreCase);
+                _presetChips[i].Variant = active ? ButtonVariant.ChipActive : ButtonVariant.Chip;
+            }
+        }
+
+        private void SelectPage(int index)
+        {
+            if (_activePage == 3 && index != 3) RefreshAfterJsonEdit();
+            else if (_activePage != 3 && index == 3 && EndpointEdited) SyncEndpointBoxesIntoEditor(false);
+
+            _activePage = index;
+            _overviewPage.Visible = (index == 0);
+            _appsPage.Visible = (index == 1);
+            _excludesPage.Visible = (index == 2);
+            _jsonPage.Visible = (index == 3);
+
+            _navOverview.Selected = (index == 0);
+            _navApps.Selected = (index == 1);
+            _navExcludes.Selected = (index == 2);
+            _navJson.Selected = (index == 3);
+
+            if (index == 0)
+            {
+                _pageTitle.Text = "概览与上游";
+                _pageSubtitle.Text = "配置上游 SOCKS5 出口地址，异步测试 TCP / UDP 能力与当前公网出口 IP";
+            }
+            else if (index == 1)
+            {
+                _pageTitle.Text = "代理程序";
+                _pageSubtitle.Text = "列表中的程序及其子进程将透明走代理；启动壳是 xq_wintun 会话入口，不可移除";
+            }
+            else if (index == 2)
+            {
+                _pageTitle.Text = "排除列表";
+                _pageSubtitle.Text = "列表中的程序及其子进程始终直连（按进程名或路径匹配，避免代理客户端回环）";
+            }
+            else
+            {
+                _pageTitle.Text = "高级 JSON";
+                _pageSubtitle.Text = "直接编辑完整 app-config.json 原文（日志级别、DNS 等字段在此调整）";
+            }
+        }
+
+        private void OnSystemPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke(new MethodInvoker(delegate
+                {
+                    if (IsDisposed) return;
+                    bool dark = UiTheme.IsSystemDarkMode();
+                    if (dark != _theme.IsDark)
+                    {
+                        _theme = dark ? UiTheme.CreateDark() : UiTheme.CreateLight();
+                        ApplyTheme(_theme);
+                    }
+                }));
+            }
+            catch { }
+        }
+
+        private void ApplyTheme(UiTheme theme)
+        {
+            _theme = theme;
+            BackColor = theme.CanvasBg;
+            ForeColor = theme.TextPrimary;
+            UiTheme.ApplyWindowChrome(this, theme);
+
+            _sidebar.BackColor = theme.SidebarBg;
+            _brandBox.BackColor = theme.SidebarBg;
+            _serviceCard.BackColor = theme.SidebarBg;
+            _sidebarDivider.BackColor = theme.Border;
+            _contentRoot.BackColor = theme.CanvasBg;
+            _pageHost.BackColor = theme.CanvasBg;
+            _overviewPage.BackColor = theme.CanvasBg;
+            _appsPage.BackColor = theme.CanvasBg;
+            _excludesPage.BackColor = theme.CanvasBg;
+            _jsonPage.BackColor = theme.CanvasBg;
+            _footerBar.BackColor = theme.FooterBg;
+            _dirtyIndicator.BackColor = theme.FooterBg;
+            _footerDivider.BackColor = theme.Border;
+
+            _pageTitle.ForeColor = theme.TextPrimary;
+            _pageSubtitle.ForeColor = theme.TextSecondary;
+            _sidePathLabel.ForeColor = theme.TextMuted;
+            _footerStatus.ForeColor = theme.TextSecondary;
+            _probeDetailLabel.ForeColor = theme.TextSecondary;
+            _summaryLabel.ForeColor = theme.TextSecondary;
+            _jsonHintLabel.ForeColor = theme.TextSecondary;
+
+            foreach (Label lbl in _cardTitleLabels) lbl.ForeColor = theme.TextPrimary;
+            foreach (Label lbl in _fieldLabels) lbl.ForeColor = theme.TextSecondary;
+
+            _navOverview.ApplyTheme(theme);
+            _navApps.ApplyTheme(theme);
+            _navExcludes.ApplyTheme(theme);
+            _navJson.ApplyTheme(theme);
+            _sideOpenDirBtn.ApplyTheme(theme);
+
+            _upstreamCard.ApplyTheme(theme);
+            _probeCard.ApplyTheme(theme);
+            _summaryCard.ApplyTheme(theme);
+            _appsCard.ApplyTheme(theme);
+            _excludesCard.ApplyTheme(theme);
+            _jsonCard.ApplyTheme(theme);
+
+            _hostBox.ApplyTheme(theme);
+            _portBox.ApplyTheme(theme);
+            _probeBtn.ApplyTheme(theme);
+            foreach (FluentButton chip in _presetChips) chip.ApplyTheme(theme);
+            _metricTcp.ApplyTheme(theme);
+            _metricUdp.ApplyTheme(theme);
+            _metricHttp.ApplyTheme(theme);
+            _metricIp.ApplyTheme(theme);
+            _openShellBtn.ApplyTheme(theme);
+            _openShellUsBtn.ApplyTheme(theme);
+            _openShellSgBtn.ApplyTheme(theme);
+            _toggleServiceBtn.ApplyTheme(theme);
+            _openOfficialBtn.ApplyTheme(theme);
+            _openConfigDirBtn.ApplyTheme(theme);
+
+            _appPanel.ApplyTheme(theme);
+            _excludePanel.ApplyTheme(theme);
+
+            _formatJsonBtn.ApplyTheme(theme);
+            _validateBtn.ApplyTheme(theme);
+            _jsonEditorFrame.BackColor = theme.CodeBg;
+            _jsonEditor.BackColor = theme.CodeBg;
+            _jsonEditor.ForeColor = theme.TextPrimary;
+            UiTheme.ApplyScrollTheme(_jsonEditor, theme);
+            UiTheme.ApplyScrollTheme(_overviewPage, theme);
+
+            _reloadDiskBtn.ApplyTheme(theme);
+            _restartOnlyBtn.ApplyTheme(theme);
+            _saveReloadBtn.ApplyTheme(theme);
+
+            _brandBox.Invalidate();
+            _serviceCard.Invalidate();
+            _dirtyIndicator.Invalidate();
+            _jsonEditorFrame.Invalidate();
+        }
+
+        private void OnPaintBrandHeader(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            float s = GdiHelper.GetDpiScale(_brandBox);
+            using (SolidBrush bg = new SolidBrush(_theme.SidebarBg)) g.FillRectangle(bg, _brandBox.ClientRectangle);
+
+            float badgeSize = 38f * s;
+            float badgeTop = Math.Max(4f, (_brandBox.Height - badgeSize) / 2f);
+            GdiHelper.DrawBrandBadge(g, new RectangleF(6f * s, badgeTop, badgeSize, badgeSize), 9f * s);
+            int textLeft = (int)Math.Round(54 * s);
+            int textWidth = Math.Max(20, _brandBox.Width - textLeft - (int)Math.Round(4 * s));
+            TextRenderer.DrawText(g, "xq_wintun", _fonts.Brand, new Rectangle(textLeft, (int)Math.Round(7 * s), textWidth, (int)Math.Round(22 * s)), _theme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            TextRenderer.DrawText(g, "ProxiFyre TUN", _fonts.Caption, new Rectangle(textLeft, (int)Math.Round(29 * s), textWidth, (int)Math.Round(18 * s)), _theme.TextMuted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        }
+
+        private void OnPaintServiceCard(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            float s = GdiHelper.GetDpiScale(_serviceCard);
+            using (SolidBrush bg = new SolidBrush(_theme.SidebarBg)) g.FillRectangle(bg, _serviceCard.ClientRectangle);
+
+            float pad = 4f * s;
+            RectangleF rect = new RectangleF(pad, pad, _serviceCard.Width - pad * 2f - 1f, _serviceCard.Height - pad * 2f - 1f);
+            Color fillCol = _serviceRunning ? _theme.SuccessBg : _theme.WarningBg;
+            Color accentCol = _serviceRunning ? _theme.SuccessFg : _theme.WarningFg;
+            using (GraphicsPath path = GdiHelper.CreateRoundRect(rect, 9f * s))
+            using (SolidBrush fill = new SolidBrush(fillCol))
+            using (Pen border = new Pen(Color.FromArgb(70, accentCol), 1f))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(border, path);
+            }
+
+            int dotSize = Math.Max(7, (int)Math.Round(8 * s));
+            using (SolidBrush dot = new SolidBrush(accentCol))
+                g.FillEllipse(dot, (int)Math.Round(16 * s), (int)Math.Round(17 * s), dotSize, dotSize);
+
+            string title = _serviceRunning ? "服务运行中" : "服务已停止";
+            string sub = _serviceRunning ? _liveEndpoint : "点击“启动服务”或保存重载";
+            int titleLeft = (int)Math.Round(29 * s);
+            TextRenderer.DrawText(g, title, _fonts.BodyBold, new Rectangle(titleLeft, (int)Math.Round(11 * s), Math.Max(20, _serviceCard.Width - titleLeft - (int)Math.Round(11 * s)), (int)Math.Round(20 * s)), accentCol,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            int subLeft = (int)Math.Round(15 * s);
+            TextRenderer.DrawText(g, sub, _fonts.Caption, new Rectangle(subLeft, (int)Math.Round(33 * s), Math.Max(20, _serviceCard.Width - subLeft - (int)Math.Round(11 * s)), (int)Math.Round(20 * s)), accentCol,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+        }
+
+        private void OnPaintEditorFrame(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float s = GdiHelper.GetDpiScale(_jsonEditorFrame);
+            using (SolidBrush clear = new SolidBrush(_theme.Card)) g.FillRectangle(clear, _jsonEditorFrame.ClientRectangle);
+            RectangleF rect = new RectangleF(0.5f, 0.5f, _jsonEditorFrame.Width - 1.5f, _jsonEditorFrame.Height - 1.5f);
+            using (GraphicsPath path = GdiHelper.CreateRoundRect(rect, 7f * s))
+            using (SolidBrush fill = new SolidBrush(_theme.CodeBg))
+            using (Pen border = new Pen(_theme.Border, 1f))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(border, path);
+            }
+        }
+
+        private void OnPaintDirtyDot(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float s = GdiHelper.GetDpiScale(_dirtyIndicator);
+            bool dirty = HasUnsavedChanges(_jsonEditor.Text, _savedText, EndpointEdited);
+            Color c = dirty ? _theme.WarningFg : _theme.SuccessFg;
+            int d = Math.Min(_dirtyIndicator.Width - 2, Math.Max(7, (int)Math.Round(8 * s)));
+            int ox = Math.Max(0, (_dirtyIndicator.Width - d) / 2);
+            int oy = Math.Max(0, (_dirtyIndicator.Height - d) / 2);
+            using (SolidBrush br = new SolidBrush(c))
+                g.FillEllipse(br, ox, oy, d, d);
+        }
+
+        private void UpdateDirtyIndicator()
+        {
+            _dirtyIndicator.Invalidate();
+        }
+
         protected override void Dispose(bool disposing)
         {
-            if (disposing) _icons.Dispose();
+            if (disposing)
+            {
+                SystemEvents.UserPreferenceChanged -= OnSystemPreferenceChanged;
+                _copyTimer.Dispose();
+                _toolTip.Dispose();
+                _icons.Dispose();
+                _fonts.Dispose();
+            }
             base.Dispose(disposing);
         }
 
@@ -840,33 +2731,77 @@ namespace XqWinTunTray
 
         public void UpdateServiceStatusBanner(bool running, string endpoint)
         {
-            if (running)
+            string nextEp = string.IsNullOrEmpty(endpoint) ? _liveEndpoint : endpoint;
+            if (_serviceBannerInitialized && running == _serviceRunning && string.Equals(nextEp, _liveEndpoint, StringComparison.Ordinal))
+                return;
+            _serviceBannerInitialized = true;
+            _serviceRunning = running;
+            _liveEndpoint = nextEp;
+            _toggleServiceBtn.Text = running ? "停止服务" : "启动服务";
+            _toggleServiceBtn.Variant = running ? ButtonVariant.Danger : ButtonVariant.Primary;
+            UpdatePresetChipStates();
+            _serviceCard.Invalidate();
+        }
+
+        private void OnToggleService(object sender, EventArgs e)
+        {
+            bool stopping = _serviceRunning;
+            _footerStatus.Text = stopping ? "正在停止 ProxiFyreService ..." : "正在启动 ProxiFyreService ...";
+            string err;
+            bool ok = stopping
+                ? ConfigHelper.StopServiceElevated(out err)
+                : ConfigHelper.StartServiceElevated(out err);
+            if (ok)
             {
-                _statusBanner.Text = "● ProxiFyreService 状态: 运行中  |  当前生效上游: " + endpoint;
-                _statusBanner.BackColor = Color.FromArgb(220, 252, 231);
-                _statusBanner.ForeColor = Color.FromArgb(22, 101, 52);
+                if (_ctx != null) _ctx.RefreshCurrentEndpoint();
+                UpdateServiceStatusBanner(Program.IsServiceRunning(), _liveEndpoint);
+                _footerStatus.Text = string.Format("ProxiFyreService 已{0} ({1})", stopping ? "停止" : "启动", DateTime.Now.ToString("HH:mm:ss"));
+            }
+            else if (!string.IsNullOrEmpty(err))
+            {
+                _footerStatus.Text = stopping ? "停止服务失败" : "启动服务失败";
+                MessageBox.Show(this, (stopping ? "停止" : "启动") + "服务失败:\n" + err, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             else
             {
-                _statusBanner.Text = "○ ProxiFyreService 状态: 已停止 (点击“保存并刷新重加载”或“仅重启服务重载”可启动)";
-                _statusBanner.BackColor = Color.FromArgb(254, 243, 199);
-                _statusBanner.ForeColor = Color.FromArgb(146, 64, 14);
+                _footerStatus.Text = "已取消 UAC 授权，未做更改";
             }
         }
 
-        private void OnPresetSelected(object sender, EventArgs e)
+        private void OpenConfigFolder()
         {
-            if (_presetBox.SelectedIndex <= 0) return;
-            string item = _presetBox.SelectedItem.ToString();
-            int sp = item.IndexOf(' ');
-            string ep = sp > 0 ? item.Substring(0, sp) : item;
-            string h;
-            int p;
-            if (ConfigHelper.TrySplitEndpoint(ep, out h, out p))
+            try
             {
-                _hostBox.Text = h;
-                _portBox.Text = p.ToString();
-                SyncEndpointBoxesIntoEditor(true);
+                if (File.Exists(Program.ConfigPath))
+                    Process.Start("explorer.exe", "/select,\"" + Program.ConfigPath + "\"");
+                else
+                {
+                    string dir = Path.GetDirectoryName(Program.ConfigPath);
+                    if (Directory.Exists(dir)) Process.Start("explorer.exe", "\"" + dir + "\"");
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "无法打开配置目录: " + ex.Message, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void OpenOfficialUi()
+        {
+            if (!File.Exists(Program.OfficialUiPath))
+            {
+                MessageBox.Show(this, "未找到 ProxiFyreUI.exe: " + Program.OfficialUiPath, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(Program.OfficialUiPath);
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "无法启动 ProxiFyreUI: " + ex.Message, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -878,6 +2813,7 @@ namespace XqWinTunTray
                 {
                     if (_jsonEditor.Text.Length == 0 && !EndpointEdited) RefreshVisualFromJson();
                     _footerStatus.Text = "未找到配置文件: " + Program.ConfigPath;
+                    UpdateDirtyIndicator();
                     return;
                 }
                 string raw = File.ReadAllText(Program.ConfigPath, Encoding.UTF8);
@@ -895,11 +2831,14 @@ namespace XqWinTunTray
                     status = "已自动补上启动壳（未保存）";
                 }
                 RefreshVisualFromJson();
+                _jsonHintLabel.ForeColor = _theme.TextSecondary;
+                _jsonHintLabel.Text = DefaultJsonHint;
                 _footerStatus.Text = status;
+                UpdateDirtyIndicator();
             }
             catch (Exception ex)
             {
-                MessageBox.Show("读取 app-config.json 失败:\n" + ex.Message, "读取失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, "读取 app-config.json 失败:\n" + ex.Message, "读取失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -917,26 +2856,33 @@ namespace XqWinTunTray
             {
                 _appPanel.SetEntries(apps, Program.GetLauncherPath());
                 _excludePanel.SetEntries(excludes, null);
-                _appTab.Text = "代理程序 (" + apps.Count + ")";
-                _excludeTab.Text = "排除列表 (" + excludes.Count + ")";
+                _navApps.Badge = apps.Count.ToString();
+                _navExcludes.Badge = excludes.Count.ToString();
+                _summaryLabel.Text = string.Format("代理程序 {0} 项  ·  排除列表 {1} 项  ·  地址族: 仅 IPv4 (防泄漏)  ·  默认 DNS: Direct", apps.Count, excludes.Count);
             }
             else
             {
-                string message = "当前配置无法按列表显示: " + error + " 请到“高级 (JSON)”页修正，或点“重新读取磁盘配置”。";
+                string message = "当前配置无法按列表显示: " + error;
                 _appPanel.SetError(message);
                 _excludePanel.SetError(message);
-                _appTab.Text = "代理程序";
-                _excludeTab.Text = "排除列表";
+                _navApps.Badge = "!";
+                _navExcludes.Badge = "!";
+                _summaryLabel.Text = "配置存在结构或语法问题，请前往「高级 JSON」页检查修正。";
             }
 
             _visualText = _jsonEditor.Text;
-            if (!updateEndpoint) return;
+            if (!updateEndpoint)
+            {
+                UpdateDirtyIndicator();
+                return;
+            }
             string h;
             int p;
             bool valid = ConfigHelper.TrySplitEndpoint(ConfigHelper.ExtractPrimaryEndpoint(_visualText), out h, out p);
             _hostBox.Text = _syncedHost = valid ? h : string.Empty;
             _portBox.Text = _syncedPort = valid ? p.ToString() : string.Empty;
-            _presetBox.SelectedIndex = 0;
+            UpdatePresetChipStates();
+            UpdateDirtyIndicator();
         }
 
         private void EditEntries(IList<string> entries, bool excludes, bool add)
@@ -997,24 +2943,18 @@ namespace XqWinTunTray
             string err;
             if (!ConfigHelper.TryReplacePrimaryEndpoint(_jsonEditor.Text, newEp, out updated, out err))
             {
-                _footerStatus.Text = "出口未同步，请检查高级页配置";
+                _footerStatus.Text = "出口未同步，请检查高级 JSON 页配置";
                 if (showMsgOnError)
-                    MessageBox.Show(this, "无法更新规则配置，请先到“高级 (JSON)”页修正。\n" + err, "配置错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(this, "无法更新规则配置，请先到“高级 JSON”页修正。\n" + err, "配置错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return false;
             }
             _jsonEditor.Text = updated;
             _visualText = _jsonEditor.Text;
             _syncedHost = host;
             _portBox.Text = _syncedPort = port.ToString();
-            _footerStatus.Text = "代理出口已改为 " + newEp + "（未保存）";
+            _footerStatus.Text = "代理出口已同步至高级 JSON: " + newEp + "（尚未保存生效）";
+            UpdateDirtyIndicator();
             return true;
-        }
-
-        // 出口输入框失去焦点时把新地址写进配置，省去单独的“填入”步骤
-        private void OnEndpointBoxLeave(object sender, EventArgs e)
-        {
-            _presetBox.SelectedIndex = 0;
-            if (EndpointEdited) SyncEndpointBoxesIntoEditor(false);
         }
 
         private void OnProbeClicked(object sender, EventArgs e)
@@ -1028,8 +2968,18 @@ namespace XqWinTunTray
             }
 
             _probeBtn.Enabled = false;
-            _probeResultLabel.ForeColor = Color.DimGray;
-            _probeResultLabel.Text = "正在探测 " + host + ":" + port + " ...";
+            _probeBtn.Text = "探测中...";
+            _copyTimer.Stop();
+            _lastEgressIp = null;
+            _lastEgressCountry = null;
+            _metricIp.Clickable = false;
+            _toolTip.SetToolTip(_metricIp, string.Empty);
+            _metricTcp.SetValue("探测中", MetricTone.Neutral);
+            _metricUdp.SetValue("探测中", MetricTone.Neutral);
+            _metricHttp.SetValue("探测中", MetricTone.Neutral);
+            _metricIp.SetValue("探测中", MetricTone.Neutral);
+            _probeDetailLabel.ForeColor = _theme.TextSecondary;
+            _probeDetailLabel.Text = "正在异步探测 " + host + ":" + port + " ...";
 
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -1037,22 +2987,97 @@ namespace XqWinTunTray
                 if (IsDisposed || !IsHandleCreated) return;
                 BeginInvoke(new MethodInvoker(delegate
                 {
+                    if (IsDisposed) return;
                     _probeBtn.Enabled = true;
+                    _probeBtn.Text = "立即探测";
                     if (res.Socks5Tcp)
                     {
-                        _probeResultLabel.ForeColor = res.UdpAssociate ? Color.FromArgb(22, 101, 52) : Color.FromArgb(180, 83, 9);
-                        _probeResultLabel.Text = string.Format("SOCKS5 TCP: OK | UDP: {0} | HTTP混合: {1} | 出口 IP: {2}",
-                            res.UdpAssociate ? "OK" : "不支持",
-                            res.HttpProxy ? "OK" : "否(纯SOCKS5)",
-                            string.IsNullOrEmpty(res.EgressIp) ? ("未获取 (" + res.Error + ")") : res.EgressIp);
+                        _metricTcp.SetValue("正常", MetricTone.Success);
+                        _metricUdp.SetValue(res.UdpAssociate ? "正常" : "不支持", res.UdpAssociate ? MetricTone.Success : MetricTone.Warning);
+                        _metricHttp.SetValue(res.HttpProxy ? "支持" : "纯 SOCKS5", res.HttpProxy ? MetricTone.Success : MetricTone.Neutral);
+                        if (!string.IsNullOrEmpty(res.EgressIp))
+                        {
+                            string country = ConfigHelper.FormatCountryLabel(res.EgressCountry);
+                            _lastEgressIp = res.EgressIp;
+                            _lastEgressCountry = country;
+                            _metricIp.Clickable = true;
+                            _toolTip.SetToolTip(_metricIp, "点击复制公网出口 IP: " + res.EgressIp);
+                            _metricIp.SetValue(res.EgressIp, MetricTone.Success, country);
+                            string ipWithCountry = string.IsNullOrEmpty(country)
+                                ? res.EgressIp
+                                : string.Format("{0}（{1}）", res.EgressIp, country);
+                            _probeDetailLabel.ForeColor = res.UdpAssociate ? _theme.SuccessFg : _theme.WarningFg;
+                            _probeDetailLabel.Text = res.UdpAssociate
+                                ? string.Format("探测完成 ({0})：出口 {1}，点击右侧 IP 卡片可快速复制。", DateTime.Now.ToString("HH:mm:ss"), ipWithCountry)
+                                : string.Format("出口 {0} 连通正常，但上游不支持 UDP ASSOCIATE（裸 UDP 无法转发）。", ipWithCountry);
+                        }
+                        else
+                        {
+                            _metricIp.SetValue("未获取", MetricTone.Warning);
+                            _probeDetailLabel.ForeColor = _theme.WarningFg;
+                            _probeDetailLabel.Text = "公网出口 IP 未获取：" + (res.Error ?? "未知原因");
+                        }
                     }
                     else
                     {
-                        _probeResultLabel.ForeColor = Color.Firebrick;
-                        _probeResultLabel.Text = "探测失败: " + res.Error;
+                        _metricTcp.SetValue("失败", MetricTone.Danger);
+                        _metricUdp.SetValue("未通过", MetricTone.Danger);
+                        _metricHttp.SetValue("未通过", MetricTone.Neutral);
+                        _metricIp.SetValue("不可用", MetricTone.Danger);
+                        _probeDetailLabel.ForeColor = _theme.DangerFg;
+                        _probeDetailLabel.Text = "探测失败: " + (res.Error ?? "无法连接到上游代理");
                     }
                 }));
             });
+        }
+
+        private void OnMetricIpClicked(object sender, EventArgs e)
+        {
+            if (string.IsNullOrEmpty(_lastEgressIp)) return;
+            try
+            {
+                Clipboard.SetText(_lastEgressIp);
+            }
+            catch
+            {
+                return;
+            }
+            _metricIp.SetValue(_lastEgressIp, MetricTone.Success, "已复制");
+            _footerStatus.Text = "已复制公网出口 IP: " + _lastEgressIp;
+            _copyTimer.Stop();
+            _copyTimer.Start();
+        }
+
+        private void OnCopyTimerTick(object sender, EventArgs e)
+        {
+            _copyTimer.Stop();
+            if (!string.IsNullOrEmpty(_lastEgressIp))
+                _metricIp.SetValue(_lastEgressIp, MetricTone.Success, _lastEgressCountry);
+        }
+
+        private void OnFormatJson(object sender, EventArgs e)
+        {
+            string formatted;
+            string err;
+            if (!ConfigHelper.TryFormatAppConfigJson(_jsonEditor.Text, out formatted, out err))
+            {
+                _jsonHintLabel.ForeColor = _theme.DangerFg;
+                _jsonHintLabel.Text = "✕ 格式化失败: " + err;
+                return;
+            }
+            if (!string.Equals(_jsonEditor.Text, formatted, StringComparison.Ordinal))
+            {
+                _jsonEditor.Text = formatted;
+                RefreshAfterJsonEdit();
+                _jsonHintLabel.ForeColor = _theme.SuccessFg;
+                _jsonHintLabel.Text = "✓ 已按标准缩进格式化 JSON";
+                _footerStatus.Text = "JSON 已格式化（未保存）";
+            }
+            else
+            {
+                _jsonHintLabel.ForeColor = _theme.SuccessFg;
+                _jsonHintLabel.Text = "✓ JSON 缩进已规范";
+            }
         }
 
         private void OnValidateOnly(object sender, EventArgs e)
@@ -1061,11 +3086,15 @@ namespace XqWinTunTray
             string ep;
             if (ConfigHelper.ValidateAppConfigJson(_jsonEditor.Text, out ep, out err))
             {
-                MessageBox.Show("JSON 配置校验通过！\n主规则上游代理: " + ep, "校验通过", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                _jsonHintLabel.ForeColor = _theme.SuccessFg;
+                _jsonHintLabel.Text = "✓ 校验通过 · 主规则上游代理: " + ep;
+                _footerStatus.Text = "JSON 配置校验通过 (" + ep + ")";
             }
             else
             {
-                MessageBox.Show("配置校验未通过:\n" + err, "校验失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                _jsonHintLabel.ForeColor = _theme.DangerFg;
+                _jsonHintLabel.Text = "✕ 校验未通过: " + err;
+                _footerStatus.Text = "JSON 配置校验未通过";
             }
         }
 
@@ -1075,14 +3104,14 @@ namespace XqWinTunTray
             string err;
             if (ConfigHelper.RestartServiceElevated(out err))
             {
-                _ctx.RefreshCurrentEndpoint();
+                if (_ctx != null) _ctx.RefreshCurrentEndpoint();
                 UpdateServiceStatusBanner(Program.IsServiceRunning(), ConfigHelper.ExtractPrimaryEndpoint(_savedText));
                 _footerStatus.Text = "服务已重启重载 (" + DateTime.Now.ToString("HH:mm:ss") + ")";
             }
             else if (!string.IsNullOrEmpty(err))
             {
                 _footerStatus.Text = "重启失败";
-                MessageBox.Show("重启服务失败:\n" + err, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, "重启服务失败:\n" + err, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             else
             {
@@ -1093,15 +3122,15 @@ namespace XqWinTunTray
         private void OnSaveAndReload(object sender, EventArgs e)
         {
             // 普通页直接校验当前输入。高级页允许先在 JSON 中修复损坏的配置。
-            if (_tabs.SelectedTab == _jsonTab) RefreshAfterJsonEdit();
-            if ((_tabs.SelectedTab != _jsonTab || EndpointEdited) && !SyncEndpointBoxesIntoEditor(true))
+            if (_activePage == 3) RefreshAfterJsonEdit();
+            if ((_activePage != 3 || EndpointEdited) && !SyncEndpointBoxesIntoEditor(true))
                 return;
 
             string validEp;
             string valErr;
             if (!ConfigHelper.ValidateAppConfigJson(_jsonEditor.Text, out validEp, out valErr))
             {
-                MessageBox.Show("配置校验失败，已阻止保存:\n" + valErr, "校验失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, "配置校验失败，已阻止保存:\n" + valErr, "校验失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -1110,10 +3139,12 @@ namespace XqWinTunTray
             if (ConfigHelper.SaveAndReloadElevated(_jsonEditor.Text, out applyErr))
             {
                 _savedText = _jsonEditor.Text;
-                _ctx.RefreshCurrentEndpoint();
+                if (_ctx != null) _ctx.RefreshCurrentEndpoint();
                 UpdateServiceStatusBanner(Program.IsServiceRunning(), validEp);
                 _footerStatus.Text = "已保存并成功重载 (" + DateTime.Now.ToString("HH:mm:ss") + ")";
+                UpdateDirtyIndicator();
                 MessageBox.Show(
+                    this,
                     "app-config.json 已保存，ProxiFyreService 重载成功！",
                     "应用成功",
                     MessageBoxButtons.OK,
@@ -1121,10 +3152,10 @@ namespace XqWinTunTray
             }
             else if (!string.IsNullOrEmpty(applyErr))
             {
-                _ctx.RefreshCurrentEndpoint();
+                if (_ctx != null) _ctx.RefreshCurrentEndpoint();
                 UpdateServiceStatusBanner(Program.IsServiceRunning(), "未确认");
                 _footerStatus.Text = "保存或重载失败";
-                MessageBox.Show("保存或重载失败:\n" + applyErr, "应用失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, "保存或重载失败:\n" + applyErr, "应用失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             else
             {
@@ -1133,170 +3164,422 @@ namespace XqWinTunTray
         }
     }
 
-    // 列表按行显示程序时用的文件图标缓存，取不到图标的条目用通用图标
+    // 列表按行显示程序时用的文件图标缓存（高质量位图缓存），取不到图标的条目用通用图标
     internal sealed class EntryIconCache : IDisposable
     {
-        private readonly Dictionary<string, int> _index = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        public readonly ImageList Images = new ImageList();
+        private readonly Dictionary<string, Bitmap> _cache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
+        private readonly Bitmap _fallback;
 
         public EntryIconCache()
         {
-            Images.ColorDepth = ColorDepth.Depth32Bit;
-            Images.ImageSize = SystemInformation.SmallIconSize;
-            Images.Images.Add(SystemIcons.Application);
+            _fallback = IconToBitmap(SystemIcons.Application, 24);
         }
 
-        public int IndexFor(string path)
+        public Bitmap GetIcon(string path)
         {
-            int index;
-            if (string.IsNullOrEmpty(path)) return 0;
-            if (_index.TryGetValue(path, out index)) return index;
-            index = 0;
+            if (string.IsNullOrEmpty(path)) return _fallback;
+            Bitmap bmp;
+            if (_cache.TryGetValue(path, out bmp)) return bmp;
+            bmp = _fallback;
             try
             {
                 if (File.Exists(path))
                 {
                     using (Icon icon = Icon.ExtractAssociatedIcon(path))
                     {
-                        if (icon != null)
-                        {
-                            Images.Images.Add(icon);
-                            index = Images.Images.Count - 1;
-                        }
+                        if (icon != null) bmp = IconToBitmap(icon, 24);
                     }
                 }
             }
             catch { }
-            _index[path] = index;
-            return index;
+            _cache[path] = bmp;
+            return bmp;
+        }
+
+        private static Bitmap IconToBitmap(Icon icon, int size)
+        {
+            Bitmap bmp = new Bitmap(size, size);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                g.DrawIcon(icon, new Rectangle(0, 0, size, size));
+            }
+            return bmp;
         }
 
         public void Dispose()
         {
-            Images.Dispose();
+            HashSet<Bitmap> disposed = new HashSet<Bitmap>();
+            foreach (Bitmap bmp in _cache.Values)
+            {
+                if (bmp != null && bmp != _fallback && disposed.Add(bmp)) bmp.Dispose();
+            }
+            _cache.Clear();
+            if (_fallback != null) _fallback.Dispose();
         }
     }
 
-    // 按行显示一组规则条目（代理程序或排除列表）。条目通过选择文件、运行中的进程、文件夹或手动输入添加，实际修改由宿主窗口完成
+    // 现代规则列表页（代理程序或排除列表）：顶部工具栏 + 内联快速输入框 + 自绘圆角列表（支持拖放与右键菜单）
     internal sealed class EntryListPanel : TableLayoutPanel
     {
         private readonly bool _forExcludes;
         private readonly EntryIconCache _icons;
-        private readonly string _hintText;
-        private readonly Label _hint;
-        private readonly ListView _list;
-        private readonly TextBox _manualBox;
-        private readonly Button _removeBtn;
+        private readonly UiFonts _fonts;
+        private UiTheme _theme;
+        private readonly Panel _errorBanner;
+        private readonly Label _errorLabel;
+        private readonly FluentButton _fixJsonBtn;
+        private readonly FluentButton _addFilesBtn;
+        private readonly FluentButton _addRunningBtn;
+        private readonly FluentButton _addFolderBtn;
+        private readonly FluentButton _removeBtn;
+        private readonly FluentTextBox _manualBox;
+        private readonly FluentButton _manualAddBtn;
+        private readonly Panel _listFrame;
+        private readonly ModernListView _list;
+        private readonly ContextMenuStrip _contextMenu;
+        private readonly ToolStripMenuItem _ctxCopyItem;
+        private readonly ToolStripMenuItem _ctxLocateItem;
+        private readonly ToolStripMenuItem _ctxRemoveItem;
         private readonly List<Control> _editControls = new List<Control>();
         private string _lockedEntry;
         private bool _fittingColumns;
+        private bool _dragHover;
 
         public event Action<IList<string>> AddRequested;
         public event Action<IList<string>> RemoveRequested;
+        public event Action FixJsonRequested;
 
-        public EntryListPanel(string hintText, bool forExcludes, EntryIconCache icons)
+        public EntryListPanel(bool forExcludes, EntryIconCache icons, UiTheme theme, UiFonts fonts)
         {
-            _hintText = hintText;
             _forExcludes = forExcludes;
             _icons = icons;
+            _fonts = fonts;
+            _theme = theme;
+
             Dock = DockStyle.Fill;
-            ColumnCount = 2;
-            RowCount = 3;
+            AllowDrop = true;
+            ColumnCount = 1;
+            RowCount = 4;
             ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            RowStyles.Add(new RowStyle(SizeType.AutoSize));
             RowStyles.Add(new RowStyle(SizeType.AutoSize));
             RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            _hint = new Label();
-            _hint.AutoSize = true;
-            _hint.Dock = DockStyle.Fill;
-            _hint.Margin = new Padding(3, 2, 3, 6);
-            SetColumnSpan(_hint, 2);
-            Controls.Add(_hint, 0, 0);
+            // 0. 异常告警条（仅解析失败时显示）
+            _errorBanner = new DoubleBufferedPanel();
+            _errorBanner.Dock = DockStyle.Top;
+            _errorBanner.Height = 44;
+            _errorBanner.Padding = new Padding(12, 6, 10, 6);
+            _errorBanner.Margin = new Padding(0, 0, 0, 10);
+            _errorBanner.Visible = false;
+            _errorBanner.Paint += OnPaintErrorBanner;
 
-            _list = new ListView();
-            _list.Dock = DockStyle.Fill;
-            _list.View = View.Details;
-            _list.FullRowSelect = true;
-            _list.HideSelection = false;
-            _list.MultiSelect = true;
-            _list.ShowItemToolTips = true;
-            _list.HeaderStyle = ColumnHeaderStyle.Nonclickable;
-            _list.SmallImageList = icons.Images;
-            _list.Columns.Add("程序 / 路径");
-            _list.Columns.Add("类型");
-            _list.SelectedIndexChanged += delegate { UpdateRemoveEnabled(); };
-            _list.ClientSizeChanged += delegate { FitColumns(); };
-            _list.KeyDown += delegate (object s, KeyEventArgs e) { if (e.KeyCode == Keys.Delete) OnRemoveSelected(s, e); };
-            Controls.Add(_list, 0, 1);
+            _fixJsonBtn = new FluentButton("前往高级 JSON 修复", ButtonVariant.Danger, theme, fonts);
+            _fixJsonBtn.Dock = DockStyle.Right;
+            _fixJsonBtn.Height = 30;
+            _fixJsonBtn.Click += delegate { if (FixJsonRequested != null) FixJsonRequested(); };
 
-            TableLayoutPanel buttons = new TableLayoutPanel();
-            buttons.AutoSize = true;
-            buttons.ColumnCount = 1;
-            buttons.Margin = new Padding(3, 0, 0, 0);
-            buttons.Controls.Add(MakeButton("添加程序文件...", OnAddFiles));
-            buttons.Controls.Add(MakeButton("添加运行中的进程...", OnAddRunning));
-            buttons.Controls.Add(MakeButton("添加文件夹...", OnAddFolder));
-            _removeBtn = MakeButton("移除所选", OnRemoveSelected);
-            buttons.Controls.Add(_removeBtn);
-            Controls.Add(buttons, 1, 1);
+            _errorLabel = new Label();
+            _errorLabel.Dock = DockStyle.Fill;
+            _errorLabel.Font = fonts.Body;
+            _errorLabel.TextAlign = ContentAlignment.MiddleLeft;
+            _errorLabel.AutoEllipsis = true;
+            _errorBanner.Controls.Add(_errorLabel);
+            _errorBanner.Controls.Add(_fixJsonBtn);
+            Controls.Add(_errorBanner, 0, 0);
 
+            // 1. 顶部操作工具栏（固定单行高度，避免 FlowLayoutPanel 产生多余空白）
+            Panel toolBar = new Panel();
+            toolBar.Dock = DockStyle.Top;
+            toolBar.Height = 36;
+            toolBar.Margin = new Padding(0, 0, 0, 10);
+
+            _addFilesBtn = MakeToolButton("+ 程序文件", ButtonVariant.Secondary, OnAddFiles);
+            _addRunningBtn = MakeToolButton("+ 运行中进程", ButtonVariant.Secondary, OnAddRunning);
+            _addFolderBtn = MakeToolButton("+ 文件夹", ButtonVariant.Secondary, OnAddFolder);
+            _removeBtn = MakeToolButton("移除所选", ButtonVariant.Danger, OnRemoveSelected);
+
+            int bx = 0;
+            foreach (FluentButton b in new[] { _addFilesBtn, _addRunningBtn, _addFolderBtn })
+            {
+                b.Location = new Point(bx, 1);
+                toolBar.Controls.Add(b);
+                bx += b.Width + 8;
+            }
+            _removeBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _removeBtn.Location = new Point(toolBar.Width - _removeBtn.Width, 1);
+            toolBar.Controls.Add(_removeBtn);
+            Controls.Add(toolBar, 0, 1);
+
+            // 2. 内联手动添加栏
             TableLayoutPanel manualRow = new TableLayoutPanel();
-            manualRow.Dock = DockStyle.Fill;
+            manualRow.Dock = DockStyle.Top;
             manualRow.AutoSize = true;
-            manualRow.ColumnCount = 3;
-            manualRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            manualRow.ColumnCount = 2;
+            manualRow.RowCount = 1;
             manualRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             manualRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            manualRow.Margin = new Padding(0, 4, 0, 0);
-            SetColumnSpan(manualRow, 2);
-            Controls.Add(manualRow, 0, 2);
+            manualRow.Margin = new Padding(0, 0, 0, 12);
 
-            Label manualLabel = new Label();
-            manualLabel.AutoSize = true;
-            manualLabel.Anchor = AnchorStyles.Left;
-            manualLabel.Text = "手动添加（进程名、路径或通配模式）:";
-            manualRow.Controls.Add(manualLabel, 0, 0);
-
-            _manualBox = new TextBox();
+            _manualBox = new FluentTextBox(theme, "输入进程名、路径或通配模式（如 Code.exe），回车添加；也可直接拖入程序或文件夹", fonts);
             _manualBox.Dock = DockStyle.Fill;
-            _manualBox.KeyDown += delegate (object s, KeyEventArgs e)
+            _manualBox.Margin = new Padding(0, 0, 8, 0);
+            _manualBox.Inner.KeyDown += delegate (object s, KeyEventArgs e)
             {
                 if (e.KeyCode != Keys.Enter) return;
                 e.SuppressKeyPress = true;
                 OnAddManual(s, e);
             };
-            manualRow.Controls.Add(_manualBox, 1, 0);
+            manualRow.Controls.Add(_manualBox, 0, 0);
             _editControls.Add(_manualBox);
 
-            Button manualButton = new Button();
-            manualButton.Text = "添加";
-            manualButton.AutoSize = true;
-            manualButton.Click += OnAddManual;
-            manualRow.Controls.Add(manualButton, 2, 0);
-            _editControls.Add(manualButton);
+            _manualAddBtn = new FluentButton("添加", ButtonVariant.Secondary, theme, fonts);
+            _manualAddBtn.Click += OnAddManual;
+            manualRow.Controls.Add(_manualAddBtn, 1, 0);
+            _editControls.Add(_manualAddBtn);
+            Controls.Add(manualRow, 0, 2);
 
+            // 3. 圆角细框自绘列表（支持拖放文件/文件夹与右键菜单）
+            _listFrame = new DoubleBufferedPanel();
+            _listFrame.Dock = DockStyle.Fill;
+            _listFrame.AllowDrop = true;
+            _listFrame.Padding = new Padding(2);
+            _listFrame.Paint += OnPaintListFrame;
+
+            _contextMenu = new ContextMenuStrip();
+            _contextMenu.ShowImageMargin = false;
+            _contextMenu.Font = fonts.Body;
+            _ctxCopyItem = new ToolStripMenuItem("复制路径", null, OnContextCopy);
+            _ctxLocateItem = new ToolStripMenuItem("在资源管理器中定位", null, OnContextLocate);
+            _ctxRemoveItem = new ToolStripMenuItem("移除所选", null, OnRemoveSelected);
+            _contextMenu.Items.Add(_ctxCopyItem);
+            _contextMenu.Items.Add(_ctxLocateItem);
+            _contextMenu.Items.Add(new ToolStripSeparator());
+            _contextMenu.Items.Add(_ctxRemoveItem);
+            _contextMenu.Opening += OnContextMenuOpening;
+
+            _list = new ModernListView(theme, fonts);
+            _list.Dock = DockStyle.Fill;
+            _list.AllowDrop = true;
+            _list.ContextMenuStrip = _contextMenu;
+            _list.PillColumnIndex = 1;
+            _list.IconProvider = delegate (ListViewItem item) { return _icons.GetIcon((string)item.Tag); };
+            _list.Columns.Add("程序 / 路径");
+            _list.Columns.Add("匹配类型");
+            _list.SelectedIndexChanged += delegate { UpdateRemoveEnabled(); };
+            _list.ClientSizeChanged += delegate { FitColumns(); };
+            _list.KeyDown += delegate (object s, KeyEventArgs e) { if (e.KeyCode == Keys.Delete) OnRemoveSelected(s, e); };
+
+            BindDropTarget(this);
+            BindDropTarget(_listFrame);
+            BindDropTarget(_list);
+
+            _listFrame.Controls.Add(_list);
+            Controls.Add(_listFrame, 0, 3);
+
+            ApplyTheme(theme);
             SetEntries(new List<string>(), null);
         }
 
-        private Button MakeButton(string text, EventHandler onClick)
+        private void BindDropTarget(Control target)
         {
-            Button button = new Button();
-            button.Text = text;
-            button.AutoSize = true;
-            button.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            button.Padding = new Padding(6, 2, 6, 2);
+            target.DragEnter += OnListDragEnter;
+            target.DragLeave += OnListDragLeave;
+            target.DragDrop += OnListDragDrop;
+        }
+
+        private void SetDragHover(bool hover)
+        {
+            if (_dragHover == hover) return;
+            _dragHover = hover;
+            _listFrame.Invalidate();
+        }
+
+        private void OnListDragEnter(object sender, DragEventArgs e)
+        {
+            if (_list.Enabled && e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop))
+            {
+                e.Effect = DragDropEffects.Copy;
+                SetDragHover(true);
+            }
+            else
+            {
+                e.Effect = DragDropEffects.None;
+            }
+        }
+
+        private void OnListDragLeave(object sender, EventArgs e)
+        {
+            SetDragHover(false);
+        }
+
+        private void OnListDragDrop(object sender, DragEventArgs e)
+        {
+            SetDragHover(false);
+            if (!_list.Enabled || e.Data == null || !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            string[] dropped = e.Data.GetData(DataFormats.FileDrop) as string[];
+            List<string> entries = ConfigHelper.NormalizeDroppedPaths(dropped);
+            if (entries.Count > 0) RequestAdd(entries);
+        }
+
+        private static bool TryResolveLocalPath(string entry, out string localPath, out bool isFile)
+        {
+            localPath = null;
+            isFile = false;
+            if (string.IsNullOrWhiteSpace(entry)) return false;
+            string candidate = entry.Trim().Replace('/', '\\');
+            if (candidate.EndsWith(@"\**", StringComparison.Ordinal))
+                candidate = candidate.Substring(0, candidate.Length - 3);
+            else if (candidate.EndsWith(@"\*", StringComparison.Ordinal))
+                candidate = candidate.Substring(0, candidate.Length - 2);
+            if (candidate.IndexOfAny(new[] { '*', '?' }) >= 0) return false;
+            try
+            {
+                if (File.Exists(candidate))
+                {
+                    localPath = candidate;
+                    isFile = true;
+                    return true;
+                }
+                if (Directory.Exists(candidate))
+                {
+                    localPath = candidate;
+                    isFile = false;
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private void OnContextMenuOpening(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            if (!_list.Enabled || _list.SelectedItems.Count == 0)
+            {
+                e.Cancel = true;
+                return;
+            }
+            _ctxCopyItem.Enabled = true;
+            string localPath;
+            bool isFile;
+            _ctxLocateItem.Enabled = _list.SelectedItems.Count == 1
+                && TryResolveLocalPath((string)_list.SelectedItems[0].Tag, out localPath, out isFile);
+            _ctxRemoveItem.Enabled = _removeBtn.Enabled;
+        }
+
+        private void OnContextCopy(object sender, EventArgs e)
+        {
+            if (_list.SelectedItems.Count == 0) return;
+            List<string> lines = new List<string>();
+            foreach (ListViewItem item in _list.SelectedItems)
+            {
+                string entry = (string)item.Tag;
+                if (!string.IsNullOrEmpty(entry)) lines.Add(entry);
+            }
+            if (lines.Count == 0) return;
+            try { Clipboard.SetText(string.Join("\r\n", lines.ToArray())); }
+            catch { }
+        }
+
+        private void OnContextLocate(object sender, EventArgs e)
+        {
+            if (_list.SelectedItems.Count != 1) return;
+            string localPath;
+            bool isFile;
+            if (!TryResolveLocalPath((string)_list.SelectedItems[0].Tag, out localPath, out isFile)) return;
+            try
+            {
+                if (isFile) Process.Start("explorer.exe", "/select,\"" + localPath + "\"");
+                else Process.Start("explorer.exe", "\"" + localPath + "\"");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(FindForm(), "无法在资源管理器中定位: " + ex.Message, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private FluentButton MakeToolButton(string text, ButtonVariant variant, EventHandler onClick)
+        {
+            FluentButton button = new FluentButton(text, variant, _theme, _fonts);
+            button.Margin = new Padding(0, 0, 8, 0);
             button.Click += onClick;
             _editControls.Add(button);
             return button;
         }
 
+        public void ApplyTheme(UiTheme theme)
+        {
+            _theme = theme;
+            BackColor = theme.Card;
+            _errorLabel.ForeColor = theme.DangerFg;
+            _fixJsonBtn.ApplyTheme(theme);
+            _addFilesBtn.ApplyTheme(theme);
+            _addRunningBtn.ApplyTheme(theme);
+            _addFolderBtn.ApplyTheme(theme);
+            _removeBtn.ApplyTheme(theme);
+            _manualBox.ApplyTheme(theme);
+            _manualAddBtn.ApplyTheme(theme);
+            _listFrame.BackColor = theme.Card;
+            _list.ApplyTheme(theme);
+            _contextMenu.Renderer = new FluentMenuRenderer(theme);
+            _contextMenu.BackColor = theme.Card;
+            _contextMenu.ForeColor = theme.TextPrimary;
+            _ctxCopyItem.ForeColor = theme.TextPrimary;
+            _ctxLocateItem.ForeColor = theme.TextPrimary;
+            _ctxRemoveItem.ForeColor = theme.DangerFg;
+            _errorBanner.Invalidate();
+            _listFrame.Invalidate();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _contextMenu.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        private void OnPaintErrorBanner(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float s = GdiHelper.GetDpiScale(_errorBanner);
+            using (SolidBrush clear = new SolidBrush(_theme.Card)) g.FillRectangle(clear, _errorBanner.ClientRectangle);
+            RectangleF r = new RectangleF(0.5f, 0.5f, _errorBanner.Width - 1.5f, _errorBanner.Height - 1.5f);
+            using (GraphicsPath p = GdiHelper.CreateRoundRect(r, 7f * s))
+            using (SolidBrush fill = new SolidBrush(_theme.DangerBg))
+            using (Pen border = new Pen(_theme.DangerBorder, 1f))
+            {
+                g.FillPath(fill, p);
+                g.DrawPath(border, p);
+            }
+        }
+
+        private void OnPaintListFrame(object sender, PaintEventArgs e)
+        {
+            using (SolidBrush clear = new SolidBrush(_theme.Card))
+                e.Graphics.FillRectangle(clear, _listFrame.ClientRectangle);
+            if (_dragHover)
+            {
+                using (Pen p = new Pen(_theme.Accent, 2f))
+                    e.Graphics.DrawRectangle(p, 1, 1, _listFrame.Width - 2, _listFrame.Height - 2);
+            }
+            else
+            {
+                using (Pen p = new Pen(_theme.Border, 1f))
+                    e.Graphics.DrawRectangle(p, 0, 0, _listFrame.Width - 1, _listFrame.Height - 1);
+            }
+        }
+
         public void SetEntries(IList<string> entries, string lockedEntry)
         {
             _lockedEntry = lockedEntry;
-            _hint.Text = _hintText;
-            _hint.ForeColor = Color.DimGray;
+            _errorBanner.Visible = false;
             _list.BeginUpdate();
             try
             {
@@ -1304,7 +3587,7 @@ namespace XqWinTunTray
                 foreach (string entry in entries)
                 {
                     bool locked = IsLocked(entry);
-                    ListViewItem item = new ListViewItem(entry, _icons.IndexFor(entry));
+                    ListViewItem item = new ListViewItem(entry);
                     item.SubItems.Add(ConfigHelper.DescribeEntry(entry, locked));
                     item.ToolTipText = entry;
                     item.Tag = entry;
@@ -1326,13 +3609,14 @@ namespace XqWinTunTray
             _list.Enabled = true;
             foreach (Control control in _editControls) control.Enabled = true;
             UpdateRemoveEnabled();
+            FitColumns();
         }
 
-        // 配置解析不了时停用编辑，把原因显示在说明行
+        // 配置解析不了时停用编辑，把原因显示在告警条
         public void SetError(string message)
         {
-            _hint.Text = message;
-            _hint.ForeColor = Color.Firebrick;
+            _errorLabel.Text = message;
+            _errorBanner.Visible = true;
             _list.Items.Clear();
             _list.Enabled = false;
             foreach (Control control in _editControls) control.Enabled = false;
@@ -1359,13 +3643,13 @@ namespace XqWinTunTray
 
         private void FitColumns()
         {
-            if (_fittingColumns || _list.Columns.Count < 2) return;
+            if (_fittingColumns || _list.Columns.Count < 2 || _list.ClientSize.Width <= 40) return;
             _fittingColumns = true;
             try
             {
-                int typeWidth = TextRenderer.MeasureText("文件夹（路径片段）", _list.Font).Width + 24;
+                int typeWidth = TextRenderer.MeasureText("文件夹（路径片段）", _list.Font).Width + GdiHelper.Scale(_list, 32);
                 _list.Columns[1].Width = typeWidth;
-                _list.Columns[0].Width = Math.Max(160, _list.ClientSize.Width - typeWidth);
+                _list.Columns[0].Width = Math.Max(GdiHelper.Scale(_list, 180), _list.ClientSize.Width - typeWidth);
             }
             finally
             {
@@ -1387,7 +3671,7 @@ namespace XqWinTunTray
 
         private void OnAddRunning(object sender, EventArgs e)
         {
-            using (ProcessPickerForm dialog = new ProcessPickerForm(_forExcludes))
+            using (ProcessPickerForm dialog = new ProcessPickerForm(_forExcludes, _theme))
             {
                 if (dialog.ShowDialog(FindForm()) != DialogResult.OK) return;
                 RequestAdd(dialog.SelectedEntries);
@@ -1409,7 +3693,7 @@ namespace XqWinTunTray
         {
             string text = _manualBox.Text.Trim();
             if (text.Length == 0) return;
-            if (RequestAdd(new[] { text })) _manualBox.Clear();
+            if (RequestAdd(new[] { text })) _manualBox.Text = string.Empty;
         }
 
         private void OnRemoveSelected(object sender, EventArgs e)
@@ -1470,30 +3754,38 @@ namespace XqWinTunTray
     {
         private readonly List<RunningApp> _apps;
         private readonly EntryIconCache _icons = new EntryIconCache();
+        private readonly UiFonts _fonts = new UiFonts();
+        private readonly UiTheme _theme;
         private readonly string _windowsDir;
-        private readonly TextBox _filterBox;
+        private readonly FluentTextBox _filterBox;
         private readonly CheckBox _showSystemCheck;
         private readonly CheckBox _byNameCheck;
-        private readonly ListView _list;
-        private readonly Button _okButton;
+        private readonly Panel _listFrame;
+        private readonly ModernListView _list;
+        private readonly FluentButton _okButton;
 
         public readonly List<string> SelectedEntries = new List<string>();
 
-        public ProcessPickerForm(bool forExcludes)
+        public ProcessPickerForm(bool forExcludes, UiTheme theme)
         {
+            _theme = theme ?? UiTheme.Detect();
             Text = forExcludes ? "选择始终直连的运行中进程" : "选择要走代理的运行中进程";
-            Size = new Size(760, 520);
-            MinimumSize = new Size(560, 360);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            Size = new Size(800, 540);
+            MinimumSize = new Size(600, 380);
             StartPosition = FormStartPosition.CenterParent;
             ShowInTaskbar = false;
             MinimizeBox = false;
-            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
+            Font = _fonts.Body;
+            BackColor = _theme.CanvasBg;
+            ForeColor = _theme.TextPrimary;
+            Icon = TrayApplicationContext.CreateBadgeIcon();
             _windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\') + "\\";
             _apps = ConfigHelper.ListRunningApps();
 
             TableLayoutPanel root = new TableLayoutPanel();
             root.Dock = DockStyle.Fill;
-            root.Padding = new Padding(10);
+            root.Padding = new Padding(16);
             root.ColumnCount = 1;
             root.RowCount = 3;
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -1502,51 +3794,52 @@ namespace XqWinTunTray
             Controls.Add(root);
 
             TableLayoutPanel filterRow = new TableLayoutPanel();
-            filterRow.Dock = DockStyle.Fill;
+            filterRow.Dock = DockStyle.Top;
             filterRow.AutoSize = true;
-            filterRow.ColumnCount = 3;
-            filterRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            filterRow.ColumnCount = 2;
             filterRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             filterRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            filterRow.Margin = new Padding(0, 0, 0, 12);
             root.Controls.Add(filterRow, 0, 0);
 
-            Label filterLabel = new Label();
-            filterLabel.AutoSize = true;
-            filterLabel.Anchor = AnchorStyles.Left;
-            filterLabel.Text = "筛选:";
-            filterRow.Controls.Add(filterLabel, 0, 0);
-
-            _filterBox = new TextBox();
+            _filterBox = new FluentTextBox(_theme, "输入进程名或路径关键词实时筛选（Ctrl+F）…", _fonts);
             _filterBox.Dock = DockStyle.Fill;
-            _filterBox.TextChanged += delegate { FillList(); };
-            filterRow.Controls.Add(_filterBox, 1, 0);
+            _filterBox.Margin = new Padding(0, 0, 14, 0);
+            _filterBox.Inner.TextChanged += delegate { FillList(); };
+            filterRow.Controls.Add(_filterBox, 0, 0);
 
             _showSystemCheck = new CheckBox();
             _showSystemCheck.AutoSize = true;
             _showSystemCheck.Anchor = AnchorStyles.Left;
-            _showSystemCheck.Text = "显示 Windows 系统目录下的进程";
+            _showSystemCheck.ForeColor = _theme.TextSecondary;
+            _showSystemCheck.Text = "显示 Windows 系统目录进程";
             _showSystemCheck.CheckedChanged += delegate { FillList(); };
-            filterRow.Controls.Add(_showSystemCheck, 2, 0);
+            filterRow.Controls.Add(_showSystemCheck, 1, 0);
 
-            _list = new ListView();
+            _listFrame = new DoubleBufferedPanel();
+            _listFrame.Dock = DockStyle.Fill;
+            _listFrame.Padding = new Padding(1);
+            _listFrame.BackColor = _theme.Card;
+            _listFrame.Paint += delegate (object s, PaintEventArgs pe)
+            {
+                using (Pen p = new Pen(_theme.Border, 1f))
+                    pe.Graphics.DrawRectangle(p, 0, 0, _listFrame.Width - 1, _listFrame.Height - 1);
+            };
+
+            _list = new ModernListView(_theme, _fonts);
             _list.Dock = DockStyle.Fill;
-            _list.View = View.Details;
-            _list.FullRowSelect = true;
-            _list.HideSelection = false;
-            _list.MultiSelect = true;
-            _list.ShowItemToolTips = true;
-            _list.HeaderStyle = ColumnHeaderStyle.Nonclickable;
-            _list.SmallImageList = _icons.Images;
-            _list.Columns.Add("进程名", 200);
-            _list.Columns.Add("实例数", 60, HorizontalAlignment.Right);
-            _list.Columns.Add("路径", 440);
+            _list.IconProvider = delegate (ListViewItem item) { return _icons.GetIcon(((RunningApp)item.Tag).FilePath); };
+            _list.Columns.Add("进程名", 210);
+            _list.Columns.Add("实例", 64, HorizontalAlignment.Right);
+            _list.Columns.Add("可执行文件路径", 460);
             _list.SelectedIndexChanged += delegate { _okButton.Enabled = _list.SelectedItems.Count > 0; };
             _list.ItemActivate += delegate { AcceptSelection(); };
             _list.ClientSizeChanged += delegate
             {
                 _list.Columns[2].Width = Math.Max(200, _list.ClientSize.Width - _list.Columns[0].Width - _list.Columns[1].Width);
             };
-            root.Controls.Add(_list, 0, 1);
+            _listFrame.Controls.Add(_list);
+            root.Controls.Add(_listFrame, 0, 1);
 
             TableLayoutPanel bottomRow = new TableLayoutPanel();
             bottomRow.Dock = DockStyle.Fill;
@@ -1555,37 +3848,54 @@ namespace XqWinTunTray
             bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            bottomRow.Margin = new Padding(0, 6, 0, 0);
+            bottomRow.Margin = new Padding(0, 12, 0, 0);
             root.Controls.Add(bottomRow, 0, 2);
 
             _byNameCheck = new CheckBox();
             _byNameCheck.AutoSize = true;
             _byNameCheck.Anchor = AnchorStyles.Left;
+            _byNameCheck.ForeColor = _theme.TextSecondary;
             _byNameCheck.Text = "只按进程名匹配（不限安装路径）";
             bottomRow.Controls.Add(_byNameCheck, 0, 0);
 
-            _okButton = new Button();
-            _okButton.Text = "添加所选";
-            _okButton.AutoSize = true;
-            _okButton.Padding = new Padding(10, 4, 10, 4);
+            FluentButton cancelButton = new FluentButton("取消", ButtonVariant.Secondary, _theme, _fonts);
+            cancelButton.Margin = new Padding(0, 0, 8, 0);
+            cancelButton.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
+            bottomRow.Controls.Add(cancelButton, 1, 0);
+
+            _okButton = new FluentButton("添加所选", ButtonVariant.Primary, _theme, _fonts);
+            _okButton.Padding = new Padding(16, 6, 16, 6);
+            _okButton.UpdatePreferredWidth();
             _okButton.Click += delegate { AcceptSelection(); };
-            bottomRow.Controls.Add(_okButton, 1, 0);
+            bottomRow.Controls.Add(_okButton, 2, 0);
 
-            Button cancelButton = new Button();
-            cancelButton.Text = "取消";
-            cancelButton.AutoSize = true;
-            cancelButton.Padding = new Padding(8, 4, 8, 4);
-            cancelButton.DialogResult = DialogResult.Cancel;
-            bottomRow.Controls.Add(cancelButton, 2, 0);
-
-            AcceptButton = _okButton;
-            CancelButton = cancelButton;
+            HandleCreated += delegate { UiTheme.ApplyWindowChrome(this, _theme); };
             FillList();
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == (Keys.Control | Keys.F))
+            {
+                _filterBox.FocusInput(true);
+                return true;
+            }
+            if (keyData == Keys.Escape)
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
         }
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) _icons.Dispose();
+            if (disposing)
+            {
+                _icons.Dispose();
+                _fonts.Dispose();
+            }
             base.Dispose(disposing);
         }
 
@@ -1600,7 +3910,7 @@ namespace XqWinTunTray
                 {
                     if (!_showSystemCheck.Checked && app.FilePath.StartsWith(_windowsDir, StringComparison.OrdinalIgnoreCase)) continue;
                     if (filter.Length > 0 && app.FilePath.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0) continue;
-                    ListViewItem item = new ListViewItem(app.Name, _icons.IndexFor(app.FilePath));
+                    ListViewItem item = new ListViewItem(app.Name);
                     item.SubItems.Add(app.Count.ToString());
                     item.SubItems.Add(app.FilePath);
                     item.ToolTipText = app.FilePath;
@@ -1634,6 +3944,7 @@ namespace XqWinTunTray
         public bool UdpAssociate;
         public bool HttpProxy;
         public string EgressIp;
+        public string EgressCountry;
         public string Error;
     }
 
@@ -1941,6 +4252,54 @@ namespace XqWinTunTray
             StringBuilder sb = new StringBuilder(512);
             WriteJsonIndented(sb, root, 0);
             return sb.ToString();
+        }
+
+        public static bool TryFormatAppConfigJson(string json, out string formattedJson, out string error)
+        {
+            formattedJson = null;
+            error = null;
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                error = "配置内容不能为空。";
+                return false;
+            }
+            Dictionary<string, object> root;
+            try
+            {
+                root = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+            }
+            catch (Exception ex)
+            {
+                error = "JSON 语法错误或顶层不是对象: " + ex.Message;
+                return false;
+            }
+            if (root == null)
+            {
+                error = "顶层 JSON 必须为对象。";
+                return false;
+            }
+            formattedJson = FormatJsonIndented(root);
+            return true;
+        }
+
+        public static List<string> NormalizeDroppedPaths(string[] droppedPaths)
+        {
+            List<string> result = new List<string>();
+            if (droppedPaths == null || droppedPaths.Length == 0) return result;
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string raw in droppedPaths)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                string item = raw.Trim();
+                try
+                {
+                    if (Directory.Exists(item))
+                        item = item.TrimEnd('\\', '/') + @"\**";
+                }
+                catch { }
+                if (seen.Add(item)) result.Add(item);
+            }
+            return result;
         }
 
         public static bool TryReplacePrimaryEndpoint(string json, string newEndpoint, out string updatedJson, out string error)
@@ -2352,6 +4711,62 @@ namespace XqWinTunTray
             return res;
         }
 
+        private static readonly Dictionary<string, string> CountryNamesZh = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            { "US", "美国" }, { "SG", "新加坡" }, { "JP", "日本" }, { "HK", "中国香港" }, { "TW", "中国台湾" },
+            { "MO", "中国澳门" }, { "CN", "中国" }, { "GB", "英国" }, { "UK", "英国" }, { "DE", "德国" },
+            { "NL", "荷兰" }, { "KR", "韩国" }, { "FR", "法国" }, { "CA", "加拿大" }, { "AU", "澳大利亚" },
+            { "CH", "瑞士" }, { "SE", "瑞典" }, { "NO", "挪威" }, { "FI", "芬兰" }, { "DK", "丹麦" },
+            { "IE", "爱尔兰" }, { "IT", "意大利" }, { "ES", "西班牙" }, { "PT", "葡萄牙" }, { "AT", "奥地利" },
+            { "BE", "比利时" }, { "PL", "波兰" }, { "CZ", "捷克" }, { "RO", "罗马尼亚" }, { "HU", "匈牙利" },
+            { "BG", "保加利亚" }, { "LU", "卢森堡" }, { "RU", "俄罗斯" }, { "UA", "乌克兰" }, { "TR", "土耳其" },
+            { "AE", "阿联酋" }, { "IL", "以色列" }, { "IN", "印度" }, { "MY", "马来西亚" }, { "TH", "泰国" },
+            { "VN", "越南" }, { "PH", "菲律宾" }, { "ID", "印度尼西亚" }, { "BR", "巴西" }, { "AR", "阿根廷" },
+            { "MX", "墨西哥" }, { "CL", "智利" }, { "NZ", "新西兰" }, { "ZA", "南非" }, { "T1", "Tor" }
+        };
+
+        public static void ParseCloudflareTrace(string body, out string ip, out string countryCode)
+        {
+            ip = null;
+            countryCode = null;
+            if (string.IsNullOrWhiteSpace(body)) return;
+            string[] lines = body.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string raw in lines)
+            {
+                string line = raw.Trim();
+                if (line.StartsWith("ip=", StringComparison.OrdinalIgnoreCase))
+                {
+                    ip = line.Substring(3).Trim();
+                }
+                else if (line.StartsWith("loc=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string loc = line.Substring(4).Trim().ToUpperInvariant();
+                    if (loc.Length == 2 && loc != "XX") countryCode = loc;
+                }
+            }
+            if (string.IsNullOrEmpty(ip) && lines.Length > 0 && lines[0].IndexOf('=') < 0)
+            {
+                ip = lines[0].Trim();
+            }
+        }
+
+        public static string FormatCountryLabel(string countryCode)
+        {
+            if (string.IsNullOrWhiteSpace(countryCode)) return null;
+            string code = countryCode.Trim().ToUpperInvariant();
+            string zh;
+            if (CountryNamesZh.TryGetValue(code, out zh))
+                return code + " · " + zh;
+            try
+            {
+                RegionInfo info = new RegionInfo(code);
+                if (!string.IsNullOrEmpty(info.DisplayName))
+                    return code + " · " + info.DisplayName;
+            }
+            catch { }
+            return code;
+        }
+
         public static ProbeResult ProbeSocks5AndEgress(string host, int port, int timeoutMs)
         {
             ProbeResult res = ProbeLocalCapabilities(host, port, timeoutMs);
@@ -2361,7 +4776,7 @@ namespace XqWinTunTray
             res.Error = null;
             try
             {
-                // 2. Query egress public IP via SOCKS5 CONNECT -> icanhazip.com:443
+                // 2. Query egress public IP and country via SOCKS5 CONNECT -> icanhazip.com:443/cdn-cgi/trace
                 using (TcpClient c2 = new TcpClient())
                 {
                     string targetHost = "icanhazip.com";
@@ -2387,7 +4802,7 @@ namespace XqWinTunTray
                     using (SslStream ssl = new SslStream(s2, false))
                     {
                         ssl.AuthenticateAsClient(targetHost);
-                        byte[] httpReq = Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nHost: icanhazip.com\r\nUser-Agent: curl/8.0\r\nConnection: close\r\n\r\n");
+                        byte[] httpReq = Encoding.ASCII.GetBytes("GET /cdn-cgi/trace HTTP/1.1\r\nHost: icanhazip.com\r\nUser-Agent: curl/8.0\r\nConnection: close\r\n\r\n");
                         ssl.Write(httpReq, 0, httpReq.Length);
                         using (StreamReader sr = new StreamReader(ssl, Encoding.UTF8))
                         {
@@ -2396,8 +4811,7 @@ namespace XqWinTunTray
                             if (bodyIdx >= 0)
                             {
                                 string body = all.Substring(bodyIdx + 4).Trim();
-                                string[] lines = body.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-                                if (lines.Length > 0) res.EgressIp = lines[0].Trim();
+                                ParseCloudflareTrace(body, out res.EgressIp, out res.EgressCountry);
                             }
                         }
                     }
@@ -2410,6 +4824,22 @@ namespace XqWinTunTray
                 res.Error = ex.Message;
             }
             return res;
+        }
+
+        public static bool StartServiceElevated(out string error)
+        {
+            string script = @"
+$ErrorActionPreference = 'Stop'
+Start-Service -Name 'ProxiFyreService'
+$svc = Get-Service -Name 'ProxiFyreService'
+$svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
+Start-Sleep -Milliseconds 400
+$svc.Refresh()
+if ($svc.Status -ne 'Running') {
+    throw ('ProxiFyreService 未能保持 Running 状态 (当前: ' + $svc.Status + ')，请检查配置。')
+}
+";
+            return RunElevatedPowerShell(script, out error);
         }
 
         public static bool RestartServiceElevated(out string error)

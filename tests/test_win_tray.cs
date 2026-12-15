@@ -90,6 +90,50 @@ internal static class TrayTests
         Check(ConfigHelper.FindShellHostMatch("cmd*.exe", false) == "cmd.exe" &&
               ConfigHelper.FindShellHostMatch("PWS?.exe", true) == "pwsh.exe" &&
               ConfigHelper.FindShellHostMatch("editor.exe", false) == null, "Unexpected shell warning");
+
+        string ip, loc;
+        ConfigHelper.ParseCloudflareTrace("h=icanhazip.com\nip=198.51.100.7\nloc=US\n", out ip, out loc);
+        Check(ip == "198.51.100.7" && loc == "US", "Failed to parse Cloudflare trace");
+        Check(ConfigHelper.FormatCountryLabel(loc) == "US · 美国" &&
+              ConfigHelper.FormatCountryLabel("sg") == "SG · 新加坡" &&
+              ConfigHelper.FormatCountryLabel("XX") == "XX", "Unexpected country label formatting");
+        ConfigHelper.ParseCloudflareTrace("ip=203.0.113.9\nloc=XX\n", out ip, out loc);
+        Check(ip == "203.0.113.9" && loc == null, "Unknown XX country code should be omitted");
+        ConfigHelper.ParseCloudflareTrace("203.0.113.10\n", out ip, out loc);
+        Check(ip == "203.0.113.10" && loc == null, "Plain IP fallback failed");
+
+        string formatted, fmtErr;
+        Check(ConfigHelper.TryFormatAppConfigJson("{\"bypassLan\":true,\"proxies\":[{\"socks5ProxyEndpoint\":\"127.0.0.1:3066\"}]}", out formatted, out fmtErr),
+              "Valid JSON should format: " + fmtErr);
+        Check(formatted.IndexOf("\r\n  \"bypassLan\": true,", StringComparison.Ordinal) >= 0,
+              "Formatted JSON missing expected indentation");
+        Check(!ConfigHelper.TryFormatAppConfigJson("{bad", out formatted, out fmtErr) && !string.IsNullOrEmpty(fmtErr),
+              "Malformed JSON should be rejected");
+        Check(!ConfigHelper.TryFormatAppConfigJson("[1,2]", out formatted, out fmtErr) && !string.IsNullOrEmpty(fmtErr),
+              "Top-level JSON array should be rejected");
+        Check(!ConfigHelper.TryFormatAppConfigJson("   ", out formatted, out fmtErr) && !string.IsNullOrEmpty(fmtErr),
+              "Blank JSON should be rejected");
+
+        string dropRoot = Path.Combine(Path.GetTempPath(), "xq-drop-" + Guid.NewGuid().ToString("N"));
+        string dropSub = Path.Combine(dropRoot, "Apps");
+        string dropExe = Path.Combine(dropRoot, "tool.exe");
+        Directory.CreateDirectory(dropSub);
+        try
+        {
+            File.WriteAllText(dropExe, "");
+            var normalized = ConfigHelper.NormalizeDroppedPaths(new[]
+            {
+                "", "  ", dropExe, dropExe.ToUpperInvariant(), dropSub, dropSub + "\\"
+            });
+            Check(normalized.Count == 2 &&
+                  string.Equals(normalized[0], dropExe, StringComparison.OrdinalIgnoreCase) &&
+                  string.Equals(normalized[1], dropSub + @"\**", StringComparison.OrdinalIgnoreCase),
+                  "Dropped paths should keep files, normalize folders to \\** and deduplicate");
+        }
+        finally
+        {
+            Directory.Delete(dropRoot, true);
+        }
     }
 
     // Run the exact command line the tray builds against a stub control script.

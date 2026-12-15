@@ -95,6 +95,7 @@ foreach ($file in 'profile.ps7.ps1', 'xq_common.ps1') {
         Query = "GET https://example.invalid/?token=abc`r`nPRIVATE_VALUE"
         EmptyQueryLine = "GET https://example.invalid/path?`r`nsig=PRIVATE_VALUE"
         RelativeEmptyQuery = "GET /codex/channels/latest?`r`nsig=PRIVATE_VALUE"
+        RelativeFileEmptyQuery = "GET latest.json?`r`nsig=PRIVATE_VALUE"
         WrappedPathEmptyQuery = "GET https://releases.example.invalid/very/long/download/`r`n  subpath/file?`r`n  sig=PRIVATE_VALUE"
         WrappedSlashFileEmptyQuery = "GET https://releases.example.invalid/very/long/download/`r`n  manifest.json?`r`n  PRIVATE_VALUE"
         WrappedMidWordEmptyQuery = "GET https://releases.example.invalid/very/long/download/manif`r`n  est.json?`r`n  sig=PRIVATE_VALUE"
@@ -110,6 +111,12 @@ foreach ($file in 'profile.ps7.ps1', 'xq_common.ps1') {
     }
     $long = Format-XqDiagnostic ('error https://user:PRIVATE_VALUE' + ('x' * 4096) + '@example.invalid/ 407')
     if ($long -match 'PRIVATE_VALUE' -or $long -notmatch '407') { throw 'URL truncated before redaction' }
+    # 长主机名后没有 @、长串字母数字里没有冒号时，脱敏必须保持线性。旧写法分别要数秒。
+    foreach ($text in ('connect https://' + ('a' * 26) + ' failed'), ('x' * 100000)) {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $null = Format-XqDiagnostic $text
+        if ($clock.ElapsedMilliseconds -gt 1000) { throw "Redaction took $($clock.ElapsedMilliseconds)ms for $($text.Length) chars" }
+    }
     Write-Output 'PASS Format-XqDiagnostic targeted redaction without swallowing errors'
 }
 

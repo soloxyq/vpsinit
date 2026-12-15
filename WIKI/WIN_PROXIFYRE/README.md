@@ -81,7 +81,8 @@ if (Test-Path -LiteralPath "$env:LOCALAPPDATA\xq-wintun\xq_wintun.ps1" -PathType
 
 ## 重装与重置
 
-- 直接重跑 `install.ps1` 默认保留已有 `app-config.json` 和 `.bak`，沿用配置中的上游进行预检和下载。已经运行的服务无需为脚本更新而重启。缺少启动壳时会重新编译，配置中的目标路径仍须匹配当前用户。
+- 直接重跑 `install.ps1` 默认保留已有 `app-config.json` 和 `.bak`，沿用配置中的上游进行预检和下载。已经运行的服务无需为脚本更新而重启。配置中的目标路径仍须匹配当前用户。
+- 安装器每次都会重新编译启动壳。先退出所有 `[TUN]` 终端及经 `xq_wintun run`、`start` 启动的程序，否则预检会停止。
 - 现有配置损坏、规则无效或路径不匹配时，安装器在下载和关闭托盘前停止。预检后配置发生变化时请重新执行安装。
 - **只有明确需要重建规则时才加 `-ResetConfig`**。这会将原文件备份到同目录的 `app-config.json.bak`，替换上一次备份，再按默认规则重建。已有配置时，指定 `-ProxyHost` 或 `-ProxyPort` 也必须加 `-ResetConfig`。仅修改出口可用托盘设置。
 - 重置时运行中的服务重载一次，已停止的服务仅在指定 `-StartService` 时启动。重载失败请检查服务状态和备份，新文件可能已写入，安装器不会自动回滚。

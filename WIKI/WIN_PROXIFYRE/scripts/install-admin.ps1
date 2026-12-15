@@ -42,17 +42,22 @@ try {
     if ($needPf) {
         # 卸载后可能仍留有用户配置。MSI 写入示例文件或安装失败时也要保留原始内容。
         if (-not $firstInstall) { $original = [IO.File]::ReadAllBytes($destCfg) }
+        $msiError = $null
         try {
             $msiArgs2 = "/i `"$PfPath`" /qn /norestart"
             $p2 = Start-Process -FilePath "msiexec.exe" -ArgumentList $msiArgs2 -Wait -PassThru
             if ($p2.ExitCode -notin @(0, 3010)) { throw "ProxiFyre MSI 安装失败: $($p2.ExitCode)" }
-        } finally {
-            if (-not $firstInstall -and (-not (Test-Path -LiteralPath $destCfg) -or
-                    (Get-FileHash -LiteralPath $destCfg).Hash -ne $OriginalHash)) {
-                [IO.File]::WriteAllBytes($destCfg, $original)
-                $restoredConfig = $true
-            }
+        } catch {
+            $msiError = $_.Exception.Message
         }
+        if (-not $firstInstall -and (-not (Test-Path -LiteralPath $destCfg) -or
+                (Get-FileHash -LiteralPath $destCfg).Hash -ne $OriginalHash)) {
+            # 写回失败时同时报出 MSI 的错误，免得原因被覆盖。
+            try { [IO.File]::WriteAllBytes($destCfg, $original) }
+            catch { throw "恢复 app-config.json 失败: $($_.Exception.Message)$(if ($msiError) { "；$msiError" })" }
+            $restoredConfig = $true
+        }
+        if ($msiError) { throw $msiError }
     }
 
     $writeConfig = $firstInstall -or $ResetConfig

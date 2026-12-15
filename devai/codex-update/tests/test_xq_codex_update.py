@@ -11,6 +11,7 @@ import socket
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -496,6 +497,8 @@ class XqCodexUpdateTests(unittest.TestCase):
             "socket error: Bearer\r\nPRIVATE_VALUE",
             "proxy https:\r\n//user:\r\n  PRIVATE_VALUE@example.invalid/ failed: 407",
             "GET https://releases.example.invalid/very/long/download/\r\n  subpath/file?\r\n  sig=PRIVATE_VALUE",
+            "GET https://releases.example.invalid/dl/manifest.json?\r\n  PRIVATE_VALUE",
+            "GET latest.json?\r\nsig=PRIVATE_VALUE",
         ):
             with self.subTest(err=err):
                 self.setUp()
@@ -512,6 +515,16 @@ class XqCodexUpdateTests(unittest.TestCase):
                 self.assertIn("已脱敏", proc.stderr)
                 self.assertNotIn("正常运行", proc.stdout)
                 self.assertNotIn("未运行", proc.stdout)
+
+    def test_redaction_stays_linear_on_long_tokens(self):
+        # Old nested quantifiers needed seconds to days for these inputs.
+        for err in ("connect https://" + "a" * 40 + " failed", "x" * 100000):
+            with self.subTest(size=len(err)):
+                self.setUp()
+                start = time.monotonic()
+                proc, _ = self.run_cmd(daemon_state={"exit_code": 7, "stdout": "", "stderr": err})
+                self.assertLess(time.monotonic() - start, 10)
+                self.assertIn("运行状态未知", proc.stderr)
 
     def test_invalid_versions_rejected(self):
         proc, _ = self.run_cmd(cli="0.177")

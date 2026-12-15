@@ -11,7 +11,8 @@ foreach ($key in 'ProgramFiles','LOCALAPPDATA','XQ_WINTUN_ACTIVE') {
     $old[$key] = [Environment]::GetEnvironmentVariable($key)
 }
 $events = [Collections.Generic.List[string]]::new()
-$sim = @{Service='Stopped'; Port=3066; MsiExit=0}
+$sim = @{Service='Stopped'; Host='127.0.0.1'; Port=3066; MsiExit=0}
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 function Get-Service($Name) {
     if ($Name -eq 'ProxiFyreService') { [pscustomobject]@{Status=$sim.Service} }
@@ -27,6 +28,10 @@ function Restart-Service($Name, [switch]$Force) {
     if ($sim.FailRestart) { throw 'Simulated restart failure' }
 }
 function Stop-Service { throw 'Unexpected Stop-Service' }
+function Get-Process($Name) {
+    if ($Name -ne 'xq-tun-run') { throw "Unexpected process query $Name" }
+    if ($sim.LauncherRunning) { [pscustomobject]@{Path=$exe} }
+}
 function Stop-Process($InputObject, [switch]$Force) {
     if ($InputObject -ne $fakeTray) { throw 'Unexpected Stop-Process' }
     if ($sim.SaveDuringInstall) { [IO.File]::AppendAllText($config, ' ') }
@@ -51,13 +56,14 @@ function Start-Process($FilePath, $ArgumentList, $Verb, $WindowStyle, [switch]$W
     if ($FilePath -ne 'msiexec.exe') { throw "Unexpected process $FilePath" }
     if ($ArgumentList -match 'ProxiFyre-') {
         $events.Add('MSI')
-        [IO.File]::WriteAllText($config, 'MSI defaults')
+        if ($sim.MsiDeletes) { [IO.File]::Delete($config) } else { [IO.File]::WriteAllText($config, 'MSI defaults') }
+        if ($sim.MsiStops) { $sim.Service = 'Stopped' }
         return [pscustomobject]@{ExitCode=$sim.MsiExit}
     }
     [pscustomobject]@{ExitCode=0}
 }
 function Invoke-WebRequest($Uri, $OutFile, $Proxy) {
-    if ($Proxy -ne "socks5://127.0.0.1:$($sim.Port)") { throw "Wrong download proxy $Proxy" }
+    if ($Proxy -ne "socks5://$($sim.Host):$($sim.Port)") { throw "Wrong download proxy $Proxy" }
     [IO.File]::WriteAllBytes($OutFile, [byte[]]::new($pkg.Bytes))
 }
 function Get-FileHash($LiteralPath, $Algorithm) {
@@ -100,7 +106,7 @@ try {
     $fakeTray | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $true }
     Add-Content -LiteralPath $control -Value @'
 function Test-XqSocks5Upstream($ProxyHost,$ProxyPort) {
-    if ($ProxyHost -ne '127.0.0.1' -or $ProxyPort -ne $sim.Port) { throw "Wrong probe $ProxyHost $ProxyPort" }
+    if ($ProxyHost -ne $sim.Host -or $ProxyPort -ne $sim.Port) { throw "Wrong probe $ProxyHost $ProxyPort" }
     $events.Add('Probe')
     @{Socks5Tcp=$true; UdpAssociate=$true}
 }
@@ -117,14 +123,19 @@ function xq_wintun { $events.Add('Status') }
     if ((Get-FileHash $deployed).Hash -ne (Get-FileHash $control).Hash) { throw 'Control script not deployed' }
     Write-Output 'PASS read-only preflight, first install over MSI defaults and control script deployment'
 
-    $custom = [IO.File]::ReadAllText($config).Replace(':3066', ':16789').Replace('Info', 'Debug')
+    $custom = [IO.File]::ReadAllText($config).Replace('127.0.0.1:3066', 'proxy.test:16789').Replace('Info', 'Debug')
     [IO.File]::WriteAllText($config, $custom)
     [IO.File]::WriteAllText("$config.bak", 'prior backup')
     [IO.File]::WriteAllText($deployed, 'old script')
     [IO.File]::Delete($exe)
+    $sim.Host = 'proxy.test'
     $sim.Port = 16789
     $sim.Tray = $true
     $sim.Service = 'Running'
+    # A running launcher locks the exe that is about to be recompiled.
+    $sim.LauncherRunning = $true
+    Test-XqInstall 'launcher in use' @{Check=$true} '' '\[TUN\]'
+    $sim.LauncherRunning = $false
     Test-XqInstall 'reinstall' @{} 'Probe,StopTray,MSI,Restart,Tray,Status'
     if ([IO.File]::ReadAllText($config) -cne $custom -or [IO.File]::ReadAllText("$config.bak") -ne 'prior backup' -or
         [IO.File]::ReadAllText("$deployed.bak") -ne 'old script' -or (Get-FileHash $deployed).Hash -ne (Get-FileHash $control).Hash) {
@@ -136,7 +147,13 @@ function xq_wintun { $events.Add('Status') }
     Test-XqInstall 'failed MSI' @{} 'Probe,StopTray,MSI,Tray' '1603'
     if ([IO.File]::ReadAllText($config) -cne $custom) { throw 'MSI failure lost settings' }
     $sim.MsiExit = 0
-    Write-Output 'PASS preserve custom endpoint, missing launcher, script backup, option conflicts and failed MSI recovery'
+    $sim.MsiDeletes = $true
+    $sim.MsiStops = $true
+    Test-XqInstall 'MSI removed config and stopped service' @{} 'Probe,StopTray,MSI,Start,Tray,Status'
+    if ([IO.File]::ReadAllText($config) -cne $custom) { throw 'Config removed by MSI was not restored' }
+    $sim.MsiDeletes = $false
+    $sim.MsiStops = $false
+    Write-Output 'PASS preserve custom endpoint, launcher in use, missing launcher, script backup, option conflicts and MSI recovery'
 
     [IO.File]::WriteAllText((Join-Path $pfDir 'ProxiFyre.exe'), '')
     $before = [IO.File]::GetLastWriteTimeUtc($config)
@@ -145,9 +162,11 @@ function xq_wintun { $events.Add('Status') }
         throw 'Updating only scripts modified config or backup'
     }
     $sim.SaveDuringInstall = $true
+    Test-XqInstall 'concurrent save, keep config' @{} 'Probe,StopTray,Tray' '预检后'
+    $sim.Host = '127.0.0.1'
     Test-XqInstall 'concurrent save' @{ResetConfig=$true; ProxyPort=16789} 'Probe,StopTray,Tray' '预检后'
-    if ([IO.File]::ReadAllText($config) -cne "$custom " -or [IO.File]::ReadAllText("$config.bak") -ne 'prior backup') {
-        throw 'Reset overwrote a concurrent save'
+    if ([IO.File]::ReadAllText($config) -cne "$custom  " -or [IO.File]::ReadAllText("$config.bak") -ne 'prior backup') {
+        throw 'Install overwrote a concurrent save'
     }
     $sim.SaveDuringInstall = $false
     Write-Output 'PASS scripts-only update and changed config between preflight and elevation'
@@ -170,9 +189,15 @@ function xq_wintun { $events.Add('Status') }
         throw 'Restart failure did not leave both new config and recovery copy'
     }
     $sim.FailRestart = $false
-    $sim.CrashAdmin = $true
-    Test-XqInstall 'admin crash fallback' @{ResetConfig=$true} 'Probe,StopTray,Tray' 'exit code 23.*\.bak'
-    $sim.CrashAdmin = $false
+    if ($isAdmin) {
+        # An administrator runs install-admin.ps1 in-process, so there is no UAC child to crash.
+        Write-Output 'SKIP admin crash fallback (running as administrator, the UAC branch is not used)'
+    } else {
+        $sim.CrashAdmin = $true
+        Test-XqInstall 'admin crash fallback' @{ResetConfig=$true} 'Probe,StopTray,Tray' 'exit code 23.*\.bak'
+        $sim.CrashAdmin = $false
+    }
+    if (Get-ChildItem -LiteralPath $cache -Filter 'install-admin-*.err') { throw 'Elevated error file left behind' }
     Write-Output 'PASS refusal on bad config, reset, stopped and running service, failed reload with backup and tray recovery'
 } finally {
     foreach ($key in $old.Keys) { [Environment]::SetEnvironmentVariable($key, ($old[$key] ?? [NullString]::Value)) }

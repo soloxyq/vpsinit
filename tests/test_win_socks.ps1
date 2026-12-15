@@ -49,7 +49,10 @@ $serve = {
                 $null = Read-Request ($header[4] + 2)
             } elseif ((Read-Request 10)[1] -ne 3) { throw 'Invalid UDP ASSOCIATE' }
 
-            if ($case.Slow) {
+            if ($case.Silent) {
+                # Answer nothing. Hang up after 3 s so a probe without a timeout fails the check instead of hanging.
+                try { $null = $stream.ReadByte() } catch { }
+            } elseif ($case.Slow) {
                 # The whole reply takes >1 s. Every individual byte arrives before the 350 ms timeout.
                 foreach ($byte in $case.Reply) {
                     try { $stream.WriteByte($byte) } catch { break }
@@ -73,7 +76,8 @@ function Test-SocksReply($case, [bool]$tray) {
     $listener.Start()
     $port = $listener.LocalEndpoint.Port
     $job = Start-ThreadJob -ScriptBlock $serve -ArgumentList $listener,$case,$tray
-    $timeout = if ($case.Slow) { 350 } else { 3000 }
+    $timeout = if ($case.Slow -or $case.Silent) { 350 } else { 3000 }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     try {
         if ($tray) {
             $mode = if ($case.Connect) { 'connect' } elseif ($case.Reject) { 'reject' } else { 'local' }
@@ -83,8 +87,10 @@ function Test-SocksReply($case, [bool]$tray) {
             $result = Test-XqSocks5Upstream -ProxyHost '127.0.0.1' -ProxyPort $port -TimeoutMs $timeout
         }
         if (-not $result.Socks5Tcp -or $result.UdpAssociate -ne [bool]$case.Relay -or
-            (-not $tray -and $result.RelayEndpoint -ne $case.Relay)) {
-            throw "Unexpected result for $($case.Name), tray=$tray : $($result | ConvertTo-Json -Compress)"
+            (-not $tray -and $result.RelayEndpoint -ne $case.Relay) -or
+            ($tray -and $case.Http -and -not $case.Connect -and -not $result.HttpProxy) -or
+            ($case.Silent -and $clock.ElapsedMilliseconds -gt 2000)) {
+            throw "Unexpected result for $($case.Name), tray=$tray, $($clock.ElapsedMilliseconds)ms : $($result | ConvertTo-Json -Compress)"
         }
         if (-not (Wait-Job $job -Timeout 4)) { throw "Server timeout for $($case.Name)" }
         Receive-Job $job -ErrorAction Stop
@@ -104,6 +110,10 @@ foreach ($case in @(
     @{Name='truncated IPv6'; Reply=[byte[]]$v6[0..9]}
     @{Name='unknown address type'; Reply=[byte[]](5,0,0,6,0,0,0,0,0,0); Http=$true}
     @{Name='slow response'; Reply=$v4; Slow=$true}
+    # The proxy hangs up after UDP ASSOCIATE: the tray must still check the HTTP mixed port.
+    @{Name='closed after UDP ASSOCIATE'; Reply=[byte[]]@(); Http=$true}
+    # The proxy never answers UDP ASSOCIATE: both probes must give up at the deadline.
+    @{Name='silent'; Reply=[byte[]]@(); Silent=$true}
 )) {
     Test-SocksReply $case $false
     Test-SocksReply $case $true

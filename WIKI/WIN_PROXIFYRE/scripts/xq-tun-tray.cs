@@ -2312,35 +2312,37 @@ namespace XqWinTunTray
                     res.UdpAssociate = SendSocksRequest(c1, host, port, timeoutMs, udpReq, res);
                     if (!res.UdpAssociate) res.Error = "UDP ASSOCIATE 不支持或被拒绝";
                 }
-
-                // 轻量探测同一端口是否支持 HTTP 代理 (混合端口 vs 纯 SOCKS5)
-                int httpTimeout = Math.Min(timeoutMs, 1000);
-                try
-                {
-                    using (TcpClient ch = new TcpClient())
-                    {
-                        IAsyncResult arh = ch.BeginConnect(host, port, null, null);
-                        if (arh.AsyncWaitHandle.WaitOne(httpTimeout))
-                        {
-                            ch.EndConnect(arh);
-                            NetworkStream sh = ch.GetStream();
-                            sh.ReadTimeout = httpTimeout;
-                            sh.WriteTimeout = httpTimeout;
-                            byte[] req = Encoding.ASCII.GetBytes("CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n");
-                            sh.Write(req, 0, req.Length);
-                            byte[] hbuf = new byte[16];
-                            int hr = sh.Read(hbuf, 0, hbuf.Length);
-                            if (hr >= 7 && Encoding.ASCII.GetString(hbuf, 0, 7) == "HTTP/1.")
-                                res.HttpProxy = true;
-                        }
-                    }
-                }
-                catch { }
             }
             catch (Exception ex)
             {
                 res.Error = ex.Message;
             }
+            // 连不上或不是 SOCKS5 时不再探测；UDP ASSOCIATE 失败不影响 HTTP 混合端口的判断。
+            if (!res.Socks5Tcp) return res;
+
+            // 轻量探测同一端口是否支持 HTTP 代理 (混合端口 vs 纯 SOCKS5)
+            int httpTimeout = Math.Min(timeoutMs, 1000);
+            try
+            {
+                using (TcpClient ch = new TcpClient())
+                {
+                    IAsyncResult arh = ch.BeginConnect(host, port, null, null);
+                    if (arh.AsyncWaitHandle.WaitOne(httpTimeout))
+                    {
+                        ch.EndConnect(arh);
+                        NetworkStream sh = ch.GetStream();
+                        sh.ReadTimeout = httpTimeout;
+                        sh.WriteTimeout = httpTimeout;
+                        byte[] req = Encoding.ASCII.GetBytes("CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n");
+                        sh.Write(req, 0, req.Length);
+                        byte[] hbuf = new byte[16];
+                        int hr = sh.Read(hbuf, 0, hbuf.Length);
+                        if (hr >= 7 && Encoding.ASCII.GetString(hbuf, 0, 7) == "HTTP/1.")
+                            res.HttpProxy = true;
+                    }
+                }
+            }
+            catch { }
             return res;
         }
 

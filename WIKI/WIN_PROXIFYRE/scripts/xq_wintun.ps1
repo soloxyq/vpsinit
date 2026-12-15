@@ -650,6 +650,8 @@ function xq_wintun {
                 Write-Host "[X] 上游 ${proxyHost}:${proxyPort} 不可用 ($($upCheck.Error))，拒绝开启" -ForegroundColor Red
                 return
             }
+            # 配置检查和上游探测需要时间，按此刻的服务状态判断是否需要启动。
+            $svc.Refresh()
             $wasRunning = $svc.Status -eq "Running"
             if (-not $wasRunning) {
                 try {

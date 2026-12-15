@@ -152,8 +152,9 @@ def cmp_semver(a_str, b_str):
 def format_diagnostic(message):
     text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", message)
     wrap = r"(?:[ \t]*[\r\n]\s*)"
-    text = re.sub(rf"([a-zA-Z][a-zA-Z0-9+.-]*):{wrap}?/{wrap}?/", r"\1://", text)
-    text = re.sub(rf"://{wrap}?(?:[^/?\s]+{wrap}?)+@", "://[已脱敏]@", text)
+    # 每段只有一种切分方式（[^/?\s] 与折行互斥），避免长主机名触发指数回溯；scheme 只从一串字符的开头匹配。
+    text = re.sub(rf"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]*):{wrap}?/{wrap}?/", r"\1://", text)
+    text = re.sub(rf"://{wrap}?[^/?\s]+(?:{wrap}[^/?\s]+)*{wrap}?@", "://[已脱敏]@", text)
     text = re.sub(rf"(/(?:{wrap})?[^\s/?]*\?)[ \t]*[\r\n].*", r"\1[已脱敏]", text, flags=re.S)
     text = re.sub(r"\?[ \t]*[\r\n]\s*[a-zA-Z0-9_.%-]+=.*", "?[已脱敏]", text, flags=re.S)
     text = re.sub(r"\?\S+(?:[ \t]*[\r\n].*)?", "?[已脱敏]", text, flags=re.S)

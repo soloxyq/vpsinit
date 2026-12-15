@@ -17,6 +17,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
+# 提权子进程的工作目录是 System32，传给它和 .NET 的路径必须是绝对路径。
+$CacheDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CacheDir)
 
 . (Join-Path $PSScriptRoot "xq_wintun.ps1")
 
@@ -86,6 +88,11 @@ if (Test-Path -LiteralPath $configPath) {
     }
 } else {
     Write-Host "  [INFO] 将创建 $configPath"
+}
+
+# 启动壳每次都会重新编译，仍在运行的启动壳会占用这个文件。
+if (Get-Process -Name 'xq-tun-run' -ErrorAction SilentlyContinue | Where-Object Path -eq $launcherExe) {
+    throw "$launcherExe 仍在运行。请先退出所有 [TUN] 终端及经 xq_wintun run/start 启动的程序，再重新安装。"
 }
 
 $up = Test-XqSocks5Upstream -ProxyHost $ProxyHost -ProxyPort $ProxyPort

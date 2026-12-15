@@ -330,10 +330,12 @@ class Args {
 
         function Get-Service {}
         function logman.exe {}
-        function Test-XqProxiFyreConfig { [pscustomobject]@{Valid=$true; Host='127.0.0.1'; Port=3066; Endpoint='127.0.0.1:3066'} }
-        function Test-XqSocks5Upstream { [pscustomobject]@{Socks5Tcp=$true; UdpAssociate=$true} }
+        function Test-XqProxiFyreConfig { [pscustomobject]@{Valid=$true; Host='proxy.test'; Port=16789; Endpoint='proxy.test:16789'} }
+        function Test-XqSocks5Upstream($ProxyHost, $ProxyPort) {
+            [pscustomobject]@{Socks5Tcp=($ProxyHost -eq 'proxy.test' -and $ProxyPort -eq 16789); UdpAssociate=$true; Error='wrong upstream'}
+        }
         $log = xq_wintun status 6>&1 | Out-String
-        if ($log -notmatch 'Running \(PID 2\)' -or $log -notmatch 'PASS .*3066.*未测试公网') { throw "Wrong tray or handshake status: $log" }
+        if ($log -notmatch 'Running \(PID 2\)' -or $log -notmatch 'PASS \(proxy\.test:16789 .*未测试公网') { throw "Wrong tray or handshake status: $log" }
 
         $fakeProcesses = @($fakeProcesses[0])
         function Test-XqProxiFyreConfig { [pscustomobject]@{Valid=$false; Reason='invalid config'} }
@@ -355,7 +357,12 @@ class Args {
     function Get-Service {
         param($Name)
         if ($Name -ne 'ProxiFyreService') { throw "Asked for service '$Name'" }
-        [pscustomobject]@{ Status = $state.Service }
+        $svc = [pscustomobject]@{ Status = $state.Service }
+        $svc | Add-Member -MemberType ScriptMethod -Name Refresh -Value { $this.Status = $state.Service }
+        $svc | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value {
+            param($Status) if ($this.Status -ne $Status) { throw "Service is $($this.Status)" }
+        }
+        $svc
     }
     function Get-XqSessionProcess {
         param($Name)
@@ -460,6 +467,17 @@ class Args {
             throw "Unexpected on result without a tray: $log"
         }
     }
+    # The service stops while the config and upstream are checked: on must start it, not trust the first snapshot.
+    function Test-XqSocks5Upstream { $state.Service = 'Stopped'; [pscustomobject]@{Socks5Tcp=$true; UdpAssociate=$true} }
+    function Invoke-XqServiceControl { param($Operation) $calls.Add("Service[$Operation]"); $state.Service = 'Running' }
+    $state = @{ Service='Running'; Exists=$false }
+    $calls.Clear()
+    $log = xq_wintun on 6>&1 | Out-String
+    if (($calls -join ',') -ne 'Service[Start]' -or $log -notmatch '\[OK\] ProxiFyreService 已启动') {
+        throw "on trusted a stale service status: calls=$($calls -join ',') log=$log"
+    }
+    function Test-XqSocks5Upstream { [pscustomobject]@{Socks5Tcp=$true; UdpAssociate=$true} }
+    function Invoke-XqServiceControl { throw 'Already running service should not be restarted' }
     $savedActive = $env:XQ_WINTUN_ACTIVE
     try {
         $env:XQ_WINTUN_ACTIVE = $null

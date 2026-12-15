@@ -1,11 +1,15 @@
 ﻿#requires -Version 7.2
-# Regression checks for Invoke-Agy.ps1 against a fake agy (built from fake-agy.cs, echoes its arguments and the
-# brief), so no Gemini quota is used:
-#   pwsh -NoProfile -File .\run-fake-tests.ps1 [-Script <path to Invoke-Agy.ps1>]
-# Without -Script it tests the copy in ..\agy. Everything it builds and writes goes to a new folder under %TEMP%,
-# removed at the end. Needs csc.exe from .NET Framework 4, which Windows 10 and 11 include.
+# Regression checks for Invoke-Agy.ps1 against a fake agy (built from fake-agy.cs, which reports the exact arguments it
+# got), so no Gemini quota is used:
+#   pwsh -NoProfile -File .\run-fake-tests.ps1 [-Script <path to Invoke-Agy.ps1>] [-Slow]
+# Without -Script it tests the copy in ..\agy. -Slow adds the hard-limit check, which takes about 4 minutes.
+# Everything it builds and writes goes to a new folder under %TEMP%, removed at the end. Needs csc.exe from
+# .NET Framework 4, which Windows 10 and 11 include.
 # Exit code: the number of failed checks.
-param([string]$Script = (Join-Path $PSScriptRoot '..\agy\scripts\Invoke-Agy.ps1'))
+param(
+    [string]$Script = (Join-Path $PSScriptRoot '..\agy\scripts\Invoke-Agy.ps1'),
+    [switch]$Slow
+)
 $ErrorActionPreference = 'Stop'
 $Script = (Resolve-Path -LiteralPath $Script).ProviderPath
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -13,131 +17,441 @@ if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw "csc.exe from .NE
 $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $t = Join-Path ([IO.Path]::GetTempPath()) "agy-wrapper-tests-$id"
 $null = New-Item -ItemType Directory $t
-$savedAgyExe = $env:AGY_EXE
+# A name of its own for this run's fake and the child processes it starts, so checks count and stop only those.
+$fakeName = "fake-agy-$id"
+$savedEnv = @{ AGY_EXE = $env:AGY_EXE; FAKE_AGY_READ_DELAY_MS = $env:FAKE_AGY_READ_DELAY_MS; FAKE_AGY_START_DIR = $env:FAKE_AGY_START_DIR
+    FAKE_AGY_AWAIT_STARTED = $env:FAKE_AGY_AWAIT_STARTED }
 $fails = 1
 try {
-    # A name of its own for this run's fake, so T13 and T14 count and stop only its processes, not another run's.
-    $env:AGY_EXE = Join-Path $t "fake-agy-$id.exe"
+    $env:AGY_EXE = Join-Path $t "$fakeName.exe"
+    # Set only by the checks that need them.
+    $env:FAKE_AGY_READ_DELAY_MS = $env:FAKE_AGY_START_DIR = $env:FAKE_AGY_AWAIT_STARTED = $null
     $null = & $csc /nologo "/out:$env:AGY_EXE" (Join-Path $PSScriptRoot 'fake-agy.cs')
     if ($LASTEXITCODE) { throw 'Could not compile fake-agy.cs' }
     $work = Join-Path $t 'work'; $briefs = Join-Path $t 'briefs'; $out = Join-Path $t 'out'
-    foreach ($d in $work, $briefs, $out) { $null = New-Item -ItemType Directory $d }
-    $null = New-Item -ItemType Directory "$briefs\sub"
-    foreach ($f in 'review.md', 'review-2.md', 'sub\review.md') { Set-Content -LiteralPath "$briefs\$f" "brief $f 中文" -Encoding utf8 }
+    foreach ($d in $work, $briefs, $out, "$briefs\sub") { $null = New-Item -ItemType Directory $d }
+    foreach ($f in 'review.md', 'review-2.md', 'sub\Review.md', 'review..md', '...md', 'my review (v2).md') { Set-Content -LiteralPath "$briefs\$f" "brief $f 中文" -Encoding utf8 }
+    Set-Content -LiteralPath "$briefs\crash.md" 'CRASH brief' -Encoding utf8
     $results = [Collections.Generic.List[string]]::new()
     function Test-Case([string]$Name, [bool]$Ok, [string]$Detail) {
         $results.Add(('{0} {1}{2}' -f $(if ($Ok) { 'PASS' } else { 'FAIL' }), $Name, $(if ($Detail) { " -- $Detail" } else { '' })))
     }
+    $script:outNo = 0
+    function New-OutDir { $script:outNo++; Join-Path $out ('r{0:d3}' -f $script:outNo) }
+    # Runs the wrapper with -Json on one inline prompt; returns the fake's result (argv, cwd, ...), or $null.
+    function Invoke-Fake([hashtable]$Params = @{}, [string]$Prompt = 'q') {
+        $p = @{ WorkDir = $work; OutDir = (New-OutDir); Json = $true }
+        foreach ($key in $Params.Keys) { $p[$key] = $Params[$key] }
+        $lines = @(& $Script $Prompt @p)
+        if ($lines.Count -ne 1) { return $null }
+        try { $lines[0] | ConvertFrom-Json } catch { $null }
+    }
+    function Get-ArgValue($Argv, [string]$Name) {
+        if (-not $Argv) { return }
+        $i = [array]::IndexOf([string[]]$Argv, $Name)
+        if ($i -ge 0 -and $i + 1 -lt $Argv.Count) { $Argv[$i + 1] }
+    }
+    function Get-ArgCount($Argv, [string]$Name) { @($Argv | Where-Object { $_ -ceq $Name }).Count }
+    # A saved file's text, or $null when the wrapper did not write it (a check then fails instead of stopping the run).
+    function Get-Text([string]$Path) { if (Test-Path -LiteralPath $Path -PathType Leaf) { [IO.File]::ReadAllText($Path) } }
+    # What --settings carried (agentMode, permissions), as a hashtable; nothing without --settings.
+    function Get-Settings($Argv) { $s = Get-ArgValue $Argv '--settings'; if ($s) { $s | ConvertFrom-Json -AsHashtable } }
+    # Waits up to five seconds for this run's fakes to end (a killed process tree takes a moment); returns how many are left.
+    function Wait-NoFake {
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while (@(Get-Process -Name $fakeName -ErrorAction SilentlyContinue).Count -and $wait.ElapsedMilliseconds -lt 5000) { Start-Sleep -Milliseconds 50 }
+        @(Get-Process -Name $fakeName -ErrorAction SilentlyContinue).Count
+    }
+    # Ends this run's fakes that a check left behind, and waits until they are gone, so the next check starts clean.
+    function Stop-Fakes {
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while (($left = @(Get-Process -Name $fakeName -ErrorAction SilentlyContinue)).Count -and $wait.ElapsedMilliseconds -lt 5000) {
+            $left | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 100
+        }
+    }
 
-    # T1 three briefs whose names collide get three distinct output folders: sub\review.md collides with review,
-    # then with review-2, and ends up in review-3.
-    $o = "$out\t1"
-    $null = & $Script -WorkDir $work -OutDir $o -PromptFile "$briefs\review.md", "$briefs\review-2.md", "$briefs\sub\review.md"
+    # --- Briefs and output folders ---
+    # Names that collide get distinct folders: sub\Review.md collides with review (folder names ignore case), then with
+    # review-2.
+    $o = New-OutDir
+    $null = & $Script -WorkDir $work -OutDir $o -PromptFile "$briefs\review.md", "$briefs\review-2.md", "$briefs\sub\Review.md"
     $folders = @(Get-ChildItem $o -Directory | ForEach-Object Name | Sort-Object)
-    $prompts = @($folders | ForEach-Object { (Get-Content "$o\$_\prompt.md" -Raw).Trim() })
+    $prompts = @($folders | ForEach-Object { "$(Get-Text "$o\$_\prompt.md")".Trim() })
     Test-Case 'labels unique' (($folders -join ',') -eq 'review,review-2,review-3' -and @($prompts | Select-Object -Unique).Count -eq 3) "folders=$($folders -join ','); prompts=$($prompts -join ' / ')"
 
-    # T2 -Json, one brief, success: one line of valid JSON.
-    $j = @(& $Script -WorkDir $work -OutDir "$out\t2" -Json -PromptFile "$briefs\review.md")
+    # Names Windows would fold together or read as a path: "review." is review's folder, ".." the one above.
+    $o = Join-Path (New-OutDir) 'inner'
+    $null = & $Script -WorkDir $work -OutDir $o -PromptFile "$briefs\review.md", "$briefs\review..md", "$briefs\...md"
+    $folders = @(Get-ChildItem $o -Directory | ForEach-Object Name | Sort-Object)
+    $prompts = @($folders | ForEach-Object { "$(Get-Text "$o\$_\prompt.md")".Trim() })
+    $beside = @(Get-ChildItem (Split-Path $o) -File).Count
+    Test-Case 'labels stay inside OutDir' (($folders -join ',') -eq 'brief,review,review-2' -and @($prompts | Select-Object -Unique).Count -eq 3 -and $beside -eq 0) "folders=$($folders -join ','); files beside OutDir=$beside"
+
+    # Other characters become "_", so a label reads the same as a folder name, a block header and a -Json line's start.
+    $o = New-OutDir
+    $report = (& $Script -WorkDir $work -OutDir $o -PromptFile "$briefs\my review (v2).md", "$briefs\review.md") -join "`n"
+    $folders = @(Get-ChildItem $o -Directory | ForEach-Object Name | Sort-Object)
+    Test-Case 'labels: other characters replaced' (($folders -join ',') -eq 'my_review__v2_,review' -and $report -match '(?m)^===== my_review__v2_ =====\r?$') "folders=$($folders -join ',')"
+
+    # --- -Json ---
+    $j = @(& $Script 'q' -WorkDir $work -OutDir (New-OutDir) -Json); $code = $LASTEXITCODE
     $parsed = $null; try { $parsed = $j[0] | ConvertFrom-Json } catch { }
-    Test-Case 'json single success' ($j.Count -eq 1 -and $parsed.status -eq 'SUCCESS' -and $LASTEXITCODE -eq 0) "lines=$($j.Count) exit=$LASTEXITCODE"
+    Test-Case 'json single success' ($j.Count -eq 1 -and $parsed.status -eq 'SUCCESS' -and $code -eq 0) "lines=$($j.Count) exit=$code"
 
-    # T3 -Json, one brief, agy fails: still one line of valid JSON carrying exit code and stderr.
-    $j = @(& $Script -WorkDir $work -OutDir "$out\t3" -Json -Model fail -PromptFile "$briefs\review.md")
-    $code = $LASTEXITCODE
+    # agy refused its arguments and printed no JSON: one line of JSON stands in, with the exit code and stderr.
+    $j = @(& $Script 'q' -WorkDir $work -OutDir (New-OutDir) -Json -Model usage-error); $code = $LASTEXITCODE
     $parsed = $null; try { $parsed = $j[0] | ConvertFrom-Json } catch { }
-    Test-Case 'json single failure' ($j.Count -eq 1 -and $parsed.exit_code -eq 1 -and $parsed.stderr -match 'unknown model' -and $code -eq 1) "lines=$($j.Count) exit=$code json=$($j[0])"
+    Test-Case 'json without a result' ($j.Count -eq 1 -and $parsed.exit_code -eq 2 -and $parsed.stderr -match 'flags provided' -and $code -eq 2) "lines=$($j.Count) exit=$code json=$($j[0])"
+    # agy's own ERROR result (an unknown model) comes through as it is.
+    $j = @(& $Script 'q' -WorkDir $work -OutDir (New-OutDir) -Json -Model unknown); $code = $LASTEXITCODE
+    $parsed = $null; try { $parsed = $j[0] | ConvertFrom-Json } catch { }
+    Test-Case 'json error result' ($j.Count -eq 1 -and $parsed.status -eq 'ERROR' -and $parsed.error -match 'invalid model' -and $code -eq 1) "lines=$($j.Count) exit=$code json=$($j[0])"
 
-    # T4 -Json, several briefs: label<TAB>json per brief, each JSON valid.
-    $j = @(& $Script -WorkDir $work -OutDir "$out\t4" -Json -PromptFile "$briefs\review.md", "$briefs\review-2.md")
-    $okLines = @($j | Where-Object { $parts = $_ -split "`t", 2; $parts.Count -eq 2 -and ($(try { ($parts[1] | ConvertFrom-Json).status } catch { '' }) -eq 'SUCCESS') })
-    Test-Case 'json batch' ($j.Count -eq 2 -and $okLines.Count -eq 2) "lines=$($j.Count) ok=$($okLines.Count)"
+    # Several briefs: "label<TAB>json" per brief, in the order given.
+    $j = @(& $Script -WorkDir $work -OutDir (New-OutDir) -Json -PromptFile "$briefs\review.md", "$briefs\review-2.md")
+    $pairs = @($j | ForEach-Object { $parts = $_ -split "`t", 2; '{0}={1}' -f $parts[0], $(if ($parts.Count -eq 2) { try { ($parts[1] | ConvertFrom-Json).status } catch { 'bad json' } }) })
+    Test-Case 'json batch' (($pairs -join ',') -eq 'review=SUCCESS,review-2=SUCCESS') ($pairs -join ',')
 
-    # T5 -Conversation: empty or blank throws; a real id reaches agy.
-    foreach ($id in '', '   ') {
-        $threw = $false; try { $null = & $Script 'q' -WorkDir $work -OutDir "$out\t5" -Conversation $id } catch { $threw = $_.Exception.Message -match 'Conversation is empty' }
-        Test-Case "conversation '$id' throws" $threw ''
+    # A crash in a batch: its negative exit code is the batch's, not hidden behind the other run's 0. The crash comes
+    # first here and last in the report check below, so neither the first nor the last run's code passes for it.
+    $j = @(& $Script -WorkDir $work -OutDir (New-OutDir) -Json -PromptFile "$briefs\crash.md", "$briefs\review.md"); $code = $LASTEXITCODE
+    $crash = $null; try { $crash = (@($j | Where-Object { $_ -like "crash`t*" })[0] -split "`t", 2)[1] | ConvertFrom-Json } catch { }
+    $other = $null; try { $other = (@($j | Where-Object { $_ -like "review`t*" })[0] -split "`t", 2)[1] | ConvertFrom-Json } catch { }
+    Test-Case 'json batch with a crash' ($code -eq -1073741819 -and $j.Count -eq 2 -and $crash.exit_code -eq -1073741819 -and $other.status -eq 'SUCCESS') "exit=$code lines=$($j.Count)"
+
+    # --- Arguments passed to agy ---
+    $r = Invoke-Fake
+    $a = $r.argv
+    $s = Get-Settings $a
+    # The default access is ReadOnly: no mode flag, the Default agent mode and every write and command denied.
+    $readOnly = $s -and $s.agentMode -ceq '' -and (@($s.permissions.deny) -join '|') -eq 'write_file(*)|edit_file(*)|command(*)' -and
+        (Get-ArgCount $a '--mode') -eq 0 -and (Get-ArgCount $a '--sandbox') -eq 0
+    $ok = (Get-ArgValue $a '--model') -ceq 'gemini-4-neon-xhigh' -and (Get-ArgValue $a '--output-format') -ceq 'json' -and
+        (Get-ArgCount $a '--disable-slash-commands') -eq 1 -and (Get-ArgValue $a '--print-timeout') -ceq '20m' -and $r.cwd -eq $work -and
+        (Get-ArgCount $a '--add-dir') -eq 0 -and (Get-ArgCount $a '--json-schema') -eq 0 -and (Get-ArgCount $a '--conversation') -eq 0 -and $readOnly
+    Test-Case 'default arguments' $ok "argv=$($a -join ' '); cwd=$($r.cwd)"
+
+    $add1 = Join-Path $t 'add-1'; $add2 = Join-Path $t 'add-2'; $null = New-Item -ItemType Directory $add1, $add2
+    $r = Invoke-Fake @{ Model = 'm2'; TimeoutMinutes = 7; AddDir = @($add1, $add2) }
+    $a = $r.argv
+    $adds = @(for ($i = 0; $i -lt $a.Count - 1; $i++) { if ($a[$i] -ceq '--add-dir') { $a[$i + 1] } })
+    Test-Case 'given arguments' ((Get-ArgValue $a '--model') -ceq 'm2' -and (Get-ArgValue $a '--print-timeout') -ceq '7m' -and ($adds -join '|') -eq "$add1|$add2") "argv=$($a -join ' ')"
+
+    $schemaText = '{"type":"object","properties":{"when":{"type":"string"}}}'
+    $schemaFile = Join-Path $t 'schema.json'; Set-Content -LiteralPath $schemaFile $schemaText -Encoding utf8
+    $r = Invoke-Fake @{ Schema = $schemaText }
+    $r2 = Invoke-Fake @{ Schema = $schemaFile }
+    Test-Case 'schema passed' ((Get-ArgValue $r.argv '--json-schema') -ceq $schemaText -and (Get-ArgValue $r2.argv '--json-schema') -eq $schemaFile) ''
+
+    # -Conversation: empty or blank throws, an id reaches agy, and it takes a single prompt.
+    foreach ($blank in '', '   ') {
+        $threw = $false; try { $null = & $Script 'q' -WorkDir $work -OutDir (New-OutDir) -Conversation $blank } catch { $threw = $_.Exception.Message -match 'Conversation is empty' }
+        Test-Case "conversation '$blank' throws" $threw ''
     }
-    $r = & $Script 'q' -WorkDir $work -OutDir "$out\t5b" -Conversation 'abc-123'
-    Test-Case 'conversation id passed' ([bool]($r -match '--conversation abc-123')) ''
-    $r = & $Script 'q' -WorkDir $work -OutDir "$out\t5c"
-    Test-Case 'no conversation flag by default' (-not ($r -match '--conversation')) ''
+    $r = Invoke-Fake @{ Conversation = 'abc-123' }
+    Test-Case 'conversation id passed' ((Get-ArgValue $r.argv '--conversation') -ceq 'abc-123') ''
+    $threw = $false; try { $null = & $Script -WorkDir $work -OutDir (New-OutDir) -Conversation 'abc-123' -PromptFile "$briefs\review.md", "$briefs\review-2.md" } catch { $threw = $_.Exception.Message -match 'single prompt' }
+    Test-Case 'conversation with several briefs throws' $threw ''
 
-    # T6 a relative -ProtectDir resolves against the PowerShell location, not the process directory.
+    # An empty or blank brief throws before agy starts, given inline or as a file. PowerShell itself refuses an empty
+    # -Prompt, in the language of the system.
+    [IO.File]::WriteAllText("$briefs\empty.md", ''); [IO.File]::WriteAllText("$briefs\blank.md", "  `r`n `t`n")
+    $accepted = @(foreach ($case in @(@{ Prompt = '' }, @{ Prompt = '   ' }, @{ PromptFile = "$briefs\empty.md" }, @{ PromptFile = "$briefs\blank.md" })) {
+        $threw = $false
+        try { $null = & $Script -WorkDir $work -OutDir (New-OutDir) @case }
+        catch { $threw = $_.Exception -is [Management.Automation.ParameterBindingException] -or $_.Exception.Message -match 'is empty' }
+        if (-not $threw) { "$($case.Keys) '$($case.Values)'" }
+    })
+    Test-Case 'empty or blank briefs throw' ($accepted.Count -eq 0) "accepted: $($accepted -join ', ')"
+
+    # --- Access levels and protected folders ---
+    # Each level: exactly these mode flags, agentMode and deny rules, with and without a protected folder. Paths are
+    # compared without regard to case, as Windows treats them.
     $protect = Join-Path $t 'protect-me'; $null = New-Item -ItemType Directory $protect
+    $p = "$protect\"
+    $levels = [ordered]@{
+        'ReadOnly'         = @{ Params = @{ Access = 'ReadOnly' }; Mode = ''; AgentMode = ''; Deny = 'write_file(*)|edit_file(*)|command(*)' }
+        'ReadOnly+protect' = @{ Params = @{ Access = 'ReadOnly'; ProtectDir = $protect }; Mode = ''; AgentMode = ''; Deny = 'write_file(*)|edit_file(*)|command(*)' }
+        'Edit'             = @{ Params = @{ Access = 'Edit' }; Mode = 'accept-edits'; AgentMode = $null; Deny = 'command(*)' }
+        'Edit+protect'     = @{ Params = @{ Access = 'Edit'; ProtectDir = $protect }; Mode = 'accept-edits'; AgentMode = $null; Deny = "command(*)|write_file($p)|edit_file($p)" }
+        'Auto'             = @{ Params = @{ Access = 'Auto' }; Mode = 'auto'; AgentMode = $null; Deny = $null }
+        'Auto+protect'     = @{ Params = @{ Access = 'Auto'; ProtectDir = $protect }; Mode = 'auto'; AgentMode = $null; Deny = "write_file($p)|edit_file($p)" }
+    }
+    foreach ($name in $levels.Keys) {
+        $e = $levels[$name]
+        $r = Invoke-Fake $e.Params
+        $s = Get-Settings $r.argv
+        $mode = "$(Get-ArgValue $r.argv '--mode')"   # [string] on no output would give $null, not ''
+        $sandbox = Get-ArgCount $r.argv '--sandbox'
+        $deny = if ($s -and $s.permissions) { @($s.permissions.deny) -join '|' } else { $null }
+        $agentMode = if ($s -and $s.Contains('agentMode')) { $s.agentMode } else { $null }
+        $allow = [bool]($s -and $s.permissions -and $s.permissions.Contains('allow'))
+        $ok = $null -ne $r -and $mode -ceq $e.Mode -and (Get-ArgCount $r.argv '--mode') -le 1 -and $sandbox -eq [int]($name -like 'Auto*') -and
+            $deny -eq $e.Deny -and $agentMode -ceq $e.AgentMode -and -not $allow
+        Test-Case "access $name" $ok "mode=$mode sandbox=$sandbox agentMode=$agentMode deny=$deny allow=$allow"
+    }
+
+    # A relative -ProtectDir resolves against the PowerShell location, not the process directory.
     Push-Location $protect
-    try { $r = & $Script 'q' -WorkDir $work -OutDir "$out\t6" -Access Edit -ProtectDir '.' } finally { Pop-Location }
-    $rule = 'write_file(' + ($protect + '\').Replace('\', '\\')   # as written inside the --settings JSON
-    Test-Case 'relative ProtectDir uses PWD' ([bool](($r -join "`n").Contains($rule))) "looked for $rule"
+    try { $r = Invoke-Fake @{ Access = 'Edit'; ProtectDir = '.' } } finally { Pop-Location }
+    $deny = @((Get-Settings $r.argv).permissions.deny)
+    Test-Case 'relative ProtectDir uses PWD' ($deny -contains "write_file($p)" -and $deny -contains "edit_file($p)") "deny=$($deny -join ' ')"
 
-    # T7 ReadOnly ignores -ProtectDir, even when it contains WorkDir.
-    $threw = $false; try { $r = & $Script 'q' -WorkDir $work -OutDir "$out\t7" -ProtectDir $t } catch { $threw = $true }
-    Test-Case 'ReadOnly ignores ProtectDir' (-not $threw -and -not (($r -join "`n") -match 'write_file\([A-Za-z]:')) ''
+    # ReadOnly ignores -ProtectDir: one that holds WorkDir, one that does not exist and an empty entry alike, and
+    # passes its usual rules.
+    $seen = @(foreach ($value in $t, "$t\no-such-dir", '') {
+        $r = $null; try { $r = Invoke-Fake @{ ProtectDir = $value } } catch { }
+        if ($r.status -eq 'SUCCESS') { @((Get-Settings $r.argv).permissions.deny) -join '|' } else { 'failed' }
+    })
+    Test-Case 'ReadOnly ignores ProtectDir' (($seen | Where-Object { $_ -ne 'write_file(*)|edit_file(*)|command(*)' }).Count -eq 0 -and $seen.Count -eq 3) ($seen -join ' / ')
+    # WorkDir inside the protected folder, or that folder itself, leaves agy nothing it may change; a protected folder
+    # that does not exist is most likely a typo. Both throw with Edit and with Auto.
+    $accepted = @(foreach ($level in 'Edit', 'Auto') {
+        foreach ($case in @(@{ Work = $work; Protect = $t }, @{ Work = $protect; Protect = $protect })) {
+            $threw = $false; try { $null = & $Script 'q' -WorkDir $case.Work -OutDir (New-OutDir) -Access $level -ProtectDir $case.Protect } catch { $threw = $_.Exception.Message -match 'inside the protected folder' }
+            if (-not $threw) { "$($level): WorkDir $($case.Work) with ProtectDir $($case.Protect)" }
+        }
+    })
+    Test-Case 'WorkDir inside ProtectDir throws' ($accepted.Count -eq 0) "accepted: $($accepted -join ', ')"
+    $accepted = @(foreach ($level in 'Edit', 'Auto') {
+        $threw = $false; try { $null = & $Script 'q' -WorkDir $work -OutDir (New-OutDir) -Access $level -ProtectDir "$t\no-such-dir" } catch { $threw = $_.Exception.Message -match 'not a folder' }
+        if (-not $threw) { $level }
+    })
+    Test-Case 'missing ProtectDir throws' ($accepted.Count -eq 0) "accepted with: $($accepted -join ', ')"
+    # An empty entry, most likely a variable that came out empty, must not drop the protection without a word, with
+    # Edit or Auto.
+    foreach ($case in @(@{ Name = "''"; Value = '' }, @{ Name = '$null'; Value = $null }, @{ Name = 'with an empty entry'; Value = @($protect, '') })) {
+        $accepted = @(foreach ($level in 'Edit', 'Auto') {
+            $threw = $false
+            try { $null = & $Script 'q' -WorkDir $work -OutDir (New-OutDir) -Access $level -ProtectDir $case.Value } catch { $threw = $_.Exception.Message -match 'empty entry' }
+            if (-not $threw) { $level }
+        })
+        Test-Case "ProtectDir $($case.Name) throws" ($accepted.Count -eq 0) "accepted with: $($accepted -join ', ')"
+    }
 
-    # T8 Edit refuses a WorkDir inside a protected folder.
-    $threw = $false; try { $null = & $Script 'q' -WorkDir $work -OutDir "$out\t8" -Access Edit -ProtectDir $t } catch { $threw = $_.Exception.Message -match 'inside the protected folder' }
-    Test-Case 'Edit WorkDir inside ProtectDir throws' $threw ''
+    # --- Reports ---
+    # The plain report, with Chinese in the brief surviving the round trip, and response.md holding the answer.
+    $o = New-OutDir
+    $report = (& $Script -WorkDir $work -OutDir $o -PromptFile "$briefs\review.md") -join "`n"
+    $answer = ($report -split '----- answer -----\r?\n', 2)[1]
+    Test-Case 'report and UTF-8' ($report -match '^agy run: status=SUCCESS exit=0 ' -and $answer -match 'PROMPT: brief review\.md 中文') ''
+    Test-Case 'response.md holds the answer' ("$answer".Trim() -and (Get-Text "$o\response.md") -ceq $answer) ''
+    # A finished run's report has the conversation and token lines, and none of those kept for trouble.
+    $head = ($report -split '----- answer -----', 2)[0]
+    Test-Case 'report lines on success' ($head -match '(?m)^conversation: fake-conv  \(follow up with -Conversation fake-conv\)\r?$' -and
+        $head -match '(?m)^tokens: input=11 output=22 thinking=33\r?$' -and $head -notmatch '(?m)^(note|hint|denied|finished_reason|error|stderr):') ($head -replace '\r?\n', ' / ')
 
-    # T9 Edit refuses a -ProtectDir that does not exist (likely a typo).
-    $threw = $false; try { $null = & $Script 'q' -WorkDir $work -OutDir "$out\t9" -Access Edit -ProtectDir "$t\no-such-dir" } catch { $threw = $_.Exception.Message -match 'not a folder' }
-    Test-Case 'missing ProtectDir throws' $threw ''
+    # With a schema, the answer is agy's structured_output exactly as agy wrote it (a time offset and a long decimal
+    # would change if converted back from PowerShell objects).
+    $o = New-OutDir
+    $report = (& $Script 'q' -WorkDir $work -OutDir $o -Schema $schemaText) -join "`n"
+    $answer = ($report -split '----- answer -----\r?\n', 2)[1]
+    $expected = '{"when":"2026-12-14T00:00:00+05:00","n":0.1000000000000000000001,"text":"中文"}'
+    Test-Case 'schema answer as agy wrote it' ($answer -ceq $expected -and (Get-Text "$o\response.md") -ceq $expected) "answer=$answer"
 
-    # T10 the plain report, with Chinese in the brief surviving the round trip.
-    $r = (& $Script -WorkDir $work -OutDir "$out\t10" -PromptFile "$briefs\review.md") -join "`n"
-    Test-Case 'report and UTF-8' ($r -match 'agy run: status=SUCCESS exit=0' -and $r -match '中文') ''
+    # agy failing in report mode: a report all the same, with agy's exit code and the lines that explain; without a
+    # result, stderr explains.
+    $failures = [ordered]@{
+        'usage error'   = @{ Prompt = 'q'; Params = @{ Model = 'usage-error' }; Exit = 2; Status = 'none'; Text = @('stderr: flags provided but not defined') }
+        'bad schema'    = @{ Prompt = 'q'; Params = @{ Schema = '{"type":"array"}' }; Exit = 1; Status = 'none'; Text = @('stderr: Error: invalid --json-schema') }
+        'unknown model' = @{ Prompt = 'q'; Params = @{ Model = 'unknown' }; Exit = 1; Status = 'ERROR'; Text = @('error: invalid model selection') }
+        'crash'         = @{ Prompt = 'CRASH q'; Params = @{}; Exit = -1073741819; Status = 'none'; Text = @('hint: agy printed no result') }
+        # Not agy's JSON object: a bare value counts as no result, so stderr is shown whatever it says; so does an
+        # array, even one holding a result.
+        'bare value'    = @{ Prompt = 'SCALAR q'; Params = @{}; Exit = 1; Status = 'none'; Text = @('stderr: something went wrong') }
+        'array'         = @{ Prompt = 'ARRAY q'; Params = @{}; Exit = 0; Status = 'none'; Text = @('hint: agy printed no result') }
+        # A JSON object without agy's status and conversation_id (another process's log line) is not a result either.
+        'log line only' = @{ Prompt = 'LOGONLY q'; Params = @{}; Exit = 1; Status = 'none'; Text = @('hint: agy printed no result') }
+        # Nothing at all with exit code 0: no result, not a refused action.
+        'silent exit 0' = @{ Prompt = 'SILENT q'; Params = @{}; Exit = 0; Status = 'none'; Text = @('hint: agy printed no result. Its stderr was empty too.') }
+        'quota'         = @{ Prompt = 'QUOTA q'; Params = @{}; Exit = 3; Status = 'ERROR'; Text = @("`nfinished_reason: error", "`nerror: quota exhausted", "`nstderr: AGY_ERROR: ", "`nhint: this looks like an exhausted quota") }
+        'refused action' = @{ Prompt = 'DENIED q'; Params = @{}; Exit = 0; Status = 'SUCCESS'; Text = @("`ndenied: write_file (Write File)", "`nhint: agy finished without an answer") }
+    }
+    foreach ($name in $failures.Keys) {
+        $c = $failures[$name]; $params = $c.Params
+        try { $report = (& $Script $c.Prompt -WorkDir $work -OutDir (New-OutDir) @params) -join "`n"; $code = $LASTEXITCODE }
+        catch { $report = "threw: $($_.Exception.Message)"; $code = $null }
+        $report = $report -replace '\r\n', "`n"
+        $missing = @($c.Text | Where-Object { -not $report.Contains($_) })
+        $ok = $report -match "^agy run: status=$($c.Status) exit=$($c.Exit) " -and $missing.Count -eq 0 -and $report -match '(?m)^saved: ' -and $code -eq $c.Exit
+        Test-Case "report on $name" $ok "exit=$code; missing: $((@($missing) -replace '\n', '') -join ', '); $((($report -split '\n') | Select-Object -First 4) -join ' / ')"
+    }
+    $global:LASTEXITCODE = 0   # the code checked must be this call's, not the crash check's above
+    try { $report = (& $Script -WorkDir $work -OutDir (New-OutDir) -PromptFile "$briefs\review.md", "$briefs\crash.md") -join "`n"; $code = $LASTEXITCODE }
+    catch { $report = "threw: $($_.Exception.Message)"; $code = $null }
+    Test-Case 'batch report with a crash' ($report -match '^agy batch: 2 runs in parallel' -and $report -match 'review=exit 0' -and $report -match 'crash=exit -1073741819' -and $code -eq -1073741819) "exit=$code"
+    # A notice on stderr is shown, and both outputs are kept: stdout as result.json, stderr as stderr.txt.
+    $o = New-OutDir
+    $report = (& $Script 'NOTICE q' -WorkDir $work -OutDir $o) -join "`n"
+    $saved = $null; try { $saved = Get-Text "$o\result.json" | ConvertFrom-Json } catch { }
+    Test-Case 'stderr notice shown and saved' ($report -match '(?m)^stderr: warning: fake notice' -and "$(Get-Text "$o\stderr.txt")".Trim() -ceq 'warning: fake notice' -and
+        $saved.status -eq 'SUCCESS' -and $saved.response -match 'PROMPT: NOTICE q') "stderr.txt: $("$(Get-Text "$o\stderr.txt")".Trim()); result.json status: $($saved.status)"
+    # A bare value on stdout is no result in -Json mode either: the stand-in object carries it.
+    $j = @(& $Script 'SCALAR q' -WorkDir $work -OutDir (New-OutDir) -Json); $code = $LASTEXITCODE
+    $parsed = $null; try { $parsed = $j[0] | ConvertFrom-Json } catch { }
+    Test-Case 'json with a bare value' ($j.Count -eq 1 -and $parsed.exit_code -eq 1 -and $parsed.stdout -ceq '12345' -and $code -eq 1) "exit=$code json=$($j -join ' ')"
+    # So is an object that is not agy's result: the stand-in carries it rather than passing it off as agy's.
+    $j = @(& $Script 'LOGONLY q' -WorkDir $work -OutDir (New-OutDir) -Json); $code = $LASTEXITCODE
+    $parsed = $null; try { $parsed = $j[0] | ConvertFrom-Json } catch { }
+    Test-Case 'json with an object that is not a result' ($j.Count -eq 1 -and $parsed.exit_code -eq 1 -and $parsed.stdout -match 'listening' -and $code -eq 1) "exit=$code json=$($j -join ' ')"
+    # Among other stderr lines, the report shows the notices only, the first four of them.
+    $report = (& $Script 'NOISY q' -WorkDir $work -OutDir (New-OutDir)) -join "`n"
+    Test-Case 'stderr notices picked out' ($report -match '(?m)^stderr: warning: w1 \| warning: w2 \| warning: w3 \| warning: w4\r?$') "$(@($report -split '\r?\n') -match '^stderr:')"
+    # Keys that differ only in case (PowerShell objects refuse them) do not lose the result.
+    $report = (& $Script 'CASEKEYS q' -WorkDir $work -OutDir (New-OutDir)) -join "`n"
+    Test-Case 'keys that differ in case' ($report -match '^agy run: status=SUCCESS exit=0 ' -and $report -match 'PROMPT: CASEKEYS q') "$((($report -split '\r?\n') | Select-Object -First 2) -join ' / ')"
 
-    # T11 Edit access: accept-edits mode and command(*) denied; ReadOnly: all three deny rules and empty agentMode.
-    $r = (& $Script 'q' -WorkDir $work -OutDir "$out\t11" -Access Edit) -join "`n"
-    Test-Case 'Edit arguments' ($r -match '--mode accept-edits' -and $r -match 'command\(\*\)' -and $r -notmatch 'write_file\(\*\)') ''
-    $r = (& $Script 'q' -WorkDir $work -OutDir "$out\t11b") -join "`n"
-    Test-Case 'ReadOnly arguments' ($r -match 'write_file\(\*\)' -and $r -match 'edit_file\(\*\)' -and $r -match 'command\(\*\)' -and $r -match '"agentMode":""') ''
+    # --- Finding agy ---
+    # Without AGY_EXE, agy is looked for on PATH, then in %LOCALAPPDATA%\agy\bin. Copies of the fake named agy.exe
+    # report their own path, so each check sees which one ran; the real agy is out of reach of both.
+    $onPath = Join-Path $t 'path-bin'; $local = Join-Path $t 'localappdata'
+    $null = New-Item -ItemType Directory $onPath, "$local\agy\bin"
+    Copy-Item -LiteralPath $env:AGY_EXE "$onPath\agy.exe"; Copy-Item -LiteralPath $env:AGY_EXE "$local\agy\bin\agy.exe"
+    $savedPath, $savedLocal = $env:PATH, $env:LOCALAPPDATA
+    try {
+        $env:AGY_EXE = $null
+        $env:PATH = "$onPath;$(Join-Path $env:WINDIR 'System32')"; $env:LOCALAPPDATA = $local
+        $viaPath = Invoke-Fake
+        $env:PATH = Join-Path $env:WINDIR 'System32'
+        $viaLocal = Invoke-Fake
+    } finally {
+        $env:PATH, $env:LOCALAPPDATA = $savedPath, $savedLocal
+        $env:AGY_EXE = Join-Path $t "$fakeName.exe"
+    }
+    Test-Case 'agy found on PATH first' ($viaPath.status -eq 'SUCCESS' -and $viaPath.exe -eq "$onPath\agy.exe") "ran: $($viaPath.exe)"
+    Test-Case 'agy found in LOCALAPPDATA' ($viaLocal.status -eq 'SUCCESS' -and $viaLocal.exe -eq "$local\agy\bin\agy.exe") "ran: $($viaLocal.exe)"
 
-    # T12 Auto access asks for agy's terminal sandbox and denies nothing by rule.
-    $r = (& $Script 'q' -WorkDir $work -OutDir "$out\t12" -Access Auto) -join "`n"
-    Test-Case 'Auto arguments' ($r -match '--mode auto --sandbox' -and $r -notmatch 'command\(\*\)') ''
+    # agy missing: exit code 127 and the report's usual lines, as one report or a batch's blocks; with -Json still
+    # JSON, one line per brief and nothing else. Each code is reset first, so a call that sets none cannot pass on
+    # the one before.
+    $savedPath, $savedLocal = $env:PATH, $env:LOCALAPPDATA
+    try {
+        $env:AGY_EXE = Join-Path $t 'no-such-agy.exe'
+        $env:PATH = Join-Path $env:WINDIR 'System32'
+        $env:LOCALAPPDATA = Join-Path $t 'empty-localappdata'
+        $global:LASTEXITCODE = 0; $r = @(& $Script 'q' -WorkDir $work -OutDir (New-OutDir)); $code1 = $LASTEXITCODE
+        $global:LASTEXITCODE = 0; $j1 = @(& $Script 'q' -WorkDir $work -OutDir (New-OutDir) -Json); $code2 = $LASTEXITCODE
+        $global:LASTEXITCODE = 0; $j2 = @(& $Script -WorkDir $work -OutDir (New-OutDir) -Json -PromptFile "$briefs\review.md", "$briefs\review-2.md"); $code3 = $LASTEXITCODE
+        $global:LASTEXITCODE = 0; $rb = @(& $Script -WorkDir $work -OutDir (New-OutDir) -PromptFile "$briefs\review.md", "$briefs\review-2.md"); $code4 = $LASTEXITCODE
+    } finally {
+        $env:PATH, $env:LOCALAPPDATA = $savedPath, $savedLocal
+        $env:AGY_EXE = Join-Path $t "$fakeName.exe"
+    }
+    # One text, as any report: a caller that keeps it in a variable gets a string either way.
+    Test-Case 'agy missing: report' ($code1 -eq 127 -and $r.Count -eq 1 -and $r[0] -match '^agy run: status=none exit=127 ' -and $r[0] -match '(?m)^hint: agy was not found') "exit=$code1 objects=$($r.Count) report=$($r -join ' / ')"
+    $parsed = $null; try { $parsed = $j1[0] | ConvertFrom-Json } catch { }
+    Test-Case 'agy missing: json' ($code2 -eq 127 -and $j1.Count -eq 1 -and $parsed.exit_code -eq 127) "exit=$code2 json=$($j1 -join ' ')"
+    $missing = @($j2 | ForEach-Object { $parts = $_ -split "`t", 2; if ($parts.Count -eq 2 -and $(try { ($parts[1] | ConvertFrom-Json).exit_code } catch { 0 }) -eq 127) { $parts[0] } })
+    Test-Case 'agy missing: json batch' ($code3 -eq 127 -and $j2.Count -eq 2 -and ($missing -join ',') -eq 'review,review-2') "exit=$code3 lines=$($j2 -join ' / ')"
+    $text = ($rb -join "`n") -replace '\r\n', "`n"
+    $blocks = @(foreach ($label in 'review', 'review-2') { if ($text -match "(?m)^===== $label =====\nagy run: status=none exit=127 [^\n]*\nhint: agy was not found") { $label } })
+    Test-Case 'agy missing: batch report' ($code4 -eq 127 -and $rb.Count -eq 1 -and $text -match '^agy batch: 2 runs in parallel' -and ($blocks -join ',') -eq 'review,review-2') "exit=$code4 objects=$($rb.Count) report=$($rb -join ' / ')"
 
-    # T13 an error while collecting the results ends the runs still going. A folder named result.json makes the first
-    # run's result impossible to write while the second run (SLEEP) is still busy.
-    $fakeName = [IO.Path]::GetFileNameWithoutExtension($env:AGY_EXE)
+    # --- Processes ---
+    # Briefs larger than the pipe buffer (about 4 KB) must not hold up the runs after them: every fake starts before
+    # the first one begins to read its prompt, which each does only after waiting 3 s. Written in turn, each brief
+    # would hold up the next start until its fake began to read.
+    $big = foreach ($n in 1..3) { $f = "$briefs\big-$n.md"; [IO.File]::WriteAllText($f, "big $n " + ('x' * 8192)); $f }
+    $env:FAKE_AGY_READ_DELAY_MS = '3000'
+    try { $j = @(& $Script -WorkDir $work -OutDir (New-OutDir) -Json -PromptFile $big) } finally { $env:FAKE_AGY_READ_DELAY_MS = $null }
+    $timing = @($j | ForEach-Object { try { ($_ -split "`t", 2)[1] | ConvertFrom-Json } catch { } } |
+        Where-Object { $_.status -eq 'SUCCESS' -and $_.started -and $_.reading })
+    $lastStart = ($timing | Measure-Object started -Maximum).Maximum
+    $firstRead = ($timing | Measure-Object reading -Minimum).Minimum
+    Test-Case 'large briefs start together' ($timing.Count -eq 3 -and $lastStart -lt $firstRead) "runs timed=$($timing.Count); last start to first read: $([math]::Round(($firstRead - $lastStart) / 1e7, 2)) s"
+
+    # An error while collecting the results ends the runs still going. A folder named result.json makes the first
+    # run's result impossible to write while the second run (SLEEP) is still busy: the error must be that one. Each
+    # fake leaves a file when it starts, and goes on only once both have, so the first cannot end before the second is
+    # up, however slowly that one starts; both files show that the second one was running.
     Set-Content -LiteralPath "$briefs\fast.md" 'fast brief' -Encoding utf8
     Set-Content -LiteralPath "$briefs\slow.md" 'SLEEP slow brief' -Encoding utf8
-    $o = "$out\t13"; $null = New-Item -ItemType Directory -Force "$o\fast\result.json"
+    $o = New-OutDir; $null = New-Item -ItemType Directory -Force "$o\fast\result.json"
+    $marks = Join-Path $t 'started'; $null = New-Item -ItemType Directory $marks
+    $env:FAKE_AGY_START_DIR = $marks; $env:FAKE_AGY_AWAIT_STARTED = '2'
     $threw = $false
-    try { $null = & $Script -WorkDir $work -OutDir $o -PromptFile "$briefs\fast.md", "$briefs\slow.md" } catch { $threw = $true }
-    $left = @(Get-Process -Name $fakeName -ErrorAction SilentlyContinue)
-    Test-Case 'error ends running agy' ($threw -and $left.Count -eq 0) "threw=$threw left=$($left.Count)"
-    $left | Stop-Process -Force -ErrorAction SilentlyContinue
+    try { $null = & $Script -WorkDir $work -OutDir $o -PromptFile "$briefs\fast.md", "$briefs\slow.md" } catch { $threw = $_.Exception.Message -match 'result\.json' }
+    finally { $env:FAKE_AGY_START_DIR = $env:FAKE_AGY_AWAIT_STARTED = $null }
+    $left = Wait-NoFake
+    $began = @(Get-ChildItem -LiteralPath $marks -Filter '*.started').Count
+    Test-Case 'error ends running agy' ($threw -and $began -eq 2 -and $left -eq 0) "threw=$threw started=$began left=$left"
+    Stop-Fakes
 
-    # T14 stopping the pipeline, which is what Ctrl+C does, ends agy at once instead of waiting for it to finish.
-    $ps = [PowerShell]::Create()
-    try {
-        $null = $ps.AddCommand($Script).AddParameter('Prompt', 'SLEEP q').AddParameter('WorkDir', $work).AddParameter('OutDir', "$out\t14")
-        $null = $ps.BeginInvoke()
-        $wait = [Diagnostics.Stopwatch]::StartNew()
-        while (-not (Get-Process -Name $fakeName -ErrorAction SilentlyContinue) -and $wait.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 50 }
-        $started = [bool](Get-Process -Name $fakeName -ErrorAction SilentlyContinue)
-        $wait.Restart()
-        $stopped = $ps.BeginStop($null, $null).AsyncWaitHandle.WaitOne(5000)
-        $stopMs = $wait.ElapsedMilliseconds
-        $left = @(Get-Process -Name $fakeName -ErrorAction SilentlyContinue)
-        Test-Case 'stop ends running agy' ($started -and $stopped -and $left.Count -eq 0) "started=$started stopped=$stopped after $stopMs ms, left=$($left.Count)"
-    } finally {
-        Get-Process -Name $fakeName -ErrorAction SilentlyContinue | Stop-Process -Force
-        $ps.Dispose()
+    # A process agy started can inherit agy's output and outlive it (SPAWNTALK leaves one holding stdout for 10
+    # minutes). The run is collected a few seconds after agy exits all the same, with what agy printed. What else
+    # comes out on stdout is kept in result.json but does not hide the result: here a JSON line before agy's line, an
+    # earlier line with both of a result's keys (agy's own, the last, must win), text with no line end that agy's
+    # line then follows on the same line (agy's line starting with another key), and after agy has exited two JSON
+    # lines from that process that name both keys but hold only one each, a conversation_id or a status.
+    $o = New-OutDir
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    $report = (& $Script 'SPAWNTALK q' -WorkDir $work -OutDir $o) -join "`n"; $code = $LASTEXITCODE
+    $seconds = [math]::Round($wait.Elapsed.TotalSeconds, 1)
+    Stop-Fakes
+    $saved = "$(Get-Text "$o\result.json")"
+    Test-Case 'output held open by a leftover process' ($code -eq 0 -and $report -match '^agy run: status=SUCCESS exit=0 ' -and $report -match '(?m)^note: agy''s output stayed open' -and
+        $report -match 'PROMPT: SPAWNTALK q' -and $saved.Contains('a line before the result') -and $saved.Contains('an earlier line with both keys') -and
+        $saved.Contains('text with no line end') -and $saved.Contains('lines after agy exited') -and $seconds -lt 20) "exit=$code after $seconds s; result.json: $((@($saved -split '\r?\n' | Where-Object { $_ }) | ForEach-Object { $_.Substring(0, [math]::Min(40, $_.Length)) }) -join ' | ')"
+    $j = @(& $Script 'SPAWNTALK q' -WorkDir $work -OutDir (New-OutDir) -Json); $code = $LASTEXITCODE
+    Stop-Fakes
+    $parsed = $null; try { $parsed = $j[0] | ConvertFrom-Json } catch { }
+    Test-Case 'json beside other output' ($code -eq 0 -and $j.Count -eq 1 -and $parsed.status -eq 'SUCCESS' -and $parsed.response -match 'PROMPT: SPAWNTALK q') "exit=$code lines=$($j.Count) status=$($parsed.status)"
+    # With a schema, the answer is still agy's structured_output exactly as written, taken from agy's line alone.
+    $o = New-OutDir
+    $report = (& $Script 'SPAWNTALK q' -WorkDir $work -OutDir $o -Schema $schemaText) -join "`n"
+    Stop-Fakes
+    $answer = ($report -split '----- answer -----\r?\n', 2)[1]
+    Test-Case 'schema answer beside other output' ($answer -ceq $expected -and (Get-Text "$o\response.md") -ceq $expected) "answer=$answer"
+
+    # Stopping the pipeline, which is what Ctrl+C does, ends agy at once together with the processes it started, and
+    # does so even while agy has not read a large prompt yet.
+    $stopCases = [ordered]@{
+        'stop ends agy and its children' = @{ Prompt = 'SPAWN SLEEP q'; File = $null; Delay = $null; Count = 2 }
+        'stop while the prompt waits'    = @{ Prompt = $null; File = "$briefs\big-1.md"; Delay = '15000'; Count = 1 }
+    }
+    foreach ($name in $stopCases.Keys) {
+        $c = $stopCases[$name]
+        Stop-Fakes   # counting starts from none
+        $env:FAKE_AGY_READ_DELAY_MS = $c.Delay
+        $ps = [PowerShell]::Create()
+        try {
+            $null = $ps.AddCommand($Script).AddParameter('WorkDir', $work).AddParameter('OutDir', (New-OutDir))
+            if ($c.File) { $null = $ps.AddParameter('PromptFile', @($c.File)) } else { $null = $ps.AddParameter('Prompt', $c.Prompt) }
+            $null = $ps.BeginInvoke()
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            while (@(Get-Process -Name $fakeName -ErrorAction SilentlyContinue).Count -lt $c.Count -and $wait.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 50 }
+            $started = @(Get-Process -Name $fakeName -ErrorAction SilentlyContinue).Count -eq $c.Count
+            Start-Sleep -Milliseconds 300
+            $wait.Restart()
+            $stopped = $ps.BeginStop($null, $null).AsyncWaitHandle.WaitOne(5000)
+            $stopMs = $wait.ElapsedMilliseconds
+            $left = Wait-NoFake
+            Test-Case $name ($started -and $stopped -and $left -eq 0) "started=$started stopped=$stopped after $stopMs ms, left=$left"
+        } finally {
+            $env:FAKE_AGY_READ_DELAY_MS = $null
+            Stop-Fakes
+            $ps.Dispose()
+        }
     }
 
-    # T15 without -OutDir, run folders in %TEMP%\agy-runs from more than a week ago go; everything else stays.
+    # Without -OutDir, run folders in %TEMP%\agy-runs from more than a week ago go, an eight-day-old one included;
+    # everything else stays, six-day-old and hour-old runs included.
     $tmp = Join-Path $t 'tmp'
     $savedTmp, $savedTemp = $env:TMP, $env:TEMP
     $env:TMP = $tmp; $env:TEMP = $tmp
     try {
         $root = Join-Path $tmp 'agy-runs'
-        $old = (Get-Date).AddDays(-10)
+        $old = (Get-Date).AddDays(-10); $hour = (Get-Date).AddHours(-1)
+        $six = (Get-Date).AddDays(-6); $eight = (Get-Date).AddDays(-8)
         $stamp = $old.ToString('yyyyMMdd-HHmmss')
         $cases = [ordered]@{   # name = last change, kept?
             "$stamp-aaaaaa" = $old, $false
             "$stamp-bbbbbb" = (Get-Date), $true
             ((Get-Date).ToString('yyyyMMdd-HHmmss') + '-cccccc') = $old, $true
+            ($hour.ToString('yyyyMMdd-HHmmss') + '-dddddd') = $hour, $true
+            ($six.ToString('yyyyMMdd-HHmmss') + '-eeeeee') = $six, $true
+            ($eight.ToString('yyyyMMdd-HHmmss') + '-ffffff') = $eight, $false
             "$stamp-zzzzzz" = $old, $true
             'notes' = $old, $true
         }
@@ -155,11 +469,35 @@ try {
         $env:TMP = $savedTmp; $env:TEMP = $savedTemp
     }
 
+    if ($Slow) {
+        # An agy that outlives -TimeoutMinutes 1 and the 3 minutes' grace is killed with the process it started: exit
+        # code 124, about 4 minutes in.
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        try { $report = (& $Script 'SPAWN HANG q' -WorkDir $work -OutDir (New-OutDir) -TimeoutMinutes 1) -join "`n"; $code = $LASTEXITCODE }
+        catch { $report = "threw: $($_.Exception.Message)"; $code = $null }
+        $seconds = [int]$wait.Elapsed.TotalSeconds
+        $left = Wait-NoFake
+        Test-Case 'hard limit kills agy' ($code -eq 124 -and $report -match '^agy run: status=none exit=124 ' -and $report -match 'was killed' -and $seconds -ge 235 -and $seconds -le 300 -and $left -eq 0) "exit=$code after $seconds s, left=$left"
+    }
+
     $results
     $fails = @($results | Where-Object { $_ -like 'FAIL*' }).Count
     "--- $($results.Count - $fails) passed, $fails failed ($Script)"
 } finally {
-    $env:AGY_EXE = $savedAgyExe
-    Remove-Item -LiteralPath $t -Recurse -Force -ErrorAction SilentlyContinue
+    $env:AGY_EXE = $savedEnv.AGY_EXE
+    $env:FAKE_AGY_READ_DELAY_MS = $savedEnv.FAKE_AGY_READ_DELAY_MS
+    $env:FAKE_AGY_START_DIR = $savedEnv.FAKE_AGY_START_DIR
+    $env:FAKE_AGY_AWAIT_STARTED = $savedEnv.FAKE_AGY_AWAIT_STARTED
+    # A check that failed half-way can leave a fake running, which would also keep this folder from being removed.
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    while (($stray = @(Get-Process -Name $fakeName -ErrorAction SilentlyContinue)).Count -and $wait.ElapsedMilliseconds -lt 5000) {
+        $stray | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 100
+    }
+    # Windows can hold a file for a moment after the process that used it is gone.
+    for ($try = 0; (Test-Path -LiteralPath $t) -and $try -lt 10; $try++) {
+        Remove-Item -LiteralPath $t -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $t) { Start-Sleep -Milliseconds 200 }
+    }
 }
 exit $fails

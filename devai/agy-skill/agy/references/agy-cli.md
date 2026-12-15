@@ -1,7 +1,9 @@
 # agy CLI notes
 
-Measured with agy 1.5.30 on 2026-12-14, on the Windows 11 machine (PowerShell 7.6) this skill was written on. Check
-`agy --version`; if it has moved on, or this is another machine, re-test anything you rely on here. `agy changelog` holds the release notes (large; search it).
+Measured with agy 1.5.30 on 2026-12-14, on the Windows 11 machine (PowerShell 7.6) this skill was written on; the
+startup errors under "Exit codes and errors" (unknown model, invalid schema, unknown flag) were checked again with
+1.5.31. Check `agy --version`; if it has moved on, or this is another machine, re-test anything you rely on here.
+`agy changelog` holds the release notes (large; search it).
 
 ## Contents
 
@@ -36,7 +38,7 @@ Measured with agy 1.5.30 on 2026-12-14, on the Windows 11 machine (PowerShell 7.
 `agy models` prints `id<TAB>label`. The effort is part of the id: `gemini-4-neon-{low,medium,high,xhigh}`,
 `gemini-4-carbon-{low,medium,high}`, `gemini-4-hydrogen-{low,medium,high,xhigh}`, plus orchestrators and Claude
 models. The saved default on the test machine is "Gemini 4 Neon (XHigh)", but the script always passes `--model`.
-`agy -p "/effort"` reports `xhigh` with `low` to `xhigh` available, so this model has no `max`. An unknown `--model` fails at startup instead of falling back.
+`agy -p "/effort"` reports `xhigh` with `low` to `xhigh` available, so this model has no `max`. An unknown `--model` fails at startup instead of falling back (exit 1, with a JSON result whose `status` is `ERROR`).
 
 ## Print mode: passing the prompt
 
@@ -44,7 +46,8 @@ models. The saved default on the test machine is "Gemini 4 Neon (XHigh)", but th
   `--model` as the prompt and exits 2 with an explanation. `-p -` sends a literal `-`. `-p=` is an empty-prompt error.
 - With no `-p` and the prompt piped to stdin, agy runs headless and reads the whole prompt from stdin. This is what
   `Invoke-Agy.ps1` does (UTF-8 in and out; Chinese and symbols such as `✓` survive).
-- Any empty-string argument is rejected (`unexpected argument ""`, exit 2).
+- An empty positional argument is rejected (`unexpected argument ""`, exit 2). An empty flag value is not:
+  `--conversation ''` is accepted.
 - `--conversation <id>` continues a saved conversation (`num_turns` grows). An empty id silently starts a new one,
   which is why `Invoke-Agy.ps1` refuses an empty `-Conversation`.
 - `--disable-slash-commands` stops a prompt that starts with `/` from being run as a command or skill.
@@ -69,12 +72,25 @@ models. The saved default on the test machine is "Gemini 4 Neon (XHigh)", but th
 
 - 0: the turn finished (it can still carry `denied_actions`).
 - 1: startup error, for example an invalid `--json-schema` (the root must be `"type": "object"`), an unknown
-  `--agent` or model, or an empty prompt.
-- 2: bad command-line usage.
+  `--agent` or model, or an empty prompt. An unknown model still prints a JSON result, with `status: ERROR` and the
+  reason in `error`; an invalid schema prints nothing on stdout, only `Error: invalid --json-schema: ...` on stderr.
+- 2: bad command-line usage, such as `flags provided but not defined: -no-such-flag` on stderr; nothing on stdout.
 - 3: the turn failed on a model or API error, or `--print-timeout` cut it short. stderr then has a line
   `AGY_ERROR: {"short_error":...,"status":...,"retryable":...,"reason":...}`; a timeout gives
   `"status":"DEADLINE_EXCEEDED","reason":"print_timeout"` and `status: ERROR` with an empty or partial answer.
 - Without `--print-timeout`, a headless run has no time limit.
+
+agy prints its result as one line of JSON ending in a newline; even a run that fails at the start (an unknown model)
+gives `status` and `conversation_id`, the latter empty. How `Invoke-Agy.ps1` handles other output:
+
+- When stdout holds no result (no JSON object with `status` and `conversation_id`), it reports `status=none` with the
+  first stderr lines; the full stderr is in `stderr.txt`, and `-Json` prints the stand-in object.
+- A process agy starts (a dev server in `Auto` mode, say) can inherit agy's stdout and stderr. What it writes there,
+  before or after agy's line, is kept in `result.json` with the rest. The report, the answer and `-Json` use agy's
+  own result, the last JSON object with `status` and `conversation_id`, even when that process wrote other text in
+  front of it on the same line.
+- Such a process can also keep the outputs open after agy exits. The run is then collected 5 seconds after agy's
+  exit, with everything agy printed, and a `note` line says so; that process is not stopped.
 
 ## Agent modes in headless runs
 

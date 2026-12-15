@@ -30,14 +30,14 @@
 pwsh -NoProfile -File .\devai\agy-skill\install.ps1 -Test
 ```
 
-脚本依次做这几件事，整个过程约 10 秒：
+脚本依次做这几件事，整个过程约 35 秒，其中回归测试约 30 秒（不带 `-Test` 约 7 秒）：
 
 1. 把 `agy\` 装到 `~\.claude\skills\agy`。装好后两边逐个文件一致，目标里多出的文件不保留；已是最新时什么都不改。
-2. 目标已有其他版本时，旧版整个移到 `~\.claude\skill-backups\agy-<时间>`。备份不放在 `skills` 目录下，免得 Claude Code 把它当成第二个 agy skill。新版先复制到备份目录里核对，无误才换上去；中途出错或被 Ctrl+C 打断时，旧版放回原处，放不回时脚本会说出它在哪。
+2. 目标已有其他版本时，旧版整个移到 `~\.claude\skill-backups\agy-<时间>-<随机>`。备份不放在 `skills` 目录下，免得 Claude Code 把它当成第二个 agy skill。新版先复制到备份目录里核对，无误才换上去，换上后再核对一次；中途出错或被 Ctrl+C 打断时，撤掉放了一半的新版，把旧版放回原处，放不回时脚本会说出它在哪。
 3. 检查能否找到 agy、是否已登录、账号能否用默认模型。缺什么只提示，不中断。
-4. 带 `-Test` 时，对装好的封装脚本跑回归测试，19 项都要 PASS；有不通过的，脚本以退出码 1 结束。
+4. 带 `-Test` 时，对装好的封装脚本跑回归测试，63 项都要 PASS；有不通过的，脚本以退出码 1 结束。
 
-装好后新开的 Claude Code 会话即可使用，已打开的会话通常也会自动读到新版本。`-Destination` 可以换安装目录。`~\.claude\skills\agy` 是指向别处的链接时，脚本不处理，会报错退出。
+装好后新开的 Claude Code 会话即可使用，已打开的会话通常也会自动读到新版本。`-Destination` 可以换安装目录，但不能为空或只有空格，也不能是盘符或共享的根目录。目标是空目录时直接换掉，不留备份。旧版里有文件正被占用（例如有终端停在这个目录里）时，安装报错退出，旧版留在原处，关掉占用后重跑即可。以下情况脚本不处理，报错退出：`~\.claude\skills\agy` 是指向别处的链接；目标目录里有内容却没有 `SKILL.md`（多半是 `-Destination` 写错了，脚本不把这样的目录移走）。
 
 ## 建议一起带到新电脑的设置
 
@@ -52,7 +52,7 @@ pwsh -NoProfile -File .\devai\agy-skill\install.ps1 -Test
 
 ## 验证
 
-- 回归测试（不耗配额，约 2 秒）：`pwsh -NoProfile -File .\devai\agy-skill\tests\run-fake-tests.ps1` 测仓库里的副本；加上 `-Script "$HOME\.claude\skills\agy\scripts\Invoke-Agy.ps1"` 测已安装的副本。临时文件都放在 `%TEMP%` 下的新目录里，测完删除。
+- 回归测试（不耗配额，约 30 秒）：`pwsh -NoProfile -File .\devai\agy-skill\tests\run-fake-tests.ps1` 测仓库里的副本；加上 `-Script "$HOME\.claude\skills\agy\scripts\Invoke-Agy.ps1"` 测已安装的副本。再加 `-Slow` 会多测一项硬性时限：假 agy 一直不退出，看封装脚本是否在 `-TimeoutMinutes` 加 3 分钟后连同它启动的进程一起结束，并返回 124，整个测试约 4 分钟。临时文件都放在 `%TEMP%` 下的新目录里，测完删除。
 - 真实调用一次（用少量配额，约 10 秒）：
 
   ```powershell

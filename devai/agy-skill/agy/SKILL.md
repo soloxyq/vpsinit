@@ -33,8 +33,10 @@ From the Bash tool, go through pwsh:
 `pwsh -NoProfile -File "$USERPROFILE/.claude/skills/agy/scripts/Invoke-Agy.ps1" -WorkDir 'D:\repo' -PromptFile 'C:\...\agy-brief.md'`.
 `-File` hands each argument over as plain text: `'a.md,b.md'` stays one file name, and an inline question that
 starts with `-` is taken for a parameter name unless it follows `-Prompt`. For several briefs or folders, use
-`-Command` with a PowerShell list, ending in `exit \$LASTEXITCODE`, or pwsh turns every failure into exit code 1:
-`pwsh -NoProfile -Command "& '$USERPROFILE/.claude/skills/agy/scripts/Invoke-Agy.ps1' -WorkDir 'D:\repo' -PromptFile 'C:\...\a.md','C:\...\b.md'; exit \$LASTEXITCODE"`.
+`-Command` with a PowerShell list. Start it with `\$ErrorActionPreference = 'Stop'` and end it with
+`exit \$LASTEXITCODE`: without the first, a mistyped parameter or script path comes back as exit code 0; without
+the second, every failure comes back as 1:
+`pwsh -NoProfile -Command "\$ErrorActionPreference = 'Stop'; & '$USERPROFILE/.claude/skills/agy/scripts/Invoke-Agy.ps1' -WorkDir 'D:\repo' -PromptFile 'C:\...\a.md','C:\...\b.md'; exit \$LASTEXITCODE"`.
 
 Write the brief to a UTF-8 file first (Write tool) and pass `-PromptFile`: no quoting trouble, no command-line
 length limit, and the brief stays on disk. A one-line question can go inline as the first argument instead.
@@ -51,9 +53,10 @@ saved: C:\Users\...\AppData\Local\Temp\agy-runs\20261214-160501-3fa2c1
 ```
 
 Extra lines appear only when relevant: `finished_reason`, `error`, `denied` (actions agy was refused), `stderr`
-notices and a `hint` on what to do next. The saved folder holds `prompt.md`, `result.json` (agy's raw JSON),
-`response.md` and `stderr.txt`. Folders in `%TEMP%\agy-runs` older than a week are deleted at the next run, so copy
-anything worth keeping elsewhere.
+notices, a `note` when a process agy started kept its output open after agy exited (the run is then collected 5
+seconds later), and a `hint` on what to do next. The saved folder holds `prompt.md`, `result.json` (agy's raw
+JSON), `response.md` and `stderr.txt`. Folders in `%TEMP%\agy-runs` older than a week are deleted at the next run,
+so copy anything worth keeping elsewhere.
 
 | Parameter | Use |
 |---|---|
@@ -62,18 +65,20 @@ anything worth keeping elsewhere.
 | `-WorkDir` | Folder agy starts in, usually the repository root. Default: the current location. |
 | `-Access ReadOnly\|Edit\|Auto` | What agy may do (next section). Default `ReadOnly`. |
 | `-AddDir` | Extra folders it should see, such as one holding a diff you prepared. |
-| `-ProtectDir` | Existing folders its file tools must not write, for `Edit` and `Auto`; `ReadOnly` ignores it. |
+| `-ProtectDir` | Existing folders its file tools must not write, for `Edit` and `Auto`, where an empty entry is an error, so a variable that came out empty cannot drop the protection unnoticed. `ReadOnly` ignores it. |
 | `-Schema` | JSON schema, inline or a file, with `"type": "object"` at the root. The answer is then that JSON. |
 | `-Conversation` | Continue an earlier run with its context, using the id from its report. One brief only. |
 | `-TimeoutMinutes` | 1 to 240, default 20. agy then stops and returns what it has, with exit code 3; if it is still running 3 minutes later, it is killed (exit code 124). |
 | `-Model` | Default `gemini-4-neon-xhigh`; `gemini-4-neon-high` is quicker. `agy models` lists the rest. |
 | `-OutDir` | Where to save the run, instead of a new folder under `%TEMP%\agy-runs`. The script never deletes it. |
-| `-Json` | Print agy's JSON result instead of the report: one line, or one `<label><TAB><json>` line per brief. When agy printed no JSON, `{"exit_code":…,"stdout":…,"stderr":…}` stands in for it. |
+| `-Json` | Print agy's JSON result instead of the report: one line, or one `<label><TAB><json>` line per brief. When agy printed no result or could not be found, `{"exit_code":…,"stdout":…,"stderr":…}` stands in for it. |
 
 Exit codes: 0 finished, 1 startup error (bad schema, unknown model), 2 bad arguments, 3 model or API failure or
-timeout, 124 killed at the hard limit, 127 agy not found; with several briefs, the highest. The script's own checks
-(a missing file or folder, an empty brief or conversation id) throw before agy starts. A failed run does not stop
-the commands after it in the same tool call, so read the report's `status=` line before relying on what follows.
+timeout, 124 killed at the hard limit, 127 agy not found; with several briefs, the code furthest from 0, so a crash
+(a negative code) is not hidden behind a success. The script's own checks (a missing file or folder, an empty
+brief or conversation id, an empty `-ProtectDir` entry with `Edit` or `Auto`) throw before agy starts. A failed
+run does not stop the commands after it in the same tool call, so read the report's `status=` line before relying
+on what follows.
 
 ## Access levels
 
@@ -110,6 +115,7 @@ git -C "$env:TEMP\agy-wt\task" add -A     # staged, so a later `git diff` shows 
 Run agy there in a tool call of its own, in the background when it may take minutes:
 
 ```powershell
+$agy = "$HOME\.claude\skills\agy\scripts\Invoke-Agy.ps1"
 & $agy -WorkDir "$env:TEMP\agy-wt\task" -Access Edit -ProtectDir 'D:\repo' -PromptFile "$env:TEMP\agy-brief.md"
 ```
 
@@ -141,15 +147,15 @@ agy starts from nothing. Brief it like a capable colleague who has never seen th
    findings, a few lines each"): left alone, three XHigh reviews came back at about 44k tokens, all of which you
    then have to read.
 
-agy loads the user's `~/.gemini/GEMINI.md` as rules it "MUST ALWAYS FOLLOW WITHOUT ANY EXCEPTION", ahead of any
-other instruction. The user's rules require Chinese for every reply, for its thinking and for task lists. So agy
-answers in Chinese, and you read the Chinese answer. The file is per machine: if answers come back in another
-language, read it to see what applies. Do not ask it for another language: that sets the brief against those
-rules and only costs reasoning tokens. When you will parse the result, use `-Schema`: the keys come from your schema
-and free text stays Chinese. Give an `enum` for any value you will match on; without one, a severity asked for in
-one word came back as `critical`. The same rules ask for a plan and a review before any coding, but that did not
-hold up a fully specified edit: in testing, agy made it directly whether or not the brief said it was approved. For
-an open-ended change, say whether you want it made or want a plan back.
+agy loads the user's `~/.gemini/GEMINI.md`, when the machine has one, as rules it "MUST ALWAYS FOLLOW WITHOUT ANY
+EXCEPTION", ahead of any other instruction. The user's rules require Chinese for every reply, for its thinking and
+for task lists. So agy answers in Chinese, and you read the Chinese answer. The file is per machine: if answers
+come back in another language, read it to see what applies. Do not ask it for another language: that sets the
+brief against those rules and only costs reasoning tokens. When you will parse the result, use `-Schema`: the keys
+come from your schema and free text stays Chinese. Give an `enum` for any value you will match on; without one, a
+severity asked for in one word came back as `critical`. The same rules ask for a plan and a review before any
+coding, but that did not hold up a fully specified edit: in testing, agy made it directly whether or not the brief
+said it was approved. For an open-ended change, say whether you want it made or want a plan back.
 
 A review brief, for example:
 
@@ -174,12 +180,13 @@ Pass several brief files to one call and they run in parallel, one agy process e
 `-Access` and other options:
 
 ```powershell
+$agy = "$HOME\.claude\skills\agy\scripts\Invoke-Agy.ps1"
 & $agy -WorkDir 'D:\repo' -PromptFile "$env:TEMP\review-runtime.md", "$env:TEMP\review-tests.md", "$env:TEMP\review-docs.md"
 ```
 
 The output starts with an `agy batch:` line (exit code and time per brief), then one `===== <brief name> =====`
 block per brief, each with its own report and answer; each run is saved in a subfolder named after its brief. The
-exit code is the highest of the runs. Runs that need different options can go in separate tool calls sent in the
+exit code is the one furthest from 0. Runs that need different options can go in separate tool calls sent in the
 same message, each with `run_in_background`. Do not start this script from several `ForEach-Object -Parallel`
 runspaces of one PowerShell process: PowerShell's parameter caches are not thread-safe there and the calls fail
 with "An item with the same key has already been added".

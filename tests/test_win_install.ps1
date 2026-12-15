@@ -28,16 +28,14 @@ function Restart-Service($Name, [switch]$Force) {
     if ($sim.FailRestart) { throw 'Simulated restart failure' }
 }
 function Stop-Service { throw 'Unexpected Stop-Service' }
-function Get-Process($Name) {
-    if ($Name -ne 'xq-tun-run') { throw "Unexpected process query $Name" }
-    if ($sim.LauncherRunning) { [pscustomobject]@{Path=$exe} }
-}
 function Stop-Process($InputObject, [switch]$Force) {
     if ($InputObject -ne $fakeTray) { throw 'Unexpected Stop-Process' }
     if ($sim.SaveDuringInstall) { [IO.File]::AppendAllText($config, ' ') }
     $events.Add('StopTray')
 }
 function Start-Process($FilePath, $ArgumentList, $Verb, $WindowStyle, [switch]$Wait, [switch]$PassThru) {
+    # Every caller reads the exit code, which the real cmdlet returns only with -PassThru.
+    if (-not $PassThru) { throw "Start-Process without -PassThru: $FilePath" }
     if ($FilePath -eq "$PSHOME\pwsh.exe" -and $Verb -eq 'RunAs') {
         $file = $ArgumentList.IndexOf('-File') + 1
         if ($ArgumentList[$file].Trim('"') -ne (Join-Path $root 'install-admin.ps1')) { throw 'Unexpected UAC helper' }
@@ -54,11 +52,16 @@ function Start-Process($FilePath, $ArgumentList, $Verb, $WindowStyle, [switch]$W
         }
     }
     if ($FilePath -ne 'msiexec.exe') { throw "Unexpected process $FilePath" }
+    # The elevated helper starts in System32, so a relative package path would point there.
+    if ($ArgumentList -notmatch '^/i "([^"]+)"' -or -not [IO.Path]::IsPathFullyQualified($Matches[1])) {
+        throw "Relative MSI path: $ArgumentList"
+    }
     if ($ArgumentList -match 'ProxiFyre-') {
         $events.Add('MSI')
         if ($sim.MsiDeletes) { [IO.File]::Delete($config) } else { [IO.File]::WriteAllText($config, 'MSI defaults') }
+        if ($sim.MsiLocksConfig) { [IO.File]::SetAttributes($config, 'ReadOnly') }
         if ($sim.MsiStops) { $sim.Service = 'Stopped' }
-        return [pscustomobject]@{ExitCode=$sim.MsiExit}
+        return [pscustomobject]@{ExitCode=$sim.MsiExit} | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { } -PassThru
     }
     [pscustomobject]@{ExitCode=0}
 }
@@ -81,7 +84,9 @@ function Get-Item($LiteralPath) {
 function Test-XqInstall($label, $params, $expected, $errorPattern) {
     $events.Clear()
     $failure = $null
-    try { & $installer -CacheDir $cache @params 6>$null }
+    $splat = @{CacheDir=$cache}
+    foreach ($key in $params.Keys) { $splat[$key] = $params[$key] }
+    try { & $installer @splat 6>$null }
     catch { $failure = $_.Exception.Message }
     if (($events -join ',') -ne $expected -or ($errorPattern -and $failure -notmatch $errorPattern) -or
         ($failure -and -not $errorPattern)) {
@@ -127,15 +132,17 @@ function xq_wintun { $events.Add('Status') }
     [IO.File]::WriteAllText($config, $custom)
     [IO.File]::WriteAllText("$config.bak", 'prior backup')
     [IO.File]::WriteAllText($deployed, 'old script')
-    [IO.File]::Delete($exe)
     $sim.Host = 'proxy.test'
     $sim.Port = 16789
     $sim.Tray = $true
     $sim.Service = 'Running'
-    # A running launcher locks the exe that is about to be recompiled.
-    $sim.LauncherRunning = $true
-    Test-XqInstall 'launcher in use' @{Check=$true} '' '\[TUN\]'
-    $sim.LauncherRunning = $false
+    # A running launcher locks the exe that is about to be recompiled. One started from an elevated window locks it
+    # too, while its process path stays unreadable from here.
+    $lock = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
+    try { Test-XqInstall 'launcher in use' @{Check=$true} '' '\[TUN\]' } finally { $lock.Dispose() }
+    [IO.File]::Delete($exe)
+    # Download again: the packages must also come through the preserved upstream.
+    Get-ChildItem -LiteralPath $cache -Filter '*.msi' | Remove-Item
     Test-XqInstall 'reinstall' @{} 'Probe,StopTray,MSI,Restart,Tray,Status'
     if ([IO.File]::ReadAllText($config) -cne $custom -or [IO.File]::ReadAllText("$config.bak") -ne 'prior backup' -or
         [IO.File]::ReadAllText("$deployed.bak") -ne 'old script' -or (Get-FileHash $deployed).Hash -ne (Get-FileHash $control).Hash) {
@@ -146,6 +153,15 @@ function xq_wintun { $events.Add('Status') }
     $sim.MsiExit = 1603
     Test-XqInstall 'failed MSI' @{} 'Probe,StopTray,MSI,Tray' '1603'
     if ([IO.File]::ReadAllText($config) -cne $custom) { throw 'MSI failure lost settings' }
+    # A relative cache folder: neither .NET nor the elevated helper uses the PowerShell location.
+    Push-Location -LiteralPath $root
+    try { Test-XqInstall 'relative cache' @{CacheDir='packages'} 'Probe,StopTray,MSI,Tray' '1603' } finally { Pop-Location }
+    # When writing the settings back fails too, both causes must be reported.
+    $sim.MsiLocksConfig = $true
+    Test-XqInstall 'failed MSI and restore' @{} 'Probe,StopTray,MSI,Tray' '恢复.*1603'
+    $sim.MsiLocksConfig = $false
+    [IO.File]::SetAttributes($config, 'Normal')
+    [IO.File]::WriteAllText($config, $custom)
     $sim.MsiExit = 0
     $sim.MsiDeletes = $true
     $sim.MsiStops = $true
@@ -153,7 +169,65 @@ function xq_wintun { $events.Add('Status') }
     if ([IO.File]::ReadAllText($config) -cne $custom) { throw 'Config removed by MSI was not restored' }
     $sim.MsiDeletes = $false
     $sim.MsiStops = $false
-    Write-Output 'PASS preserve custom endpoint, launcher in use, missing launcher, script backup, option conflicts and MSI recovery'
+
+    # Ctrl+C while the MSI runs: msiexec keeps running, and a stop that interrupts a command skips catch blocks and runs
+    # only finally blocks. Run the helper in its own runspace, with stand-ins for every system command it reaches. A
+    # hidden pwsh plays msiexec: it overwrites the settings only after the test has pressed Ctrl+C.
+    $go = Join-Path $root 'msi-go'
+    $standIn = Join-Path $root 'msi-stand-in.ps1'
+    [IO.File]::WriteAllText($standIn, @'
+param($Go, $Config)
+for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Go); $i++) { Start-Sleep -Milliseconds 20 }
+[IO.File]::WriteAllText($Config, 'MSI defaults')
+'@)
+    $state = [hashtable]::Synchronized(@{})
+    $helper = [powershell]::Create().AddScript({
+        param($Admin, $Config, $State, $Hash, $Launcher, $StandIn, $Go)
+        function Get-Service { }
+        function Start-Service { throw 'Unexpected Start-Service' }
+        function Restart-Service { throw 'Unexpected Restart-Service' }
+        function Stop-Service { throw 'Unexpected Stop-Service' }
+        function Start-Process($FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThru) {
+            if (-not $PassThru) { throw "Start-Process without -PassThru: $FilePath" }
+            if ($ArgumentList -notmatch 'ProxiFyre-') { return [pscustomobject]@{ExitCode=0} }
+            $msi = Microsoft.PowerShell.Management\Start-Process -FilePath "$PSHOME\pwsh.exe" -WindowStyle Hidden -PassThru `
+                -ArgumentList "-NoProfile -NonInteractive -File `"$StandIn`" -Go `"$Go`" -Config `"$Config`""
+            $State.Msi = $msi
+            # Like the real cmdlet, -Wait gives way to Ctrl+C at once and leaves the process running.
+            if ($Wait) { while (-not $msi.HasExited) { Start-Sleep -Milliseconds 20 } }
+            $msi
+        }
+        & $Admin -WinpkPath 'C:\packages\winpk.msi' -PfPath 'C:\packages\ProxiFyre-2.10.0-win-x64.msi' `
+            -LauncherPath $Launcher -Endpoint 'proxy.test:16789' -OriginalHash $Hash
+    }).AddParameters(@{
+        Admin = (Join-Path $root 'install-admin.ps1'); Config = $config; State = $state
+        Hash = (Get-FileHash -LiteralPath $config).Hash; Launcher = $exe; StandIn = $standIn; Go = $go
+    })
+    try {
+        $run = $helper.BeginInvoke()
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $state.Msi -and -not $run.IsCompleted -and $clock.ElapsedMilliseconds -lt 20000) {
+            Start-Sleep -Milliseconds 20
+        }
+        if (-not $state.Msi) { throw "Interrupted MSI case did not start: $($helper.InvocationStateInfo.Reason)" }
+        # Let the helper reach its wait for the MSI and press Ctrl+C. Only then may the MSI overwrite the settings.
+        Start-Sleep -Milliseconds 1000
+        $stop = $helper.BeginStop($null, $null)
+        Start-Sleep -Milliseconds 500
+        [IO.File]::WriteAllText($go, '')
+        if (-not $stop.AsyncWaitHandle.WaitOne(20000) -or -not $state.Msi.WaitForExit(20000)) {
+            throw 'Interrupted MSI case did not finish'
+        }
+        $helper.EndStop($stop)
+        if ($helper.InvocationStateInfo.State -ne 'Stopped') {
+            throw "Ctrl+C case ended as $($helper.InvocationStateInfo.State): $($helper.InvocationStateInfo.Reason)"
+        }
+    } finally {
+        if ($state.Msi -and -not $state.Msi.HasExited) { try { $state.Msi.Kill() } catch { } }
+        $helper.Dispose()
+    }
+    if ([IO.File]::ReadAllText($config) -cne $custom) { throw 'Ctrl+C during the MSI lost settings' }
+    Write-Output 'PASS preserve custom endpoint and download proxy, launcher in use, missing launcher, script backup, option conflicts, relative cache and MSI recovery after failure and Ctrl+C'
 
     [IO.File]::WriteAllText((Join-Path $pfDir 'ProxiFyre.exe'), '')
     $before = [IO.File]::GetLastWriteTimeUtc($config)

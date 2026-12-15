@@ -376,7 +376,7 @@ namespace XqWinTunTray
                 return;
             }
 
-            ProbeResult up = ConfigHelper.ProbeLocalCapabilities(host, port, 2000);
+            ProbeResult up = ConfigHelper.ProbeForShell(host, port);
             if (!up.Socks5Tcp || !up.UdpAssociate)
             {
                 MessageBox.Show(
@@ -2301,7 +2301,13 @@ namespace XqWinTunTray
             return true;
         }
 
-        public static ProbeResult ProbeLocalCapabilities(string host, int port, int timeoutMs)
+        // 打开终端前只看 SOCKS5 TCP 与 UDP ASSOCIATE。这次探测在 UI 线程上，跳过用不到的 HTTP 混合端口探测。
+        public static ProbeResult ProbeForShell(string host, int port)
+        {
+            return ProbeLocalCapabilities(host, port, 2000, false);
+        }
+
+        public static ProbeResult ProbeLocalCapabilities(string host, int port, int timeoutMs, bool probeHttp = true)
         {
             ProbeResult res = new ProbeResult();
             try
@@ -2317,8 +2323,8 @@ namespace XqWinTunTray
             {
                 res.Error = ex.Message;
             }
-            // 连不上或不是 SOCKS5 时不再探测；UDP ASSOCIATE 失败不影响 HTTP 混合端口的判断。
-            if (!res.Socks5Tcp) return res;
+            // 调用方不需要、连不上或不是 SOCKS5 时不再探测；UDP ASSOCIATE 失败不影响 HTTP 混合端口的判断。
+            if (!res.Socks5Tcp || !probeHttp) return res;
 
             // 轻量探测同一端口是否支持 HTTP 代理 (混合端口 vs 纯 SOCKS5)
             int httpTimeout = Math.Min(timeoutMs, 1000);

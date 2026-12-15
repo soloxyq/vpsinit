@@ -496,6 +496,7 @@ class XqCodexUpdateTests(unittest.TestCase):
         for err in (
             "socket error: Bearer\r\nPRIVATE_VALUE",
             "proxy https:\r\n//user:\r\n  PRIVATE_VALUE@example.invalid/ failed: 407",
+            "proxy 502https:\r\n//user:PRIVATE_VALUE@example.invalid/ failed",
             "GET https://releases.example.invalid/very/long/download/\r\n  subpath/file?\r\n  sig=PRIVATE_VALUE",
             "GET https://releases.example.invalid/dl/manifest.json?\r\n  PRIVATE_VALUE",
             "GET latest.json?\r\nsig=PRIVATE_VALUE",

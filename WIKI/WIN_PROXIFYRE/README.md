@@ -82,8 +82,9 @@ if (Test-Path -LiteralPath "$env:LOCALAPPDATA\xq-wintun\xq_wintun.ps1" -PathType
 ## 重装与重置
 
 - 直接重跑 `install.ps1` 默认保留已有 `app-config.json` 和 `.bak`，沿用配置中的上游进行预检和下载。已经运行的服务无需为脚本更新而重启。配置中的目标路径仍须匹配当前用户。
-- 安装器每次都会重新编译启动壳。先退出所有 `[TUN]` 终端及经 `xq_wintun run`、`start` 启动的程序，否则预检会停止。
+- 安装器每次都会重新编译启动壳。先退出所有 `[TUN]` 终端及经 `xq_wintun run`、`start` 启动的程序（包括以管理员身份打开的），否则预检会停止。
 - 现有配置损坏、规则无效或路径不匹配时，安装器在下载和关闭托盘前停止。预检后配置发生变化时请重新执行安装。
+- 升级 ProxiFyre 时，MSI 覆盖或删除了已有配置，或者安装失败，都会写回原配置。MSI 开始后不会因 Ctrl+C 停止：在管理员窗口中按 Ctrl+C，安装器会等 MSI 结束、写回配置后才停下；在普通窗口中按 Ctrl+C，只是安装器提前返回，隐藏的提权窗口仍会把安装做完。
 - **只有明确需要重建规则时才加 `-ResetConfig`**。这会将原文件备份到同目录的 `app-config.json.bak`，替换上一次备份，再按默认规则重建。已有配置时，指定 `-ProxyHost` 或 `-ProxyPort` 也必须加 `-ResetConfig`。仅修改出口可用托盘设置。
 - 重置时运行中的服务重载一次，已停止的服务仅在指定 `-StartService` 时启动。重载失败请检查服务状态和备份，新文件可能已写入，安装器不会自动回滚。
 
@@ -180,7 +181,7 @@ pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\uninstall.ps1 -RemoveDriver -
 
 在仓库根目录使用 PowerShell 7.3 或更高版本运行[离线测试](../../tests/test_win_proxifyre.ps1)。测试模拟服务，在临时目录编译启动壳与状态托盘，检查服务开关、地区会话和提示符、父窗口环境恢复以及批处理和原生命令的参数传递。[托盘行为测试](../../tests/test_win_tray.cs)与 PowerShell 共用配置样例，核对两端的校验结果，并检查端口、配置修复、列表编辑和启动壳保护等行为；还会用真实 `pwsh` 执行右键子菜单拼出的命令行（脚本路径含空格、直单引号和 `‘ ’ ‚ ‛` 等弯单引号），核对地区参数、环境变量清理和脚本版本标记。
 
-[安装回归](../../tests/test_win_install.ps1) 在临时目录执行安装脚本，用替身模拟下载、MSI、托盘和服务操作，检查配置保留、重置、备份与失败恢复。[SOCKS5 回归](../../tests/test_win_socks.ps1) 在本机回环上测试分段响应、截断、超时以及 CONNECT 后的数据边界，不访问公网。
+[安装回归](../../tests/test_win_install.ps1) 在临时目录执行安装脚本，用替身模拟下载、MSI、托盘和服务操作，检查配置保留、重置、备份，以及 MSI 失败或被 Ctrl+C 中断后的恢复。[SOCKS5 回归](../../tests/test_win_socks.ps1) 在本机回环上测试分段响应、截断、超时、HTTP 混合端口判断以及 CONNECT 后的数据边界，不访问公网。
 
 托盘启动部分模拟服务和进程，检查以下情况：
 - `ui` 在托盘已运行时直接唤醒，其他命令什么都不做；

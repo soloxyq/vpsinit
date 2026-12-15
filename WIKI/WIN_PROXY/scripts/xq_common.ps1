@@ -115,8 +115,9 @@ function xq_codex_update {
         $text = $Message -replace '\x1b\[[0-?]*[ -/]*[@-~]', ''
         $wrap = '(?:[ \t]*[\r\n]\s*)'
         # 长 URL 可能在 :// 内部、用户信息或路径与 ? 之间多次折行。保留普通词间空格和普通问句。
-        # 每段只有一种切分方式（[^/?\s] 与折行互斥），避免长主机名触发指数回溯；scheme 只从一串字符的开头匹配。
-        $text = $text -replace "(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]*):${wrap}?/${wrap}?/", '$1://'
+        # 每段只有一种切分方式（[^/?\s] 与折行互斥），避免长主机名触发指数回溯；scheme 只从一串字符的开头匹配，
+        # 串首的数字和 +.-（如 502https:）一并接回。
+        $text = $text -replace "(?<![a-zA-Z0-9+.-])([0-9+.-]*[a-zA-Z][a-zA-Z0-9+.-]*):${wrap}?/${wrap}?/", '$1://'
         $text = $text -replace "://${wrap}?[^/?\s]+(?:${wrap}[^/?\s]+)*${wrap}?@", '://[已脱敏]@'
         $text = $text -replace "(?s)(/(?:${wrap})?[^\s/?]*\?)[ \t]*[\r\n].*", '$1[已脱敏]'
         $text = $text -replace '(?s)\?[ \t]*[\r\n]\s*[a-zA-Z0-9_.%-]+=.*', '?[已脱敏]'

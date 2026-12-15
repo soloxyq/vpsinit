@@ -172,8 +172,9 @@ internal static class TrayTests
                     }
                     return 0;
                 }
-                var result = args[3] == "reject"
-                    ? ConfigHelper.ProbeSocks5AndEgress("127.0.0.1", port, timeout)
+                // "shell" is the terminal menu's own probe, with its fixed 2000 ms timeout instead of <timeout>.
+                var result = args[3] == "reject" ? ConfigHelper.ProbeSocks5AndEgress("127.0.0.1", port, timeout)
+                    : args[3] == "shell" ? ConfigHelper.ProbeForShell("127.0.0.1", port)
                     : ConfigHelper.ProbeLocalCapabilities("127.0.0.1", port, timeout);
                 Console.WriteLine(serializer.Serialize(result));
                 return 0;

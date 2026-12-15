@@ -32,6 +32,9 @@ $serve = {
             if ($step -eq 'http') {
                 if ([Text.Encoding]::ASCII.GetString((Read-Request 7)) -ne 'CONNECT') { throw 'Missing HTTP probe' }
                 $stream.Write([Text.Encoding]::ASCII.GetBytes('HTTP/1.1 502'))
+                # Read the rest of the request until the probe hangs up. Closing with unread data resets the
+                # connection, and the probe could lose the reply.
+                try { while ($stream.ReadByte() -ge 0) { } } catch { }
                 continue
             }
             if (((Read-Request 3) -join ',') -ne '5,1,0') { throw "Invalid $step greeting" }
@@ -77,10 +80,13 @@ function Test-SocksReply($case, [bool]$tray) {
     $port = $listener.LocalEndpoint.Port
     $job = Start-ThreadJob -ScriptBlock $serve -ArgumentList $listener,$case,$tray
     $timeout = if ($case.Slow -or $case.Silent) { 350 } else { 3000 }
+    # A silent proxy: the PowerShell probe gives up after about 360 ms. The tray waits 350 ms for UDP ASSOCIATE, then
+    # 350 ms for the unanswered HTTP probe, and its process needs time to start.
+    $silentMin, $silentLimit = if ($tray) { 650, 2000 } else { 300, 900 }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     try {
         if ($tray) {
-            $mode = if ($case.Connect) { 'connect' } elseif ($case.Reject) { 'reject' } else { 'local' }
+            $mode = if ($case.Connect) { 'connect' } elseif ($case.Reject) { 'reject' } elseif ($case.Shell) { 'shell' } else { 'local' }
             $result = & $TrayExe --socks $port $timeout $mode | ConvertFrom-Json
             if ($LASTEXITCODE) { throw 'Tray probe failed' }
         } else {
@@ -88,8 +94,10 @@ function Test-SocksReply($case, [bool]$tray) {
         }
         if (-not $result.Socks5Tcp -or $result.UdpAssociate -ne [bool]$case.Relay -or
             (-not $tray -and $result.RelayEndpoint -ne $case.Relay) -or
-            ($tray -and $case.Http -and -not $case.Connect -and -not $result.HttpProxy) -or
-            ($case.Silent -and $clock.ElapsedMilliseconds -gt 2000)) {
+            ($tray -and -not $case.Connect -and [bool]$result.HttpProxy -ne [bool]$case.Http) -or
+            ($case.Silent -and ($clock.ElapsedMilliseconds -lt $silentMin -or $clock.ElapsedMilliseconds -gt $silentLimit)) -or
+            # Nothing accepts a second connection here, so an HTTP probe would still be queued on the listener.
+            ($case.Shell -and $listener.Pending())) {
             throw "Unexpected result for $($case.Name), tray=$tray, $($clock.ElapsedMilliseconds)ms : $($result | ConvertTo-Json -Compress)"
         }
         if (-not (Wait-Job $job -Timeout 4)) { throw "Server timeout for $($case.Name)" }
@@ -118,9 +126,13 @@ foreach ($case in @(
     Test-SocksReply $case $false
     Test-SocksReply $case $true
 }
-Write-Output 'PASS PowerShell and tray split SOCKS5 replies, truncated IPv6, invalid address type and handshake deadline'
+Write-Output 'PASS PowerShell and tray split SOCKS5 replies, truncated IPv6, invalid address type, HTTP mixed port and handshake deadline'
 Test-SocksReply @{Name='rejected CONNECT'; Reply=$v6; Relay='[::1]:3072'; Http=$true; Reject=$true} $true
 Test-SocksReply @{Name='CONNECT'; Reply=[byte[]]($v6 + 42); Split=$true; Connect=$true} $true
+# The tray checks the upstream on its UI thread before it opens a terminal: no HTTP probe there, whether or not
+# UDP ASSOCIATE works.
+Test-SocksReply @{Name='terminal probe'; Reply=$v4; Relay='127.0.0.1:3072'; Shell=$true} $true
+Test-SocksReply @{Name='terminal probe, closed after UDP ASSOCIATE'; Reply=[byte[]]@(); Shell=$true} $true
 
 $closedListener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $closedListener.Start()
@@ -130,4 +142,4 @@ $refused = Test-XqSocks5Upstream -ProxyHost '127.0.0.1' -ProxyPort $closedPort -
 if ($refused.Reachable -or -not $refused.Error -or $refused.Error -match 'One or more errors|Wait') {
     throw "Unwrapped connection error expected, got: $($refused.Error)"
 }
-Write-Output 'PASS tray second authentication, complete SOCKS5 CONNECT before TLS and clean refused error'
+Write-Output 'PASS tray second authentication, complete SOCKS5 CONNECT before TLS, terminal probe without HTTP and clean refused error'

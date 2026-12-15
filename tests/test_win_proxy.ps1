@@ -102,6 +102,8 @@ foreach ($file in 'profile.ps7.ps1', 'xq_common.ps1') {
         QueryWithAt = "GET https://example.invalid?`r`nsig=a@PRIVATE_VALUE"
         WrappedScheme = "https:`r`n//user:PRIVATE_VALUE@example.invalid/"
         WrappedSchemeSlashes = "https:/`r`n  /user:PRIVATE_VALUE@example.invalid/"
+        GluedWrappedScheme = "HTTP 502https:`r`n//user:PRIVATE_VALUE@example.invalid/"
+        GluedWrappedSchemeSlashes = "-https:/`r`n/user:PRIVATE_VALUE@example.invalid/"
         WrappedName = "https://PRIVATE_VALUE`n:user@example.invalid/"
         WrappedPassword = "https://user:`r`n  PRIVATE_VALUE@example.invalid/"
         WrappedSeparator = "https://user:PRIVATE_VALUE`n@example.invalid/"

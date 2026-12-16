@@ -106,7 +106,7 @@ try {
                     supportedAddressFamilies = @("IPv4")
                 }
             )
-            excludes  = @("karingService.exe", "karing.exe", "xray.exe", "v2rayN.exe")
+            excludes  = @("karingService.exe", "karing.exe", "verge-mihomo.exe", "mihomo.exe", "clash-verge.exe", "xray.exe", "v2rayN.exe")
         }
         if (-not $firstInstall) {
             Copy-Item -LiteralPath $destCfg -Destination "$destCfg.bak" -Force

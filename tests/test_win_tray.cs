@@ -3,8 +3,12 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
+using System.Net;
 using System.Net.Sockets;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using XqWinTunTray;
@@ -71,6 +75,24 @@ internal static class TrayTests
               "Unexpected entries after list edits");
         Check(!ConfigHelper.TryRemoveAppFromFirstRule(json, Launcher.ToUpperInvariant(), out edited, out error),
               "Launcher removed");
+
+        // Multi-rule preservation: editing primary rule endpoint or apps must preserve proxies[1..N] intact
+        string slotExe = ConfigHelper.GetRouteLauncherPath(17001, Launcher);
+        var slotRule = new {
+            id = "xq-slot-17001", enabled = true, includeChildren = true, appNames = new[] { slotExe },
+            socks5ProxyEndpoint = "127.0.0.1:17001", supportedProtocols = new[] { "TCP", "UDP" }, supportedAddressFamilies = new[] { "IPv4" }
+        };
+        string multiJson = serializer.Serialize(new {
+            bypassLan = true, proxies = new object[] { rule, slotRule }, excludes = new[] { "keep.exe" }
+        });
+        Check(ConfigHelper.TryReplacePrimaryEndpoint(multiJson, "127.0.0.1:16789", out multiJson, out error),
+              "Primary endpoint replace failed on multi-rule config: " + error);
+        Check(ConfigHelper.TryAddAppToFirstRule(multiJson, "ms-teams.exe", out multiJson, out error),
+              "Add app to primary rule failed on multi-rule config: " + error);
+        string foundEp, foundSlot;
+        Check(ConfigHelper.TryFindRouteLauncher(multiJson, 17001, Launcher, out foundEp, out foundSlot) &&
+              foundEp == "127.0.0.1:17001" && string.Equals(foundSlot, slotExe, StringComparison.OrdinalIgnoreCase),
+              "Editing primary rule lost secondary route slot proxies[1]");
     }
 
     private static void CheckForm()
@@ -231,8 +253,13 @@ internal static class TrayTests
         bool rejected = false;
         try { Program.BuildShellArguments("x.ps1", "JP"); } catch (ArgumentException) { rejected = true; }
         Check(rejected, "Unsupported region accepted");
+        bool badRouteRejected = false;
+        try { Program.BuildShellArguments("x.ps1", "", "us; calc"); } catch (ArgumentException) { badRouteRejected = true; }
+        Check(badRouteRejected, "Unsafe route name accepted");
         Check(Program.BuildShellArguments("x.ps1", null) == Program.BuildShellArguments("x.ps1", ""),
               "Null region should be treated identically to empty default region");
+        Check(Program.BuildShellArguments("x.ps1", "", "us").IndexOf("xq_wintun shell -Route us", StringComparison.Ordinal) >= 0,
+              "Route argument missing from shell command line");
         Check(Program.IsControlScriptCompatible(realScript), "Repository xq_wintun.ps1 lacks " + Program.TrayApiMarker);
 
         string pwsh = Program.FindPwsh();
@@ -244,14 +271,15 @@ internal static class TrayTests
         try
         {
             string stub = Path.Combine(dir, "xq_wintun.ps1");
-            File.WriteAllText(stub, "function xq_wintun { 'ARGS|' + ($args -join ' ') + '|' + $env:XQ_WINTUN_ACTIVE + '|' + $env:XQ_WINTUN_REGION + '|' + $env:TZ }");
+            File.WriteAllText(stub, "function xq_wintun { 'ARGS|' + ($args -join ' ') + '|' + $env:XQ_WINTUN_ACTIVE + '|' + $env:XQ_WINTUN_REGION + '|' + $env:XQ_WINTUN_ROUTE + '|' + $env:XQ_WINTUN_PORT + '|' + $env:TZ }");
             Check(!Program.IsControlScriptCompatible(stub), "Script without the tray marker accepted");
-            // From a regional session: session markers and region variables must not leak.
-            Check(RunShell(pwsh, stub, "US", true) == "ARGS|shell -US|||", "US launch from a regional session");
-            Check(RunShell(pwsh, stub, "SG", true) == "ARGS|shell -SG|||", "SG launch from a regional session");
+            // From a regional session: session markers, route and region variables must not leak.
+            Check(RunShell(pwsh, stub, "US", "", true) == "ARGS|shell -US|||||", "US launch from a regional session");
+            Check(RunShell(pwsh, stub, "SG", "", true) == "ARGS|shell -SG|||||", "SG launch from a regional session");
+            Check(RunShell(pwsh, stub, "", "us", true) == "ARGS|shell -Route us|||||", "Route launch from a regional session");
             // Default launch from a plain tray keeps the inherited timezone (both "" and null region).
-            Check(RunShell(pwsh, stub, "", false) == "ARGS|shell|||UTC", "Default launch keeps inherited TZ");
-            Check(RunShell(pwsh, stub, null, false) == "ARGS|shell|||UTC", "Null-region default launch keeps inherited TZ");
+            Check(RunShell(pwsh, stub, "", "", false) == "ARGS|shell|||||UTC", "Default launch keeps inherited TZ");
+            Check(RunShell(pwsh, stub, null, null, false) == "ARGS|shell|||||UTC", "Null-region default launch keeps inherited TZ");
         }
         finally
         {
@@ -259,13 +287,15 @@ internal static class TrayTests
         }
     }
 
-    private static string RunShell(string pwsh, string stub, string region, bool fromRegionalSession)
+    private static string RunShell(string pwsh, string stub, string region, string routeName, bool fromRegionalSession)
     {
-        var psi = new ProcessStartInfo(pwsh, Program.BuildShellArguments(stub, region));
+        var psi = new ProcessStartInfo(pwsh, Program.BuildShellArguments(stub, region, routeName));
         psi.UseShellExecute = false;
         psi.RedirectStandardOutput = true;
         psi.EnvironmentVariables["XQ_WINTUN_ACTIVE"] = "1";
         psi.EnvironmentVariables["XQ_WINTUN_ROOT_PID"] = "1234";
+        psi.EnvironmentVariables["XQ_WINTUN_ROUTE"] = "old-route";
+        psi.EnvironmentVariables["XQ_WINTUN_PORT"] = "17001";
         psi.EnvironmentVariables["TZ"] = fromRegionalSession ? "PST8PDT" : "UTC";
         if (fromRegionalSession) psi.EnvironmentVariables["XQ_WINTUN_REGION"] = "US";
         else psi.EnvironmentVariables.Remove("XQ_WINTUN_REGION");
@@ -282,6 +312,347 @@ internal static class TrayTests
             string text = output.Result.Trim();
             Check(p.ExitCode == 0, "pwsh failed for region '" + region + "': " + text);
             return text;
+        }
+    }
+
+    private sealed class ForcedBlackholeProxy : IWebProxy
+    {
+        public ICredentials Credentials { get; set; }
+        public Uri GetProxy(Uri destination) { return new Uri("http://127.0.0.1:1"); }
+        public bool IsBypassed(Uri host) { return false; }
+    }
+
+    private static void CheckMultiRouteAndMihomoClient(JavaScriptSerializer serializer)
+    {
+        Check(MihomoApiClient.IsValidRouteName("us") && MihomoApiClient.IsValidRouteName("claude-us_1.2") &&
+              !MihomoApiClient.IsValidRouteName("") && !MihomoApiClient.IsValidRouteName("-bad") &&
+              !MihomoApiClient.IsValidRouteName("us;calc"), "Route name validation failed");
+
+        string tmpDir = Path.Combine(Path.GetTempPath(), "xq-tray-route-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string routesPath = Path.Combine(tmpDir, "routes.json");
+            RoutesConfig defCfg = MihomoApiClient.LoadRoutesConfig(routesPath);
+            Check(defCfg.Routes.Count == 7 && defCfg.Routes[0].Name == "us" && defCfg.Routes[0].Port == 17001,
+                  "Unexpected default routes config");
+            defCfg.Routes[0].Name = "my-us";
+            defCfg.Routes[0].Region = "SG";
+            MihomoApiClient.SaveRoutesConfig(defCfg, routesPath);
+            RoutesConfig loaded = MihomoApiClient.LoadRoutesConfig(routesPath);
+            Check(loaded.Routes[0].Name == "my-us" && loaded.Routes[0].Region == "SG",
+                  "routes.json round-trip failed");
+
+            // Slot merge & launcher sync
+            string baseExe = Path.Combine(tmpDir, "xq-tun-run.exe");
+            File.WriteAllText(baseExe, "fake-exe-content");
+            string copyErr;
+            Check(ConfigHelper.SyncRouteLaunchers(loaded, baseExe, out copyErr), "SyncRouteLaunchers failed: " + copyErr);
+            Check(File.Exists(ConfigHelper.GetRouteLauncherPath(17001, baseExe)) &&
+                  File.Exists(ConfigHelper.GetRouteLauncherPath(16880, baseExe)),
+                  "Slot launcher copies not created");
+
+            var baseRule = new {
+                id = "karing-local", enabled = true, includeChildren = true, appNames = new[] { baseExe, "ms-teams.exe" },
+                socks5ProxyEndpoint = "127.0.0.1:3066", supportedProtocols = new[] { "TCP", "UDP" }, supportedAddressFamilies = new[] { "IPv4" }
+            };
+            string baseJson = serializer.Serialize(new { bypassLan = true, proxies = new[] { baseRule }, excludes = new[] { "karing.exe" } });
+            string merged, mergeErr;
+            bool changed;
+            Check(ConfigHelper.TryMergeRouteSlots(baseJson, loaded, baseExe, out merged, out changed, out mergeErr) && changed,
+                  "TryMergeRouteSlots failed: " + mergeErr);
+            string mergedAgain;
+            bool changedAgain;
+            Check(ConfigHelper.TryMergeRouteSlots(merged, loaded, baseExe, out mergedAgain, out changedAgain, out mergeErr) && !changedAgain,
+                  "TryMergeRouteSlots must be idempotent");
+            string ep, slotPath;
+            Check(!ConfigHelper.TryFindDedicatedRouteSlot(baseJson, 3066, baseExe, out ep, out slotPath),
+                  "Primary rule alone must not be reported as a dedicated synced route slot");
+            Check(ConfigHelper.TryFindRouteLauncher(merged, 17001, baseExe, out ep, out slotPath) && ep == "127.0.0.1:17001",
+                  "TryFindRouteLauncher failed to locate merged 17001 slot");
+
+            // YAML scalar & controller parsing edge cases (empty secret newline, escaped pipe, null secret, 0.0.0.0:port)
+            string cvYamlDir = Path.Combine(tmpDir, "cv-yaml");
+            Directory.CreateDirectory(cvYamlDir);
+            File.WriteAllText(Path.Combine(cvYamlDir, "clash-verge.yaml"),
+                "secret:\r\nmode: rule\r\nexternal-controller-pipe: \"\\\\\\\\.\\\\pipe\\\\cs-escaped-pipe\"\r\n", Encoding.UTF8);
+            var yCfg = new RoutesConfig { ClashVergeDataDir = cvYamlDir };
+            MihomoControllerInfo yPipe = MihomoApiClient.ResolveController(yCfg);
+            Check(yPipe != null && yPipe.IsPipe && yPipe.PipeName == "cs-escaped-pipe" && yPipe.Secret == "",
+                  "C# YAML parser failed on empty secret newline or escaped double-quoted pipe");
+            File.WriteAllText(Path.Combine(cvYamlDir, "clash-verge.yaml"),
+                "secret: null\r\nexternal-controller: :9097 # comment\r\n", Encoding.UTF8);
+            MihomoControllerInfo yHttp = MihomoApiClient.ResolveController(yCfg);
+            Check(yHttp != null && !yHttp.IsPipe && yHttp.BaseUrl == "http://127.0.0.1:9097" && yHttp.Secret == "",
+                  "C# YAML parser failed on null secret or :9097 normalization");
+            Check(MihomoApiClient.NormalizeHttpControllerUrl("0.0.0.0:9097") == "http://127.0.0.1:9097",
+                  "C# NormalizeHttpControllerUrl failed on 0.0.0.0:9097");
+            Check(MihomoApiClient.NormalizeHttpControllerUrl("http://0.0.0.0:9097") == "http://127.0.0.1:9097",
+                  "C# NormalizeHttpControllerUrl failed on http://0.0.0.0:9097");
+            Check(MihomoApiClient.NormalizeHttpControllerUrl("https://0.0.0.0:9097") == "https://127.0.0.1:9097",
+                  "C# NormalizeHttpControllerUrl failed on https://0.0.0.0:9097");
+
+            // 1. Real loopback HTTP Clash API mock server (runs in both sandbox and desktop; verifies req.Proxy = null bypasses HTTP_PROXY)
+            string httpSelected = "AUTO";
+            bool httpRefreshed = false;
+            string httpErr = null;
+            var tcpListener = new TcpListener(IPAddress.Loopback, 0);
+            tcpListener.Start();
+            int httpPort = ((IPEndPoint)tcpListener.LocalEndpoint).Port;
+            Task httpServerTask = Task.Run(delegate()
+            {
+                try
+                {
+                    for (int n = 0; n < 5; n++)
+                    {
+                        using (var client = tcpListener.AcceptTcpClient())
+                        using (var ns = client.GetStream())
+                        {
+                            byte[] buf = new byte[4096];
+                            using (var ms = new MemoryStream())
+                            {
+                                int headerEnd = -1, contentLen = 0;
+                                while (true)
+                                {
+                                    int r = ns.Read(buf, 0, buf.Length);
+                                    if (r <= 0) break;
+                                    ms.Write(buf, 0, r);
+                                    byte[] all = ms.ToArray();
+                                    if (headerEnd < 0)
+                                    {
+                                        for (int i = 0; i <= all.Length - 4; i++)
+                                        {
+                                            if (all[i] == 13 && all[i + 1] == 10 && all[i + 2] == 13 && all[i + 3] == 10)
+                                            {
+                                                headerEnd = i;
+                                                string hs = Encoding.ASCII.GetString(all, 0, headerEnd);
+                                                var m = System.Text.RegularExpressions.Regex.Match(hs, @"(?i)Content-Length:\s*(\d+)");
+                                                if (m.Success) contentLen = int.Parse(m.Groups[1].Value);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (headerEnd >= 0 && (all.Length - (headerEnd + 4)) >= contentLen) break;
+                                }
+                                byte[] raw = ms.ToArray();
+                                string head = Encoding.ASCII.GetString(raw, 0, headerEnd);
+                                string body = contentLen > 0 ? Encoding.UTF8.GetString(raw, headerEnd + 4, contentLen) : "";
+                                string[] reqParts = head.Split(new[] { "\r\n" }, StringSplitOptions.None)[0].Split(' ');
+                                string meth = reqParts[0], path = reqParts[1];
+                                string resp;
+                                if (head.IndexOf("Authorization: Bearer http-sec", StringComparison.Ordinal) < 0)
+                                    resp = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n{\"message\":\"unauthorized\"}";
+                                else if (meth == "GET" && path == "/proxies")
+                                    resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"proxies\":{\"Slot-1\":{\"name\":\"Slot-1\",\"type\":\"Selector\",\"now\":\"" + httpSelected + "\",\"all\":[\"AUTO\",\"JP-VLESS+Reality\",\"中文节点\"]},\"JP-VLESS+Reality\":{\"name\":\"JP-VLESS+Reality\",\"type\":\"Vless\",\"history\":[{\"delay\":48}]}}}";
+                                else if (meth == "PUT" && path == "/proxies/Slot-1")
+                                {
+                                    var d = serializer.Deserialize<Dictionary<string, object>>(body);
+                                    httpSelected = (string)d["name"];
+                                    resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                                }
+                                else if (meth == "GET" && path.StartsWith("/group/Slot-1/delay?", StringComparison.Ordinal))
+                                    resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"JP-VLESS+Reality\":48,\"中文节点\":92}";
+                                else if (meth == "GET" && path == "/providers/proxies")
+                                    resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"providers\":{\"my-sub\":{\"vehicleType\":\"HTTP\"}}}";
+                                else if (meth == "PUT" && path == "/providers/proxies/my-sub")
+                                {
+                                    httpRefreshed = true;
+                                    resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                                }
+                                else
+                                    resp = "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n{\"message\":\"not found\"}";
+                                byte[] outB = Encoding.UTF8.GetBytes(resp);
+                                ns.Write(outB, 0, outB.Length);
+                                ns.Flush();
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex) { httpErr = ex.Message; }
+                finally { tcpListener.Stop(); }
+            });
+
+            var httpCtrl = new MihomoControllerInfo { IsPipe = false, BaseUrl = "http://127.0.0.1:" + httpPort, Secret = "http-sec", Source = "test-http" };
+            string apiErr;
+            Dictionary<string, MihomoProxyInfo> snap;
+            Dictionary<string, int> delays;
+            int refCnt;
+            IWebProxy savedDefaultWebProxy = WebRequest.DefaultWebProxy;
+            try
+            {
+                // .NET Framework WebProxy hardcodes IsBypassed(loopback)=true; use custom IWebProxy to force proxy if req.Proxy=null is omitted.
+                WebRequest.DefaultWebProxy = new ForcedBlackholeProxy();
+                Check(MihomoApiClient.GetProxiesSnapshot(httpCtrl, out snap, out apiErr) && snap.ContainsKey("Slot-1") && snap["Slot-1"].Now == "AUTO",
+                      "C# HTTP GetProxiesSnapshot failed: " + apiErr);
+                Check(MihomoApiClient.SwitchGroupNode(httpCtrl, "Slot-1", "中文节点", out apiErr) && httpSelected == "中文节点",
+                      "C# HTTP SwitchGroupNode UTF-8 failed: " + apiErr);
+                Check(MihomoApiClient.MeasureGroupDelays(httpCtrl, "Slot-1", out delays, out apiErr) && delays["JP-VLESS+Reality"] == 48,
+                      "C# HTTP MeasureGroupDelays failed: " + apiErr);
+                Check(MihomoApiClient.RefreshHttpProviders(httpCtrl, out refCnt, out apiErr) && refCnt == 1 && httpRefreshed,
+                      "C# HTTP RefreshHttpProviders failed: " + apiErr);
+                Check(httpServerTask.Wait(3000) && httpErr == null, "Mock C# HTTP server failed: " + httpErr);
+            }
+            finally
+            {
+                WebRequest.DefaultWebProxy = savedDefaultWebProxy;
+                try { tcpListener.Stop(); } catch { }
+            }
+
+            // 2. Mock Named Pipe server for C# MihomoApiClient (probe first: AppContainer sandbox isolates \\.\pipe\ loopback)
+            bool canLoopbackPipe = false;
+            string probePipe = "xq-probe-pipe-" + Guid.NewGuid().ToString("N");
+            NamedPipeServerStream probeSrv = null;
+            try
+            {
+                probeSrv = new NamedPipeServerStream(probePipe, PipeDirection.InOut, 1);
+                var waitTask = Task.Run(delegate() { try { probeSrv.WaitForConnection(); } catch { } });
+                using (var probeCli = new NamedPipeClientStream(".", probePipe, PipeDirection.InOut))
+                {
+                    try { probeCli.Connect(250); canLoopbackPipe = true; } catch { }
+                }
+            }
+            catch { }
+            finally { try { if (probeSrv != null) probeSrv.Dispose(); } catch { } }
+
+            if (canLoopbackPipe)
+            {
+                string pipeName = "xq-cs-pipe-" + Guid.NewGuid().ToString("N");
+                string selectedNode = "AUTO";
+                bool refreshed = false;
+                string serverErr = null;
+                Task serverTask = Task.Run(delegate()
+                {
+                    try
+                    {
+                        for (int n = 0; n < 5; n++)
+                        {
+                            using (var srv = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1))
+                            {
+                                srv.WaitForConnection();
+                                byte[] buf = new byte[4096];
+                                using (var ms = new MemoryStream())
+                                {
+                                    int headerEnd = -1, contentLen = 0;
+                                    while (true)
+                                    {
+                                        int r = srv.Read(buf, 0, buf.Length);
+                                        if (r <= 0) break;
+                                        ms.Write(buf, 0, r);
+                                        byte[] all = ms.ToArray();
+                                        if (headerEnd < 0)
+                                        {
+                                            for (int i = 0; i <= all.Length - 4; i++)
+                                            {
+                                                if (all[i] == 13 && all[i + 1] == 10 && all[i + 2] == 13 && all[i + 3] == 10)
+                                                {
+                                                    headerEnd = i;
+                                                    string hs = Encoding.ASCII.GetString(all, 0, headerEnd);
+                                                    var m = System.Text.RegularExpressions.Regex.Match(hs, @"(?i)Content-Length:\s*(\d+)");
+                                                    if (m.Success) contentLen = int.Parse(m.Groups[1].Value);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (headerEnd >= 0 && (all.Length - (headerEnd + 4)) >= contentLen) break;
+                                    }
+                                    byte[] raw = ms.ToArray();
+                                    string head = Encoding.ASCII.GetString(raw, 0, headerEnd);
+                                    string body = contentLen > 0 ? Encoding.UTF8.GetString(raw, headerEnd + 4, contentLen) : "";
+                                    string[] reqParts = head.Split(new[] { "\r\n" }, StringSplitOptions.None)[0].Split(' ');
+                                    string meth = reqParts[0], path = reqParts[1];
+                                    string resp;
+                                    if (head.IndexOf("Authorization: Bearer cs-sec", StringComparison.Ordinal) < 0)
+                                        resp = "HTTP/1.0 401 Unauthorized\r\nConnection: close\r\n\r\n{\"message\":\"unauthorized\"}";
+                                    else if (meth == "GET" && path == "/proxies")
+                                        resp = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{\"proxies\":{\"Slot-1\":{\"name\":\"Slot-1\",\"type\":\"Selector\",\"now\":\"" + selectedNode + "\",\"all\":[\"AUTO\",\"JP-VLESS+Reality\",\"中文节点\"]},\"JP-VLESS+Reality\":{\"name\":\"JP-VLESS+Reality\",\"type\":\"Vless\",\"history\":[{\"delay\":48}]}}}";
+                                    else if (meth == "PUT" && path == "/proxies/Slot-1")
+                                    {
+                                        var d = serializer.Deserialize<Dictionary<string, object>>(body);
+                                        selectedNode = (string)d["name"];
+                                        resp = "HTTP/1.0 204 No Content\r\nConnection: close\r\n\r\n";
+                                    }
+                                    else if (meth == "GET" && path.StartsWith("/group/Slot-1/delay?", StringComparison.Ordinal))
+                                        resp = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{\"JP-VLESS+Reality\":48,\"中文节点\":92}";
+                                    else if (meth == "GET" && path == "/providers/proxies")
+                                        resp = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{\"providers\":{\"my-sub\":{\"vehicleType\":\"HTTP\"}}}";
+                                    else if (meth == "PUT" && path == "/providers/proxies/my-sub")
+                                    {
+                                        refreshed = true;
+                                        resp = "HTTP/1.0 204 No Content\r\nConnection: close\r\n\r\n";
+                                    }
+                                    else
+                                        resp = "HTTP/1.0 404 Not Found\r\nConnection: close\r\n\r\n{\"message\":\"not found\"}";
+                                    byte[] outB = Encoding.UTF8.GetBytes(resp);
+                                    srv.Write(outB, 0, outB.Length);
+                                    srv.Flush();
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception ex) { serverErr = ex.Message; }
+                });
+                Thread.Sleep(80);
+                var ctrl = new MihomoControllerInfo { IsPipe = true, PipeName = pipeName, Secret = "cs-sec", Source = "test" };
+                Check(MihomoApiClient.GetProxiesSnapshot(ctrl, out snap, out apiErr) && snap.ContainsKey("Slot-1") && snap["Slot-1"].Now == "AUTO",
+                      "C# Pipe GetProxiesSnapshot failed: " + apiErr);
+                Check(MihomoApiClient.SwitchGroupNode(ctrl, "Slot-1", "中文节点", out apiErr) && selectedNode == "中文节点",
+                      "C# Pipe SwitchGroupNode UTF-8 failed: " + apiErr);
+                Check(MihomoApiClient.MeasureGroupDelays(ctrl, "Slot-1", out delays, out apiErr) && delays["JP-VLESS+Reality"] == 48,
+                      "C# Pipe MeasureGroupDelays failed: " + apiErr);
+                Check(MihomoApiClient.RefreshHttpProviders(ctrl, out refCnt, out apiErr) && refCnt == 1 && refreshed,
+                      "C# Pipe RefreshHttpProviders failed: " + apiErr);
+                Check(serverTask.Wait(3000) && serverErr == null, "Mock C# pipe server failed: " + serverErr);
+
+                // 3. Silent Named Pipe timeout test (.NET Framework 4.x ReadAsync ignores CancellationToken without CancelIoEx)
+                string silentPipe = "xq-cs-silent-" + Guid.NewGuid().ToString("N");
+                var releaseSilent = new ManualResetEventSlim(false);
+                var silentSrvReady = new ManualResetEventSlim(false);
+                Task silentServerTask = Task.Run(delegate()
+                {
+                    try
+                    {
+                        using (var srv = new NamedPipeServerStream(silentPipe, PipeDirection.InOut, 1))
+                        {
+                            silentSrvReady.Set();
+                            srv.WaitForConnection();
+                            // Intentionally never write any bytes until client finishes or test releases.
+                            releaseSilent.Wait(5000);
+                        }
+                    }
+                    catch { }
+                });
+                Check(silentSrvReady.Wait(1500), "Silent pipe server did not start");
+                Thread.Sleep(40);
+                var silentCtrl = new MihomoControllerInfo { IsPipe = true, PipeName = silentPipe, Secret = "cs-sec", Source = "test-silent" };
+                string silentResp = null;
+                string silentErr = null;
+                var swSilent = Stopwatch.StartNew();
+                Task<bool> silentClientTask = Task.Run(delegate()
+                {
+                    string r, e;
+                    bool ok = MihomoApiClient.SendRequest(silentCtrl, "GET", "/proxies", null, 350, out r, out e);
+                    silentResp = r;
+                    silentErr = e;
+                    return ok;
+                });
+                bool finishedInTime = silentClientTask.Wait(2000);
+                swSilent.Stop();
+                releaseSilent.Set();
+                silentServerTask.Wait(2000);
+                Check(finishedInTime, "C# Pipe SendRequest hung past 2000ms on silent server (CancelIoEx missing)");
+                Check(!silentClientTask.Result && silentErr != null && silentErr.IndexOf("超时", StringComparison.Ordinal) >= 0,
+                      "C# Pipe silent server should fail with timeout error, got ok=" + silentClientTask.Result + " err=" + silentErr);
+                Check(swSilent.ElapsedMilliseconds >= 250 && swSilent.ElapsedMilliseconds < 1800,
+                      "Unexpected silent pipe timeout duration: " + swSilent.ElapsedMilliseconds + "ms");
+            }
+            else
+            {
+                Console.WriteLine("SKIP tray Named Pipe loopback (AppContainer/sandbox isolates \\\\.\\pipe\\ namespace)");
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, true);
         }
     }
 
@@ -323,6 +694,8 @@ internal static class TrayTests
             Console.WriteLine("PASS tray list edits, launcher protection, endpoint, pending edits and shell warnings");
             CheckShellLaunch(args[1]);
             Console.WriteLine("PASS tray terminal submenu command lines and environment cleanup");
+            CheckMultiRouteAndMihomoClient(serializer);
+            Console.WriteLine("PASS tray multi-route slot merge, routes.json round-trip and Mihomo Named Pipe API");
             return 0;
         }
         catch (Exception e)

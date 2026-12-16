@@ -1,0 +1,188 @@
+# Clash Verge Rev / Mihomo 多路可调端口路由模板（与 WIN_PROXIFYRE 配套）
+# 用法：
+# 1. 在 Clash Verge Rev「订阅/配置」中新建本地配置（Local），粘贴本文件并将 <YOUR_SUBSCRIPTION_URL> 替换为你的 Base64 或 Clash 订阅 URL；
+# 2. 若订阅域名需要直连拉取，把下方 rules 首行的 <YOUR_SUBSCRIPTION_HOST> 替换为订阅域名（或直接删掉该行）；
+# 3. 过渡期（与 Karing 并行时）仅开放 17001..17006；准备停用 Karing 全面切换时，取消下方 compat-* 注释即可无缝接管 3066 / 4066 / 16789 / 16791。
+
+mode: rule
+log-level: info
+ipv6: true
+unified-delay: true
+
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  override-destination: true
+  sniff:
+    TLS:
+      ports: [443, 8443]
+    HTTP:
+      ports: [80, 8080-8880]
+    QUIC:
+      ports: [443, 8443]
+
+proxy-providers:
+  my-sub:
+    type: http
+    url: "<YOUR_SUBSCRIPTION_URL>"
+    path: ./providers/my-sub.yaml
+    interval: 3600
+    proxy: DIRECT
+    health-check:
+      enable: true
+      url: https://www.gstatic.com/generate_204
+      interval: 300
+      lazy: true
+
+proxies:
+  # 接入本地 v2rayN（或其他兼容 SOCKS5 + UDP 的本地代理）作为策略组内的可选上游之一
+  - name: "v2rayN-16880"
+    type: socks5
+    server: 127.0.0.1
+    port: 16880
+    udp: true
+
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - "AUTO"
+      - "v2rayN-16880"
+    use:
+      - my-sub
+
+  - name: "AUTO"
+    type: url-test
+    use:
+      - my-sub
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+    lazy: true
+
+  - name: "Slot-1"
+    type: select
+    proxies:
+      - "AUTO"
+      - "v2rayN-16880"
+      - "DIRECT"
+    use:
+      - my-sub
+
+  - name: "Slot-2"
+    type: select
+    proxies:
+      - "AUTO"
+      - "v2rayN-16880"
+      - "DIRECT"
+    use:
+      - my-sub
+
+  - name: "Slot-3"
+    type: select
+    proxies:
+      - "AUTO"
+      - "v2rayN-16880"
+      - "DIRECT"
+    use:
+      - my-sub
+
+  - name: "Slot-4"
+    type: select
+    proxies:
+      - "AUTO"
+      - "v2rayN-16880"
+      - "DIRECT"
+    use:
+      - my-sub
+
+  - name: "Slot-5"
+    type: select
+    proxies:
+      - "AUTO"
+      - "v2rayN-16880"
+      - "DIRECT"
+    use:
+      - my-sub
+
+  - name: "Slot-6"
+    type: select
+    proxies:
+      - "AUTO"
+      - "v2rayN-16880"
+      - "DIRECT"
+    use:
+      - my-sub
+
+listeners:
+  # 6 路可调路由槽位端口（每个端口独立绑定一个策略组，均支持 TCP + UDP + HTTP Mixed）
+  - name: slot-1
+    type: mixed
+    port: 17001
+    listen: 127.0.0.1
+    udp: true
+    proxy: Slot-1
+  - name: slot-2
+    type: mixed
+    port: 17002
+    listen: 127.0.0.1
+    udp: true
+    proxy: Slot-2
+  - name: slot-3
+    type: mixed
+    port: 17003
+    listen: 127.0.0.1
+    udp: true
+    proxy: Slot-3
+  - name: slot-4
+    type: mixed
+    port: 17004
+    listen: 127.0.0.1
+    udp: true
+    proxy: Slot-4
+  - name: slot-5
+    type: mixed
+    port: 17005
+    listen: 127.0.0.1
+    udp: true
+    proxy: Slot-5
+  - name: slot-6
+    type: mixed
+    port: 17006
+    listen: 127.0.0.1
+    udp: true
+    proxy: Slot-6
+
+  # 停用 Karing 后由 Clash Verge 全面接管本机与局域网代理端口时，取消下方注释并重载即可：
+  # - name: compat-proxy-local
+  #   type: mixed
+  #   port: 3066
+  #   listen: 127.0.0.1
+  #   udp: true
+  #   proxy: PROXY
+  # - name: compat-proxy-lan
+  #   type: mixed
+  #   port: 4066
+  #   listen: 0.0.0.0
+  #   udp: true
+  #   proxy: PROXY
+  # - name: compat-rule-local
+  #   type: mixed
+  #   port: 16789
+  #   listen: 127.0.0.1
+  #   udp: true
+  # - name: compat-rule-lan
+  #   type: mixed
+  #   port: 16791
+  #   listen: 0.0.0.0
+  #   udp: true
+
+rules:
+  # - DOMAIN,<YOUR_SUBSCRIPTION_HOST>,DIRECT
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - GEOSITE,CN,DIRECT
+  - GEOIP,CN,DIRECT,no-resolve
+  - MATCH,PROXY

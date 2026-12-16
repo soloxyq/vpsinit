@@ -41,7 +41,25 @@ function Test-XqConfigCase([string]$Label, [bool]$Expected, [scriptblock]$Change
 & {
     Test-XqConfigCase 'valid' $true {}
     Test-XqConfigCase 'root array' $false {}
+    Test-XqConfigCase 'empty proxies' $false { $config.proxies = @() }
     Test-XqConfigCase 'two rules' $false { $config.proxies += $rule }
+    $slotLauncher1 = Join-Path (Split-Path -Parent $launcher) 'routes\xq-tun-run-17001.exe'
+    $slotRule = {
+        [ordered]@{
+            id = 'xq-slot-17001'
+            enabled = $true
+            includeChildren = $true
+            appNames = @($slotLauncher1)
+            socks5ProxyEndpoint = '127.0.0.1:17001'
+            supportedProtocols = @('TCP', 'UDP')
+            supportedAddressFamilies = @('IPv4')
+        }
+    }
+    Test-XqConfigCase 'valid multi rules' $true { $config.proxies += (& $slotRule) }
+    Test-XqConfigCase 'second rule ipv6' $false { $s = & $slotRule; $s.supportedAddressFamilies = @('IPv4', 'IPv6'); $config.proxies += $s }
+    Test-XqConfigCase 'second rule tcp only' $false { $s = & $slotRule; $s.supportedProtocols = @('TCP'); $config.proxies += $s }
+    Test-XqConfigCase 'second rule no children' $false { $s = & $slotRule; $s.includeChildren = $false; $config.proxies += $s }
+    Test-XqConfigCase 'second rule disabled' $false { $s = & $slotRule; $s.enabled = $false; $config.proxies += $s }
     Test-XqConfigCase 'wrong root key' $false { $config.Remove('bypassLan'); $config.BypassLan = $true }
     Test-XqConfigCase 'wrong required key' $false { $rule.Remove('includeChildren'); $rule.IncludeChildren = $true }
     Test-XqConfigCase 'wrong optional key' $false { $rule.Remove('enabled'); $rule.Enabled = $false }
@@ -970,55 +988,510 @@ class Probe {
     }
     Write-Output 'PASS stale-config detection in status/on and stop-notice signaling in off'
 
-    # 3. Tab completion via CommandCompletion::CompleteInput (end-of-line, mid-line cursor, quoted tokens, and .\ path fallback)
-    function Get-XqCompletions([string]$Line, [int]$Cursor = -1) {
-        $pos = if ($Cursor -ge 0) { $Cursor } else { $Line.Length }
-        $comp = [System.Management.Automation.CommandCompletion]::CompleteInput($Line, $pos, $null)
-        @($comp.CompletionMatches | Where-Object ResultType -eq 'ParameterValue' | ForEach-Object CompletionText)
-    }
-    $rootComps = Get-XqCompletions 'xq_wintun '
-    if (($rootComps -join ',') -cne 'status,on,off,ui,tray,shell,run,start') {
-        throw "Unexpected root completions: $($rootComps -join ',')"
-    }
-    if (((Get-XqCompletions 'xq_wintun sh') -join ',') -cne 'shell') {
-        throw 'Prefix completion for sh failed'
-    }
-    # Mid-word / mid-line cursor completion (cursor right after 'sh' while ' -US' sits to the right)
-    if (((Get-XqCompletions 'xq_wintun sh -US' 12) -join ',') -cne 'shell') {
-        throw 'Mid-line cursor completion before trailing arguments failed'
-    }
-    # Quoted token completion & mutual exclusion with quotes
-    if (((Get-XqCompletions "xq_wintun 'sh") -join ',') -cne "'shell'") {
-        throw 'Single-quoted subcommand completion failed'
-    }
-    if (((Get-XqCompletions "xq_wintun 'shell' '-US' ") -join ',') -cne '-NoEnv') {
-        throw 'Quoted region argument failed mutual-exclusion filtering'
-    }
-    if (((Get-XqCompletions 'xq_wintun shell ') -join ',') -cne '-US,-SG,-NoEnv') {
-        throw 'Unexpected shell completions'
-    }
-    if (((Get-XqCompletions 'xq_wintun shell -US ') -join ',') -cne '-NoEnv') {
-        throw 'Mutually exclusive region was not filtered out in shell completion'
-    }
-    if ((Get-XqCompletions 'xq_wintun shell -sg -noenv ').Count -ne 0) {
-        throw 'Exhausted shell options should return no completions'
-    }
-    # run / start: empty word leaves room for PowerShell's native file/command fallback; '-' offers flags
-    if ((Get-XqCompletions 'xq_wintun run ').Count -ne 0) {
-        throw 'Empty word after run should yield to native file fallback instead of forcing flags'
-    }
-    $pathFallback = [System.Management.Automation.CommandCompletion]::CompleteInput('xq_wintun run .\', 16, $null)
-    if (-not ($pathFallback.CompletionMatches | Where-Object { $_.ResultType -in 'ProviderItem', 'ProviderContainer' })) {
-        throw 'Native relative file path fallback after xq_wintun run .\ was broken'
-    }
-    if (((Get-XqCompletions 'xq_wintun run -') -join ',') -cne '-NoEnv,--') {
-        throw 'Unexpected run flag completions'
-    }
-    if ((Get-XqCompletions 'xq_wintun run curl.exe -').Count -ne 0) {
-        throw 'Options after target executable should not complete xq_wintun flags'
-    }
-    if ((Get-XqCompletions 'xq_wintun on ').Count -ne 0) {
-        throw 'Subcommand on should not offer extra flag completions'
+    # 3. Tab completion via CommandCompletion::CompleteInput (end-of-line, mid-line cursor, quoted tokens, routes, and .\ path fallback)
+    $tmpRoutesForComp = Join-Path ([IO.Path]::GetTempPath()) ('xq-comp-routes-' + [guid]::NewGuid().ToString('N') + '.json')
+    $savedRoutesEnv = $env:XQ_WINTUN_ROUTES_FILE
+    try {
+        $env:XQ_WINTUN_ROUTES_FILE = $tmpRoutesForComp
+        function Get-XqCompletions([string]$Line, [int]$Cursor = -1) {
+            $pos = if ($Cursor -ge 0) { $Cursor } else { $Line.Length }
+            $comp = [System.Management.Automation.CommandCompletion]::CompleteInput($Line, $pos, $null)
+            @($comp.CompletionMatches | Where-Object ResultType -eq 'ParameterValue' | ForEach-Object CompletionText)
+        }
+        $rootComps = Get-XqCompletions 'xq_wintun '
+        if (($rootComps -join ',') -cne 'status,on,off,ui,tray,route,shell,run,start') {
+            throw "Unexpected root completions: $($rootComps -join ',')"
+        }
+        if (((Get-XqCompletions 'xq_wintun sh') -join ',') -cne 'shell') {
+            throw 'Prefix completion for sh failed'
+        }
+        if (((Get-XqCompletions 'xq_wintun ro') -join ',') -cne 'route') {
+            throw 'Prefix completion for ro failed'
+        }
+        if (((Get-XqCompletions 'xq_wintun route ') -join ',') -cne 'list,nodes,set,ping,alias,refresh,sync-pf') {
+            throw 'Unexpected route subcommand completions'
+        }
+        if (((Get-XqCompletions 'xq_wintun route set u') -join ',') -cne 'us') {
+            throw 'Route name completion after route set failed'
+        }
+        if (((Get-XqCompletions 'xq_wintun route ping a') -join ',') -cne 'all') {
+            throw 'Ping all completion failed'
+        }
+        # Mid-word / mid-line cursor completion (cursor right after 'sh' while ' -US' sits to the right)
+        if (((Get-XqCompletions 'xq_wintun sh -US' 12) -join ',') -cne 'shell') {
+            throw 'Mid-line cursor completion before trailing arguments failed'
+        }
+        # Quoted token completion & mutual exclusion with quotes
+        if (((Get-XqCompletions "xq_wintun 'sh") -join ',') -cne "'shell'") {
+            throw 'Single-quoted subcommand completion failed'
+        }
+        if (((Get-XqCompletions "xq_wintun 'shell' '-US' ") -join ',') -cne '-Route,-Port,-NoEnv') {
+            throw 'Quoted region argument failed mutual-exclusion filtering'
+        }
+        if (((Get-XqCompletions 'xq_wintun shell ') -join ',') -cne '-Route,-Port,-US,-SG,-NoRegion,-NoEnv') {
+            throw 'Unexpected shell completions'
+        }
+        if (((Get-XqCompletions 'xq_wintun shell -Route ') -join ',') -cne 'us,sg,jp,hk,eu,slot6,v2rayn') {
+            throw 'Route alias completion after shell -Route failed'
+        }
+        if (((Get-XqCompletions 'xq_wintun shell -Port 1700') -join ',') -cne '17001,17002,17003,17004,17005,17006') {
+            throw 'Port completion after shell -Port failed'
+        }
+        if (((Get-XqCompletions 'xq_wintun shell -Route us -US ') -join ',') -cne '-NoEnv') {
+            throw 'Mutually exclusive route/region was not filtered out in shell completion'
+        }
+        if ((Get-XqCompletions 'xq_wintun shell -Route us -sg -noenv ').Count -ne 0) {
+            throw 'Exhausted shell options should return no completions'
+        }
+        # run / start: empty word leaves room for PowerShell's native file/command fallback; '-' offers flags
+        if ((Get-XqCompletions 'xq_wintun run ').Count -ne 0) {
+            throw 'Empty word after run should yield to native file fallback instead of forcing flags'
+        }
+        $pathFallback = [System.Management.Automation.CommandCompletion]::CompleteInput('xq_wintun run .\', 16, $null)
+        if (-not ($pathFallback.CompletionMatches | Where-Object { $_.ResultType -in 'ProviderItem', 'ProviderContainer' })) {
+            throw 'Native relative file path fallback after xq_wintun run .\ was broken'
+        }
+        if (((Get-XqCompletions 'xq_wintun run -') -join ',') -cne '-Route,-Port,-NoEnv,--') {
+            throw 'Unexpected run flag completions'
+        }
+        if (((Get-XqCompletions 'xq_wintun run -Route j') -join ',') -cne 'jp') {
+            throw 'Route alias completion after run -Route failed'
+        }
+        if ((Get-XqCompletions 'xq_wintun run -Route jp ').Count -ne 0) {
+            throw 'Empty word after run -Route jp should yield to native file fallback'
+        }
+        if ((Get-XqCompletions 'xq_wintun run curl.exe -').Count -ne 0) {
+            throw 'Options after target executable should not complete xq_wintun flags'
+        }
+        if ((Get-XqCompletions 'xq_wintun on ').Count -ne 0) {
+            throw 'Subcommand on should not offer extra flag completions'
+        }
+    } finally {
+        $env:XQ_WINTUN_ROUTES_FILE = $savedRoutesEnv
+        Remove-Item -LiteralPath $tmpRoutesForComp -Force -ErrorAction SilentlyContinue
     }
     Write-Output 'PASS xq_wintun PowerShell Tab completion'
+
+    # 4. Multi-route slot merge, target resolution, prompt tags, and mock Named Pipe / HTTP Mihomo IPC
+    $routeTmp = Join-Path ([IO.Path]::GetTempPath()) ('xq-route-test-' + [guid]::NewGuid().ToString('N'))
+    $null = [IO.Directory]::CreateDirectory($routeTmp)
+    $savedRoutesFile = $env:XQ_WINTUN_ROUTES_FILE
+    $savedMihomoEp   = $env:XQ_WINTUN_MIHOMO_ENDPOINT
+    $savedMihomoSec  = $env:XQ_WINTUN_MIHOMO_SECRET
+    try {
+        $routesFile = Join-Path $routeTmp 'routes.json'
+        $baseExe = Join-Path $routeTmp 'xq-tun-run.exe'
+        $cfgFile = Join-Path $routeTmp 'app-config.json'
+        [IO.File]::WriteAllText($baseExe, 'base-launcher-bytes')
+        $env:XQ_WINTUN_ROUTES_FILE = $routesFile
+
+        $rcfg = Get-XqRoutesConfig
+        $baseObj = [ordered]@{
+            logLevel = 'Info'
+            bypassLan = $true
+            dns = [ordered]@{ mode = 'Direct' }
+            proxies = @(
+                [ordered]@{
+                    id = 'karing-local'
+                    enabled = $true
+                    appNames = @($baseExe, 'ms-teams.exe')
+                    includeChildren = $true
+                    socks5ProxyEndpoint = '127.0.0.1:3066'
+                    supportedProtocols = @('TCP', 'UDP')
+                    supportedAddressFamilies = @('IPv4')
+                },
+                [ordered]@{
+                    id = 'user-custom-rule'
+                    enabled = $true
+                    appNames = @('C:\Tools\custom.exe')
+                    includeChildren = $true
+                    socks5ProxyEndpoint = '127.0.0.1:19999'
+                    supportedProtocols = @('TCP', 'UDP')
+                    supportedAddressFamilies = @('IPv4')
+                }
+            )
+            excludes = @('karing.exe')
+        }
+        $merged = Merge-XqProxiFyreRouteSlots -ConfigJson (ConvertTo-Json -InputObject $baseObj -Depth 8) -RoutesConfig $rcfg -BaseLauncherPath $baseExe
+        [IO.File]::WriteAllText($cfgFile, $merged, [Text.UTF8Encoding]::new($false))
+        $pfRes = Test-XqProxiFyreConfig -ConfigPath $cfgFile -LauncherPath $baseExe
+        if (-not $pfRes.Valid -or $pfRes.RuleCount -ne 9) {
+            throw "Expected 9 valid rules (primary + custom + 7 slots), got Valid=$($pfRes.Valid) Count=$($pfRes.RuleCount) Reason=$($pfRes.Reason)"
+        }
+        $mergedObj = ConvertFrom-Json -InputObject $merged -NoEnumerate
+        if (($mergedObj.proxies[0].appNames -join ',') -notmatch 'ms-teams\.exe' -or $mergedObj.proxies[1].id -ne 'user-custom-rule') {
+            throw 'Slot merge lost primary custom apps or non-managed rule'
+        }
+        if ($mergedObj.excludes -notcontains 'verge-mihomo.exe' -or $mergedObj.excludes -notcontains 'karing.exe') {
+            throw 'Slot merge did not add verge-mihomo.exe while keeping existing excludes'
+        }
+        # Idempotent re-merge must produce identical rule count
+        $merged2 = Merge-XqProxiFyreRouteSlots -ConfigJson $merged -RoutesConfig $rcfg -BaseLauncherPath $baseExe
+        if ((ConvertFrom-Json $merged2 -NoEnumerate).proxies.Count -ne 9) {
+            throw 'Re-merging route slots duplicated managed rules'
+        }
+
+        # Target resolution by alias and by port
+        $tUs = Resolve-XqRouteTarget -RouteName 'us' -RoutesConfig $rcfg -ProxiFyreConfig $pfRes -BaseLauncherPath $baseExe
+        if (-not $tUs.IsCustom -or $tUs.Port -ne 17001 -or $tUs.DefaultRegion -ne 'US' -or $tUs.LauncherPath -notlike '*\routes\xq-tun-run-17001.exe') {
+            throw "Unexpected resolution for -Route us: $($tUs | ConvertTo-Json -Compress)"
+        }
+        $tPort = Resolve-XqRouteTarget -RoutePort 16880 -RoutesConfig $rcfg -ProxiFyreConfig $pfRes -BaseLauncherPath $baseExe
+        if ($tPort.Name -ne 'v2rayn' -or $tPort.Mode -ne 'direct' -or $tPort.Port -ne 16880) {
+            throw "Unexpected resolution for -Port 16880: $($tPort | ConvertTo-Json -Compress)"
+        }
+        $tPrimaryPort = Resolve-XqRouteTarget -RoutePort 3066 -RoutesConfig $rcfg -ProxiFyreConfig $pfRes -BaseLauncherPath $baseExe
+        if ($tPrimaryPort.LauncherPath -ne $baseExe) {
+            throw 'Primary port 3066 should fall back to main launcher when no dedicated slot exists'
+        }
+        $unsyncedFailed = $false
+        try { $null = Resolve-XqRouteTarget -RoutePort 17999 -RoutesConfig $rcfg -ProxiFyreConfig $pfRes -BaseLauncherPath $baseExe } catch { $unsyncedFailed = $true }
+        if (-not $unsyncedFailed) { throw 'Unsynced port 17999 should fail target resolution' }
+
+        # Prompt tag formatting (dedup matching route/region, combine distinct ones)
+        if ((Get-XqTunPromptTag -RouteName '' -Region '') -cne 'TUN' -or
+            (Get-XqTunPromptTag -RouteName 'us' -Region 'US') -cne 'TUN:us' -or
+            (Get-XqTunPromptTag -RouteName 'jp' -Region 'US') -cne 'TUN:jp|US' -or
+            (Get-XqTunPromptTag -RouteName '' -Region 'SG') -cne 'TUN:SG') {
+            throw 'Unexpected Get-XqTunPromptTag formatting'
+        }
+
+        # Node fuzzy matching (exact, unique substring, ambiguous rejection, not-found rejection)
+        $cands = @('AUTO', 'dmit', 'dmitATT', 'JP-VLESS+Reality', 'SG-VLESS+Reality', 'v2rayN-16880')
+        if ((Resolve-XqMihomoNodeName -Query 'dmit' -Candidates $cands) -cne 'dmit') { throw 'Exact node match failed' }
+        if ((Resolve-XqMihomoNodeName -Query 'JP-VLESS' -Candidates $cands) -cne 'JP-VLESS+Reality') { throw 'Unique substring match failed' }
+        $ambigRejected = $false
+        try { $null = Resolve-XqMihomoNodeName -Query 'VLESS' -Candidates $cands } catch { $ambigRejected = $true }
+        if (-not $ambigRejected) { throw 'Ambiguous substring match should throw' }
+
+        # Real in-process HTTP + Named Pipe mock servers for PowerShell Mihomo API (HTTP also verifies bypassing HTTP_PROXY)
+        $secretToken = 'mock-secret-42'
+        $httpState = [hashtable]::Synchronized(@{ Selected = 'AUTO'; Refreshed = $false; LastPutBody = ''; Error = $null })
+        $tcpSrv = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $tcpSrv.Start()
+        $httpPort = ([System.Net.IPEndPoint]$tcpSrv.LocalEndpoint).Port
+        $httpPs = [powershell]::Create().AddScript({
+            param($Listener, $ExpectedSecret, $State)
+            try {
+                for ($n = 0; $n -lt 8; $n++) {
+                    $cli = $Listener.AcceptTcpClient()
+                    try {
+                        $ns = $cli.GetStream()
+                        $ms = [IO.MemoryStream]::new()
+                        $buf = [byte[]]::new(4096)
+                        $headerEnd = -1; $contentLen = 0
+                        while ($true) {
+                            $r = $ns.Read($buf, 0, $buf.Length)
+                            if ($r -le 0) { break }
+                            $ms.Write($buf, 0, $r)
+                            $all = $ms.ToArray()
+                            if ($headerEnd -lt 0) {
+                                for ($k = 0; $k -le $all.Length - 4; $k++) {
+                                    if ($all[$k] -eq 13 -and $all[$k+1] -eq 10 -and $all[$k+2] -eq 13 -and $all[$k+3] -eq 10) {
+                                        $headerEnd = $k
+                                        $hStr = [Text.Encoding]::ASCII.GetString($all, 0, $headerEnd)
+                                        if ($hStr -match '(?i)Content-Length:\s*(\d+)') { $contentLen = [int]$Matches[1] }
+                                        break
+                                    }
+                                }
+                            }
+                            if ($headerEnd -ge 0 -and ($all.Length - ($headerEnd + 4)) -ge $contentLen) { break }
+                        }
+                        $bytes = $ms.ToArray()
+                        $headText = [Text.Encoding]::ASCII.GetString($bytes, 0, $headerEnd)
+                        $bodyText = if ($contentLen -gt 0) { [Text.Encoding]::UTF8.GetString($bytes, $headerEnd + 4, $contentLen) } else { '' }
+                        $parts = (($headText -split "`r`n")[0]) -split ' '
+                        $meth = $parts[0]; $path = $parts[1]
+                        if ($headText -notmatch ("(?i)Authorization:\s*Bearer\s+" + [regex]::Escape($ExpectedSecret))) {
+                            $resp = "HTTP/1.1 401 Unauthorized`r`nConnection: close`r`n`r`n{`"message`":`"unauthorized`"}"
+                        } elseif ($meth -eq 'GET' -and $path -eq '/proxies') {
+                            $json = '{"proxies":{"Slot-1":{"name":"Slot-1","type":"Selector","now":"' + $State.Selected + '","all":["AUTO","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]},"JP-VLESS+Reality":{"name":"JP-VLESS+Reality","type":"Vless","history":[{"delay":55}]}}}'
+                            $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n$json"
+                        } elseif ($meth -eq 'GET' -and $path -eq '/proxies/Slot-1') {
+                            $json = '{"name":"Slot-1","type":"Selector","now":"' + $State.Selected + '","all":["AUTO","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]}'
+                            $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n$json"
+                        } elseif ($meth -eq 'PUT' -and $path -eq '/proxies/Slot-1') {
+                            $State.LastPutBody = $bodyText
+                            $pObj = ConvertFrom-Json -InputObject $bodyText
+                            $State.Selected = [string]$pObj.name
+                            $resp = "HTTP/1.1 204 No Content`r`nConnection: close`r`n`r`n"
+                        } elseif ($meth -eq 'GET' -and $path -like '/group/Slot-1/delay*') {
+                            $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"dmit`":145,`"JP-VLESS+Reality`":52}"
+                        } elseif ($meth -eq 'GET' -and $path -eq '/providers/proxies') {
+                            $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"providers`":{`"my-sub`":{`"name`":`"my-sub`",`"vehicleType`":`"HTTP`"}}}"
+                        } elseif ($meth -eq 'PUT' -and $path -eq '/providers/proxies/my-sub') {
+                            $State.Refreshed = $true
+                            $resp = "HTTP/1.1 204 No Content`r`nConnection: close`r`n`r`n"
+                        } else {
+                            $resp = "HTTP/1.1 404 Not Found`r`nConnection: close`r`n`r`n{`"message`":`"not found: $path`"}"
+                        }
+                        $outBytes = [Text.Encoding]::UTF8.GetBytes($resp)
+                        $ns.Write($outBytes, 0, $outBytes.Length)
+                        $ns.Flush()
+                    } finally {
+                        $cli.Dispose()
+                    }
+                }
+            } catch {
+                $State.Error = $_.Exception.Message
+            } finally {
+                $Listener.Stop()
+            }
+        }).AddParameters(@{ Listener = $tcpSrv; ExpectedSecret = $secretToken; State = $httpState })
+        $httpAsync = $httpPs.BeginInvoke()
+        $savedHttpProxy = $env:HTTP_PROXY
+        $savedDefaultProxy = [System.Net.Http.HttpClient]::DefaultProxy
+        try {
+            $env:HTTP_PROXY = 'http://127.0.0.1:1'
+            [System.Net.Http.HttpClient]::DefaultProxy = [System.Net.WebProxy]::new('http://127.0.0.1:1', $false)
+            $env:XQ_WINTUN_MIHOMO_ENDPOINT = "http://127.0.0.1:$httpPort"
+            $env:XQ_WINTUN_MIHOMO_SECRET   = $secretToken
+
+            # 1. route set with '+' node name (2 calls)
+            $setOut = xq_wintun route set us JP-VLESS 6>&1 | Out-String
+            if ($setOut -notmatch 'JP-VLESS\+Reality' -or $httpState.Selected -cne 'JP-VLESS+Reality') {
+                throw "route set via HTTP failed: $setOut (selected=$($httpState.Selected))"
+            }
+            # 2. route set with multibyte UTF-8 Chinese node name (2 calls)
+            $setCnOut = xq_wintun route set 17001 节点中文 6>&1 | Out-String
+            if ($httpState.Selected -cne '节点中文') {
+                throw "route set with UTF-8 Chinese node name failed: $setCnOut (body=$($httpState.LastPutBody))"
+            }
+            # 3. route ping all (1 call)
+            $pingOut = xq_wintun route ping all 6>&1 | Out-String
+            if ($pingOut -notmatch 'JP-VLESS\+Reality' -or $pingOut -notmatch '52') {
+                throw "route ping all failed: $pingOut"
+            }
+            # 4. route refresh (2 calls)
+            $refOut = xq_wintun route refresh 6>&1 | Out-String
+            if (-not $httpState.Refreshed -or $refOut -notmatch 'my-sub') {
+                throw "route refresh failed: $refOut"
+            }
+            # 5. route list (1 call -> total 8 HTTP calls)
+            $listOut = xq_wintun route list 6>&1 | Out-String
+            if ($listOut -notmatch '节点中文' -or $listOut -notmatch 'v2rayn') {
+                throw "route list output unexpected: $listOut"
+            }
+            # 6. route alias (pure local, no API call)
+            $aliasOut = xq_wintun route alias us claude-us -Region SG 6>&1 | Out-String
+            $reloadedCfg = Get-XqRoutesConfig
+            $renamed = @($reloadedCfg.routes | Where-Object { $_.port -eq 17001 }) | Select-Object -First 1
+            if (-not $renamed -or $renamed.name -cne 'claude-us' -or $renamed.region -cne 'SG') {
+                throw "route alias persistence failed: $aliasOut"
+            }
+            if ($httpState.Error) { throw "Mock HTTP server error: $($httpState.Error)" }
+        } finally {
+            $env:HTTP_PROXY = $savedHttpProxy
+            [System.Net.Http.HttpClient]::DefaultProxy = $savedDefaultProxy
+            try { $tcpSrv.Stop() } catch {}
+            $null = $httpAsync.AsyncWaitHandle.WaitOne(3000)
+            $httpPs.Dispose()
+        }
+
+        # Real Named Pipe loopback test (when outside AppContainer pipe namespace isolation)
+        $canPipe = $false
+        $probePipeName = 'xq-ps-probe-' + [guid]::NewGuid().ToString('N')
+        $probePsSrv = [powershell]::Create().AddScript({
+            param($N)
+            $s = [System.IO.Pipes.NamedPipeServerStream]::new($N, [System.IO.Pipes.PipeDirection]::InOut, 1)
+            try { $s.WaitForConnection() } catch {} finally { $s.Dispose() }
+        }).AddArgument($probePipeName)
+        $probeAsync = $probePsSrv.BeginInvoke()
+        Start-Sleep -Milliseconds 60
+        $probeCli = [System.IO.Pipes.NamedPipeClientStream]::new('.', $probePipeName, [System.IO.Pipes.PipeDirection]::InOut)
+        try {
+            $probeCli.Connect(250)
+            $canPipe = $true
+        } catch {
+            $canPipe = $false
+        } finally {
+            $probeCli.Dispose()
+            $null = $probeAsync.AsyncWaitHandle.WaitOne(500)
+            $probePsSrv.Dispose()
+        }
+
+        if ($canPipe) {
+            $pipeName = 'xq-mock-mihomo-' + [guid]::NewGuid().ToString('N')
+            $pipeState = [hashtable]::Synchronized(@{ Selected = 'AUTO'; Error = $null })
+            $pipeSrv = [powershell]::Create().AddScript({
+                param($PipeName, $ExpectedSecret, $State)
+                try {
+                    for ($n = 0; $n -lt 3; $n++) {
+                        $srv = [System.IO.Pipes.NamedPipeServerStream]::new($PipeName, [System.IO.Pipes.PipeDirection]::InOut, 1)
+                        try {
+                            $srv.WaitForConnection()
+                            $ms = [IO.MemoryStream]::new()
+                            $buf = [byte[]]::new(4096)
+                            $headerEnd = -1; $contentLen = 0
+                            while ($true) {
+                                $r = $srv.Read($buf, 0, $buf.Length)
+                                if ($r -le 0) { break }
+                                $ms.Write($buf, 0, $r)
+                                $all = $ms.ToArray()
+                                if ($headerEnd -lt 0) {
+                                    for ($k = 0; $k -le $all.Length - 4; $k++) {
+                                        if ($all[$k] -eq 13 -and $all[$k+1] -eq 10 -and $all[$k+2] -eq 13 -and $all[$k+3] -eq 10) {
+                                            $headerEnd = $k
+                                            $hStr = [Text.Encoding]::ASCII.GetString($all, 0, $headerEnd)
+                                            if ($hStr -match '(?i)Content-Length:\s*(\d+)') { $contentLen = [int]$Matches[1] }
+                                            break
+                                        }
+                                    }
+                                }
+                                if ($headerEnd -ge 0 -and ($all.Length - ($headerEnd + 4)) -ge $contentLen) { break }
+                            }
+                            $bytes = $ms.ToArray()
+                            $headText = [Text.Encoding]::ASCII.GetString($bytes, 0, $headerEnd)
+                            $bodyText = if ($contentLen -gt 0) { [Text.Encoding]::UTF8.GetString($bytes, $headerEnd + 4, $contentLen) } else { '' }
+                            $parts = (($headText -split "`r`n")[0]) -split ' '
+                            $meth = $parts[0]; $path = $parts[1]
+                            if ($headText -notmatch ("(?i)Authorization:\s*Bearer\s+" + [regex]::Escape($ExpectedSecret))) {
+                                $resp = "HTTP/1.0 401 Unauthorized`r`nConnection: close`r`n`r`n{`"message`":`"unauthorized`"}"
+                            } elseif ($meth -eq 'GET' -and $path -eq '/proxies/Slot-1') {
+                                $resp = "HTTP/1.0 200 OK`r`nConnection: close`r`n`r`n{`"name`":`"Slot-1`",`"now`":`"AUTO`",`"all`":[`"AUTO`",`"dmit`",`"JP-VLESS+Reality`"]}"
+                            } elseif ($meth -eq 'PUT' -and $path -eq '/proxies/Slot-1') {
+                                $State.Selected = [string](ConvertFrom-Json -InputObject $bodyText).name
+                                $resp = "HTTP/1.0 204 No Content`r`nConnection: close`r`n`r`n"
+                            } elseif ($meth -eq 'GET' -and $path -like '/group/Slot-1/delay*') {
+                                $resp = "HTTP/1.0 200 OK`r`nConnection: close`r`n`r`n{`"dmit`":142,`"JP-VLESS+Reality`":51}"
+                            } else {
+                                $resp = "HTTP/1.0 404 Not Found`r`nConnection: close`r`n`r`n{}"
+                            }
+                            $outBytes = [Text.Encoding]::UTF8.GetBytes($resp)
+                            $srv.Write($outBytes, 0, $outBytes.Length)
+                            $srv.Flush()
+                        } finally { $srv.Dispose() }
+                    }
+                } catch { $State.Error = $_.Exception.Message }
+            }).AddParameters(@{ PipeName = $pipeName; ExpectedSecret = $secretToken; State = $pipeState })
+            $pipeAsync = $pipeSrv.BeginInvoke()
+            try {
+                Start-Sleep -Milliseconds 100
+                $env:XQ_WINTUN_MIHOMO_ENDPOINT = "pipe://$pipeName"
+                $env:XQ_WINTUN_MIHOMO_SECRET   = $secretToken
+                $pipeOut = xq_wintun route set claude-us dmit 6>&1 | Out-String
+                if ($pipeState.Selected -cne 'dmit' -or $pipeState.Error) {
+                    throw "PowerShell Named Pipe route set failed: $pipeOut err=$($pipeState.Error)"
+                }
+                # Ensure Pipe FlushAsync/WriteAsync never leak Task<VoidTaskResult> into pipeline (which breaks route ping all)
+                $pipePingOut = xq_wintun route ping all 6>&1 | Out-String
+                if ($pipePingOut -notmatch 'JP-VLESS\+Reality' -or $pipePingOut -notmatch '51' -or $pipePingOut -match '\[X\]') {
+                    throw "PowerShell Named Pipe route ping all failed (VoidTaskResult leak?): $pipePingOut"
+                }
+            } finally {
+                $null = $pipeAsync.AsyncWaitHandle.WaitOne(3000)
+                $pipeSrv.Dispose()
+            }
+        } else {
+            Write-Output 'SKIP PowerShell Named Pipe loopback (AppContainer/sandbox isolates \\.\pipe\ namespace)'
+        }
+
+        # Verify shell -Route / -Port probes the route port (not default 3066) and honors region precedence
+        & {
+            $probedPorts = [System.Collections.Generic.List[int]]::new()
+            $entered = [hashtable]::Synchronized(@{})
+            $fakeLocal = Join-Path $routeTmp 'localapp'
+            $fakeTunDir = Join-Path $fakeLocal 'xq-wintun'
+            $fakeBaseExe = Join-Path $fakeTunDir 'xq-tun-run.exe'
+            $fakeSlot17001 = Join-Path $fakeTunDir 'routes\xq-tun-run-17001.exe'
+            $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $fakeSlot17001))
+            [IO.File]::WriteAllText($fakeBaseExe, 'base')
+            [IO.File]::WriteAllText($fakeSlot17001, 'slot-exe')
+            $fakeCfgFile = Join-Path $routeTmp 'shell-route-cfg.json'
+            $fakeBaseObj = [ordered]@{
+                bypassLan = $true
+                proxies = @([ordered]@{
+                    id = 'default'; enabled = $true; includeChildren = $true
+                    appNames = @($fakeBaseExe); socks5ProxyEndpoint = '127.0.0.1:3066'
+                    supportedProtocols = @('TCP', 'UDP'); supportedAddressFamilies = @('IPv4')
+                })
+            }
+            $fakeMerged = Merge-XqProxiFyreRouteSlots -ConfigJson (ConvertTo-Json -InputObject $fakeBaseObj -Depth 6) -RoutesConfig $reloadedCfg -BaseLauncherPath $fakeBaseExe
+            [IO.File]::WriteAllText($fakeCfgFile, $fakeMerged, [Text.UTF8Encoding]::new($false))
+            $fakePfRes = Test-XqProxiFyreConfig -ConfigPath $fakeCfgFile -LauncherPath $fakeBaseExe
+            if (-not $fakePfRes.Valid) { throw "Fake shell route config invalid: $($fakePfRes.Reason)" }
+
+            function Get-Service { [pscustomobject]@{ Status = 'Running'; StartType = 'Manual' } }
+            function Get-XqServiceStartUtc { [datetime]::UtcNow.AddMinutes(5) }
+            function Start-XqTrayIfAvailable {}
+            function Test-XqProxiFyreConfig { $fakePfRes }
+            function Test-XqSocks5Upstream {
+                param($ProxyHost, $ProxyPort)
+                $probedPorts.Add([int]$ProxyPort)
+                [pscustomobject]@{ Socks5Tcp = $true; UdpAssociate = $true; RelayEndpoint = "${ProxyHost}:${ProxyPort}" }
+            }
+            function Enter-XqWinTunSubShell {
+                param($LauncherPath, $ProxyHost, $ProxyPort, $NoEnv, $Region, $RouteName, $NodeLabel)
+                $entered.Launcher = $LauncherPath
+                $entered.Port = $ProxyPort
+                $entered.Region = $Region
+                $entered.RouteName = $RouteName
+            }
+            $savedLocalApp = $env:LOCALAPPDATA
+            $savedActive   = $env:XQ_WINTUN_ACTIVE
+            $env:XQ_WINTUN_MIHOMO_ENDPOINT = ''
+            try {
+                $env:LOCALAPPDATA = $fakeLocal
+                $env:XQ_WINTUN_ACTIVE = $null
+                # Direct call using test route alias 'claude-us' (port 17001, default region SG)
+                $shellOut1 = xq_wintun shell -Route claude-us 6>&1 | Out-String
+                if ($probedPorts.Count -ne 1 -or $probedPorts[0] -ne 17001 -or $entered.Port -ne 17001 -or $entered.Region -cne 'SG' -or $entered.RouteName -cne 'claude-us') {
+                    throw "shell -Route did not target slot 17001/SG: ports=$($probedPorts -join ',') entered=$($entered | ConvertTo-Json -Compress) out=$shellOut1"
+                }
+                # -NoRegion must clear the route's default region
+                $null = xq_wintun shell -Route claude-us -NoRegion 6>&1
+                if ($entered.Region -cne '') { throw "shell -Route -NoRegion did not suppress default region: '$($entered.Region)'" }
+                # Explicit -US must override route's default region SG
+                $null = xq_wintun shell -Port 17001 -US 6>&1
+                if ($entered.Region -cne 'US') { throw "shell -Port 17001 -US did not override default region: '$($entered.Region)'" }
+                # Conflicting -Route and -Port must be rejected
+                $conflictOut = xq_wintun shell -Route claude-us -Port 17002 6>&1 | Out-String
+                if ($conflictOut -notmatch '互斥') { throw "Expected mutual exclusion error for -Route + -Port, got: $conflictOut" }
+                # Blank or whitespace -Route must fail closed (never silently fall back to default 3066)
+                $blankRouteOut = xq_wintun shell -Route '' 6>&1 | Out-String
+                $wsRouteOut = xq_wintun run -Route '   ' cmd.exe /c echo 6>&1 | Out-String
+                if ($blankRouteOut -notmatch '\[X\]' -or $wsRouteOut -notmatch '\[X\]') {
+                    throw "Blank/whitespace -Route did not fail closed: blank=$blankRouteOut ws=$wsRouteOut"
+                }
+                # Nested run -Route inside an active [TUN] tree must fail closed
+                $env:XQ_WINTUN_ACTIVE = '1'
+                $nestedRunOut = xq_wintun run -Route claude-us cmd.exe /c echo 6>&1 | Out-String
+                if ($nestedRunOut -notmatch '\[X\].*嵌套') {
+                    throw "Nested run -Route inside active [TUN] must be refused: $nestedRunOut"
+                }
+                # YAML scalar & controller normalization: empty secret newline must NOT swallow next line
+                $yamlDir = Join-Path $routeTmp 'cv-yaml-test'
+                $null = [IO.Directory]::CreateDirectory($yamlDir)
+                [IO.File]::WriteAllText((Join-Path $yamlDir 'clash-verge.yaml'), "secret:`r`nmode: rule`r`nexternal-controller: :9097`r`nexternal-controller-pipe: `"\\\\.\\pipe\\escaped-pipe`" # trailing`r`n", [Text.UTF8Encoding]::new($false))
+                $env:XQ_WINTUN_MIHOMO_ENDPOINT = ''
+                $yamlCtrl = Resolve-XqMihomoController -RoutesConfig ([pscustomobject]@{ controller = [pscustomobject]@{ clashVergeDataDir = $yamlDir; httpUrl = ''; secret = '' } })
+                if (-not $yamlCtrl -or $yamlCtrl.Transport -ne 'Pipe' -or $yamlCtrl.PipeName -cne 'escaped-pipe' -or $yamlCtrl.Secret -cne '') {
+                    throw "YAML controller parsing failed on empty secret/escaped pipe: $($yamlCtrl | ConvertTo-Json -Compress)"
+                }
+                [IO.File]::WriteAllText((Join-Path $yamlDir 'clash-verge.yaml'), "secret: null`r`nexternal-controller: 0.0.0.0:9097`r`n", [Text.UTF8Encoding]::new($false))
+                $yamlHttp = Resolve-XqMihomoController -RoutesConfig ([pscustomobject]@{ controller = [pscustomobject]@{ clashVergeDataDir = $yamlDir; httpUrl = ''; secret = '' } })
+                if (-not $yamlHttp -or $yamlHttp.Transport -ne 'Http' -or $yamlHttp.BaseUrl -cne 'http://127.0.0.1:9097' -or $yamlHttp.Secret -cne '') {
+                    throw "YAML HTTP controller normalization failed: $($yamlHttp | ConvertTo-Json -Compress)"
+                }
+                $env:XQ_WINTUN_MIHOMO_ENDPOINT = '127.0.0.1:9097'
+                $envCtrl = Resolve-XqMihomoController -RoutesConfig $reloadedCfg
+                if (-not $envCtrl -or $envCtrl.BaseUrl -cne 'http://127.0.0.1:9097') {
+                    throw "Env bare host:port did not prepend http://: $($envCtrl | ConvertTo-Json -Compress)"
+                }
+                if ((Format-XqControllerHttpUrl 'http://0.0.0.0:9097') -cne 'http://127.0.0.1:9097' -or
+                    (Format-XqControllerHttpUrl 'https://0.0.0.0:9097') -cne 'https://127.0.0.1:9097') {
+                    throw "Format-XqControllerHttpUrl failed on scheme+0.0.0.0:port"
+                }
+            } finally {
+                $env:LOCALAPPDATA = $savedLocalApp
+                $env:XQ_WINTUN_ACTIVE = $savedActive
+            }
+        }
+    } finally {
+        $env:XQ_WINTUN_ROUTES_FILE    = $savedRoutesFile
+        $env:XQ_WINTUN_MIHOMO_ENDPOINT = $savedMihomoEp
+        $env:XQ_WINTUN_MIHOMO_SECRET   = $savedMihomoSec
+        Remove-Item -LiteralPath $routeTmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Write-Output 'PASS multi-route slot merge, target resolution, Mihomo Named Pipe IPC and shell -Route/-Port'
 }

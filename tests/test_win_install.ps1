@@ -144,10 +144,20 @@ function xq_wintun { $events.Add('Status') }
     # too, while its process path stays unreadable from here.
     $lock = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
     try { Test-XqInstall 'launcher in use' @{Check=$true} '' '\[TUN\]' } finally { $lock.Dispose() }
+    # A running route slot launcher must also block preflight, and a free slot launcher must be synced after recompile.
+    $slotDir = Join-Path (Split-Path -Parent $exe) 'routes'
+    $null = [IO.Directory]::CreateDirectory($slotDir)
+    $slotExe = Join-Path $slotDir 'xq-tun-run-17001.exe'
+    [IO.File]::WriteAllText($slotExe, 'outdated-slot')
+    $slotLock = [IO.File]::Open($slotExe, 'Open', 'Read', 'Read')
+    try { Test-XqInstall 'slot launcher in use' @{Check=$true} '' '\[TUN\]' } finally { $slotLock.Dispose() }
     [IO.File]::Delete($exe)
     # Download again: the packages must also come through the preserved upstream.
     Get-ChildItem -LiteralPath $cache -Filter '*.msi' | Remove-Item
     Test-XqInstall 'reinstall' @{} 'Probe,StopTray,MSI,Restart,Tray,Status'
+    if ((Get-FileHash -LiteralPath $slotExe).Hash -ne (Get-FileHash -LiteralPath $exe).Hash) {
+        throw 'Reinstall did not refresh route slot launcher copy'
+    }
     if ([IO.File]::ReadAllText($config) -cne $custom -or [IO.File]::ReadAllText("$config.bak") -ne 'prior backup' -or
         [IO.File]::ReadAllText("$deployed.bak") -ne 'old script' -or (Get-FileHash $deployed).Hash -ne (Get-FileHash $control).Hash) {
         throw 'Reinstall lost settings, backup or control script'

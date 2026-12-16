@@ -1,15 +1,16 @@
 ﻿#requires -Version 7.3
-# xq_wintun-tray-api: 1
-# (上一行供托盘确认脚本支持 shell -US/-SG；托盘与本脚本的调用约定变化时同步修改两处)
-# ProxiFyre 单终端进程树透明代理控制函数 (Windows 11 原生，PowerShell 7.3+)
+# xq_wintun-tray-api: 2
+# (上一行供托盘确认脚本支持 shell -US/-SG/-Route；托盘与本脚本的调用约定变化时同步修改两处)
+# ProxiFyre 单终端进程树透明代理与多路路由控制函数 (Windows 11 原生，PowerShell 7.3+)
 # 用法:
-#   xq_wintun on                             # 开启后台 ProxiFyreService 与右下角托盘 (不自动进入子会话)
-#   xq_wintun off                            # 停止后台 ProxiFyreService (不自动退出当前窗口)
-#   xq_wintun status                         # 免提权查看驱动、服务、托盘、配置、上游握手及当前窗口状态
-#   xq_wintun ui                             # 打开右下角托盘配置界面 (代理出口 + app-config.json 热重载)
-#   xq_wintun shell [-US|-SG] [-NoEnv]       # 进入 [TUN] 会话，可选洛杉矶英文或新加坡中文；输入 exit 返回原窗口
-#   xq_wintun run   [-NoEnv] <cmd> [args...] # 前台运行单条命令并等待结束
-#   xq_wintun start [-NoEnv] <exe> [args...] # 后台启动 GUI/IDE 进透明代理树，终端立即返回
+#   xq_wintun on                                             # 开启后台 ProxiFyreService 与右下角托盘 (不自动进入子会话)
+#   xq_wintun off                                            # 停止后台 ProxiFyreService (不自动退出当前窗口)
+#   xq_wintun status                                         # 免提权查看驱动、服务、托盘、配置、多路路由与当前窗口状态
+#   xq_wintun ui                                             # 打开右下角托盘配置界面 (代理出口 + 多路路由 + 热重载)
+#   xq_wintun route [list|nodes|set|ping|alias|refresh|sync-pf] # 管理多端口可调路由 (Named Pipe / Clash API 免 UAC 热切换)
+#   xq_wintun shell [-Route <name>|-Port <port>] [-US|-SG|-NoRegion] [-NoEnv]
+#   xq_wintun run   [-Route <name>|-Port <port>] [-NoEnv] <cmd> [args...]
+#   xq_wintun start [-Route <name>|-Port <port>] [-NoEnv] <exe> [args...]
 
 function Format-XqWin32Arg {
     param([AllowEmptyString()][string]$Arg)
@@ -144,9 +145,9 @@ function Test-XqProxiFyreConfig {
     if (-not $cfg.PSObject.Properties['bypassLan'] -or $cfg.PSObject.Properties['bypassLan'].Name -cne 'bypassLan' -or ($cfg.bypassLan -isnot [bool]) -or (-not $cfg.bypassLan)) {
         return [pscustomobject]@{ Valid = $false; Reason = "bypassLan 必须为布尔值 true" }
     }
-    if (-not $cfg.PSObject.Properties['proxies'] -or $cfg.PSObject.Properties['proxies'].Name -cne 'proxies' -or ($cfg.proxies -isnot [System.Array]) -or ($cfg.proxies.Count -ne 1)) {
+    if (-not $cfg.PSObject.Properties['proxies'] -or $cfg.PSObject.Properties['proxies'].Name -cne 'proxies' -or ($cfg.proxies -isnot [System.Array]) -or ($cfg.proxies.Count -lt 1)) {
         $cnt = if ($cfg.proxies -is [System.Array]) { $cfg.proxies.Count } else { 0 }
-        return [pscustomobject]@{ Valid = $false; Reason = "xq_wintun 仅支持单条代理规则 (proxies 必须为长度 1 的数组，当前: $cnt)" }
+        return [pscustomobject]@{ Valid = $false; Reason = "proxies 必须为至少包含 1 条规则的非空数组 (当前: $cnt)" }
     }
     $excludes = $cfg.PSObject.Properties['excludes']
     if ($excludes) {
@@ -159,81 +160,105 @@ function Test-XqProxiFyreConfig {
             }
         }
     }
-    $rule = $cfg.proxies[0]
-    if ($null -eq $rule -or $rule -isnot [pscustomobject]) {
-        return [pscustomobject]@{ Valid = $false; Reason = "proxies[0] 不是有效的规则对象" }
-    }
-    # PowerShell 的属性查找忽略大小写，必须核对 JSON 中实际使用的字段名。
-    foreach ($name in 'enabled', 'includeChildren', 'socks5ProxyEndpoint', 'appNames', 'supportedProtocols', 'supportedAddressFamilies') {
-        $property = $rule.PSObject.Properties[$name]
-        if ($property -and $property.Name -cne $name) {
-            return [pscustomobject]@{ Valid = $false; Reason = "字段名大小写不正确，应为 $name" }
-        }
-    }
-    if ($rule.PSObject.Properties['enabled'] -and $null -ne $rule.enabled) {
-        if (($rule.enabled -isnot [bool]) -or (-not $rule.enabled)) {
-            return [pscustomobject]@{ Valid = $false; Reason = "enabled 必须缺省、为 null 或布尔值 true" }
-        }
-    }
-    if (-not $rule.PSObject.Properties['includeChildren'] -or ($rule.includeChildren -isnot [bool]) -or (-not $rule.includeChildren)) {
-        return [pscustomobject]@{ Valid = $false; Reason = "includeChildren 必须为布尔值 true" }
-    }
-    if (-not $rule.PSObject.Properties['socks5ProxyEndpoint'] -or ($rule.socks5ProxyEndpoint -isnot [string])) {
-        return [pscustomobject]@{ Valid = $false; Reason = "socks5ProxyEndpoint 必须为字符串" }
-    }
-    $epMatch = [regex]::Match($rule.socks5ProxyEndpoint, '\A([^:\s]+):([0-9]+)\z')
-    $epPort = 0
-    if (-not $epMatch.Success -or -not [int]::TryParse($epMatch.Groups[2].Value, [ref]$epPort) -or $epPort -lt 1 -or $epPort -gt 65535) {
-        return [pscustomobject]@{ Valid = $false; Reason = "socks5ProxyEndpoint 格式无效: $($rule.socks5ProxyEndpoint)" }
-    }
-    $epHost = $epMatch.Groups[1].Value
-    $hostType = [Uri]::CheckHostName($epHost)
-    $validHost = if ($epHost -match '\A[0-9.]+\z') {
-        $hostType -eq [UriHostNameType]::IPv4 -and $epHost.Split('.').Length -eq 4
-    } else {
-        $hostType -eq [UriHostNameType]::Dns
-    }
-    if (-not $validHost) {
-        return [pscustomobject]@{ Valid = $false; Reason = "代理地址必须为有效的 IPv4 地址或主机名" }
-    }
 
-    if (-not $rule.PSObject.Properties['appNames'] -or ($rule.appNames -isnot [System.Array]) -or ($rule.appNames.Count -eq 0)) {
-        return [pscustomobject]@{ Valid = $false; Reason = "appNames 必须为非空字符串数组" }
-    }
-    $hasLauncher = $false
-    foreach ($item in $rule.appNames) {
-        if (($item -isnot [string]) -or [string]::IsNullOrWhiteSpace($item)) {
-            return [pscustomobject]@{ Valid = $false; Reason = "appNames 包含非字符串或空白项" }
+    $seenAcrossRules = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $parsedRules = [System.Collections.Generic.List[object]]::new()
+    for ($rIdx = 0; $rIdx -lt $cfg.proxies.Count; $rIdx++) {
+        $rule = $cfg.proxies[$rIdx]
+        $prefix = if ($rIdx -eq 0) { "" } else { "proxies[$rIdx]: " }
+        if ($null -eq $rule -or $rule -isnot [pscustomobject]) {
+            return [pscustomobject]@{ Valid = $false; Reason = "proxies[$rIdx] 不是有效的规则对象" }
         }
-        if ([string]::Equals($item, $LauncherPath, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $hasLauncher = $true
-        }
-    }
-    if (-not $hasLauncher) {
-        return [pscustomobject]@{ Valid = $false; Reason = "appNames 中必须包含启动壳 $LauncherPath" }
-    }
-
-    if ($rule.PSObject.Properties['supportedProtocols']) {
-        if ($rule.supportedProtocols -isnot [System.Array]) {
-            return [pscustomobject]@{ Valid = $false; Reason = "supportedProtocols 必须为字符串数组" }
-        }
-        $hasTcp = $false; $hasUdp = $false
-        foreach ($pv in $rule.supportedProtocols) {
-            if ($pv -isnot [string]) {
-                return [pscustomobject]@{ Valid = $false; Reason = "supportedProtocols 包含非字符串元素" }
+        # PowerShell 的属性查找忽略大小写，必须核对 JSON 中实际使用的字段名。
+        foreach ($name in 'id', 'enabled', 'includeChildren', 'socks5ProxyEndpoint', 'appNames', 'supportedProtocols', 'supportedAddressFamilies') {
+            $property = $rule.PSObject.Properties[$name]
+            if ($property -and $property.Name -cne $name) {
+                return [pscustomobject]@{ Valid = $false; Reason = "${prefix}字段名大小写不正确，应为 $name" }
             }
-            if ([string]::Equals($pv, "TCP", [System.StringComparison]::OrdinalIgnoreCase)) { $hasTcp = $true }
-            if ([string]::Equals($pv, "UDP", [System.StringComparison]::OrdinalIgnoreCase)) { $hasUdp = $true }
         }
-        if (-not ($hasTcp -and $hasUdp)) {
-            return [pscustomobject]@{ Valid = $false; Reason = "supportedProtocols 必须同时包含 TCP 与 UDP" }
+        if ($rule.PSObject.Properties['enabled'] -and $null -ne $rule.enabled) {
+            if (($rule.enabled -isnot [bool]) -or (-not $rule.enabled)) {
+                return [pscustomobject]@{ Valid = $false; Reason = "${prefix}enabled 必须缺省、为 null 或布尔值 true" }
+            }
         }
+        if (-not $rule.PSObject.Properties['includeChildren'] -or ($rule.includeChildren -isnot [bool]) -or (-not $rule.includeChildren)) {
+            return [pscustomobject]@{ Valid = $false; Reason = "${prefix}includeChildren 必须为布尔值 true" }
+        }
+        if (-not $rule.PSObject.Properties['socks5ProxyEndpoint'] -or ($rule.socks5ProxyEndpoint -isnot [string])) {
+            return [pscustomobject]@{ Valid = $false; Reason = "${prefix}socks5ProxyEndpoint 必须为字符串" }
+        }
+        $epMatch = [regex]::Match($rule.socks5ProxyEndpoint, '\A([^:\s]+):([0-9]+)\z')
+        $epPort = 0
+        if (-not $epMatch.Success -or -not [int]::TryParse($epMatch.Groups[2].Value, [ref]$epPort) -or $epPort -lt 1 -or $epPort -gt 65535) {
+            return [pscustomobject]@{ Valid = $false; Reason = "${prefix}socks5ProxyEndpoint 格式无效: $($rule.socks5ProxyEndpoint)" }
+        }
+        $epHost = $epMatch.Groups[1].Value
+        $hostType = [Uri]::CheckHostName($epHost)
+        $validHost = if ($epHost -match '\A[0-9.]+\z') {
+            $hostType -eq [UriHostNameType]::IPv4 -and $epHost.Split('.').Length -eq 4
+        } else {
+            $hostType -eq [UriHostNameType]::Dns
+        }
+        if (-not $validHost) {
+            return [pscustomobject]@{ Valid = $false; Reason = "${prefix}代理地址必须为有效的 IPv4 地址或主机名" }
+        }
+
+        if (-not $rule.PSObject.Properties['appNames'] -or ($rule.appNames -isnot [System.Array]) -or ($rule.appNames.Count -eq 0)) {
+            return [pscustomobject]@{ Valid = $false; Reason = "${prefix}appNames 必须为非空字符串数组" }
+        }
+        $hasLauncher = $false
+        $ruleUniqueApps = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($item in $rule.appNames) {
+            if (($item -isnot [string]) -or [string]::IsNullOrWhiteSpace($item)) {
+                return [pscustomobject]@{ Valid = $false; Reason = "${prefix}appNames 包含非字符串或空白项" }
+            }
+            if ($rIdx -eq 0 -and [string]::Equals($item, $LauncherPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $hasLauncher = $true
+            }
+            if ($seenAcrossRules.Contains($item)) {
+                return [pscustomobject]@{ Valid = $false; Reason = "${prefix}appNames 中的 '$item' 与其他代理规则冲突" }
+            }
+            [void]$ruleUniqueApps.Add($item)
+        }
+        foreach ($uApp in $ruleUniqueApps) { [void]$seenAcrossRules.Add($uApp) }
+        if ($rIdx -eq 0 -and -not $hasLauncher) {
+            return [pscustomobject]@{ Valid = $false; Reason = "appNames 中必须包含启动壳 $LauncherPath" }
+        }
+
+        if ($rule.PSObject.Properties['supportedProtocols']) {
+            if ($rule.supportedProtocols -isnot [System.Array]) {
+                return [pscustomobject]@{ Valid = $false; Reason = "${prefix}supportedProtocols 必须为字符串数组" }
+            }
+            $hasTcp = $false; $hasUdp = $false
+            foreach ($pv in $rule.supportedProtocols) {
+                if ($pv -isnot [string]) {
+                    return [pscustomobject]@{ Valid = $false; Reason = "${prefix}supportedProtocols 包含非字符串元素" }
+                }
+                if ([string]::Equals($pv, "TCP", [System.StringComparison]::OrdinalIgnoreCase)) { $hasTcp = $true }
+                if ([string]::Equals($pv, "UDP", [System.StringComparison]::OrdinalIgnoreCase)) { $hasUdp = $true }
+            }
+            if (-not ($hasTcp -and $hasUdp)) {
+                return [pscustomobject]@{ Valid = $false; Reason = "${prefix}supportedProtocols 必须同时包含 TCP 与 UDP" }
+            }
+        }
+
+        if (-not $rule.PSObject.Properties['supportedAddressFamilies'] -or ($rule.supportedAddressFamilies -isnot [System.Array]) -or ($rule.supportedAddressFamilies.Count -ne 1) -or ($rule.supportedAddressFamilies[0] -isnot [string]) -or (-not [string]::Equals($rule.supportedAddressFamilies[0], "IPv4", [System.StringComparison]::OrdinalIgnoreCase))) {
+            return [pscustomobject]@{ Valid = $false; Reason = "${prefix}supportedAddressFamilies 必须固定为 [""IPv4""] 以防 IPv6 泄漏" }
+        }
+
+        $ruleId = if ($rule.PSObject.Properties['id'] -and $rule.id -is [string]) { $rule.id } else { "rule-$rIdx" }
+        $parsedRules.Add([pscustomobject]@{
+            Index           = $rIdx
+            Id              = $ruleId
+            Host            = $epHost
+            Port            = $epPort
+            Endpoint        = "${epHost}:${epPort}"
+            AppNames        = @($rule.appNames)
+            AddressFamilies = ($rule.supportedAddressFamilies -join ",")
+        })
     }
 
-    if (-not $rule.PSObject.Properties['supportedAddressFamilies'] -or ($rule.supportedAddressFamilies -isnot [System.Array]) -or ($rule.supportedAddressFamilies.Count -ne 1) -or ($rule.supportedAddressFamilies[0] -isnot [string]) -or (-not [string]::Equals($rule.supportedAddressFamilies[0], "IPv4", [System.StringComparison]::OrdinalIgnoreCase))) {
-        return [pscustomobject]@{ Valid = $false; Reason = 'supportedAddressFamilies 必须固定为 ["IPv4"] 以防 IPv6 泄漏' }
-    }
-
+    $primary = $parsedRules[0]
     $writeUtc = try {
         if ([System.IO.File]::Exists($ConfigPath)) { [System.IO.File]::GetLastWriteTimeUtc($ConfigPath) } else { $null }
     } catch { $null }
@@ -241,12 +266,14 @@ function Test-XqProxiFyreConfig {
     return [pscustomobject]@{
         Valid           = $true
         Reason          = "OK"
-        Host            = $epHost
-        Port            = $epPort
-        Endpoint        = "${epHost}:${epPort}"
-        AddressFamilies = ($rule.supportedAddressFamilies -join ",")
+        Host            = $primary.Host
+        Port            = $primary.Port
+        Endpoint        = $primary.Endpoint
+        AddressFamilies = $primary.AddressFamilies
         DnsMode         = $(if ($cfg.PSObject.Properties['dns'] -and $cfg.dns -and $cfg.dns.PSObject.Properties['mode'] -and $cfg.dns.mode) { $cfg.dns.mode } else { "Direct" })
-        AppCount        = $rule.appNames.Count
+        AppCount        = $primary.AppNames.Count
+        RuleCount       = $parsedRules.Count
+        Rules           = @($parsedRules)
         ConfigWriteUtc  = $writeUtc
     }
 }
@@ -468,20 +495,645 @@ function Invoke-XqWinTunProcess {
     }
 }
 
+function Get-XqRoutesFilePath {
+    if (-not [string]::IsNullOrWhiteSpace($env:XQ_WINTUN_ROUTES_FILE)) {
+        return $env:XQ_WINTUN_ROUTES_FILE
+    }
+    return (Join-Path $env:LOCALAPPDATA "xq-wintun\routes.json")
+}
+
+function Get-XqDefaultRoutesConfig {
+    return [pscustomobject]@{
+        version    = 1
+        controller = [pscustomobject]@{
+            mode              = "auto"
+            clashVergeDataDir = ""
+            httpUrl           = ""
+            secret            = ""
+        }
+        routes     = @(
+            [pscustomobject]@{ name = "us";     port = 17001; mode = "mihomo"; group = "Slot-1"; region = "US" }
+            [pscustomobject]@{ name = "sg";     port = 17002; mode = "mihomo"; group = "Slot-2"; region = "SG" }
+            [pscustomobject]@{ name = "jp";     port = 17003; mode = "mihomo"; group = "Slot-3"; region = "" }
+            [pscustomobject]@{ name = "hk";     port = 17004; mode = "mihomo"; group = "Slot-4"; region = "" }
+            [pscustomobject]@{ name = "eu";     port = 17005; mode = "mihomo"; group = "Slot-5"; region = "" }
+            [pscustomobject]@{ name = "slot6";  port = 17006; mode = "mihomo"; group = "Slot-6"; region = "" }
+            [pscustomobject]@{ name = "v2rayn"; port = 16880; mode = "direct"; group = "";       region = "" }
+        )
+    }
+}
+
+function Test-XqRouteNameValid {
+    param([string]$Name)
+    return (-not [string]::IsNullOrWhiteSpace($Name)) -and ($Name -match '\A[A-Za-z0-9][A-Za-z0-9._-]{0,31}\z')
+}
+
+function Get-XqRoutesConfig {
+    param([string]$RoutesPath = (Get-XqRoutesFilePath))
+    $defaultCfg = Get-XqDefaultRoutesConfig
+    if (-not (Test-Path -LiteralPath $RoutesPath -PathType Leaf)) {
+        return $defaultCfg
+    }
+    try {
+        $raw = Get-Content -LiteralPath $RoutesPath -Raw -Encoding UTF8 -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $defaultCfg }
+        $parsed = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+    } catch {
+        throw "读取路由配置失败 ($RoutesPath): $($_.Exception.Message)"
+    }
+    $ctrl = [pscustomobject]@{
+        mode              = if ($parsed.controller -and $parsed.controller.mode) { [string]$parsed.controller.mode } else { "auto" }
+        clashVergeDataDir = if ($parsed.controller -and $parsed.controller.clashVergeDataDir) { [string]$parsed.controller.clashVergeDataDir } else { "" }
+        httpUrl           = if ($parsed.controller -and $parsed.controller.httpUrl) { [string]$parsed.controller.httpUrl } else { "" }
+        secret            = if ($parsed.controller -and $parsed.controller.secret) { [string]$parsed.controller.secret } else { "" }
+    }
+    $normRoutes = [System.Collections.Generic.List[object]]::new()
+    if ($parsed.routes) {
+        foreach ($r in @($parsed.routes)) {
+            if ($null -eq $r -or [string]::IsNullOrWhiteSpace([string]$r.name)) { continue }
+            $p = 0
+            if (-not [int]::TryParse([string]$r.port, [ref]$p) -or $p -lt 1 -or $p -gt 65535) { continue }
+            $mode = if ([string]::Equals([string]$r.mode, "direct", [System.StringComparison]::OrdinalIgnoreCase)) { "direct" } else { "mihomo" }
+            $grp = if ($mode -eq "mihomo" -and -not [string]::IsNullOrWhiteSpace([string]$r.group)) { [string]$r.group } else { "" }
+            $reg = ""
+            if ($r.region -and ([string]$r.region).ToUpperInvariant() -in @("US", "SG")) {
+                $reg = ([string]$r.region).ToUpperInvariant()
+            }
+            $normRoutes.Add([pscustomobject]@{
+                name   = ([string]$r.name).Trim()
+                port   = $p
+                mode   = $mode
+                group  = $grp
+                region = $reg
+            })
+        }
+    }
+    if ($normRoutes.Count -eq 0) {
+        $normRoutes.AddRange(@($defaultCfg.routes))
+    }
+    return [pscustomobject]@{
+        version    = 1
+        controller = $ctrl
+        routes     = @($normRoutes)
+    }
+}
+
+function Save-XqRoutesConfig {
+    param(
+        [Parameter(Mandatory)]$RoutesConfig,
+        [string]$RoutesPath = (Get-XqRoutesFilePath)
+    )
+    $dir = Split-Path -Parent $RoutesPath
+    if ($dir -and -not (Test-Path -LiteralPath $dir -PathType Container)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $outRoutes = @()
+    foreach ($r in @($RoutesConfig.routes)) {
+        $outRoutes += [ordered]@{
+            name   = [string]$r.name
+            port   = [int]$r.port
+            mode   = [string]$r.mode
+            group  = if ([string]::IsNullOrWhiteSpace([string]$r.group)) { $null } else { [string]$r.group }
+            region = if ([string]::IsNullOrWhiteSpace([string]$r.region)) { $null } else { ([string]$r.region).ToUpperInvariant() }
+        }
+    }
+    $doc = [ordered]@{
+        version    = 1
+        controller = [ordered]@{
+            mode              = if ($RoutesConfig.controller -and $RoutesConfig.controller.mode) { [string]$RoutesConfig.controller.mode } else { "auto" }
+            clashVergeDataDir = if ($RoutesConfig.controller -and $RoutesConfig.controller.clashVergeDataDir) { [string]$RoutesConfig.controller.clashVergeDataDir } else { "" }
+            httpUrl           = if ($RoutesConfig.controller -and $RoutesConfig.controller.httpUrl) { [string]$RoutesConfig.controller.httpUrl } else { "" }
+            secret            = if ($RoutesConfig.controller -and $RoutesConfig.controller.secret) { [string]$RoutesConfig.controller.secret } else { "" }
+        }
+        routes     = $outRoutes
+    }
+    $json = ConvertTo-Json -InputObject $doc -Depth 6
+    $tmp = "$RoutesPath.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [IO.File]::WriteAllText($tmp, $json, [Text.UTF8Encoding]::new($false))
+        Move-Item -LiteralPath $tmp -Destination $RoutesPath -Force
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-XqRouteLauncherPath {
+    param(
+        [Parameter(Mandatory)][int]$Port,
+        [string]$BaseLauncherPath = (Join-Path $env:LOCALAPPDATA "xq-wintun\xq-tun-run.exe")
+    )
+    $baseDir = Split-Path -Parent $BaseLauncherPath
+    return (Join-Path (Join-Path $baseDir "routes") ("xq-tun-run-{0}.exe" -f $Port))
+}
+
+function ConvertFrom-XqYamlScalar {
+    param([string]$Raw)
+    if ($null -eq $Raw) { return "" }
+    $s = $Raw.Trim()
+    if ($s.Length -eq 0) { return "" }
+    if ($s.StartsWith('"')) {
+        $sb = [Text.StringBuilder]::new()
+        for ($i = 1; $i -lt $s.Length; $i++) {
+            $ch = $s[$i]
+            if ($ch -eq '\' -and ($i + 1) -lt $s.Length) {
+                $i++
+                $nx = $s[$i]
+                switch ($nx) {
+                    'n' { [void]$sb.Append("`n") }
+                    'r' { [void]$sb.Append("`r") }
+                    't' { [void]$sb.Append("`t") }
+                    default { [void]$sb.Append($nx) }
+                }
+            } elseif ($ch -eq '"') {
+                break
+            } else {
+                [void]$sb.Append($ch)
+            }
+        }
+        return $sb.ToString()
+    }
+    if ($s.StartsWith("'")) {
+        $sb = [Text.StringBuilder]::new()
+        for ($i = 1; $i -lt $s.Length; $i++) {
+            $ch = $s[$i]
+            if ($ch -eq "'" -and ($i + 1) -lt $s.Length -and $s[$i + 1] -eq "'") {
+                [void]$sb.Append("'")
+                $i++
+            } elseif ($ch -eq "'") {
+                break
+            } else {
+                [void]$sb.Append($ch)
+            }
+        }
+        return $sb.ToString()
+    }
+    $hashIdx = $s.IndexOf(' #')
+    if ($hashIdx -ge 0) { $s = $s.Substring(0, $hashIdx).TrimEnd() }
+    elseif ($s.StartsWith('#')) { return "" }
+    if ($s -ieq 'null' -or $s -eq '~') { return "" }
+    return $s
+}
+
+function Format-XqControllerHttpUrl {
+    param([string]$RawAddress)
+    if ([string]::IsNullOrWhiteSpace($RawAddress)) { return "" }
+    $v = $RawAddress.Trim().TrimEnd('/')
+    if ($v.StartsWith(':')) { $v = "127.0.0.1$v" }
+    elseif ($v -match '^0\.0\.0\.0:(\d+)$') { $v = "127.0.0.1:$($Matches[1])" }
+    elseif ($v -match '^http://0\.0\.0\.0:(\d+)$') { $v = "http://127.0.0.1:$($Matches[1])" }
+    elseif ($v -match '^https://0\.0\.0\.0:(\d+)$') { $v = "https://127.0.0.1:$($Matches[1])" }
+    if ($v -notmatch '^https?://') { $v = "http://$v" }
+    return $v
+}
+
+function Resolve-XqMihomoController {
+    param($RoutesConfig = (Get-XqRoutesConfig))
+    if (-not [string]::IsNullOrWhiteSpace($env:XQ_WINTUN_MIHOMO_ENDPOINT)) {
+        $ep = $env:XQ_WINTUN_MIHOMO_ENDPOINT.Trim()
+        $sec = if ($null -ne $env:XQ_WINTUN_MIHOMO_SECRET) { $env:XQ_WINTUN_MIHOMO_SECRET } else { "" }
+        if ($ep.StartsWith("pipe://", [System.StringComparison]::OrdinalIgnoreCase)) {
+            return [pscustomobject]@{ Transport = "Pipe"; PipeName = $ep.Substring(7); BaseUrl = ""; Secret = $sec; Source = "env" }
+        }
+        if ($ep.StartsWith("\\.\pipe\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            return [pscustomobject]@{ Transport = "Pipe"; PipeName = $ep.Substring(9); BaseUrl = ""; Secret = $sec; Source = "env" }
+        }
+        return [pscustomobject]@{ Transport = "Http"; PipeName = ""; BaseUrl = (Format-XqControllerHttpUrl $ep); Secret = $sec; Source = "env" }
+    }
+
+    $ctrl = $RoutesConfig.controller
+    if ($ctrl -and -not [string]::IsNullOrWhiteSpace($ctrl.httpUrl)) {
+        return [pscustomobject]@{ Transport = "Http"; PipeName = ""; BaseUrl = (Format-XqControllerHttpUrl $ctrl.httpUrl); Secret = [string]$ctrl.secret; Source = "routes.json" }
+    }
+
+    $cvDir = if ($ctrl -and -not [string]::IsNullOrWhiteSpace($ctrl.clashVergeDataDir)) {
+        $ctrl.clashVergeDataDir.Trim()
+    } else {
+        Join-Path $env:APPDATA "io.github.clash-verge-rev.clash-verge-rev"
+    }
+    $cvYaml = Join-Path $cvDir "clash-verge.yaml"
+    if (Test-Path -LiteralPath $cvYaml -PathType Leaf) {
+        try {
+            $text = Get-Content -LiteralPath $cvYaml -Raw -Encoding UTF8 -ErrorAction Stop
+            # 仅匹配水平空白 [ \t]*，防止空值键跨换行吞掉下一行配置。
+            $pipeRaw = if ($text -match '(?m)^external-controller-pipe:[ \t]*([^\r\n]*)') { $Matches[1] } else { "" }
+            $httpRaw = if ($text -match '(?m)^external-controller:[ \t]*([^\r\n]*)') { $Matches[1] } else { "" }
+            $secRaw  = if ($text -match '(?m)^secret:[ \t]*([^\r\n]*)') { $Matches[1] } else { "" }
+            $pipePath = ConvertFrom-XqYamlScalar $pipeRaw
+            $httpCtrl = ConvertFrom-XqYamlScalar $httpRaw
+            $secret   = ConvertFrom-XqYamlScalar $secRaw
+            if ($pipePath -and $pipePath.StartsWith("\\.\pipe\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                return [pscustomobject]@{ Transport = "Pipe"; PipeName = $pipePath.Substring(9); BaseUrl = ""; Secret = $secret; Source = "clash-verge-pipe" }
+            }
+            if ($httpCtrl) {
+                return [pscustomobject]@{ Transport = "Http"; PipeName = ""; BaseUrl = (Format-XqControllerHttpUrl $httpCtrl); Secret = $secret; Source = "clash-verge-http" }
+            }
+        } catch { }
+    }
+    return $null
+}
+
+function Invoke-XqMihomoApi {
+    param(
+        [ValidateSet("GET", "PUT", "POST", "DELETE")][string]$Method = "GET",
+        [Parameter(Mandatory)][string]$Path,
+        $BodyObject = $null,
+        [int]$TimeoutMs = 3000,
+        $Controller = $null
+    )
+    if ($null -eq $Controller) { $Controller = Resolve-XqMihomoController }
+    if ($null -eq $Controller) {
+        throw "未检测到 Clash Verge Rev / Mihomo 控制接口。请确认 Clash Verge 已启动，或在 routes.json 中配置 controller.httpUrl。"
+    }
+    $relPath = if ($Path.StartsWith('/')) { $Path } else { "/$Path" }
+    $bodyJson = if ($null -ne $BodyObject) { ConvertTo-Json -InputObject $BodyObject -Depth 6 -Compress } else { $null }
+    $bodyBytes = if ($null -ne $bodyJson) { [Text.Encoding]::UTF8.GetBytes($bodyJson) } else { [byte[]]::new(0) }
+
+    if ($Controller.Transport -eq "Pipe") {
+        $cts = [System.Threading.CancellationTokenSource]::new($TimeoutMs)
+        $client = [System.IO.Pipes.NamedPipeClientStream]::new('.', $Controller.PipeName, [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
+        try {
+            $client.Connect($TimeoutMs)
+            $sb = [Text.StringBuilder]::new()
+            [void]$sb.AppendFormat("{0} {1} HTTP/1.0`r`nHost: localhost`r`nConnection: close`r`n", $Method, $relPath)
+            if (-not [string]::IsNullOrEmpty($Controller.Secret)) {
+                [void]$sb.AppendFormat("Authorization: Bearer {0}`r`n", $Controller.Secret)
+            }
+            if ($bodyBytes.Length -gt 0) {
+                [void]$sb.AppendFormat("Content-Type: application/json; charset=utf-8`r`nContent-Length: {0}`r`n", $bodyBytes.Length)
+            }
+            [void]$sb.Append("`r`n")
+            $headerBytes = [Text.Encoding]::ASCII.GetBytes($sb.ToString())
+            # .NET 8 中已完成的无返回值 Task 运行时类型为 Task<VoidTaskResult>，必须用 $null 丢弃避免污染 PowerShell 输出流。
+            $null = $client.WriteAsync($headerBytes, 0, $headerBytes.Length, $cts.Token).GetAwaiter().GetResult()
+            if ($bodyBytes.Length -gt 0) {
+                $null = $client.WriteAsync($bodyBytes, 0, $bodyBytes.Length, $cts.Token).GetAwaiter().GetResult()
+            }
+            $null = $client.FlushAsync($cts.Token).GetAwaiter().GetResult()
+
+            $ms = [IO.MemoryStream]::new()
+            try {
+                $buf = [byte[]]::new(8192)
+                while ($true) {
+                    $read = $client.ReadAsync($buf, 0, $buf.Length, $cts.Token).GetAwaiter().GetResult()
+                    if ($read -le 0) { break }
+                    $ms.Write($buf, 0, $read)
+                }
+                $rawBytes = $ms.ToArray()
+            } finally {
+                $ms.Dispose()
+            }
+        } catch [System.OperationCanceledException] {
+            throw "Mihomo IPC 请求超时 (${TimeoutMs}ms): $Method $relPath"
+        } finally {
+            $client.Dispose()
+            $cts.Dispose()
+        }
+
+        if ($rawBytes.Length -eq 0) { throw "Mihomo IPC 返回空响应: $Method $relPath" }
+        $sepIdx = -1
+        for ($i = 0; $i -le $rawBytes.Length - 4; $i++) {
+            if ($rawBytes[$i] -eq 13 -and $rawBytes[$i + 1] -eq 10 -and $rawBytes[$i + 2] -eq 13 -and $rawBytes[$i + 3] -eq 10) {
+                $sepIdx = $i
+                break
+            }
+        }
+        $headerText = if ($sepIdx -ge 0) { [Text.Encoding]::ASCII.GetString($rawBytes, 0, $sepIdx) } else { [Text.Encoding]::ASCII.GetString($rawBytes) }
+        $firstLine = ($headerText -split "`r`n", 2)[0]
+        $statusCode = 0
+        if ($firstLine -match '^HTTP/\d\.\d\s+(\d{3})') { $statusCode = [int]$Matches[1] }
+        $respBody = if ($sepIdx -ge 0 -and ($sepIdx + 4) -lt $rawBytes.Length) {
+            [Text.Encoding]::UTF8.GetString($rawBytes, $sepIdx + 4, $rawBytes.Length - $sepIdx - 4)
+        } else { "" }
+        if ($statusCode -lt 200 -or $statusCode -ge 300) {
+            throw "Mihomo API 返回 HTTP ${statusCode}: $($respBody.Trim())"
+        }
+        if ([string]::IsNullOrWhiteSpace($respBody)) { return $null }
+        return (ConvertFrom-Json -InputObject $respBody -ErrorAction Stop)
+    }
+
+    # HTTP 模式显式禁用系统/环境变量代理，避免在 [TUN] 或显式代理窗口中被劫持。
+    $handler = [System.Net.Http.HttpClientHandler]::new()
+    $handler.UseProxy = $false
+    $http = [System.Net.Http.HttpClient]::new($handler)
+    $http.Timeout = [TimeSpan]::FromMilliseconds($TimeoutMs)
+    try {
+        $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method), "$($Controller.BaseUrl)$relPath")
+        if (-not [string]::IsNullOrEmpty($Controller.Secret)) {
+            $req.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new("Bearer", $Controller.Secret)
+        }
+        if ($null -ne $bodyJson) {
+            $req.Content = [System.Net.Http.StringContent]::new($bodyJson, [Text.Encoding]::UTF8, "application/json")
+        }
+        $resp = $http.SendAsync($req).GetAwaiter().GetResult()
+        $respBody = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        if (-not $resp.IsSuccessStatusCode) {
+            throw "Mihomo API 返回 HTTP $([int]$resp.StatusCode): $($respBody.Trim())"
+        }
+        if ([string]::IsNullOrWhiteSpace($respBody)) { return $null }
+        return (ConvertFrom-Json -InputObject $respBody -ErrorAction Stop)
+    } finally {
+        $http.Dispose()
+        $handler.Dispose()
+    }
+}
+
+function Resolve-XqMihomoNodeName {
+    param(
+        [Parameter(Mandatory)][string]$Query,
+        [Parameter(Mandatory)][string[]]$Candidates
+    )
+    $q = $Query.Trim()
+    foreach ($c in $Candidates) {
+        if ([string]::Equals($c, $q, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $c
+        }
+    }
+    $matches = @($Candidates | Where-Object { $_.IndexOf($q, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    if ($matches.Count -eq 1) { return $matches[0] }
+    if ($matches.Count -gt 1) {
+        throw "节点关键词 '$q' 匹配到多个候选: $($matches -join ', ')；请提供更精确的名称。"
+    }
+    throw "未找到匹配 '$q' 的节点。可用 xq_wintun route nodes 查看全部可选节点。"
+}
+
+function Resolve-XqRouteTarget {
+    param(
+        [string]$RouteName = "",
+        [int]$RoutePort = 0,
+        $RoutesConfig,
+        $ProxiFyreConfig,
+        [string]$BaseLauncherPath
+    )
+    $matchedEntry = $null
+    $targetPort = $RoutePort
+    $displayName = ""
+
+    if ($PSBoundParameters.ContainsKey('RouteName') -and $null -ne $RouteName -and $RouteName.Length -gt 0 -and [string]::IsNullOrWhiteSpace($RouteName)) {
+        throw "路由别名不能为空白。"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($RouteName)) {
+        $matchedEntry = @($RoutesConfig.routes | Where-Object { $_.name -ieq $RouteName }) | Select-Object -First 1
+        if (-not $matchedEntry) {
+            $known = (@($RoutesConfig.routes | ForEach-Object { "$($_.name):$($_.port)" })) -join ', '
+            throw "未知路由别名 '$RouteName'。已配置路由: $known"
+        }
+        $targetPort = [int]$matchedEntry.port
+        $displayName = [string]$matchedEntry.name
+    } elseif ($RoutePort -gt 0) {
+        $matchedEntry = @($RoutesConfig.routes | Where-Object { [int]$_.port -eq $RoutePort }) | Select-Object -First 1
+        $displayName = if ($matchedEntry) { [string]$matchedEntry.name } else { [string]$RoutePort }
+    } else {
+        return [pscustomobject]@{
+            IsCustom     = $false
+            Name         = ""
+            Host         = $ProxiFyreConfig.Host
+            Port         = [int]$ProxiFyreConfig.Port
+            Endpoint     = $ProxiFyreConfig.Endpoint
+            LauncherPath = $BaseLauncherPath
+            Group        = ""
+            DefaultRegion = ""
+            Mode         = "default"
+        }
+    }
+
+    $slotLauncher = Get-XqRouteLauncherPath -Port $targetPort -BaseLauncherPath $BaseLauncherPath
+    $pfRule = @($ProxiFyreConfig.Rules | Where-Object {
+        $_.Port -eq $targetPort -and (@($_.AppNames | Where-Object { [string]::Equals($_, $slotLauncher, [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0)
+    }) | Select-Object -First 1
+
+    if ($pfRule) {
+        $chosenLauncher = $slotLauncher
+    } elseif ($ProxiFyreConfig.Port -eq $targetPort) {
+        $pfRule = $ProxiFyreConfig.Rules[0]
+        $chosenLauncher = $BaseLauncherPath
+    } else {
+        throw "端口 $targetPort ($displayName) 尚未同步到 ProxiFyre 配置。请先执行: xq_wintun route sync-pf"
+    }
+
+    return [pscustomobject]@{
+        IsCustom      = $true
+        Name          = $displayName
+        Host          = $pfRule.Host
+        Port          = [int]$pfRule.Port
+        Endpoint      = $pfRule.Endpoint
+        LauncherPath  = $chosenLauncher
+        Group         = if ($matchedEntry) { [string]$matchedEntry.group } else { "" }
+        DefaultRegion = if ($matchedEntry) { [string]$matchedEntry.region } else { "" }
+        Mode          = if ($matchedEntry) { [string]$matchedEntry.mode } else { "direct" }
+    }
+}
+
+function Merge-XqProxiFyreRouteSlots {
+    param(
+        [Parameter(Mandatory)][string]$ConfigJson,
+        [Parameter(Mandatory)]$RoutesConfig,
+        [Parameter(Mandatory)][string]$BaseLauncherPath
+    )
+    $cfg = ConvertFrom-Json -InputObject $ConfigJson -NoEnumerate -ErrorAction Stop
+    if ($null -eq $cfg -or $cfg -is [array] -or -not $cfg.PSObject.Properties['proxies'] -or ($cfg.proxies -isnot [System.Array]) -or $cfg.proxies.Count -lt 1) {
+        throw "当前 app-config.json 缺少有效的 proxies[0] 默认规则，无法合并槽位。"
+    }
+    $newProxies = [System.Collections.Generic.List[object]]::new()
+    # 完整保留 proxies[0]（含用户自定义程序）与其他非受管规则
+    $newProxies.Add($cfg.proxies[0])
+    for ($i = 1; $i -lt $cfg.proxies.Count; $i++) {
+        $r = $cfg.proxies[$i]
+        $rid = if ($r -and $r.PSObject.Properties['id'] -and $r.id -is [string]) { $r.id } else { "" }
+        if ($rid -cnotmatch '^(xq-slot-|xq-direct-)[0-9]+$') {
+            $newProxies.Add($r)
+        }
+    }
+    $seenPorts = [System.Collections.Generic.HashSet[int]]::new()
+    foreach ($entry in @($RoutesConfig.routes)) {
+        $p = [int]$entry.port
+        if (-not $seenPorts.Add($p)) { continue }
+        $slotLauncher = Get-XqRouteLauncherPath -Port $p -BaseLauncherPath $BaseLauncherPath
+        $prefix = if ($entry.mode -eq "direct") { "xq-direct" } else { "xq-slot" }
+        $newProxies.Add([ordered]@{
+            id                       = "${prefix}-${p}"
+            enabled                  = $true
+            appNames                 = @($slotLauncher)
+            includeChildren          = $true
+            socks5ProxyEndpoint      = "127.0.0.1:${p}"
+            socks5Transport          = "TCP"
+            supportedProtocols       = @("TCP", "UDP")
+            supportedAddressFamilies = @("IPv4")
+        })
+    }
+
+    $excludes = [System.Collections.Generic.List[string]]::new()
+    if ($cfg.PSObject.Properties['excludes'] -and $cfg.excludes -is [System.Array]) {
+        foreach ($ex in $cfg.excludes) {
+            if ($ex -is [string] -and -not [string]::IsNullOrWhiteSpace($ex)) { $excludes.Add($ex) }
+        }
+    }
+    foreach ($reqEx in @("karingService.exe", "karing.exe", "verge-mihomo.exe", "mihomo.exe", "clash-verge.exe", "xray.exe", "v2rayN.exe")) {
+        $exists = $false
+        foreach ($ex in $excludes) {
+            if ([string]::Equals($ex, $reqEx, [System.StringComparison]::OrdinalIgnoreCase)) { $exists = $true; break }
+        }
+        if (-not $exists) { $excludes.Add($reqEx) }
+    }
+
+    $outObj = [ordered]@{}
+    foreach ($prop in $cfg.PSObject.Properties) {
+        if ($prop.Name -eq 'proxies') {
+            $outObj['proxies'] = @($newProxies)
+        } elseif ($prop.Name -eq 'excludes') {
+            $outObj['excludes'] = @($excludes)
+        } else {
+            $outObj[$prop.Name] = $prop.Value
+        }
+    }
+    if (-not $outObj.Contains('excludes')) { $outObj['excludes'] = @($excludes) }
+    return (ConvertTo-Json -InputObject $outObj -Depth 8)
+}
+
+function Sync-XqProxiFyreRoutes {
+    param(
+        [string]$ConfigPath = "C:\Program Files\ProxiFyre\app-config.json",
+        [string]$BaseLauncherPath = (Join-Path $env:LOCALAPPDATA "xq-wintun\xq-tun-run.exe"),
+        [string]$RoutesPath = (Get-XqRoutesFilePath)
+    )
+    if (-not (Test-Path -LiteralPath $BaseLauncherPath -PathType Leaf)) {
+        throw "主启动壳不存在: $BaseLauncherPath，请先运行 install.ps1。"
+    }
+    if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
+        throw "ProxiFyre 配置文件不存在: $ConfigPath，请先运行 install.ps1。"
+    }
+    $routesCfg = Get-XqRoutesConfig -RoutesPath $RoutesPath
+    if (-not (Test-Path -LiteralPath $RoutesPath -PathType Leaf)) {
+        Save-XqRoutesConfig -RoutesConfig $routesCfg -RoutesPath $RoutesPath
+    }
+
+    # 1. 免 UAC 同步槽位启动壳副本（仅在缺失或哈希不同时复制）
+    $routeDir = Join-Path (Split-Path -Parent $BaseLauncherPath) "routes"
+    if (-not (Test-Path -LiteralPath $routeDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $routeDir -Force | Out-Null
+    }
+    $baseHash = (Get-FileHash -LiteralPath $BaseLauncherPath -Algorithm SHA256).Hash
+    $copiedCount = 0
+    foreach ($entry in @($routesCfg.routes)) {
+        $dst = Get-XqRouteLauncherPath -Port ([int]$entry.port) -BaseLauncherPath $BaseLauncherPath
+        $needCopy = (-not (Test-Path -LiteralPath $dst -PathType Leaf)) -or ((Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash -ne $baseHash)
+        if ($needCopy) {
+            Copy-Item -LiteralPath $BaseLauncherPath -Destination $dst -Force
+            $copiedCount++
+        }
+    }
+
+    # 2. 合并生成新版 app-config.json 并离线复验
+    $oldRaw = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8
+    $mergedJson = Merge-XqProxiFyreRouteSlots -ConfigJson $oldRaw -RoutesConfig $routesCfg -BaseLauncherPath $BaseLauncherPath
+    $tmpVerify = Join-Path ([IO.Path]::GetTempPath()) ("xq-sync-verify-{0}.json" -f [guid]::NewGuid().ToString('N'))
+    try {
+        [IO.File]::WriteAllText($tmpVerify, $mergedJson, [Text.UTF8Encoding]::new($false))
+        $verifyRes = Test-XqProxiFyreConfig -ConfigPath $tmpVerify -LauncherPath $BaseLauncherPath
+        if (-not $verifyRes.Valid) {
+            throw "合并后的配置未通过校验: $($verifyRes.Reason)"
+        }
+    } finally {
+        Remove-Item -LiteralPath $tmpVerify -Force -ErrorAction SilentlyContinue
+    }
+
+    # 归一化比较，若槽位与排除项均已一致则免 UAC 返回
+    $oldCanon = (ConvertFrom-Json -InputObject $oldRaw -NoEnumerate | ConvertTo-Json -Depth 8 -Compress)
+    $newCanon = (ConvertFrom-Json -InputObject $mergedJson -NoEnumerate | ConvertTo-Json -Depth 8 -Compress)
+    if ($oldCanon -ceq $newCanon) {
+        Write-Host ("[OK] ProxiFyre 路由槽位已是最新（共 {0} 条代理规则，本次更新启动壳副本 {1} 个），无需 UAC 重载。" -f $verifyRes.RuleCount, $copiedCount) -ForegroundColor Green
+        return
+    }
+
+    # 3. 单次 UAC 备份写入并重载服务
+    $gid = [guid]::NewGuid().ToString('N')
+    $tmpJson = Join-Path ([IO.Path]::GetTempPath()) "xq-pf-sync-$gid.json"
+    $tmpPs1  = Join-Path ([IO.Path]::GetTempPath()) "xq-pf-sync-$gid.ps1"
+    $tmpErr  = Join-Path ([IO.Path]::GetTempPath()) "xq-pf-sync-$gid.err"
+    $helperCode = @'
+param([string]$Src, [string]$Dst, [string]$ErrFile)
+$ErrorActionPreference = 'Stop'
+try {
+    if (Test-Path -LiteralPath $Dst -PathType Leaf) {
+        Copy-Item -LiteralPath $Dst -Destination "$Dst.bak" -Force
+    }
+    $bytes = [IO.File]::ReadAllBytes($Src)
+    [IO.File]::WriteAllBytes($Dst, $bytes)
+    $svc = Get-Service -Name 'ProxiFyreService' -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -eq 'Running') {
+        Restart-Service -Name 'ProxiFyreService' -Force
+        $svc.Refresh()
+        $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
+        Start-Sleep -Milliseconds 400
+        $svc.Refresh()
+        if ($svc.Status -ne 'Running') { throw "ProxiFyreService 重载后未能保持 Running ($($svc.Status))" }
+    }
+    exit 0
+} catch {
+    if ($ErrFile) { [IO.File]::WriteAllText($ErrFile, $_.Exception.Message, [Text.UTF8Encoding]::new($false)) }
+    exit 1
+}
+'@
+    try {
+        [IO.File]::WriteAllText($tmpJson, $mergedJson, [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($tmpPs1, $helperCode, [Text.UTF8Encoding]::new($true))
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if ($isAdmin) {
+            $global:LASTEXITCODE = 0
+            & $tmpPs1 -Src $tmpJson -Dst $ConfigPath -ErrFile $tmpErr
+            $exitCode = $LASTEXITCODE
+        } else {
+            Write-Host "  即将请求一次管理员权限 (UAC) 写入槽位池并重载 ProxiFyreService ..." -ForegroundColor Yellow
+            $p = Start-Process -FilePath "$PSHOME\pwsh.exe" -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
+                "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", "`"$tmpPs1`"", "-Src", "`"$tmpJson`"", "-Dst", "`"$ConfigPath`"", "-ErrFile", "`"$tmpErr`""
+            )
+            $exitCode = $p.ExitCode
+        }
+        if ($exitCode -ne 0) {
+            $detail = if (Test-Path -LiteralPath $tmpErr) { [IO.File]::ReadAllText($tmpErr).Trim() } else { "exit code $exitCode" }
+            throw "同步槽位池到 ProxiFyre 失败: $detail"
+        }
+    } finally {
+        Remove-Item -LiteralPath $tmpJson, $tmpPs1, $tmpErr -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host ("[OK] 已将 {0} 个路由槽位同步至 ProxiFyre (共 {1} 条规则，备份位于 {2}.bak)；后续切换节点与改别名均免 UAC。" -f @($routesCfg.routes).Count, $verifyRes.RuleCount, $ConfigPath) -ForegroundColor Green
+}
+
+function Get-XqTunPromptTag {
+    param(
+        [string]$RouteName = $env:XQ_WINTUN_ROUTE,
+        [string]$Region = $env:XQ_WINTUN_REGION
+    )
+    if ($RouteName -and $Region) {
+        if ([string]::Equals($RouteName, $Region, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return "TUN:$RouteName"
+        }
+        return "TUN:${RouteName}|${Region}"
+    }
+    if ($RouteName) { return "TUN:$RouteName" }
+    if ($Region) { return "TUN:$Region" }
+    return "TUN"
+}
+
 function Enter-XqWinTunSubShell {
     param(
         [string]$LauncherPath,
         [string]$ProxyHost,
         [int]$ProxyPort,
         [bool]$NoEnv,
-        [ValidateSet("", "US", "SG")][string]$Region = ""
+        [ValidateSet("", "US", "SG")][string]$Region = "",
+        [string]$RouteName = "",
+        [string]$NodeLabel = ""
     )
     $currentShell = Join-Path $PSHOME "pwsh.exe"
     $shellArgs = @("-NoLogo")
-    $tunLabel = if ($Region) { "[TUN:$Region]" } else { "[TUN]" }
+    $tunLabel = "[" + (Get-XqTunPromptTag -RouteName $RouteName -Region $Region) + "]"
     $regionBanner = ""
 
-    $overrides = @{}
+    $overrides = @{
+        XQ_WINTUN_ROUTE = if ($RouteName) { $RouteName } else { $null }
+        XQ_WINTUN_PORT  = [string]$ProxyPort
+    }
     $savedTitle = $null
     try { $savedTitle = $Host.UI.RawUI.WindowTitle } catch { }
 
@@ -498,16 +1150,16 @@ function Enter-XqWinTunSubShell {
                 $culture = "zh-SG"
             }
             $posixLocale = $culture.Replace("-", "_") + ".UTF-8"
-            $overrides = @{
-                TZ = $tzVal
-                LANG = $posixLocale
-                LC_ALL = $posixLocale
-                LC_CTYPE = $posixLocale
-                XQ_WINTUN_REGION = $Region
-            }
+            $overrides["TZ"] = $tzVal
+            $overrides["LANG"] = $posixLocale
+            $overrides["LC_ALL"] = $posixLocale
+            $overrides["LC_CTYPE"] = $posixLocale
+            $overrides["XQ_WINTUN_REGION"] = $Region
             $shellArgs += "-NoExit", "-Command", "[Globalization.CultureInfo]::CurrentCulture=[Globalization.CultureInfo]::CurrentUICulture=[Globalization.CultureInfo]::GetCultureInfo('$culture')"
             $now = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTimeOffset]::Now, $zone)
             $regionBanner = " | $zone | $culture | $($now.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
+        } else {
+            $overrides["XQ_WINTUN_REGION"] = $null
         }
         try {
             if ($savedTitle -and $savedTitle -notmatch '^\[TUN(?:[:\-][^\]]+)?\]') {
@@ -515,7 +1167,8 @@ function Enter-XqWinTunSubShell {
             }
         } catch { }
 
-        Write-Host "[OK] 正在启动 $tunLabel 透明代理会话 -> ${ProxyHost}:${ProxyPort}${regionBanner} (输入 exit 返回原窗口)" -ForegroundColor Green
+        $nodeText = if ($NodeLabel) { " [$NodeLabel]" } else { "" }
+        Write-Host "[OK] 正在启动 $tunLabel 透明代理会话 -> ${ProxyHost}:${ProxyPort}${nodeText}${regionBanner} (输入 exit 返回原窗口)" -ForegroundColor Green
         Invoke-XqWinTunProcess -NoEnv $NoEnv -Overrides $overrides -Command {
             & $LauncherPath "--" $currentShell @shellArgs
         }
@@ -525,7 +1178,7 @@ function Enter-XqWinTunSubShell {
     }
 }
 
-# 当处于 xq-tun-run 透明代理子进程树内时：按会话地区同步语言区域，并无损为提示符加上青色 [TUN]/[TUN:US]/[TUN:SG] 前缀；服务未运行时改为红色 [-OFF]
+# 当处于 xq-tun-run 透明代理子进程树内时：按会话地区同步语言区域，并无损为提示符加上青色 [TUN]/[TUN:us]/[TUN:US] 前缀；服务未运行时改为红色 [-OFF]
 if ($env:XQ_WINTUN_ACTIVE -eq "1") {
     if ($env:XQ_WINTUN_REGION -in "US", "SG") {
         $xqCulture = if ($env:XQ_WINTUN_REGION -eq "US") { "en-US" } else { "zh-SG" }
@@ -548,7 +1201,7 @@ if ($env:XQ_WINTUN_ACTIVE -eq "1") {
                 $global:LASTEXITCODE = $lastCode
             }
             # 服务停止后透明代理失效，前缀要跟着变，不能只凭环境变量。
-            $tag = if ($env:XQ_WINTUN_REGION) { "TUN:$($env:XQ_WINTUN_REGION)" } else { "TUN" }
+            $tag = Get-XqTunPromptTag
             $svc = Get-Service -Name "ProxiFyreService" -ErrorAction Ignore
             if ($svc -and $svc.Status -eq "Running") {
                 return "${esc}[96m[${tag}]${esc}[0m $rendered"
@@ -558,16 +1211,274 @@ if ($env:XQ_WINTUN_ACTIVE -eq "1") {
     }
 }
 
+function Invoke-XqRouteSubcommand {
+    param(
+        [string[]]$SubArgs,
+        [string]$ConfigPath,
+        [string]$LauncherPath
+    )
+    $sub = if ($SubArgs.Count -ge 1) { $SubArgs[0].ToLowerInvariant() } else { "list" }
+    $routesCfg = Get-XqRoutesConfig
+    switch ($sub) {
+        "list" {
+            $cfgCheck = Test-XqProxiFyreConfig -ConfigPath $ConfigPath -LauncherPath $LauncherPath -BeforeInstall
+            $ctrl = Resolve-XqMihomoController -RoutesConfig $routesCfg
+            $proxiesMap = $null
+            $apiErr = $null
+            if ($ctrl) {
+                try {
+                    $allResp = Invoke-XqMihomoApi -Method GET -Path '/proxies' -Controller $ctrl
+                    $proxiesMap = $allResp.proxies
+                } catch {
+                    $apiErr = $_.Exception.Message
+                }
+            }
+            Write-Host "=== xq_wintun 多路路由表 ===" -ForegroundColor Cyan
+            if ($ctrl -and -not $apiErr) {
+                $ctrlLabel = if ($ctrl.Transport -eq "Pipe") { "Named Pipe ($($ctrl.Source))" } else { "$($ctrl.BaseUrl) ($($ctrl.Source))" }
+                Write-Host "  Mihomo 控制面 : 已连接 - $ctrlLabel" -ForegroundColor Green
+            } else {
+                Write-Host ("  Mihomo 控制面 : 未连接 ({0})" -f $(if ($apiErr) { $apiErr } else { "未发现 Clash Verge / Mihomo" })) -ForegroundColor Yellow
+            }
+            $rows = foreach ($r in @($routesCfg.routes)) {
+                $slotExe = Get-XqRouteLauncherPath -Port ([int]$r.port) -BaseLauncherPath $LauncherPath
+                $pfSynced = $false
+                if ($cfgCheck.Valid) {
+                    $pfSynced = [bool](@($cfgCheck.Rules | Where-Object {
+                        $_.Port -eq [int]$r.port -and (@($_.AppNames | Where-Object { [string]::Equals($_, $slotExe, [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0)
+                    }).Count -gt 0 -and (Test-Path -LiteralPath $slotExe -PathType Leaf))
+                }
+                $currentNode = "-"
+                $delayText = "-"
+                if ($r.mode -eq "direct") {
+                    $currentNode = "直连 127.0.0.1:$($r.port)"
+                } elseif ($proxiesMap -and $r.group -and $proxiesMap.PSObject.Properties[$r.group]) {
+                    $grpObj = $proxiesMap.PSObject.Properties[$r.group].Value
+                    $currentNode = [string]$grpObj.now
+                    if ($currentNode -and $proxiesMap.PSObject.Properties[$currentNode]) {
+                        $nodeObj = $proxiesMap.PSObject.Properties[$currentNode].Value
+                        if ($nodeObj.history -and @($nodeObj.history).Count -gt 0) {
+                            $lastDelay = @($nodeObj.history)[-1].delay
+                            if ($lastDelay -gt 0) { $delayText = "${lastDelay}ms" }
+                        }
+                    }
+                }
+                [pscustomobject]@{
+                    别名     = $r.name
+                    端口     = $r.port
+                    模式     = $r.mode
+                    策略组   = if ($r.group) { $r.group } else { "-" }
+                    当前节点 = $currentNode
+                    延迟     = $delayText
+                    默认地区 = if ($r.region) { $r.region } else { "-" }
+                    PF同步   = if ($pfSynced) { "OK" } else { "未同步" }
+                }
+            }
+            $rows | Format-Table -AutoSize | Out-String | Write-Host
+            if (@($rows | Where-Object { $_.PF同步 -ne "OK" }).Count -gt 0) {
+                Write-Host "  提示: 存在尚未同步到 ProxiFyre 的槽位，请执行一次: xq_wintun route sync-pf" -ForegroundColor Yellow
+            }
+        }
+
+        "nodes" {
+            $filter = if ($SubArgs.Count -ge 2) { $SubArgs[1] } else { "" }
+            $ctrl = Resolve-XqMihomoController -RoutesConfig $routesCfg
+            $allResp = Invoke-XqMihomoApi -Method GET -Path '/proxies' -Controller $ctrl
+            $mihomoRoute = @($routesCfg.routes | Where-Object { $_.mode -eq "mihomo" -and $_.group }) | Select-Object -First 1
+            $groupName = if ($mihomoRoute) { $mihomoRoute.group } else { "Slot-1" }
+            $candidates = if ($allResp.proxies.PSObject.Properties[$groupName]) {
+                @($allResp.proxies.PSObject.Properties[$groupName].Value.all)
+            } else {
+                @($allResp.proxies.PSObject.Properties.Name)
+            }
+            if ($filter) {
+                $candidates = @($candidates | Where-Object { $_.IndexOf($filter, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 })
+            }
+            $rows = foreach ($name in $candidates) {
+                $pObj = if ($allResp.proxies.PSObject.Properties[$name]) { $allResp.proxies.PSObject.Properties[$name].Value } else { $null }
+                $lastDelay = "-"
+                if ($pObj -and $pObj.history -and @($pObj.history).Count -gt 0) {
+                    $d = @($pObj.history)[-1].delay
+                    if ($d -gt 0) { $lastDelay = "${d}ms" }
+                }
+                [pscustomobject]@{
+                    节点名 = $name
+                    类型   = if ($pObj) { $pObj.type } else { "-" }
+                    延迟   = $lastDelay
+                }
+            }
+            Write-Host ("=== 可选上游节点 (共 {0} 项) ===" -f @($rows).Count) -ForegroundColor Cyan
+            $rows | Format-Table -AutoSize | Out-String | Write-Host
+        }
+
+        "set" {
+            if ($SubArgs.Count -lt 3) {
+                Write-Host "[X] 用法: xq_wintun route set <路由别名|端口> <节点名或关键词>" -ForegroundColor Red
+                return
+            }
+            $slotKey = $SubArgs[1]
+            $nodeQuery = ($SubArgs[2..($SubArgs.Count - 1)] -join " ").Trim()
+            $slotPort = 0
+            $entry = if ([int]::TryParse($slotKey, [ref]$slotPort)) {
+                @($routesCfg.routes | Where-Object { [int]$_.port -eq $slotPort }) | Select-Object -First 1
+            } else {
+                @($routesCfg.routes | Where-Object { $_.name -ieq $slotKey }) | Select-Object -First 1
+            }
+            if (-not $entry) {
+                Write-Host "[X] 未找到路由 '$slotKey'。请运行 xq_wintun route list 查看。" -ForegroundColor Red
+                return
+            }
+            if ($entry.mode -ne "mihomo" -or [string]::IsNullOrWhiteSpace($entry.group)) {
+                Write-Host "[X] 路由 '$($entry.name)' (:$($entry.port)) 为直连外部端口模式，不能通过 Mihomo 切换上游节点。" -ForegroundColor Red
+                return
+            }
+            $ctrl = Resolve-XqMihomoController -RoutesConfig $routesCfg
+            $grpPath = "/proxies/" + [Uri]::EscapeDataString($entry.group)
+            $grpInfo = Invoke-XqMihomoApi -Method GET -Path $grpPath -Controller $ctrl
+            $resolved = Resolve-XqMihomoNodeName -Query $nodeQuery -Candidates @($grpInfo.all)
+            $null = Invoke-XqMihomoApi -Method PUT -Path $grpPath -BodyObject @{ name = $resolved } -Controller $ctrl
+            Write-Host ("[OK] 已热切换路由 {0} (127.0.0.1:{1}, {2}) -> {3} (免 UAC，立即生效)" -f $entry.name, $entry.port, $entry.group, $resolved) -ForegroundColor Green
+        }
+
+        "ping" {
+            $target = if ($SubArgs.Count -ge 2) { ($SubArgs[1..($SubArgs.Count - 1)] -join " ").Trim() } else { "all" }
+            $ctrl = Resolve-XqMihomoController -RoutesConfig $routesCfg
+            $testUrl = [Uri]::EscapeDataString("https://www.gstatic.com/generate_204")
+            if ($target -ieq "all") {
+                $mihomoRoute = @($routesCfg.routes | Where-Object { $_.mode -eq "mihomo" -and $_.group }) | Select-Object -First 1
+                $groupName = if ($mihomoRoute) { $mihomoRoute.group } else { "Slot-1" }
+                $grpDelayPath = "/group/{0}/delay?url={1}&timeout=5000" -f [Uri]::EscapeDataString($groupName), $testUrl
+                $res = Invoke-XqMihomoApi -Method GET -Path $grpDelayPath -TimeoutMs 10000 -Controller $ctrl
+                $rows = foreach ($prop in $res.PSObject.Properties) {
+                    [pscustomobject]@{ 节点名 = $prop.Name; 延迟ms = [int]$prop.Value }
+                }
+                Write-Host ("=== 并发测速结果 ({0} 项在线) ===" -f @($rows).Count) -ForegroundColor Cyan
+                ($rows | Sort-Object 延迟ms) | Format-Table -AutoSize | Out-String | Write-Host
+            } else {
+                # 既支持传路由别名（测其当前节点），也支持传节点名/关键词
+                $entry = @($routesCfg.routes | Where-Object { $_.name -ieq $target -or [string]$_.port -eq $target }) | Select-Object -First 1
+                $allResp = Invoke-XqMihomoApi -Method GET -Path '/proxies' -Controller $ctrl
+                $nodeName = $null
+                if ($entry -and $entry.mode -eq "mihomo" -and $entry.group -and $allResp.proxies.PSObject.Properties[$entry.group]) {
+                    $nodeName = [string]$allResp.proxies.PSObject.Properties[$entry.group].Value.now
+                } else {
+                    $mihomoRoute = @($routesCfg.routes | Where-Object { $_.mode -eq "mihomo" -and $_.group }) | Select-Object -First 1
+                    $groupName = if ($mihomoRoute) { $mihomoRoute.group } else { "Slot-1" }
+                    $cands = if ($allResp.proxies.PSObject.Properties[$groupName]) { @($allResp.proxies.PSObject.Properties[$groupName].Value.all) } else { @($allResp.proxies.PSObject.Properties.Name) }
+                    $nodeName = Resolve-XqMihomoNodeName -Query $target -Candidates $cands
+                }
+                $delayPath = "/proxies/{0}/delay?url={1}&timeout=5000" -f [Uri]::EscapeDataString($nodeName), $testUrl
+                try {
+                    $dRes = Invoke-XqMihomoApi -Method GET -Path $delayPath -TimeoutMs 7000 -Controller $ctrl
+                    Write-Host ("[OK] {0} 延迟: {1} ms" -f $nodeName, $dRes.delay) -ForegroundColor Green
+                } catch {
+                    Write-Host ("[!] {0} 测速超时或不可达: {1}" -f $nodeName, $_.Exception.Message) -ForegroundColor Yellow
+                }
+            }
+        }
+
+        "alias" {
+            if ($SubArgs.Count -lt 3) {
+                Write-Host "[X] 用法: xq_wintun route alias <旧别名|端口> <新别名> [-Region US|SG|none]" -ForegroundColor Red
+                return
+            }
+            $oldKey = $SubArgs[1]
+            $newAlias = $SubArgs[2].Trim()
+            if (-not (Test-XqRouteNameValid -Name $newAlias)) {
+                Write-Host "[X] 别名无效: '$newAlias'（仅允许字母/数字开头，含字母、数字、.、_、-，最多 32 字符）。" -ForegroundColor Red
+                return
+            }
+            $setRegion = $false
+            $newRegion = ""
+            for ($i = 3; $i -lt $SubArgs.Count; $i++) {
+                if ($SubArgs[$i] -ieq "-Region" -and ($i + 1) -lt $SubArgs.Count) {
+                    $i++
+                    $rv = $SubArgs[$i].ToUpperInvariant()
+                    if ($rv -in @("US", "SG")) { $newRegion = $rv; $setRegion = $true }
+                    elseif ($rv -in @("NONE", "NULL", "-")) { $newRegion = ""; $setRegion = $true }
+                    else { Write-Host "[X] -Region 仅支持 US、SG 或 none。" -ForegroundColor Red; return }
+                } else {
+                    Write-Host "[X] 用法: xq_wintun route alias <旧别名|端口> <新别名> [-Region US|SG|none]" -ForegroundColor Red
+                    return
+                }
+            }
+            $oldPort = 0
+            $targetEntry = if ([int]::TryParse($oldKey, [ref]$oldPort)) {
+                @($routesCfg.routes | Where-Object { [int]$_.port -eq $oldPort }) | Select-Object -First 1
+            } else {
+                @($routesCfg.routes | Where-Object { $_.name -ieq $oldKey }) | Select-Object -First 1
+            }
+            if (-not $targetEntry) {
+                Write-Host "[X] 未找到路由 '$oldKey'。" -ForegroundColor Red
+                return
+            }
+            $dup = @($routesCfg.routes | Where-Object { $_ -ne $targetEntry -and $_.name -ieq $newAlias })
+            if ($dup.Count -gt 0) {
+                Write-Host "[X] 别名 '$newAlias' 已被端口 $($dup[0].port) 使用。" -ForegroundColor Red
+                return
+            }
+            $prevName = $targetEntry.name
+            $targetEntry.name = $newAlias
+            if ($setRegion) { $targetEntry.region = $newRegion }
+            Save-XqRoutesConfig -RoutesConfig $routesCfg
+            $regInfo = if ($targetEntry.region) { "，默认地区=$($targetEntry.region)" } else { "" }
+            Write-Host ("[OK] 已将端口 {0} 的别名由 '{1}' 更新为 '{2}'{3}（免 UAC，立即生效）。" -f $targetEntry.port, $prevName, $newAlias, $regInfo) -ForegroundColor Green
+        }
+
+        "refresh" {
+            $ctrl = Resolve-XqMihomoController -RoutesConfig $routesCfg
+            $provs = Invoke-XqMihomoApi -Method GET -Path '/providers/proxies' -Controller $ctrl
+            $httpProvs = @()
+            foreach ($prop in $provs.providers.PSObject.Properties) {
+                if ($prop.Value.vehicleType -eq "HTTP") { $httpProvs += $prop.Name }
+            }
+            if ($httpProvs.Count -eq 0) {
+                Write-Host "[!] 当前 Mihomo 配置中没有可刷新的 HTTP 订阅提供者。" -ForegroundColor Yellow
+                return
+            }
+            foreach ($pn in $httpProvs) {
+                $null = Invoke-XqMihomoApi -Method PUT -Path ("/providers/proxies/" + [Uri]::EscapeDataString($pn)) -TimeoutMs 15000 -Controller $ctrl
+                Write-Host "[OK] 已刷新订阅提供者: $pn" -ForegroundColor Green
+            }
+        }
+
+        "sync-pf" {
+            Sync-XqProxiFyreRoutes -ConfigPath $ConfigPath -BaseLauncherPath $LauncherPath
+        }
+
+        default {
+            Write-Host "[X] 未知 route 子命令 '$sub'。可用: list | nodes | set | ping | alias | refresh | sync-pf" -ForegroundColor Red
+        }
+    }
+}
+
 function xq_wintun {
     # 原生 $args 解析，确保 xq_wintun run/start 后的子命令 -flag 不被 PowerShell 误拦截
     $Action = if ($args.Count -ge 1) { ([string]$args[0]).ToLowerInvariant() } else { "status" }
-    if ($Action -notin @("status", "on", "off", "ui", "tray", "shell", "run", "start")) {
-        Write-Host "[X] 未知子命令 '$Action'。可用: on | off | status | ui | shell | run | start" -ForegroundColor Red
+    if ($Action -notin @("status", "on", "off", "ui", "tray", "route", "shell", "run", "start")) {
+        Write-Host "[X] 未知子命令 '$Action'。可用: on | off | status | ui | route | shell | run | start" -ForegroundColor Red
+        return
+    }
+
+    $launcher = Join-Path $env:LOCALAPPDATA "xq-wintun\xq-tun-run.exe"
+    $trayExe  = Join-Path $env:LOCALAPPDATA "xq-wintun\xq-tun-tray.exe"
+    $cfgPath  = "C:\Program Files\ProxiFyre\app-config.json"
+
+    if ($Action -eq "route") {
+        $subArgs = if ($args.Count -gt 1) { @($args[1..($args.Count - 1)] | ForEach-Object { [string]$_ }) } else { @() }
+        try {
+            Invoke-XqRouteSubcommand -SubArgs $subArgs -ConfigPath $cfgPath -LauncherPath $launcher
+        } catch {
+            Write-Host "[X] $($_.Exception.Message)" -ForegroundColor Red
+        }
         return
     }
 
     $NoEnv = $false
     $Region = ""
+    $NoRegion = $false
+    $RouteName = ""
+    $RoutePort = 0
     $CommandArgs = @()
 
     if ($Action -in @("run", "start")) {
@@ -577,6 +1488,33 @@ function xq_wintun {
             if ($tok -ieq "-NoEnv") {
                 $NoEnv = $true
                 $idx++
+            } elseif ($tok -ieq "-Route") {
+                if (($idx + 1) -ge $args.Count -or [string]::IsNullOrWhiteSpace([string]$args[$idx + 1])) {
+                    Write-Host "[X] -Route 缺少有效的路由别名。用法: xq_wintun $Action [-Route <别名> | -Port <端口>] [-NoEnv] <cmd>" -ForegroundColor Red
+                    return
+                }
+                if ($RouteName -or $RoutePort -gt 0) {
+                    Write-Host "[X] -Route 与 -Port 互斥，且只能指定一次。" -ForegroundColor Red
+                    return
+                }
+                $RouteName = ([string]$args[$idx + 1]).Trim()
+                $idx += 2
+            } elseif ($tok -ieq "-Port") {
+                if (($idx + 1) -ge $args.Count) {
+                    Write-Host "[X] -Port 缺少端口号。用法: xq_wintun $Action [-Route <别名> | -Port <端口>] [-NoEnv] <cmd>" -ForegroundColor Red
+                    return
+                }
+                if ($RouteName -or $RoutePort -gt 0) {
+                    Write-Host "[X] -Route 与 -Port 互斥，且只能指定一次。" -ForegroundColor Red
+                    return
+                }
+                $parsedPort = 0
+                if (-not [int]::TryParse([string]$args[$idx + 1], [ref]$parsedPort) -or $parsedPort -lt 1 -or $parsedPort -gt 65535) {
+                    Write-Host "[X] 无效端口号: '$($args[$idx + 1])'（需为 1..65535 整数）。" -ForegroundColor Red
+                    return
+                }
+                $RoutePort = $parsedPort
+                $idx += 2
             } elseif ($tok -eq "--") {
                 $idx++
                 break
@@ -592,25 +1530,54 @@ function xq_wintun {
             $tok = [string]$args[$i]
             if ($tok -ieq "-NoEnv") {
                 $NoEnv = $true
+            } elseif ($tok -ieq "-NoRegion") {
+                $NoRegion = $true
             } elseif ($tok -ieq "-US" -or $tok -ieq "-SG") {
                 if ($Region) {
                     Write-Host "[X] -US 与 -SG 互斥，一次只能指定一个地区。" -ForegroundColor Red
                     return
                 }
                 $Region = $tok.Substring(1).ToUpperInvariant()
+            } elseif ($tok -ieq "-Route") {
+                if (($i + 1) -ge $args.Count -or [string]::IsNullOrWhiteSpace([string]$args[$i + 1])) {
+                    Write-Host "[X] -Route 缺少有效的路由别名。用法: xq_wintun shell [-Route <别名> | -Port <端口>] [-US | -SG | -NoRegion] [-NoEnv]" -ForegroundColor Red
+                    return
+                }
+                if ($RouteName -or $RoutePort -gt 0) {
+                    Write-Host "[X] -Route 与 -Port 互斥，且只能指定一次。" -ForegroundColor Red
+                    return
+                }
+                $i++
+                $RouteName = ([string]$args[$i]).Trim()
+            } elseif ($tok -ieq "-Port") {
+                if (($i + 1) -ge $args.Count) {
+                    Write-Host "[X] -Port 缺少端口号。用法: xq_wintun shell [-Route <别名> | -Port <端口>] [-US | -SG | -NoRegion] [-NoEnv]" -ForegroundColor Red
+                    return
+                }
+                if ($RouteName -or $RoutePort -gt 0) {
+                    Write-Host "[X] -Route 与 -Port 互斥，且只能指定一次。" -ForegroundColor Red
+                    return
+                }
+                $i++
+                $parsedPort = 0
+                if (-not [int]::TryParse([string]$args[$i], [ref]$parsedPort) -or $parsedPort -lt 1 -or $parsedPort -gt 65535) {
+                    Write-Host "[X] 无效端口号: '$($args[$i])'（需为 1..65535 整数）。" -ForegroundColor Red
+                    return
+                }
+                $RoutePort = $parsedPort
             } else {
-                Write-Host "[X] 用法: xq_wintun shell [-US | -SG] [-NoEnv]" -ForegroundColor Red
+                Write-Host "[X] 用法: xq_wintun shell [-Route <别名> | -Port <端口>] [-US | -SG | -NoRegion] [-NoEnv]" -ForegroundColor Red
                 return
             }
+        }
+        if ($Region -and $NoRegion) {
+            Write-Host "[X] -NoRegion 不能与 -$Region 同时指定。" -ForegroundColor Red
+            return
         }
     } elseif ($args.Count -gt 1) {
         Write-Host "[X] 用法: xq_wintun $Action (该子命令不接受额外参数；进入透明代理会话请用 xq_wintun shell)" -ForegroundColor Red
         return
     }
-
-    $launcher = Join-Path $env:LOCALAPPDATA "xq-wintun\xq-tun-run.exe"
-    $trayExe  = Join-Path $env:LOCALAPPDATA "xq-wintun\xq-tun-tray.exe"
-    $cfgPath  = "C:\Program Files\ProxiFyre\app-config.json"
 
     switch ($Action) {
         "status" {
@@ -641,18 +1608,35 @@ function xq_wintun {
             }
 
             $inSession = ($env:XQ_WINTUN_ACTIVE -eq "1")
-            $tunTag = if ($env:XQ_WINTUN_REGION) { "[TUN:$($env:XQ_WINTUN_REGION)]" } else { "[TUN]" }
+            $tunTag = "[" + (Get-XqTunPromptTag) + "]"
+            $routeSuffix = if ($env:XQ_WINTUN_PORT) { ", Port=$($env:XQ_WINTUN_PORT)" } else { "" }
             $windowText = if (-not $inSession) {
                 "OUTSIDE (当前窗口不在 TUN 会话内，显式代理由程序自行处理)"
             } elseif ($svc -and $svc.Status -eq "Running") {
-                "ACTIVE (在 $tunTag 透明代理进程树内, RootPID=$($env:XQ_WINTUN_ROOT_PID))"
+                "ACTIVE (在 $tunTag 透明代理进程树内, RootPID=$($env:XQ_WINTUN_ROOT_PID)${routeSuffix})"
             } else {
-                "OFF (在 $tunTag 进程树内, RootPID=$($env:XQ_WINTUN_ROOT_PID)，透明代理未运行，显式代理仍可能生效)"
+                "OFF (在 $tunTag 进程树内, RootPID=$($env:XQ_WINTUN_ROOT_PID)${routeSuffix}，透明代理未运行，显式代理仍可能生效)"
             }
             $configStale = $false
             if ($cfgCheck.Valid -and $svc -and $svc.Status -eq "Running" -and $null -ne $cfgCheck.ConfigWriteUtc) {
                 $configStale = Test-XqConfigStale -ConfigWriteUtc $cfgCheck.ConfigWriteUtc -ServiceStartUtc (Get-XqServiceStartUtc)
             }
+            $routeSummary = "未配置"
+            try {
+                $rCfg = Get-XqRoutesConfig
+                $syncedSlots = if ($cfgCheck.Valid) { [Math]::Max(0, $cfgCheck.RuleCount - 1) } else { 0 }
+                $ctrl = Resolve-XqMihomoController -RoutesConfig $rCfg
+                $ctrlState = if ($ctrl) {
+                    try {
+                        $null = Invoke-XqMihomoApi -Method GET -Path '/proxies' -TimeoutMs 1200 -Controller $ctrl
+                        "Mihomo 已连接 ($($ctrl.Transport))"
+                    } catch { "Mihomo 未响应" }
+                } else { "未发现 Mihomo" }
+                $routeSummary = "定义 $(@($rCfg.routes).Count) 个槽位 / PF 已同步 $syncedSlots 个 | $ctrlState（详见 xq_wintun route）"
+            } catch {
+                $routeSummary = "读取失败: $($_.Exception.Message)"
+            }
+
             Write-Host "=== xq_wintun 状态检查 ===" -ForegroundColor Cyan
             Write-Host ("  NDISRD 驱动     : {0} (ndisrd.sys: {1})" -f $(if ($ndis) { "$($ndis.Status) [$($ndis.StartType)]" } else { "未注册" }), $drvVer)
             Write-Host ("  ProxiFyreService: {0}" -f $(if ($svc) { "$($svc.Status) [$($svc.StartType)]" } else { "未安装" }))
@@ -660,11 +1644,12 @@ function xq_wintun {
             Write-Host ("  ETW 进程树会话  : {0}" -f $etwText)
             Write-Host ("  启动壳          : {0} ({1})" -f $launcher, $(if (Test-Path $launcher) { "已就绪" } else { "缺失" }))
             if ($cfgCheck.Valid -and $configStale) {
-                Write-Host ("  规则配置        : WARN ({0}, Addr={1}, DNS={2}, Apps={3}) - 磁盘配置晚于服务启动时间，需重启服务重载" -f $cfgCheck.Endpoint, $cfgCheck.AddressFamilies, $cfgCheck.DnsMode, $cfgCheck.AppCount) -ForegroundColor Yellow
+                Write-Host ("  规则配置        : WARN ({0}, Rules={1}, Addr={2}, DNS={3}, Apps={4}) - 磁盘配置晚于服务启动时间，需重启服务重载" -f $cfgCheck.Endpoint, $cfgCheck.RuleCount, $cfgCheck.AddressFamilies, $cfgCheck.DnsMode, $cfgCheck.AppCount) -ForegroundColor Yellow
             } else {
-                Write-Host ("  规则配置        : {0}" -f $(if ($cfgCheck.Valid) { "PASS ($($cfgCheck.Endpoint), Addr=$($cfgCheck.AddressFamilies), DNS=$($cfgCheck.DnsMode), Apps=$($cfgCheck.AppCount))" } else { "FAIL - $($cfgCheck.Reason)" }))
+                Write-Host ("  规则配置        : {0}" -f $(if ($cfgCheck.Valid) { "PASS ($($cfgCheck.Endpoint), Rules=$($cfgCheck.RuleCount), Addr=$($cfgCheck.AddressFamilies), DNS=$($cfgCheck.DnsMode), Apps=$($cfgCheck.AppCount))" } else { "FAIL - $($cfgCheck.Reason)" }))
             }
             Write-Host "  上游握手        : $handshake"
+            Write-Host "  多路路由        : $routeSummary"
             Write-Host ("  当前窗口状态    : {0}" -f $windowText)
             if ($pxf) {
                 Write-Host ("  ProxifierDrv    : {0} [{1}]" -f $pxf.Status, $pxf.StartType) -ForegroundColor DarkGray
@@ -776,8 +1761,35 @@ function xq_wintun {
                 Write-Host "[X] 检测到 app-config.json 在服务启动后已修改，运行中的服务尚未重载最新配置（防止规则不符或静默直连）。请先通过托盘“刷新重加载配置”，或执行 xq_wintun off 后再 xq_wintun on。" -ForegroundColor Red
                 return
             }
-            $proxyHost = $cfgCheck.Host
-            $proxyPort = $cfgCheck.Port
+            $target = [pscustomobject]@{
+                IsCustom      = $false
+                Name          = ""
+                Host          = $cfgCheck.Host
+                Port          = [int]$cfgCheck.Port
+                Endpoint      = $cfgCheck.Endpoint
+                LauncherPath  = $launcher
+                Group         = ""
+                DefaultRegion = ""
+                Mode          = "default"
+            }
+            $routesCfg = $null
+            if ($RouteName -or $RoutePort -gt 0) {
+                try {
+                    $routesCfg = Get-XqRoutesConfig
+                    $target = Resolve-XqRouteTarget -RouteName $RouteName -RoutePort $RoutePort -RoutesConfig $routesCfg -ProxiFyreConfig $cfgCheck -BaseLauncherPath $launcher
+                } catch {
+                    Write-Host "[X] $($_.Exception.Message)" -ForegroundColor Red
+                    return
+                }
+                if ($target.IsCustom -and -not (Test-Path -LiteralPath $target.LauncherPath -PathType Leaf)) {
+                    Write-Host "[X] 路由槽位启动壳不存在: $($target.LauncherPath)。请执行: xq_wintun route sync-pf" -ForegroundColor Red
+                    return
+                }
+            }
+            $effectiveRegion = if ($Region) { $Region } elseif ($NoRegion) { "" } elseif ($target.DefaultRegion) { $target.DefaultRegion } else { "" }
+
+            $proxyHost = $target.Host
+            $proxyPort = $target.Port
             $upCheck = Test-XqSocks5Upstream -ProxyHost $proxyHost -ProxyPort $proxyPort
             if (-not ($upCheck.Socks5Tcp -and $upCheck.UdpAssociate)) {
                 Write-Host "[X] 上游 ${proxyHost}:${proxyPort} 握手失败 ($($upCheck.Error))，拒绝启动" -ForegroundColor Red
@@ -788,9 +1800,14 @@ function xq_wintun {
                     Write-Host "[X] ProxiFyreService 当前未运行，拒绝启动 (防止静默直连)。请先运行: xq_wintun on" -ForegroundColor Red
                     return
                 }
-                $curTag = if ($env:XQ_WINTUN_REGION) { "[TUN:$($env:XQ_WINTUN_REGION)]" } else { "[TUN]" }
-                if ($Region) {
+                $curTag = "[" + (Get-XqTunPromptTag) + "]"
+                if ($target.IsCustom) {
+                    $reRunHint = if ($RouteName) { "xq_wintun shell -Route $($target.Name)" } else { "xq_wintun shell -Port $($target.Port)" }
+                    Write-Host "[!] 已在 $curTag 会话内，路由设置未改变。请先 exit 返回原窗口，再执行 $reRunHint。" -ForegroundColor Yellow
+                } elseif ($Region) {
                     Write-Host "[!] 已在 $curTag 会话内，地区设置未改变。请先 exit 返回原窗口，再执行 xq_wintun shell -$Region。" -ForegroundColor Yellow
+                } elseif ($NoRegion) {
+                    Write-Host "[!] 已在 $curTag 会话内，-NoRegion 仅在启动时生效。请先 exit 返回原窗口，再执行 xq_wintun shell -NoRegion。" -ForegroundColor Yellow
                 } elseif ($NoEnv) {
                     Write-Host "[!] 当前窗口已在 $curTag 会话内，-NoEnv 仅在启动时生效。请先 exit 返回原窗口，再执行 xq_wintun shell -NoEnv。" -ForegroundColor Yellow
                 } else {
@@ -798,13 +1815,23 @@ function xq_wintun {
                 }
                 return
             }
+            $nodeLabel = ""
+            if ($target.Mode -eq "mihomo" -and $target.Group) {
+                try {
+                    $ctrl = Resolve-XqMihomoController -RoutesConfig $routesCfg
+                    if ($ctrl) {
+                        $grpInfo = Invoke-XqMihomoApi -Method GET -Path ("/proxies/" + [Uri]::EscapeDataString($target.Group)) -TimeoutMs 1000 -Controller $ctrl
+                        if ($grpInfo -and $grpInfo.now) { $nodeLabel = [string]$grpInfo.now }
+                    }
+                } catch { }
+            }
             # 等待桌面启动托盘可能耗时数秒，在交给启动壳前复核服务状态。
             Start-XqTrayIfAvailable
             if ((Get-Service -Name "ProxiFyreService" -ErrorAction SilentlyContinue).Status -ne "Running") {
                 Write-Host "[X] ProxiFyreService 尚未就绪，已取消启动终端。" -ForegroundColor Red
                 return
             }
-            Enter-XqWinTunSubShell -LauncherPath $launcher -ProxyHost $proxyHost -ProxyPort $proxyPort -NoEnv $NoEnv -Region $Region
+            Enter-XqWinTunSubShell -LauncherPath $target.LauncherPath -ProxyHost $proxyHost -ProxyPort $proxyPort -NoEnv $NoEnv -Region $effectiveRegion -RouteName $target.Name -NodeLabel $nodeLabel
         }
 
         { $_ -in "run", "start" } {
@@ -823,15 +1850,45 @@ function xq_wintun {
                 Write-Host "[X] 检测到 app-config.json 在服务启动后已修改，运行中的服务尚未重载最新配置（防止规则不符或静默直连）。请先通过托盘“刷新重加载配置”，或执行 xq_wintun off 后再 xq_wintun on。" -ForegroundColor Red
                 return
             }
-            $proxyHost = $cfgCheck.Host
-            $proxyPort = $cfgCheck.Port
+            $target = [pscustomobject]@{
+                IsCustom      = $false
+                Name          = ""
+                Host          = $cfgCheck.Host
+                Port          = [int]$cfgCheck.Port
+                Endpoint      = $cfgCheck.Endpoint
+                LauncherPath  = $launcher
+                Group         = ""
+                DefaultRegion = ""
+                Mode          = "default"
+            }
+            $routesCfg = $null
+            if ($RouteName -or $RoutePort -gt 0) {
+                try {
+                    $routesCfg = Get-XqRoutesConfig
+                    $target = Resolve-XqRouteTarget -RouteName $RouteName -RoutePort $RoutePort -RoutesConfig $routesCfg -ProxiFyreConfig $cfgCheck -BaseLauncherPath $launcher
+                } catch {
+                    Write-Host "[X] $($_.Exception.Message)" -ForegroundColor Red
+                    return
+                }
+                if ($target.IsCustom -and -not (Test-Path -LiteralPath $target.LauncherPath -PathType Leaf)) {
+                    Write-Host "[X] 路由槽位启动壳不存在: $($target.LauncherPath)。请执行: xq_wintun route sync-pf" -ForegroundColor Red
+                    return
+                }
+            }
+            if ($target.IsCustom -and $env:XQ_WINTUN_ACTIVE -eq "1") {
+                $curTag = "[" + (Get-XqTunPromptTag) + "]"
+                Write-Host "[X] 当前已在 $curTag 代理进程树内，嵌套使用 -Route/-Port 可能被外层规则截获而走错出口；请先 exit 返回普通终端再执行。" -ForegroundColor Red
+                return
+            }
+            $proxyHost = $target.Host
+            $proxyPort = $target.Port
             $upCheck = Test-XqSocks5Upstream -ProxyHost $proxyHost -ProxyPort $proxyPort
             if (-not ($upCheck.Socks5Tcp -and $upCheck.UdpAssociate)) {
                 Write-Host "[X] 上游 ${proxyHost}:${proxyPort} 握手失败 ($($upCheck.Error))，拒绝启动" -ForegroundColor Red
                 return
             }
             if (-not $CommandArgs -or $CommandArgs.Count -eq 0) {
-                Write-Host "[X] 用法: xq_wintun $Action [-NoEnv] <程序或命令> [参数...]" -ForegroundColor Red
+                Write-Host "[X] 用法: xq_wintun $Action [-Route <别名> | -Port <端口>] [-NoEnv] <程序或命令> [参数...]" -ForegroundColor Red
                 return
             }
 
@@ -855,17 +1912,24 @@ function xq_wintun {
                 return
             }
 
-            Invoke-XqWinTunProcess -NoEnv $NoEnv -Command {
+            $runOverrides = @{}
+            if ($target.IsCustom) {
+                $runOverrides["XQ_WINTUN_ROUTE"] = $target.Name
+                $runOverrides["XQ_WINTUN_PORT"]  = [string]$proxyPort
+            }
+            $chosenLauncher = $target.LauncherPath
+            Invoke-XqWinTunProcess -NoEnv $NoEnv -Overrides $runOverrides -Command {
                 if ($Action -eq "run") {
                     # 旧式参数传递会丢掉空字符串，也不会转义带空格路径末尾的反斜杠。
                     if ($PSNativeCommandArgumentPassing -eq 'Legacy') {
                         $CommandArgs = @($CommandArgs | ForEach-Object { Format-XqWin32Arg $_ })
                     }
-                    & $launcher "--" @CommandArgs
+                    & $chosenLauncher "--" @CommandArgs
                 } else {
                     $formattedArgs = (@("--") + $CommandArgs | ForEach-Object { Format-XqWin32Arg $_ }) -join " "
-                    $bgProc = Start-Process -FilePath $launcher -ArgumentList $formattedArgs -WindowStyle Hidden -PassThru
-                    Write-Host ("[OK] 已在透明代理进程树后台启动 (RootPID={0}) -> {1}" -f $bgProc.Id, ($CommandArgs -join " ")) -ForegroundColor Green
+                    $bgProc = Start-Process -FilePath $chosenLauncher -ArgumentList $formattedArgs -WindowStyle Hidden -PassThru
+                    $routeTag = if ($target.IsCustom) { " [Route=$($target.Name):$proxyPort]" } else { "" }
+                    Write-Host ("[OK] 已在透明代理进程树后台启动{0} (RootPID={1}) -> {2}" -f $routeTag, $bgProc.Id, ($CommandArgs -join " ")) -ForegroundColor Green
                 }
             }
         }
@@ -898,32 +1962,96 @@ Register-ArgumentCompleter -CommandName 'xq_wintun' -Native:$false -ScriptBlock 
         }
     }
 
+    # 自包含读取路由别名与端口，避免跨脚本作用域调用 Get-XqRoutesConfig 时解析失败。
+    $routeNames = @('us', 'sg', 'jp', 'hk', 'eu', 'slot6', 'v2rayn')
+    $routePorts = @('17001', '17002', '17003', '17004', '17005', '17006', '16880')
+    try {
+        $rPath = if (-not [string]::IsNullOrWhiteSpace($env:XQ_WINTUN_ROUTES_FILE)) {
+            $env:XQ_WINTUN_ROUTES_FILE
+        } else {
+            Join-Path $env:LOCALAPPDATA 'xq-wintun\routes.json'
+        }
+        if ([IO.File]::Exists($rPath)) {
+            $rParsed = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($rPath, [Text.Encoding]::UTF8)) -ErrorAction Stop
+            if ($rParsed -and $rParsed.routes) {
+                $loadedNames = @($rParsed.routes | Where-Object { $_.name } | ForEach-Object { [string]$_.name })
+                $loadedPorts = @($rParsed.routes | Where-Object { $_.port } | ForEach-Object { [string]$_.port })
+                if ($loadedNames.Count -gt 0) { $routeNames = $loadedNames }
+                if ($loadedPorts.Count -gt 0) { $routePorts = $loadedPorts }
+            }
+        }
+    } catch { }
+
     $candidates = @()
     if ($tokens.Count -eq 0) {
-        $candidates = @('status', 'on', 'off', 'ui', 'tray', 'shell', 'run', 'start')
+        $candidates = @('status', 'on', 'off', 'ui', 'tray', 'route', 'shell', 'run', 'start')
     } else {
         $sub = $tokens[0].ToLowerInvariant()
-        $rest = if ($tokens.Count -gt 1) { @($tokens[1..($tokens.Count - 1)]) } else { @() }
+        $rest = @(if ($tokens.Count -gt 1) { $tokens[1..($tokens.Count - 1)] })
+        $prevTok = if ($rest.Count -gt 0) { [string]$rest[-1] } else { '' }
         switch ($sub) {
+            'route' {
+                if ($rest.Count -eq 0) {
+                    $candidates = @('list', 'nodes', 'set', 'ping', 'alias', 'refresh', 'sync-pf')
+                } else {
+                    $rAct = $rest[0].ToLowerInvariant()
+                    if ($rest.Count -eq 1 -and $rAct -in @('set', 'alias')) {
+                        $candidates = $routeNames
+                    } elseif ($rest.Count -eq 1 -and $rAct -eq 'ping') {
+                        $candidates = @('all') + $routeNames
+                    } elseif ($rAct -eq 'alias' -and $prevTok -ieq '-Region') {
+                        $candidates = @('US', 'SG', 'none')
+                    } elseif ($rAct -eq 'alias' -and $rest.Count -ge 3) {
+                        if (-not ($rest | Where-Object { $_ -ieq '-Region' })) { $candidates = @('-Region') }
+                    }
+                }
+            }
             'shell' {
-                $hasRegion = [bool]($rest | Where-Object { $_ -ieq '-US' -or $_ -ieq '-SG' })
-                $hasNoEnv  = [bool]($rest | Where-Object { $_ -ieq '-NoEnv' })
-                if (-not $hasRegion) { $candidates += '-US', '-SG' }
-                if (-not $hasNoEnv)  { $candidates += '-NoEnv' }
+                if ($prevTok -ieq '-Route') {
+                    $candidates = $routeNames
+                } elseif ($prevTok -ieq '-Port') {
+                    $candidates = $routePorts
+                } else {
+                    $hasRegion   = [bool]($rest | Where-Object { $_ -ieq '-US' -or $_ -ieq '-SG' -or $_ -ieq '-NoRegion' })
+                    $hasNoEnv    = [bool]($rest | Where-Object { $_ -ieq '-NoEnv' })
+                    $hasRouteSel = [bool]($rest | Where-Object { $_ -ieq '-Route' -or $_ -ieq '-Port' })
+                    if (-not $hasRouteSel) { $candidates += '-Route', '-Port' }
+                    if (-not $hasRegion)   { $candidates += '-US', '-SG', '-NoRegion' }
+                    if (-not $hasNoEnv)    { $candidates += '-NoEnv' }
+                }
             }
             { $_ -in 'run', 'start' } {
                 $afterTarget = $false
                 $hasNoEnv = $false
-                foreach ($t in $rest) {
+                $hasRouteSel = $false
+                $expectingValueFor = ''
+                for ($k = 0; $k -lt $rest.Count; $k++) {
+                    $t = $rest[$k]
+                    if ($expectingValueFor) {
+                        $expectingValueFor = ''
+                        continue
+                    }
                     if ($t -eq '--') { $afterTarget = $true; break }
                     if ($t -ieq '-NoEnv') { $hasNoEnv = $true; continue }
+                    if ($t -ieq '-Route' -or $t -ieq '-Port') {
+                        $hasRouteSel = $true
+                        $expectingValueFor = $t
+                        continue
+                    }
                     $afterTarget = $true
                     break
                 }
-                # 仅在用户输入 '-' 前缀时补全选项，空词时留给 PowerShell 原生文件路径/命令补全回退
-                if (-not $afterTarget -and $cleanWord.StartsWith('-', [System.StringComparison]::Ordinal)) {
-                    if (-not $hasNoEnv) { $candidates += '-NoEnv' }
-                    $candidates += '--'
+                if (-not $afterTarget) {
+                    if ($expectingValueFor -ieq '-Route') {
+                        $candidates = $routeNames
+                    } elseif ($expectingValueFor -ieq '-Port') {
+                        $candidates = $routePorts
+                    } elseif ($cleanWord.StartsWith('-', [System.StringComparison]::Ordinal)) {
+                        # 仅在用户输入 '-' 前缀时补全选项，空词时留给 PowerShell 原生文件路径/命令补全回退
+                        if (-not $hasRouteSel) { $candidates += '-Route', '-Port' }
+                        if (-not $hasNoEnv) { $candidates += '-NoEnv' }
+                        $candidates += '--'
+                    }
                 }
             }
         }

@@ -99,14 +99,20 @@ if (Test-Path -LiteralPath $configPath) {
     Write-Host "  [INFO] 将创建 $configPath"
 }
 
-# 启动壳每次都会重新编译，仍在运行的启动壳会锁住这个文件。以管理员身份运行的启动壳，普通权限读不到它的进程路径，
-# 所以直接以写入方式试开文件（不写入内容）。只有共享冲突算占用，其他错误留给编译步骤报告。
-if (Test-Path -LiteralPath $launcherExe) {
+# 启动壳每次都会重新编译，仍在运行的启动壳（含多路路由槽位副本）会锁住对应文件。以管理员身份运行的启动壳，
+# 普通权限读不到它的进程路径，所以直接以写入方式试开文件（不写入内容）。只有共享冲突算占用，其他错误留给编译步骤报告。
+$launchersToCheck = @()
+if (Test-Path -LiteralPath $launcherExe) { $launchersToCheck += $launcherExe }
+$routeLauncherDir = Join-Path $launcherDir 'routes'
+if (Test-Path -LiteralPath $routeLauncherDir -PathType Container) {
+    $launchersToCheck += @(Get-ChildItem -LiteralPath $routeLauncherDir -Filter 'xq-tun-run-*.exe' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+}
+foreach ($candidateExe in $launchersToCheck) {
     $launcherBusy = $false
-    try { [IO.File]::Open($launcherExe, 'Open', 'Write', 'ReadWrite, Delete').Dispose() }
+    try { [IO.File]::Open($candidateExe, 'Open', 'Write', 'ReadWrite, Delete').Dispose() }
     catch { $launcherBusy = $_.Exception.GetBaseException().HResult -in 0x80070020, 0x80070021 }
     if ($launcherBusy) {
-        throw "$launcherExe 仍在使用中。请先退出所有 [TUN] 终端及经 xq_wintun run/start 启动的程序（包括以管理员身份打开的），再重新安装。"
+        throw "$candidateExe 仍在使用中。请先退出所有 [TUN] 终端及经 xq_wintun run/start 启动的程序（包括以管理员身份打开的），再重新安装。"
     }
 }
 
@@ -172,6 +178,15 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $launcherExe)) {
     throw "编译 xq-tun-run.exe 失败 (exit code $LASTEXITCODE)"
 }
 Write-Host "  [PASS] 已生成: $launcherExe"
+if (Test-Path -LiteralPath $routeLauncherDir -PathType Container) {
+    $slotExes = @(Get-ChildItem -LiteralPath $routeLauncherDir -Filter 'xq-tun-run-*.exe' -File -ErrorAction SilentlyContinue)
+    foreach ($slotExe in $slotExes) {
+        Copy-Item -LiteralPath $launcherExe -Destination $slotExe.FullName -Force
+    }
+    if ($slotExes.Count -gt 0) {
+        Write-Host ("  [PASS] 已同步更新 {0} 个路由槽位启动壳副本" -f $slotExes.Count)
+    }
+}
 
 $oldTray = @(Get-XqSessionProcess -Name 'xq-tun-tray')
 $installed = $false

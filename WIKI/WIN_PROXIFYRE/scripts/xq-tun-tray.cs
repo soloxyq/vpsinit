@@ -8,6 +8,8 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
+using System.IO.Pipes;
+using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -46,6 +48,9 @@ namespace XqWinTunTray
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool CloseHandle(IntPtr handle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CancelIoEx(SafeHandle hFile, IntPtr lpOverlapped);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct SERVICE_STATUS_PROCESS
@@ -220,21 +225,30 @@ namespace XqWinTunTray
             return File.Exists(fallback) ? fallback : null;
         }
 
-        // 托盘只拼命令，地区设置与启动前检查都由 xq_wintun shell 完成。
+        // 托盘只拼命令，地区/路由设置与启动前检查都由 xq_wintun shell 完成。
         public static string BuildShellArguments(string scriptPath, string region)
+        {
+            return BuildShellArguments(scriptPath, region, null);
+        }
+
+        public static string BuildShellArguments(string scriptPath, string region, string routeName)
         {
             if (region == null) region = "";
             if (region != "" && region != "US" && region != "SG")
                 throw new ArgumentException("Unsupported region: " + region);
+            if (routeName == null) routeName = "";
+            if (routeName != "" && !MihomoApiClient.IsValidRouteName(routeName))
+                throw new ArgumentException("Unsupported route name: " + routeName);
             // PowerShell 把 ' ‘ ’ ‚ ‛ 都当作单引号，每个都要加倍转义。
             string quoted = Regex.Replace(scriptPath, "['\u2018\u2019\u201A\u201B]", "$0$0");
             string command = ". '" + quoted + "'; xq_wintun shell";
+            if (routeName != "") command += " -Route " + routeName;
             if (region != "") command += " -" + region;
             return "-NoLogo -NoProfile -Command \"" + command + "\"";
         }
 
-        // 旧版脚本会静默忽略 -US/-SG，只接受带匹配标记的脚本。
-        public const string TrayApiMarker = "# xq_wintun-tray-api: 1";
+        // 旧版脚本会静默忽略 -US/-SG/-Route，只接受带匹配标记的脚本。
+        public const string TrayApiMarker = "# xq_wintun-tray-api: 2";
 
         public static bool IsControlScriptCompatible(string path)
         {
@@ -247,11 +261,13 @@ namespace XqWinTunTray
             return false;
         }
 
-        // 托盘可能是从 [TUN] 会话里启动的，新终端不能继承会话标记和地区变量。
+        // 托盘可能是从 [TUN] 会话里启动的，新终端不能继承会话标记、路由和地区变量。
         public static void PrepareShellEnvironment(StringDictionary env)
         {
             env.Remove("XQ_WINTUN_ACTIVE");
             env.Remove("XQ_WINTUN_ROOT_PID");
+            env.Remove("XQ_WINTUN_ROUTE");
+            env.Remove("XQ_WINTUN_PORT");
             if (env.ContainsKey("XQ_WINTUN_REGION"))
             {
                 foreach (string name in new[] { "XQ_WINTUN_REGION", "TZ", "LANG", "LC_ALL", "LC_CTYPE" })
@@ -276,6 +292,7 @@ namespace XqWinTunTray
         private long _expectedStopDeadlineTicks;
         private readonly System.Windows.Forms.Timer _pollTimer;
         private readonly ToolStripMenuItem _statusItem;
+        private readonly ToolStripMenuItem _shellMenu;
         private readonly ToolStripMenuItem _reloadItem;
         private readonly ToolStripMenuItem _stopItem;
         private readonly object _ipcSync = new object();
@@ -313,12 +330,10 @@ namespace XqWinTunTray
             editItem.Padding = new Padding(4, 4, 4, 4);
             _menu.Items.Add(editItem);
 
-            ToolStripMenuItem shellMenu = new ToolStripMenuItem("打开透明代理终端 (xq_wintun shell)");
-            shellMenu.Padding = new Padding(4, 4, 4, 4);
-            shellMenu.DropDownItems.Add(new ToolStripMenuItem("默认 (继承当前时区与语言)", null, OnOpenShellDefault));
-            shellMenu.DropDownItems.Add(new ToolStripMenuItem("US · 洛杉矶时区 · 英文 (-US)", null, OnOpenShellUS));
-            shellMenu.DropDownItems.Add(new ToolStripMenuItem("SG · 新加坡时区 · 中文 (-SG)", null, OnOpenShellSG));
-            _menu.Items.Add(shellMenu);
+            _shellMenu = new ToolStripMenuItem("打开透明代理终端 (xq_wintun shell)");
+            _shellMenu.Padding = new Padding(4, 4, 4, 4);
+            RebuildShellSubmenu();
+            _menu.Items.Add(_shellMenu);
             _reloadItem = new ToolStripMenuItem("刷新重加载配置 (Restart Service)", null, OnReloadService);
             _reloadItem.Padding = new Padding(4, 4, 4, 4);
             _menu.Items.Add(_reloadItem);
@@ -336,6 +351,7 @@ namespace XqWinTunTray
                 bool svcUp = Program.IsServiceRunning();
                 _reloadItem.Text = svcUp ? "刷新重加载配置 (Restart Service)" : "重新启动服务 (Start Service)";
                 _stopItem.Text = svcUp ? "关闭 xq_wintun (停止服务)" : "退出托盘";
+                RebuildShellSubmenu();
                 RefreshCurrentEndpoint();
                 ApplyMenuTheme(_menu);
             };
@@ -606,11 +622,51 @@ namespace XqWinTunTray
             _configForm.Activate();
         }
 
-        private void OnOpenShellDefault(object sender, EventArgs e) { OpenShell(""); }
-        private void OnOpenShellUS(object sender, EventArgs e) { OpenShell("US"); }
-        private void OnOpenShellSG(object sender, EventArgs e) { OpenShell("SG"); }
+        private void RebuildShellSubmenu()
+        {
+            _shellMenu.DropDownItems.Clear();
+            _shellMenu.DropDownItems.Add(new ToolStripMenuItem("默认 (继承当前时区与语言)", null, OnOpenShellDefault));
+            _shellMenu.DropDownItems.Add(new ToolStripMenuItem("US · 洛杉矶时区 · 英文 (-US)", null, OnOpenShellUS));
+            _shellMenu.DropDownItems.Add(new ToolStripMenuItem("SG · 新加坡时区 · 中文 (-SG)", null, OnOpenShellSG));
+            try
+            {
+                RoutesConfig rcfg = MihomoApiClient.LoadRoutesConfig();
+                if (rcfg == null || rcfg.Routes == null || rcfg.Routes.Count == 0) return;
+                string cfgJson = File.Exists(Program.ConfigPath) ? File.ReadAllText(Program.ConfigPath, Encoding.UTF8) : null;
+                if (string.IsNullOrEmpty(cfgJson)) return;
+                string baseLauncher = Program.GetLauncherPath();
+                bool addedSep = false;
+                foreach (RouteEntry entry in rcfg.Routes)
+                {
+                    string ep, slotExe;
+                    if (!ConfigHelper.TryFindDedicatedRouteSlot(cfgJson, entry.Port, baseLauncher, out ep, out slotExe))
+                        continue;
+                    if (!File.Exists(slotExe)) continue;
+                    if (!addedSep)
+                    {
+                        _shellMenu.DropDownItems.Add(new ToolStripSeparator());
+                        addedSep = true;
+                    }
+                    string capturedName = entry.Name;
+                    string regHint = string.IsNullOrEmpty(entry.Region) ? "" : (" · " + entry.Region);
+                    string modeHint = string.Equals(entry.Mode, "direct", StringComparison.OrdinalIgnoreCase) ? "直连" : (entry.Group ?? "Mihomo");
+                    string label = string.Format("路由 {0} (:{1} · {2}{3})", entry.Name, entry.Port, modeHint, regHint);
+                    _shellMenu.DropDownItems.Add(new ToolStripMenuItem(label, null, delegate { OpenShell("", capturedName); }));
+                }
+            }
+            catch { }
+        }
+
+        private void OnOpenShellDefault(object sender, EventArgs e) { OpenShell("", ""); }
+        private void OnOpenShellUS(object sender, EventArgs e) { OpenShell("US", ""); }
+        private void OnOpenShellSG(object sender, EventArgs e) { OpenShell("SG", ""); }
 
         internal void OpenShell(string region)
+        {
+            OpenShell(region, "");
+        }
+
+        internal void OpenShell(string region, string routeName)
         {
             string launcher = Program.GetLauncherPath();
             if (!File.Exists(launcher))
@@ -659,11 +715,41 @@ namespace XqWinTunTray
                 }
             }
 
+            string targetEp = liveEp;
+            if (!string.IsNullOrEmpty(routeName))
+            {
+                RoutesConfig rcfg = MihomoApiClient.LoadRoutesConfig();
+                RouteEntry matched = null;
+                foreach (RouteEntry re in rcfg.Routes)
+                {
+                    if (string.Equals(re.Name, routeName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matched = re;
+                        break;
+                    }
+                }
+                if (matched == null)
+                {
+                    MessageBox.Show("未在 routes.json 中找到路由别名: " + routeName, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                string cfgJson = File.ReadAllText(Program.ConfigPath, Encoding.UTF8);
+                string slotEp, slotExe;
+                if (!ConfigHelper.TryFindRouteLauncher(cfgJson, matched.Port, launcher, out slotEp, out slotExe) || !File.Exists(slotExe))
+                {
+                    MessageBox.Show("路由槽位 " + matched.Name + " (:" + matched.Port + ") 尚未同步到 ProxiFyre。\n请在「多路路由」页点击“同步槽位到 ProxiFyre”，或执行 xq_wintun route sync-pf。",
+                        "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                targetEp = slotEp;
+                routeName = matched.Name;
+            }
+
             string host;
             int port;
-            if (!ConfigHelper.TrySplitEndpoint(liveEp, out host, out port))
+            if (!ConfigHelper.TrySplitEndpoint(targetEp, out host, out port))
             {
-                MessageBox.Show("规则中的代理地址格式无效: " + liveEp, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("规则中的代理地址格式无效: " + targetEp, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -671,7 +757,7 @@ namespace XqWinTunTray
             if (!up.Socks5Tcp || !up.UdpAssociate)
             {
                 MessageBox.Show(
-                    string.Format("上游代理 {0} 握手未通过 ({1})，已拒绝打开代理终端。", liveEp, up.Error ?? "SOCKS5 TCP/UDP 不可用"),
+                    string.Format("上游代理 {0} 握手未通过 ({1})，已拒绝打开代理终端。", targetEp, up.Error ?? "SOCKS5 TCP/UDP 不可用"),
                     "xq_wintun",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
@@ -692,7 +778,7 @@ namespace XqWinTunTray
             }
             if (!Program.IsControlScriptCompatible(script))
             {
-                MessageBox.Show("控制脚本与托盘版本不匹配（旧版脚本不支持 -US/-SG）: " + script + "\n请重新运行 install.ps1，或从仓库复制最新的 xq_wintun.ps1 后重试。", "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("控制脚本与托盘版本不匹配（旧版脚本不支持 -US/-SG/-Route）: " + script + "\n请重新运行 install.ps1，或从仓库复制最新的 xq_wintun.ps1 后重试。", "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -702,7 +788,7 @@ namespace XqWinTunTray
                 RefreshCurrentEndpoint();
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = pwsh;
-                psi.Arguments = Program.BuildShellArguments(script, region);
+                psi.Arguments = Program.BuildShellArguments(script, region, routeName);
                 psi.UseShellExecute = false;
                 Program.PrepareShellEnvironment(psi.EnvironmentVariables);
                 // 上游探测期间服务可能重启，启动终端前再次读取实际状态。
@@ -2075,6 +2161,7 @@ namespace XqWinTunTray
         private readonly NavButton _navApps;
         private readonly NavButton _navExcludes;
         private readonly NavButton _navJson;
+        private readonly NavButton _navRoutes;
         private readonly FluentButton _sideOpenDirBtn;
         private readonly Label _sidePathLabel;
 
@@ -2087,6 +2174,30 @@ namespace XqWinTunTray
         private readonly Panel _appsPage;
         private readonly Panel _excludesPage;
         private readonly Panel _jsonPage;
+        private readonly Panel _routesPage;
+
+        // 多路路由页
+        private readonly CardPanel _routesHeaderCard;
+        private readonly Label _routeStatusLabel;
+        private readonly FluentButton _routeRefreshBtn;
+        private readonly FluentButton _routeSubRefreshBtn;
+        private readonly FluentButton _routePingAllBtn;
+        private readonly FluentButton _routeSyncPfBtn;
+        private readonly CardPanel _routesListCard;
+        private readonly ModernListView _routeListView;
+        private readonly CardPanel _routesActionCard;
+        private readonly FluentTextBox _routeFilterBox;
+        private readonly ComboBox _routeNodeCombo;
+        private readonly FluentButton _routeSwitchBtn;
+        private readonly FluentButton _routeOpenShellBtn;
+        private readonly FluentTextBox _routeAliasBox;
+        private readonly ComboBox _routeRegionCombo;
+        private readonly FluentButton _routeSaveAliasBtn;
+        private RoutesConfig _routesConfig;
+        private Dictionary<string, MihomoProxyInfo> _mihomoSnapshot = new Dictionary<string, MihomoProxyInfo>(StringComparer.OrdinalIgnoreCase);
+        private List<string> _selectedRouteCandidates = new List<string>();
+        private bool _routesBusy;
+        private bool _routesLoadedOnce;
 
         // 概览与上游页
         private readonly CardPanel _upstreamCard;
@@ -2265,6 +2376,11 @@ namespace XqWinTunTray
             _navJson.Click += delegate { SelectPage(3); };
             _toolTip.SetToolTip(_navJson, "高级 JSON (Ctrl+4)");
 
+            _navRoutes = new NavButton("⇄", "多路路由", _theme, _fonts);
+            _navRoutes.Dock = DockStyle.Top;
+            _navRoutes.Click += delegate { SelectPage(4); };
+            _toolTip.SetToolTip(_navRoutes, "多路路由与节点热切换 (Ctrl+5)");
+
             Panel sideBottom = new Panel();
             sideBottom.Dock = DockStyle.Bottom;
             sideBottom.Height = 66;
@@ -2287,6 +2403,7 @@ namespace XqWinTunTray
 
             // DockStyle.Top 的控件后添加者排在更上面，因此按从下到上添加
             _sidebar.Controls.Add(sideBottom);
+            _sidebar.Controls.Add(_navRoutes);
             _sidebar.Controls.Add(_navJson);
             _sidebar.Controls.Add(_navExcludes);
             _sidebar.Controls.Add(_navApps);
@@ -2410,8 +2527,8 @@ namespace XqWinTunTray
             Label presetLbl = MakeFieldLabel("填入预设");
             presetLbl.Margin = new Padding(0, 6, 10, 0);
             chipRow.Controls.Add(presetLbl);
-            AddPresetChip(chipRow, "Karing 全代理 · 3066", "127.0.0.1:3066");
-            AddPresetChip(chipRow, "Karing 规则分流 · 16789", "127.0.0.1:16789");
+            AddPresetChip(chipRow, "本机全局 · 3066", "127.0.0.1:3066");
+            AddPresetChip(chipRow, "本机规则 · 16789", "127.0.0.1:16789");
             AddPresetChip(chipRow, "v2rayN 混合 · 16880", "127.0.0.1:16880");
             upBody.Controls.Add(chipRow, 0, 2);
 
@@ -2625,10 +2742,185 @@ namespace XqWinTunTray
             _jsonEditorFrame.Controls.Add(_jsonEditor);
             jsonLayout.Controls.Add(_jsonEditorFrame, 0, 1);
 
+            // === 页面 5：多路路由（Mihomo Named Pipe / Clash API 免 UAC 热切换）===
+            _routesPage = new Panel();
+            _routesPage.Dock = DockStyle.Fill;
+
+            TableLayoutPanel routesStack = new TableLayoutPanel();
+            routesStack.Dock = DockStyle.Fill;
+            routesStack.ColumnCount = 1;
+            routesStack.RowCount = 3;
+            routesStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            routesStack.RowStyles.Add(new RowStyle(SizeType.Absolute, 90F));
+            routesStack.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            routesStack.RowStyles.Add(new RowStyle(SizeType.Absolute, 100F));
+            _routesPage.Controls.Add(routesStack);
+
+            _routesHeaderCard = new CardPanel(_theme);
+            _routesHeaderCard.Dock = DockStyle.Fill;
+            _routesHeaderCard.Padding = new Padding(16, 12, 16, 10);
+            _routesHeaderCard.Margin = new Padding(0, 0, 0, 10);
+
+            TableLayoutPanel rhGrid = new TableLayoutPanel();
+            rhGrid.Dock = DockStyle.Fill;
+            rhGrid.ColumnCount = 1;
+            rhGrid.RowCount = 2;
+            rhGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            rhGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 26F));
+            rhGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            _routesHeaderCard.Controls.Add(rhGrid);
+
+            _routeStatusLabel = new Label();
+            _routeStatusLabel.Dock = DockStyle.Fill;
+            _routeStatusLabel.AutoSize = false;
+            _routeStatusLabel.AutoEllipsis = true;
+            _routeStatusLabel.TextAlign = ContentAlignment.MiddleLeft;
+            _routeStatusLabel.Font = _fonts.Body;
+            _routeStatusLabel.Text = "正在检测 Clash Verge / Mihomo 控制接口...";
+            _routeStatusLabel.Margin = new Padding(0, 0, 0, 4);
+            rhGrid.Controls.Add(_routeStatusLabel, 0, 0);
+
+            FlowLayoutPanel rhBtns = new FlowLayoutPanel();
+            rhBtns.Dock = DockStyle.Fill;
+            rhBtns.WrapContents = false;
+            rhBtns.FlowDirection = FlowDirection.LeftToRight;
+            rhBtns.Margin = new Padding(0, 2, 0, 0);
+
+            _routeRefreshBtn = new FluentButton("刷新状态", ButtonVariant.Secondary, _theme, _fonts);
+            _routeRefreshBtn.Margin = new Padding(0, 0, 8, 0);
+            _routeRefreshBtn.Click += delegate { RefreshRoutesAsync(false); };
+            rhBtns.Controls.Add(_routeRefreshBtn);
+
+            _routeSubRefreshBtn = new FluentButton("刷新订阅", ButtonVariant.Secondary, _theme, _fonts);
+            _routeSubRefreshBtn.Margin = new Padding(0, 0, 8, 0);
+            _routeSubRefreshBtn.Click += OnRefreshProvidersClick;
+            rhBtns.Controls.Add(_routeSubRefreshBtn);
+
+            _routePingAllBtn = new FluentButton("全部测速", ButtonVariant.Secondary, _theme, _fonts);
+            _routePingAllBtn.Margin = new Padding(0, 0, 8, 0);
+            _routePingAllBtn.Click += OnPingAllRoutesClick;
+            rhBtns.Controls.Add(_routePingAllBtn);
+
+            _routeSyncPfBtn = new FluentButton("同步槽位到 ProxiFyre", ButtonVariant.Primary, _theme, _fonts);
+            _routeSyncPfBtn.Padding = new Padding(14, 6, 14, 6);
+            _routeSyncPfBtn.UpdatePreferredWidth();
+            _routeSyncPfBtn.Margin = new Padding(0);
+            _routeSyncPfBtn.Click += OnSyncRoutesToProxiFyreClick;
+            rhBtns.Controls.Add(_routeSyncPfBtn);
+
+            rhGrid.Controls.Add(rhBtns, 0, 1);
+            routesStack.Controls.Add(_routesHeaderCard, 0, 0);
+
+            _routesListCard = new CardPanel(_theme);
+            _routesListCard.Dock = DockStyle.Fill;
+            _routesListCard.Padding = new Padding(12, 10, 12, 10);
+            _routesListCard.Margin = new Padding(0, 0, 0, 10);
+
+            _routeListView = new ModernListView(_theme, _fonts);
+            _routeListView.Dock = DockStyle.Fill;
+            _routeListView.MultiSelect = false;
+            _routeListView.Columns.Add("别名", 76);
+            _routeListView.Columns.Add("端口", 60);
+            _routeListView.Columns.Add("模式", 64);
+            _routeListView.Columns.Add("当前上游节点", 232);
+            _routeListView.Columns.Add("延迟", 62);
+            _routeListView.Columns.Add("地区", 48);
+            _routeListView.Columns.Add("PF", 68);
+            _routeListView.SelectedIndexChanged += delegate { PopulateSelectedRouteEditor(); };
+            _routeListView.DoubleClick += delegate { OpenSelectedRouteShell(); };
+            _routesListCard.Controls.Add(_routeListView);
+            routesStack.Controls.Add(_routesListCard, 0, 1);
+
+            _routesActionCard = new CardPanel(_theme);
+            _routesActionCard.Dock = DockStyle.Fill;
+            _routesActionCard.Padding = new Padding(16, 12, 16, 12);
+            _routesActionCard.Margin = new Padding(0);
+
+            TableLayoutPanel raGrid = new TableLayoutPanel();
+            raGrid.Dock = DockStyle.Fill;
+            raGrid.ColumnCount = 5;
+            raGrid.RowCount = 2;
+            raGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            raGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 128F));
+            raGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            raGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            raGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            raGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50F));
+            raGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50F));
+            _routesActionCard.Controls.Add(raGrid);
+
+            raGrid.Controls.Add(MakeFieldLabel("切换节点"), 0, 0);
+            _routeFilterBox = new FluentTextBox(_theme, "筛选关键词...", _fonts);
+            _routeFilterBox.Height = 30;
+            _routeFilterBox.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            _routeFilterBox.Margin = new Padding(8, 0, 8, 4);
+            _routeFilterBox.Inner.TextChanged += delegate { RebuildNodeComboItems(); };
+            raGrid.Controls.Add(_routeFilterBox, 1, 0);
+
+            _routeNodeCombo = new ComboBox();
+            _routeNodeCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+            _routeNodeCombo.FlatStyle = FlatStyle.Flat;
+            _routeNodeCombo.Font = _fonts.Body;
+            _routeNodeCombo.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            _routeNodeCombo.Margin = new Padding(0, 0, 8, 4);
+            raGrid.Controls.Add(_routeNodeCombo, 2, 0);
+
+            _routeSwitchBtn = new FluentButton("立即热切换", ButtonVariant.Primary, _theme, _fonts);
+            _routeSwitchBtn.Anchor = AnchorStyles.Right;
+            _routeSwitchBtn.Margin = new Padding(0, 0, 8, 4);
+            _routeSwitchBtn.Click += OnSwitchRouteNodeClick;
+            raGrid.Controls.Add(_routeSwitchBtn, 3, 0);
+
+            _routeOpenShellBtn = new FluentButton("打开此路由终端", ButtonVariant.Secondary, _theme, _fonts);
+            _routeOpenShellBtn.Anchor = AnchorStyles.Right;
+            _routeOpenShellBtn.Margin = new Padding(0, 0, 0, 4);
+            _routeOpenShellBtn.Click += delegate { OpenSelectedRouteShell(); };
+            raGrid.Controls.Add(_routeOpenShellBtn, 4, 0);
+
+            raGrid.Controls.Add(MakeFieldLabel("槽位别名"), 0, 1);
+            _routeAliasBox = new FluentTextBox(_theme, "如 us / jp", _fonts);
+            _routeAliasBox.Height = 30;
+            _routeAliasBox.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            _routeAliasBox.Margin = new Padding(8, 2, 8, 0);
+            raGrid.Controls.Add(_routeAliasBox, 1, 1);
+
+            FlowLayoutPanel regRow = new FlowLayoutPanel();
+            regRow.AutoSize = true;
+            regRow.WrapContents = false;
+            regRow.FlowDirection = FlowDirection.LeftToRight;
+            regRow.Anchor = AnchorStyles.Left;
+            regRow.Margin = new Padding(0, 2, 0, 0);
+            Label regLbl = MakeFieldLabel("默认地区");
+            regLbl.Margin = new Padding(0, 5, 8, 0);
+            regRow.Controls.Add(regLbl);
+
+            _routeRegionCombo = new ComboBox();
+            _routeRegionCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+            _routeRegionCombo.FlatStyle = FlatStyle.Flat;
+            _routeRegionCombo.Font = _fonts.Body;
+            _routeRegionCombo.Width = 96;
+            _routeRegionCombo.Margin = new Padding(0, 2, 0, 0);
+            _routeRegionCombo.Items.Add("无");
+            _routeRegionCombo.Items.Add("US");
+            _routeRegionCombo.Items.Add("SG");
+            _routeRegionCombo.SelectedIndex = 0;
+            regRow.Controls.Add(_routeRegionCombo);
+            raGrid.Controls.Add(regRow, 2, 1);
+
+            _routeSaveAliasBtn = new FluentButton("保存别名 (免 UAC)", ButtonVariant.Secondary, _theme, _fonts);
+            _routeSaveAliasBtn.Anchor = AnchorStyles.Left;
+            _routeSaveAliasBtn.Margin = new Padding(0, 2, 0, 0);
+            _routeSaveAliasBtn.Click += OnSaveRouteAliasClick;
+            raGrid.Controls.Add(_routeSaveAliasBtn, 3, 1);
+            raGrid.SetColumnSpan(_routeSaveAliasBtn, 2);
+
+            routesStack.Controls.Add(_routesActionCard, 0, 2);
+
             _pageHost.Controls.Add(_overviewPage);
             _pageHost.Controls.Add(_appsPage);
             _pageHost.Controls.Add(_excludesPage);
             _pageHost.Controls.Add(_jsonPage);
+            _pageHost.Controls.Add(_routesPage);
 
             // 组装顶层容器（Dock 优先级：先加入 Fill，再加入左右分隔与底部栏，确保 Fill 居中心）
             Controls.Add(_contentRoot);
@@ -2676,6 +2968,7 @@ namespace XqWinTunTray
             if (keyData == (Keys.Control | Keys.D2)) { SelectPage(1); return true; }
             if (keyData == (Keys.Control | Keys.D3)) { SelectPage(2); return true; }
             if (keyData == (Keys.Control | Keys.D4)) { SelectPage(3); return true; }
+            if (keyData == (Keys.Control | Keys.D5)) { SelectPage(4); return true; }
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
@@ -2771,31 +3064,43 @@ namespace XqWinTunTray
             _appsPage.Visible = (index == 1);
             _excludesPage.Visible = (index == 2);
             _jsonPage.Visible = (index == 3);
+            _routesPage.Visible = (index == 4);
 
             _navOverview.Selected = (index == 0);
             _navApps.Selected = (index == 1);
             _navExcludes.Selected = (index == 2);
             _navJson.Selected = (index == 3);
+            _navRoutes.Selected = (index == 4);
 
             if (index == 0)
             {
                 _pageTitle.Text = "概览与上游";
-                _pageSubtitle.Text = "配置上游 SOCKS5 出口地址，异步测试 TCP / UDP 能力与当前公网出口 IP";
+                _pageSubtitle.Text = "配置默认 SOCKS5 出口地址，异步测试 TCP / UDP 能力与当前公网出口 IP";
             }
             else if (index == 1)
             {
                 _pageTitle.Text = "代理程序";
-                _pageSubtitle.Text = "列表中的程序及其子进程将透明走代理；启动壳是 xq_wintun 会话入口，不可移除";
+                _pageSubtitle.Text = "列表中的程序及其子进程将透明走默认代理；启动壳是 xq_wintun 会话入口，不可移除";
             }
             else if (index == 2)
             {
                 _pageTitle.Text = "排除列表";
                 _pageSubtitle.Text = "列表中的程序及其子进程始终直连（按进程名或路径匹配，避免代理客户端回环）";
             }
-            else
+            else if (index == 3)
             {
                 _pageTitle.Text = "高级 JSON";
-                _pageSubtitle.Text = "直接编辑完整 app-config.json 原文（日志级别、DNS 等字段在此调整）";
+                _pageSubtitle.Text = "直接编辑完整 app-config.json 原文（含多路槽位、日志级别、DNS 等字段）";
+            }
+            else
+            {
+                _pageTitle.Text = "多路路由";
+                _pageSubtitle.Text = "经 Clash Verge / Mihomo 本地控制面免 UAC 热切换每个路由端口的上游节点与别名";
+                if (!_routesLoadedOnce)
+                {
+                    _routesLoadedOnce = true;
+                    RefreshRoutesAsync(false);
+                }
             }
         }
 
@@ -2835,6 +3140,7 @@ namespace XqWinTunTray
             _appsPage.BackColor = theme.CanvasBg;
             _excludesPage.BackColor = theme.CanvasBg;
             _jsonPage.BackColor = theme.CanvasBg;
+            _routesPage.BackColor = theme.CanvasBg;
             _footerBar.BackColor = theme.FooterBg;
             _dirtyIndicator.BackColor = theme.FooterBg;
             _footerDivider.BackColor = theme.Border;
@@ -2854,6 +3160,7 @@ namespace XqWinTunTray
             _navApps.ApplyTheme(theme);
             _navExcludes.ApplyTheme(theme);
             _navJson.ApplyTheme(theme);
+            _navRoutes.ApplyTheme(theme);
             _sideOpenDirBtn.ApplyTheme(theme);
 
             _upstreamCard.ApplyTheme(theme);
@@ -2862,6 +3169,24 @@ namespace XqWinTunTray
             _appsCard.ApplyTheme(theme);
             _excludesCard.ApplyTheme(theme);
             _jsonCard.ApplyTheme(theme);
+            _routesHeaderCard.ApplyTheme(theme);
+            _routesListCard.ApplyTheme(theme);
+            _routesActionCard.ApplyTheme(theme);
+            _routeStatusLabel.ForeColor = theme.TextSecondary;
+            _routeRefreshBtn.ApplyTheme(theme);
+            _routeSubRefreshBtn.ApplyTheme(theme);
+            _routePingAllBtn.ApplyTheme(theme);
+            _routeSyncPfBtn.ApplyTheme(theme);
+            _routeListView.ApplyTheme(theme);
+            _routeFilterBox.ApplyTheme(theme);
+            _routeAliasBox.ApplyTheme(theme);
+            _routeNodeCombo.BackColor = theme.InputBg;
+            _routeNodeCombo.ForeColor = theme.TextPrimary;
+            _routeRegionCombo.BackColor = theme.InputBg;
+            _routeRegionCombo.ForeColor = theme.TextPrimary;
+            _routeSwitchBtn.ApplyTheme(theme);
+            _routeOpenShellBtn.ApplyTheme(theme);
+            _routeSaveAliasBtn.ApplyTheme(theme);
 
             _hostBox.ApplyTheme(theme);
             _portBox.ApplyTheme(theme);
@@ -3167,7 +3492,9 @@ namespace XqWinTunTray
                 _excludePanel.SetEntries(excludes, null);
                 _navApps.Badge = apps.Count.ToString();
                 _navExcludes.Badge = excludes.Count.ToString();
-                _summaryLabel.Text = string.Format("代理程序 {0} 项  ·  排除列表 {1} 项  ·  地址族: 仅 IPv4 (防泄漏)  ·  默认 DNS: Direct", apps.Count, excludes.Count);
+                RoutesConfig rc = MihomoApiClient.LoadRoutesConfig();
+                _navRoutes.Badge = rc.Routes.Count.ToString();
+                _summaryLabel.Text = string.Format("默认代理程序 {0} 项  ·  排除 {1} 项  ·  路由槽位 {2} 个  ·  地址族: 仅 IPv4", apps.Count, excludes.Count, rc.Routes.Count);
             }
             else
             {
@@ -3439,6 +3766,460 @@ namespace XqWinTunTray
             {
                 _footerStatus.Text = "已取消 UAC 授权，未做更改";
             }
+        }
+
+        private void RefreshRoutesAsync(bool showToast)
+        {
+            if (_routesBusy) return;
+            _routesBusy = true;
+            SetRoutesButtonsEnabled(false);
+            _routeStatusLabel.Text = "正在从 Clash Verge / Mihomo 获取多路路由状态...";
+            string baseLauncher = Program.GetLauncherPath();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string diskJson = "";
+                try
+                {
+                    if (File.Exists(Program.ConfigPath))
+                        diskJson = File.ReadAllText(Program.ConfigPath, Encoding.UTF8);
+                }
+                catch { }
+                RoutesConfig rcfg = MihomoApiClient.LoadRoutesConfig();
+                MihomoControllerInfo ctrl = MihomoApiClient.ResolveController(rcfg);
+                Dictionary<string, MihomoProxyInfo> snap = new Dictionary<string, MihomoProxyInfo>(StringComparer.OrdinalIgnoreCase);
+                string err = null;
+                bool ok = ctrl != null && MihomoApiClient.GetProxiesSnapshot(ctrl, out snap, out err);
+                if (ctrl == null) err = "未发现 Clash Verge / Mihomo 控制接口";
+
+                if (IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new MethodInvoker(delegate
+                    {
+                        if (IsDisposed) return;
+                        _routesBusy = false;
+                        SetRoutesButtonsEnabled(true);
+                        _routesConfig = rcfg;
+                        _mihomoSnapshot = snap;
+                        _navRoutes.Badge = rcfg.Routes.Count.ToString();
+                        int syncedCount = RenderRoutesList(diskJson, baseLauncher);
+                        bool allSynced = syncedCount == rcfg.Routes.Count;
+                        _routeSyncPfBtn.Text = allSynced ? "槽位已同步 (可重检)" : "同步槽位到 ProxiFyre (需 UAC)";
+                        _routeSyncPfBtn.Variant = allSynced ? ButtonVariant.Secondary : ButtonVariant.Primary;
+                        _routeSyncPfBtn.UpdatePreferredWidth();
+
+                        if (ok)
+                        {
+                            int nodeCnt = 0;
+                            foreach (RouteEntry re in rcfg.Routes)
+                            {
+                                MihomoProxyInfo g;
+                                if (!string.IsNullOrEmpty(re.Group) && snap.TryGetValue(re.Group, out g))
+                                {
+                                    nodeCnt = g.All.Count;
+                                    break;
+                                }
+                            }
+                            _routeStatusLabel.ForeColor = _theme.SuccessFg;
+                            _routeStatusLabel.Text = string.Format("已连接 {0} · 可选节点 {1} 项 · PF 已同步 {2}/{3}",
+                                ctrl.Source, nodeCnt, syncedCount, rcfg.Routes.Count);
+                            if (showToast) _footerStatus.Text = "多路路由状态已刷新";
+                        }
+                        else
+                        {
+                            _routeStatusLabel.ForeColor = _theme.WarningFg;
+                            _routeStatusLabel.Text = "Mihomo 未连接 (" + (err ?? "不可达") + ") · 直连槽位仍可使用";
+                        }
+                        PopulateSelectedRouteEditor();
+                    }));
+                }
+                catch { _routesBusy = false; }
+            });
+        }
+
+        private void SetRoutesButtonsEnabled(bool enabled)
+        {
+            _routeRefreshBtn.Enabled = enabled;
+            _routeSubRefreshBtn.Enabled = enabled;
+            _routePingAllBtn.Enabled = enabled;
+            _routeSyncPfBtn.Enabled = enabled;
+            _routeSwitchBtn.Enabled = enabled;
+            _routeSaveAliasBtn.Enabled = enabled;
+        }
+
+        private int RenderRoutesList(string cfgJson, string baseLauncher)
+        {
+            string prevSelectedName = null;
+            if (_routeListView.SelectedItems.Count > 0)
+            {
+                RouteEntry prev = _routeListView.SelectedItems[0].Tag as RouteEntry;
+                if (prev != null) prevSelectedName = prev.Name;
+            }
+
+            _routeListView.BeginUpdate();
+            _routeListView.Items.Clear();
+            int syncedCount = 0;
+            ListViewItem toSelect = null;
+            if (_routesConfig != null)
+            {
+                foreach (RouteEntry r in _routesConfig.Routes)
+                {
+                    string ep, slotExe;
+                    bool synced = !string.IsNullOrEmpty(cfgJson)
+                        && ConfigHelper.TryFindDedicatedRouteSlot(cfgJson, r.Port, baseLauncher, out ep, out slotExe)
+                        && File.Exists(slotExe);
+                    if (synced) syncedCount++;
+
+                    string nowNode = "-";
+                    string delayTxt = "-";
+                    if (string.Equals(r.Mode, "direct", StringComparison.OrdinalIgnoreCase))
+                    {
+                        nowNode = "直连 127.0.0.1:" + r.Port;
+                    }
+                    else if (!string.IsNullOrEmpty(r.Group) && _mihomoSnapshot != null)
+                    {
+                        MihomoProxyInfo grp;
+                        if (_mihomoSnapshot.TryGetValue(r.Group, out grp))
+                        {
+                            nowNode = string.IsNullOrEmpty(grp.Now) ? "-" : grp.Now;
+                            MihomoProxyInfo nd;
+                            if (!string.IsNullOrEmpty(grp.Now) && _mihomoSnapshot.TryGetValue(grp.Now, out nd) && nd.LastDelay > 0)
+                                delayTxt = nd.LastDelay + "ms";
+                        }
+                    }
+
+                    ListViewItem item = new ListViewItem(r.Name);
+                    item.Tag = r;
+                    item.SubItems.Add(r.Port.ToString());
+                    item.SubItems.Add(string.Equals(r.Mode, "direct", StringComparison.OrdinalIgnoreCase) ? "直连" : (r.Group ?? "Mihomo"));
+                    item.SubItems.Add(nowNode);
+                    item.SubItems.Add(delayTxt);
+                    item.SubItems.Add(string.IsNullOrEmpty(r.Region) ? "-" : r.Region);
+                    item.SubItems.Add(synced ? "OK" : "未同步");
+                    _routeListView.Items.Add(item);
+                    if (prevSelectedName != null && string.Equals(r.Name, prevSelectedName, StringComparison.OrdinalIgnoreCase))
+                        toSelect = item;
+                }
+            }
+            if (toSelect == null && _routeListView.Items.Count > 0) toSelect = _routeListView.Items[0];
+            if (toSelect != null) toSelect.Selected = true;
+            _routeListView.EndUpdate();
+            return syncedCount;
+        }
+
+        private RouteEntry GetSelectedRouteEntry()
+        {
+            if (_routeListView.SelectedItems.Count == 0) return null;
+            return _routeListView.SelectedItems[0].Tag as RouteEntry;
+        }
+
+        private void PopulateSelectedRouteEditor()
+        {
+            RouteEntry r = GetSelectedRouteEntry();
+            if (r == null)
+            {
+                _routeAliasBox.Text = "";
+                _routeRegionCombo.SelectedIndex = 0;
+                _routeNodeCombo.Items.Clear();
+                _routeNodeCombo.Enabled = false;
+                _routeSwitchBtn.Enabled = false;
+                return;
+            }
+            _routeAliasBox.Text = r.Name;
+            if (string.Equals(r.Region, "US", StringComparison.OrdinalIgnoreCase)) _routeRegionCombo.SelectedIndex = 1;
+            else if (string.Equals(r.Region, "SG", StringComparison.OrdinalIgnoreCase)) _routeRegionCombo.SelectedIndex = 2;
+            else _routeRegionCombo.SelectedIndex = 0;
+
+            bool isMihomo = !string.Equals(r.Mode, "direct", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(r.Group);
+            _selectedRouteCandidates.Clear();
+            MihomoProxyInfo grp = null;
+            if (isMihomo && _mihomoSnapshot != null && _mihomoSnapshot.TryGetValue(r.Group, out grp))
+            {
+                _selectedRouteCandidates.AddRange(grp.All);
+            }
+            _routeFilterBox.Enabled = isMihomo && _selectedRouteCandidates.Count > 0;
+            _routeNodeCombo.Enabled = isMihomo && _selectedRouteCandidates.Count > 0;
+            _routeSwitchBtn.Enabled = !_routesBusy && isMihomo && _selectedRouteCandidates.Count > 0;
+            RebuildNodeComboItems(grp != null ? grp.Now : null);
+        }
+
+        private void RebuildNodeComboItems()
+        {
+            RouteEntry r = GetSelectedRouteEntry();
+            string cur = null;
+            MihomoProxyInfo grp;
+            if (r != null && !string.IsNullOrEmpty(r.Group) && _mihomoSnapshot != null && _mihomoSnapshot.TryGetValue(r.Group, out grp))
+                cur = grp.Now;
+            RebuildNodeComboItems(cur);
+        }
+
+        private void RebuildNodeComboItems(string currentNode)
+        {
+            string kw = (_routeFilterBox.Text ?? "").Trim();
+            _routeNodeCombo.BeginUpdate();
+            _routeNodeCombo.Items.Clear();
+            int selIdx = -1;
+            for (int i = 0; i < _selectedRouteCandidates.Count; i++)
+            {
+                string cand = _selectedRouteCandidates[i];
+                if (kw.Length > 0 && cand.IndexOf(kw, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                int idx = _routeNodeCombo.Items.Add(cand);
+                if (!string.IsNullOrEmpty(currentNode) && string.Equals(cand, currentNode, StringComparison.OrdinalIgnoreCase))
+                    selIdx = idx;
+            }
+            if (selIdx >= 0) _routeNodeCombo.SelectedIndex = selIdx;
+            else if (_routeNodeCombo.Items.Count > 0) _routeNodeCombo.SelectedIndex = 0;
+            _routeNodeCombo.EndUpdate();
+        }
+
+        private void OnSwitchRouteNodeClick(object sender, EventArgs e)
+        {
+            RouteEntry r = GetSelectedRouteEntry();
+            if (r == null || string.IsNullOrEmpty(r.Group)) return;
+            string node = _routeNodeCombo.SelectedItem as string;
+            if (string.IsNullOrEmpty(node)) return;
+            if (_routesBusy) return;
+
+            _routesBusy = true;
+            SetRoutesButtonsEnabled(false);
+            string groupName = r.Group;
+            string routeName = r.Name;
+            int port = r.Port;
+            RoutesConfig rcfg = _routesConfig ?? MihomoApiClient.LoadRoutesConfig();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                MihomoControllerInfo ctrl = MihomoApiClient.ResolveController(rcfg);
+                string err;
+                bool ok = MihomoApiClient.SwitchGroupNode(ctrl, groupName, node, out err);
+                if (IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new MethodInvoker(delegate
+                    {
+                        if (IsDisposed) return;
+                        _routesBusy = false;
+                        SetRoutesButtonsEnabled(true);
+                        if (ok)
+                        {
+                            _footerStatus.Text = string.Format("已热切换路由 {0} (:{1}) -> {2}（免 UAC，立即生效）", routeName, port, node);
+                            RefreshRoutesAsync(false);
+                        }
+                        else
+                        {
+                            PopulateSelectedRouteEditor();
+                            MessageBox.Show(this, "热切换节点失败:\n" + err, "切换失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        }
+                    }));
+                }
+                catch { _routesBusy = false; }
+            });
+        }
+
+        private void OnPingAllRoutesClick(object sender, EventArgs e)
+        {
+            if (_routesBusy) return;
+            RoutesConfig rcfg = _routesConfig ?? MihomoApiClient.LoadRoutesConfig();
+            string grpName = "Slot-1";
+            foreach (RouteEntry re in rcfg.Routes)
+            {
+                if (!string.Equals(re.Mode, "direct", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(re.Group))
+                {
+                    grpName = re.Group;
+                    break;
+                }
+            }
+            _routesBusy = true;
+            SetRoutesButtonsEnabled(false);
+            _routeStatusLabel.Text = "正在并发测速全部节点...";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                MihomoControllerInfo ctrl = MihomoApiClient.ResolveController(rcfg);
+                Dictionary<string, int> delays;
+                string err;
+                bool ok = MihomoApiClient.MeasureGroupDelays(ctrl, grpName, out delays, out err);
+                if (IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new MethodInvoker(delegate
+                    {
+                        if (IsDisposed) return;
+                        _routesBusy = false;
+                        SetRoutesButtonsEnabled(true);
+                        if (ok)
+                        {
+                            _footerStatus.Text = string.Format("测速完成：{0} 个节点在线响应", delays.Count);
+                            RefreshRoutesAsync(false);
+                        }
+                        else
+                        {
+                            _routeStatusLabel.ForeColor = _theme.WarningFg;
+                            _routeStatusLabel.Text = "测速失败: " + (err ?? "未知错误");
+                            PopulateSelectedRouteEditor();
+                        }
+                    }));
+                }
+                catch { _routesBusy = false; }
+            });
+        }
+
+        private void OnRefreshProvidersClick(object sender, EventArgs e)
+        {
+            if (_routesBusy) return;
+            RoutesConfig rcfg = _routesConfig ?? MihomoApiClient.LoadRoutesConfig();
+            _routesBusy = true;
+            SetRoutesButtonsEnabled(false);
+            _routeStatusLabel.Text = "正在触发 Mihomo 刷新远程订阅...";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                MihomoControllerInfo ctrl = MihomoApiClient.ResolveController(rcfg);
+                int count;
+                string err;
+                bool ok = MihomoApiClient.RefreshHttpProviders(ctrl, out count, out err);
+                if (IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new MethodInvoker(delegate
+                    {
+                        if (IsDisposed) return;
+                        _routesBusy = false;
+                        SetRoutesButtonsEnabled(true);
+                        if (ok)
+                        {
+                            _footerStatus.Text = string.Format("已刷新 {0} 个远程订阅提供者", count);
+                            RefreshRoutesAsync(false);
+                        }
+                        else
+                        {
+                            PopulateSelectedRouteEditor();
+                            MessageBox.Show(this, "刷新订阅失败:\n" + err, "刷新失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        }
+                    }));
+                }
+                catch { _routesBusy = false; }
+            });
+        }
+
+        private void OnSaveRouteAliasClick(object sender, EventArgs e)
+        {
+            RouteEntry r = GetSelectedRouteEntry();
+            if (r == null || _routesConfig == null) return;
+            string newAlias = (_routeAliasBox.Text ?? "").Trim();
+            if (!MihomoApiClient.IsValidRouteName(newAlias))
+            {
+                MessageBox.Show(this, "路由别名仅允许字母/数字开头，包含字母、数字、.、_、-，最多 32 字符。", "别名无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            foreach (RouteEntry other in _routesConfig.Routes)
+            {
+                if (other != r && string.Equals(other.Name, newAlias, StringComparison.OrdinalIgnoreCase))
+                {
+                    MessageBox.Show(this, "别名 '" + newAlias + "' 已被端口 " + other.Port + " 使用。", "别名冲突", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+            }
+            string selReg = _routeRegionCombo.SelectedIndex == 1 ? "US" : (_routeRegionCombo.SelectedIndex == 2 ? "SG" : "");
+            r.Name = newAlias;
+            r.Region = selReg;
+            try
+            {
+                MihomoApiClient.SaveRoutesConfig(_routesConfig);
+                string diskJson = File.Exists(Program.ConfigPath) ? File.ReadAllText(Program.ConfigPath, Encoding.UTF8) : "";
+                RenderRoutesList(diskJson, Program.GetLauncherPath());
+                PopulateSelectedRouteEditor();
+                _footerStatus.Text = string.Format("已更新端口 {0} 别名为 '{1}'（免 UAC，立即生效）", r.Port, newAlias);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "保存 routes.json 失败:\n" + ex.Message, "保存失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void OnSyncRoutesToProxiFyreClick(object sender, EventArgs e)
+        {
+            if (_routesBusy) return;
+            if (HasUnsavedChanges(_jsonEditor.Text, _savedText, EndpointEdited))
+            {
+                MessageBox.Show(this,
+                    "当前配置窗口中存在尚未保存的修改。\n\n为避免覆盖或意外提交草稿，请先点击底部“保存并刷新重加载”（或“重新读取”放弃草稿）后再同步路由槽位。",
+                    "存在未保存修改", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (!File.Exists(Program.ConfigPath))
+            {
+                MessageBox.Show(this, "未找到磁盘配置文件: " + Program.ConfigPath, "同步失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            string diskJson;
+            try
+            {
+                diskJson = File.ReadAllText(Program.ConfigPath, Encoding.UTF8);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "读取磁盘配置失败:\n" + ex.Message, "同步失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            RoutesConfig rcfg = _routesConfig ?? MihomoApiClient.LoadRoutesConfig();
+            string baseLauncher = Program.GetLauncherPath();
+            string copyErr;
+            if (!ConfigHelper.SyncRouteLaunchers(rcfg, baseLauncher, out copyErr))
+            {
+                MessageBox.Show(this, "复制路由槽位启动壳失败:\n" + copyErr, "同步失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            if (!File.Exists(MihomoApiClient.GetRoutesFilePath()))
+            {
+                try { MihomoApiClient.SaveRoutesConfig(rcfg); } catch { }
+            }
+
+            string merged;
+            bool changed;
+            string mergeErr;
+            if (!ConfigHelper.TryMergeRouteSlots(diskJson, rcfg, baseLauncher, out merged, out changed, out mergeErr))
+            {
+                MessageBox.Show(this, "合并路由槽位到配置失败:\n" + mergeErr, "同步失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            if (!changed)
+            {
+                _footerStatus.Text = "ProxiFyre 路由槽位已是最新，无需 UAC 重载";
+                RefreshRoutesAsync(false);
+                return;
+            }
+
+            if (_ctx != null) _ctx.BeginServiceOperation();
+            string saveErr;
+            bool ok;
+            try
+            {
+                ok = ConfigHelper.SaveAndSyncRoutesElevated(merged, out saveErr);
+            }
+            finally
+            {
+                if (_ctx != null) _ctx.EndServiceOperation();
+                else ConfigHelper.InvalidateServiceCache();
+            }
+            if (!ok)
+            {
+                if (!string.IsNullOrEmpty(saveErr))
+                    MessageBox.Show(this, "同步路由槽位到 ProxiFyre 失败:\n" + saveErr, "同步失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            LoadConfigFromDisk();
+            bool svcUp = Program.IsServiceRunning();
+            UpdateServiceStatusBanner(svcUp, ConfigHelper.ExtractPrimaryEndpoint(_jsonEditor.Text), svcUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
+            RefreshRoutesAsync(false);
+            _footerStatus.Text = "已同步全部路由槽位（备份位于 app-config.json.bak，后续切节点免 UAC）";
+        }
+
+        private void OpenSelectedRouteShell()
+        {
+            RouteEntry r = GetSelectedRouteEntry();
+            if (r == null || _ctx == null) return;
+            _ctx.OpenShell("", r.Name);
         }
 
         private void OnSaveAndReload(object sender, EventArgs e)
@@ -4324,11 +5105,12 @@ namespace XqWinTunTray
             return true;
         }
 
-        // 先确认单规则结构，允许编辑器补齐缺失字段。保存和启动仍需完整校验。
-        private static bool TryReadSingleRule(string json, out Dictionary<string, object> root,
-            out Dictionary<string, object> rule, out string error)
+        // 先确认至少存在 1 条规则且基本键名合规，保留 proxies[1..N] 槽位不被普通编辑破坏。
+        private static bool TryReadPrimaryRule(string json, out Dictionary<string, object> root,
+            out ArrayList proxies, out Dictionary<string, object> rule, out string error)
         {
             root = null;
+            proxies = null;
             rule = null;
             if (string.IsNullOrWhiteSpace(json))
             {
@@ -4353,20 +5135,36 @@ namespace XqWinTunTray
                 return false;
             if (root.ContainsKey("excludes") && !CopyStringList(root["excludes"], "excludes", null, out error))
                 return false;
-            ArrayList proxies = root.ContainsKey("proxies") ? root["proxies"] as ArrayList : null;
-            if (proxies == null || proxies.Count != 1)
+            proxies = root.ContainsKey("proxies") ? root["proxies"] as ArrayList : null;
+            if (proxies == null || proxies.Count < 1)
             {
-                error = "proxies 必须为包含 1 条规则的数组。";
+                error = "proxies 必须为至少包含 1 条规则的非空数组。";
                 return false;
             }
-            rule = proxies[0] as Dictionary<string, object>;
-            if (rule == null)
+            for (int i = 0; i < proxies.Count; i++)
             {
-                error = "proxies[0] 不是有效的规则对象。";
-                return false;
+                Dictionary<string, object> item = proxies[i] as Dictionary<string, object>;
+                if (item == null)
+                {
+                    error = "proxies[" + i + "] 不是有效的规则对象。";
+                    return false;
+                }
+                if (!HasCanonicalKeys(item, out error, "id", "enabled", "includeChildren", "socks5ProxyEndpoint",
+                    "appNames", "supportedProtocols", "supportedAddressFamilies"))
+                {
+                    if (i > 0) error = "proxies[" + i + "]: " + error;
+                    return false;
+                }
             }
-            return HasCanonicalKeys(rule, out error, "enabled", "includeChildren", "socks5ProxyEndpoint",
-                "appNames", "supportedProtocols", "supportedAddressFamilies");
+            rule = (Dictionary<string, object>)proxies[0];
+            return true;
+        }
+
+        private static bool TryReadSingleRule(string json, out Dictionary<string, object> root,
+            out Dictionary<string, object> rule, out string error)
+        {
+            ArrayList proxies;
+            return TryReadPrimaryRule(json, out root, out proxies, out rule, out error);
         }
 
         public static string ExtractPrimaryEndpoint(string json)
@@ -4385,103 +5183,293 @@ namespace XqWinTunTray
         public static bool ValidateSingleRuleJson(string json, string launcherPath, out string primaryEndpoint, out string error)
         {
             primaryEndpoint = null;
-            Dictionary<string, object> root, rule;
-            if (!TryReadSingleRule(json, out root, out rule, out error))
+            Dictionary<string, object> root, primaryRule;
+            ArrayList proxies;
+            if (!TryReadPrimaryRule(json, out root, out proxies, out primaryRule, out error))
                 return false;
             if (!root.ContainsKey("bypassLan") || !(root["bypassLan"] is bool) || !(bool)root["bypassLan"])
             {
                 error = "bypassLan 必须为布尔值 true。";
                 return false;
             }
-            if (rule.ContainsKey("enabled") && rule["enabled"] != null)
-            {
-                if (!(rule["enabled"] is bool) || !(bool)rule["enabled"])
-                {
-                    error = "enabled 必须缺省、为 null 或布尔值 true。";
-                    return false;
-                }
-            }
-            if (!rule.ContainsKey("includeChildren") || !(rule["includeChildren"] is bool) || !(bool)rule["includeChildren"])
-            {
-                error = "includeChildren 必须为布尔值 true。";
-                return false;
-            }
-            if (!rule.ContainsKey("socks5ProxyEndpoint") || !(rule["socks5ProxyEndpoint"] is string))
-            {
-                error = "socks5ProxyEndpoint 必须为字符串。";
-                return false;
-            }
-            string ep = (string)rule["socks5ProxyEndpoint"];
-            string h;
-            int p;
-            if (!TrySplitEndpoint(ep, out h, out p))
-            {
-                error = string.Format("socks5ProxyEndpoint '{0}' 格式无效（需为无空白的 IPv4或域名:端口）。", ep);
-                return false;
-            }
 
-            if (!rule.ContainsKey("appNames") || !(rule["appNames"] is ArrayList) || ((ArrayList)rule["appNames"]).Count == 0)
-            {
-                error = "appNames 必须为非空字符串数组。";
-                return false;
-            }
-            ArrayList apps = (ArrayList)rule["appNames"];
-            bool hasLauncher = string.IsNullOrEmpty(launcherPath);
-            for (int j = 0; j < apps.Count; j++)
-            {
-                string appStr = apps[j] as string;
-                if (appStr == null || string.IsNullOrWhiteSpace(appStr))
-                {
-                    error = "appNames 包含非字符串或空白项。";
-                    return false;
-                }
-                if (!string.IsNullOrEmpty(launcherPath) && string.Equals(appStr, launcherPath, StringComparison.OrdinalIgnoreCase))
-                {
-                    hasLauncher = true;
-                }
-            }
-            if (!hasLauncher)
-            {
-                error = "appNames 中必须包含启动壳 " + launcherPath;
-                return false;
-            }
+            HashSet<string> seenAcrossRules = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string firstEp = null;
 
-            if (rule.ContainsKey("supportedProtocols"))
+            for (int idx = 0; idx < proxies.Count; idx++)
             {
-                ArrayList protos = rule["supportedProtocols"] as ArrayList;
-                if (protos == null)
+                Dictionary<string, object> rule = (Dictionary<string, object>)proxies[idx];
+                string prefix = idx == 0 ? "" : ("proxies[" + idx + "]: ");
+
+                if (rule.ContainsKey("enabled") && rule["enabled"] != null)
                 {
-                    error = "supportedProtocols 必须为字符串数组。";
-                    return false;
-                }
-                bool hasTcp = false, hasUdp = false;
-                for (int k = 0; k < protos.Count; k++)
-                {
-                    string pv = protos[k] as string;
-                    if (pv == null)
+                    if (!(rule["enabled"] is bool) || !(bool)rule["enabled"])
                     {
-                        error = "supportedProtocols 包含非字符串元素。";
+                        error = prefix + "enabled 必须缺省、为 null 或布尔值 true。";
                         return false;
                     }
-                    if (string.Equals(pv, "TCP", StringComparison.OrdinalIgnoreCase)) hasTcp = true;
-                    if (string.Equals(pv, "UDP", StringComparison.OrdinalIgnoreCase)) hasUdp = true;
                 }
-                if (!hasTcp || !hasUdp)
+                if (!rule.ContainsKey("includeChildren") || !(rule["includeChildren"] is bool) || !(bool)rule["includeChildren"])
                 {
-                    error = "supportedProtocols 必须同时包含 TCP 与 UDP。";
+                    error = prefix + "includeChildren 必须为布尔值 true。";
+                    return false;
+                }
+                if (!rule.ContainsKey("socks5ProxyEndpoint") || !(rule["socks5ProxyEndpoint"] is string))
+                {
+                    error = prefix + "socks5ProxyEndpoint 必须为字符串。";
+                    return false;
+                }
+                string ep = (string)rule["socks5ProxyEndpoint"];
+                string h;
+                int p;
+                if (!TrySplitEndpoint(ep, out h, out p))
+                {
+                    error = prefix + string.Format("socks5ProxyEndpoint '{0}' 格式无效（需为无空白的 IPv4或域名:端口）。", ep);
+                    return false;
+                }
+                if (idx == 0) firstEp = ep;
+
+                if (!rule.ContainsKey("appNames") || !(rule["appNames"] is ArrayList) || ((ArrayList)rule["appNames"]).Count == 0)
+                {
+                    error = prefix + "appNames 必须为非空字符串数组。";
+                    return false;
+                }
+                ArrayList apps = (ArrayList)rule["appNames"];
+                bool hasLauncher = (idx > 0) || string.IsNullOrEmpty(launcherPath);
+                HashSet<string> ruleUnique = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int j = 0; j < apps.Count; j++)
+                {
+                    string appStr = apps[j] as string;
+                    if (appStr == null || string.IsNullOrWhiteSpace(appStr))
+                    {
+                        error = prefix + "appNames 包含非字符串或空白项。";
+                        return false;
+                    }
+                    if (idx == 0 && !string.IsNullOrEmpty(launcherPath) && string.Equals(appStr, launcherPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasLauncher = true;
+                    }
+                    if (seenAcrossRules.Contains(appStr))
+                    {
+                        error = prefix + "appNames 中的 '" + appStr + "' 与其他代理规则冲突。";
+                        return false;
+                    }
+                    ruleUnique.Add(appStr);
+                }
+                foreach (string u in ruleUnique) seenAcrossRules.Add(u);
+                if (!hasLauncher)
+                {
+                    error = "appNames 中必须包含启动壳 " + launcherPath;
+                    return false;
+                }
+
+                if (rule.ContainsKey("supportedProtocols"))
+                {
+                    ArrayList protos = rule["supportedProtocols"] as ArrayList;
+                    if (protos == null)
+                    {
+                        error = prefix + "supportedProtocols 必须为字符串数组。";
+                        return false;
+                    }
+                    bool hasTcp = false, hasUdp = false;
+                    for (int k = 0; k < protos.Count; k++)
+                    {
+                        string pv = protos[k] as string;
+                        if (pv == null)
+                        {
+                            error = prefix + "supportedProtocols 包含非字符串元素。";
+                            return false;
+                        }
+                        if (string.Equals(pv, "TCP", StringComparison.OrdinalIgnoreCase)) hasTcp = true;
+                        if (string.Equals(pv, "UDP", StringComparison.OrdinalIgnoreCase)) hasUdp = true;
+                    }
+                    if (!hasTcp || !hasUdp)
+                    {
+                        error = prefix + "supportedProtocols 必须同时包含 TCP 与 UDP。";
+                        return false;
+                    }
+                }
+
+                ArrayList addrFams = rule.ContainsKey("supportedAddressFamilies") ? (rule["supportedAddressFamilies"] as ArrayList) : null;
+                if (addrFams == null || addrFams.Count != 1 || !(addrFams[0] is string) || !string.Equals((string)addrFams[0], "IPv4", StringComparison.OrdinalIgnoreCase))
+                {
+                    error = prefix + "supportedAddressFamilies 必须固定为 [\"IPv4\"] 以防 IPv6 泄漏。";
                     return false;
                 }
             }
 
-            ArrayList addrFams = rule.ContainsKey("supportedAddressFamilies") ? (rule["supportedAddressFamilies"] as ArrayList) : null;
-            if (addrFams == null || addrFams.Count != 1 || !(addrFams[0] is string) || !string.Equals((string)addrFams[0], "IPv4", StringComparison.OrdinalIgnoreCase))
+            primaryEndpoint = firstEp;
+            return true;
+        }
+
+        public static string GetRouteLauncherPath(int port, string baseLauncherPath)
+        {
+            string dir = Path.GetDirectoryName(baseLauncherPath);
+            return Path.Combine(Path.Combine(dir ?? "", "routes"), "xq-tun-run-" + port + ".exe");
+        }
+
+        public static bool TryFindDedicatedRouteSlot(string json, int port, string baseLauncherPath, out string endpoint, out string launcherPath)
+        {
+            endpoint = null;
+            launcherPath = null;
+            Dictionary<string, object> root, firstRule;
+            ArrayList proxies;
+            string err;
+            if (!TryReadPrimaryRule(json, out root, out proxies, out firstRule, out err)) return false;
+            string expectedSlotExe = GetRouteLauncherPath(port, baseLauncherPath);
+            for (int i = 0; i < proxies.Count; i++)
             {
-                error = "supportedAddressFamilies 必须固定为 [\"IPv4\"] 以防 IPv6 泄漏。";
+                Dictionary<string, object> rule = proxies[i] as Dictionary<string, object>;
+                if (rule == null) continue;
+                string ep = rule.ContainsKey("socks5ProxyEndpoint") ? rule["socks5ProxyEndpoint"] as string : null;
+                string h;
+                int p;
+                if (!TrySplitEndpoint(ep, out h, out p) || p != port) continue;
+                ArrayList apps = rule.ContainsKey("appNames") ? rule["appNames"] as ArrayList : null;
+                if (apps == null) continue;
+                foreach (object a in apps)
+                {
+                    string s = a as string;
+                    if (s != null && string.Equals(s, expectedSlotExe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        endpoint = ep;
+                        launcherPath = expectedSlotExe;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        public static bool TryFindRouteLauncher(string json, int port, string baseLauncherPath, out string endpoint, out string launcherPath)
+        {
+            if (TryFindDedicatedRouteSlot(json, port, baseLauncherPath, out endpoint, out launcherPath))
+                return true;
+            Dictionary<string, object> root, firstRule;
+            ArrayList proxies;
+            string err;
+            if (!TryReadPrimaryRule(json, out root, out proxies, out firstRule, out err)) return false;
+            string primaryEp = firstRule.ContainsKey("socks5ProxyEndpoint") ? firstRule["socks5ProxyEndpoint"] as string : null;
+            string ph;
+            int pp;
+            if (TrySplitEndpoint(primaryEp, out ph, out pp) && pp == port)
+            {
+                endpoint = primaryEp;
+                launcherPath = baseLauncherPath;
+                return true;
+            }
+            return false;
+        }
+
+        public static bool TryMergeRouteSlots(string json, RoutesConfig routesCfg, string baseLauncherPath, out string updatedJson, out bool changed, out string error)
+        {
+            updatedJson = null;
+            changed = false;
+            error = null;
+            Dictionary<string, object> root, primaryRule;
+            ArrayList proxies;
+            if (!TryReadPrimaryRule(json, out root, out proxies, out primaryRule, out error))
                 return false;
+
+            ArrayList newProxies = new ArrayList();
+            newProxies.Add(primaryRule);
+            for (int i = 1; i < proxies.Count; i++)
+            {
+                Dictionary<string, object> r = proxies[i] as Dictionary<string, object>;
+                if (r == null) continue;
+                string rid = r.ContainsKey("id") ? (r["id"] as string) : "";
+                if (rid == null || !Regex.IsMatch(rid, @"^(xq-slot-|xq-direct-)[0-9]+$"))
+                    newProxies.Add(r);
             }
 
-            primaryEndpoint = ep;
+            HashSet<int> seenPorts = new HashSet<int>();
+            if (routesCfg != null && routesCfg.Routes != null)
+            {
+                foreach (RouteEntry entry in routesCfg.Routes)
+                {
+                    if (!seenPorts.Add(entry.Port)) continue;
+                    string slotExe = GetRouteLauncherPath(entry.Port, baseLauncherPath);
+                    string prefix = string.Equals(entry.Mode, "direct", StringComparison.OrdinalIgnoreCase) ? "xq-direct-" : "xq-slot-";
+                    Dictionary<string, object> slotRule = new Dictionary<string, object>();
+                    slotRule["id"] = prefix + entry.Port;
+                    slotRule["enabled"] = true;
+                    ArrayList slotApps = new ArrayList();
+                    slotApps.Add(slotExe);
+                    slotRule["appNames"] = slotApps;
+                    slotRule["includeChildren"] = true;
+                    slotRule["socks5ProxyEndpoint"] = "127.0.0.1:" + entry.Port;
+                    slotRule["socks5Transport"] = "TCP";
+                    ArrayList protos = new ArrayList();
+                    protos.Add("TCP");
+                    protos.Add("UDP");
+                    slotRule["supportedProtocols"] = protos;
+                    ArrayList fams = new ArrayList();
+                    fams.Add("IPv4");
+                    slotRule["supportedAddressFamilies"] = fams;
+                    newProxies.Add(slotRule);
+                }
+            }
+            root["proxies"] = newProxies;
+
+            ArrayList excludes = root.ContainsKey("excludes") && root["excludes"] is ArrayList
+                ? (ArrayList)root["excludes"]
+                : new ArrayList();
+            string[] reqExcludes = new[] { "karingService.exe", "karing.exe", "verge-mihomo.exe", "mihomo.exe", "clash-verge.exe", "xray.exe", "v2rayN.exe" };
+            foreach (string ex in reqExcludes) EditEntry(excludes, ex, true);
+            root["excludes"] = excludes;
+
+            string candidate = FormatJsonIndented(root);
+            string ep;
+            if (!ValidateSingleRuleJson(candidate, baseLauncherPath, out ep, out error))
+                return false;
+
+            string oldNorm = FormatJsonIndented(new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json));
+            changed = !string.Equals(oldNorm, candidate, StringComparison.Ordinal);
+            updatedJson = candidate;
             return true;
+        }
+
+        public static bool SyncRouteLaunchers(RoutesConfig routesCfg, string baseLauncherPath, out string error)
+        {
+            error = null;
+            try
+            {
+                if (!File.Exists(baseLauncherPath))
+                {
+                    error = "主启动壳不存在: " + baseLauncherPath;
+                    return false;
+                }
+                string routeDir = Path.Combine(Path.GetDirectoryName(baseLauncherPath) ?? "", "routes");
+                Directory.CreateDirectory(routeDir);
+                byte[] baseBytes = File.ReadAllBytes(baseLauncherPath);
+                if (routesCfg != null && routesCfg.Routes != null)
+                {
+                    foreach (RouteEntry entry in routesCfg.Routes)
+                    {
+                        string dst = GetRouteLauncherPath(entry.Port, baseLauncherPath);
+                        bool needCopy = !File.Exists(dst);
+                        if (!needCopy)
+                        {
+                            byte[] existing = File.ReadAllBytes(dst);
+                            if (existing.Length != baseBytes.Length) needCopy = true;
+                            else
+                            {
+                                for (int i = 0; i < baseBytes.Length; i++)
+                                {
+                                    if (existing[i] != baseBytes[i]) { needCopy = true; break; }
+                                }
+                            }
+                        }
+                        if (needCopy) File.Copy(baseLauncherPath, dst, true);
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
         }
 
         private static void AppendEscapedJsonString(StringBuilder sb, string s)
@@ -5326,11 +6314,17 @@ namespace XqWinTunTray
             try { mySession = Process.GetCurrentProcess().SessionId; }
             catch { return 0; }
             Process[] procs;
-            try { procs = Process.GetProcessesByName("xq-tun-run"); }
+            try { procs = Process.GetProcesses(); }
             catch { return 0; }
             foreach (Process p in procs)
             {
-                try { if (p.SessionId == mySession) count++; }
+                try
+                {
+                    string name = p.ProcessName;
+                    bool isLauncher = string.Equals(name, "xq-tun-run", StringComparison.OrdinalIgnoreCase)
+                        || name.StartsWith("xq-tun-run-", StringComparison.OrdinalIgnoreCase);
+                    if (isLauncher && p.SessionId == mySession) count++;
+                }
                 catch { }
                 finally { p.Dispose(); }
             }
@@ -5431,7 +6425,46 @@ try {
 ";
         }
 
+        public static string BuildSyncRoutesScript()
+        {
+            return @"
+param([string]$StagedPath, [string]$DestPath, [string]$ErrFile)
+$ErrorActionPreference = 'Stop'
+try {
+    if (Test-Path -LiteralPath $DestPath -PathType Leaf) {
+        Copy-Item -LiteralPath $DestPath -Destination ($DestPath + '.bak') -Force
+    }
+    Copy-Item -LiteralPath $StagedPath -Destination $DestPath -Force
+    $svc = Get-Service -Name 'ProxiFyreService' -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -eq 'Running') {
+        Restart-Service -Name 'ProxiFyreService' -Force
+        $svc.Refresh()
+        $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
+        Start-Sleep -Milliseconds 400
+        $svc.Refresh()
+        if ($svc.Status -ne 'Running') {
+            throw ('ProxiFyreService 重载后未能保持 Running 状态 (当前: ' + $svc.Status + ')，请检查配置。')
+        }
+    }
+    exit 0
+} catch {
+    [System.IO.File]::WriteAllText($ErrFile, $_.Exception.Message, [System.Text.UTF8Encoding]::new($false))
+    exit 1
+}
+";
+        }
+
+        public static bool SaveAndSyncRoutesElevated(string newJsonContent, out string error)
+        {
+            return RunConfigWriteElevated(newJsonContent, BuildSyncRoutesScript(), out error);
+        }
+
         public static bool SaveAndReloadElevated(string newJsonContent, out string error)
+        {
+            return RunConfigWriteElevated(newJsonContent, BuildSaveAndReloadScript(), out error);
+        }
+
+        private static bool RunConfigWriteElevated(string newJsonContent, string scriptBody, out string error)
         {
             error = null;
             string token = Guid.NewGuid().ToString("N");
@@ -5447,7 +6480,7 @@ try {
                 psPath = Path.Combine(tempDir, "apply-config." + token + ".ps1");
 
                 File.WriteAllText(stagedPath, newJsonContent, new UTF8Encoding(false));
-                File.WriteAllText(psPath, BuildSaveAndReloadScript(), new UTF8Encoding(true));
+                File.WriteAllText(psPath, scriptBody, new UTF8Encoding(true));
 
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = "powershell.exe";
@@ -5549,6 +6582,587 @@ try {
                 try { if (psPath != null && File.Exists(psPath)) File.Delete(psPath); } catch { }
                 try { if (errFile != null && File.Exists(errFile)) File.Delete(errFile); } catch { }
             }
+        }
+    }
+
+    internal sealed class RouteEntry
+    {
+        public string Name;
+        public int Port;
+        public string Mode;
+        public string Group;
+        public string Region;
+    }
+
+    internal sealed class RoutesConfig
+    {
+        public string ControllerMode = "auto";
+        public string ClashVergeDataDir = "";
+        public string HttpUrl = "";
+        public string Secret = "";
+        public List<RouteEntry> Routes = new List<RouteEntry>();
+    }
+
+    internal sealed class MihomoControllerInfo
+    {
+        public bool IsPipe;
+        public string PipeName;
+        public string BaseUrl;
+        public string Secret;
+        public string Source;
+    }
+
+    internal sealed class MihomoProxyInfo
+    {
+        public string Name;
+        public string Type;
+        public string Now;
+        public int LastDelay;
+        public List<string> All = new List<string>();
+    }
+
+    internal static class MihomoApiClient
+    {
+        private static readonly Regex RouteNameRegex = new Regex(@"\A[A-Za-z0-9][A-Za-z0-9._-]{0,31}\z");
+
+        public static bool IsValidRouteName(string name)
+        {
+            return !string.IsNullOrWhiteSpace(name) && RouteNameRegex.IsMatch(name);
+        }
+
+        public static string GetRoutesFilePath()
+        {
+            string envPath = Environment.GetEnvironmentVariable("XQ_WINTUN_ROUTES_FILE");
+            if (!string.IsNullOrWhiteSpace(envPath)) return envPath.Trim();
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            return Path.Combine(Path.Combine(localApp, "xq-wintun"), "routes.json");
+        }
+
+        public static RoutesConfig GetDefaultRoutesConfig()
+        {
+            RoutesConfig cfg = new RoutesConfig();
+            cfg.Routes.Add(new RouteEntry { Name = "us",     Port = 17001, Mode = "mihomo", Group = "Slot-1", Region = "US" });
+            cfg.Routes.Add(new RouteEntry { Name = "sg",     Port = 17002, Mode = "mihomo", Group = "Slot-2", Region = "SG" });
+            cfg.Routes.Add(new RouteEntry { Name = "jp",     Port = 17003, Mode = "mihomo", Group = "Slot-3", Region = "" });
+            cfg.Routes.Add(new RouteEntry { Name = "hk",     Port = 17004, Mode = "mihomo", Group = "Slot-4", Region = "" });
+            cfg.Routes.Add(new RouteEntry { Name = "eu",     Port = 17005, Mode = "mihomo", Group = "Slot-5", Region = "" });
+            cfg.Routes.Add(new RouteEntry { Name = "slot6",  Port = 17006, Mode = "mihomo", Group = "Slot-6", Region = "" });
+            cfg.Routes.Add(new RouteEntry { Name = "v2rayn", Port = 16880, Mode = "direct", Group = "",       Region = "" });
+            return cfg;
+        }
+
+        public static RoutesConfig LoadRoutesConfig()
+        {
+            return LoadRoutesConfig(GetRoutesFilePath());
+        }
+
+        public static RoutesConfig LoadRoutesConfig(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                return GetDefaultRoutesConfig();
+            try
+            {
+                string raw = File.ReadAllText(path, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw)) return GetDefaultRoutesConfig();
+                Dictionary<string, object> root = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(raw);
+                if (root == null) return GetDefaultRoutesConfig();
+
+                RoutesConfig cfg = new RoutesConfig();
+                Dictionary<string, object> ctrl = root.ContainsKey("controller") ? root["controller"] as Dictionary<string, object> : null;
+                if (ctrl != null)
+                {
+                    if (ctrl.ContainsKey("mode") && ctrl["mode"] is string) cfg.ControllerMode = (string)ctrl["mode"];
+                    if (ctrl.ContainsKey("clashVergeDataDir") && ctrl["clashVergeDataDir"] is string) cfg.ClashVergeDataDir = (string)ctrl["clashVergeDataDir"];
+                    if (ctrl.ContainsKey("httpUrl") && ctrl["httpUrl"] is string) cfg.HttpUrl = (string)ctrl["httpUrl"];
+                    if (ctrl.ContainsKey("secret") && ctrl["secret"] is string) cfg.Secret = (string)ctrl["secret"];
+                }
+
+                ArrayList arr = root.ContainsKey("routes") ? root["routes"] as ArrayList : null;
+                if (arr != null)
+                {
+                    foreach (object item in arr)
+                    {
+                        Dictionary<string, object> r = item as Dictionary<string, object>;
+                        if (r == null) continue;
+                        string name = r.ContainsKey("name") ? (r["name"] as string) : null;
+                        if (string.IsNullOrWhiteSpace(name)) continue;
+                        int port = 0;
+                        if (!r.ContainsKey("port") || !int.TryParse(Convert.ToString(r["port"], CultureInfo.InvariantCulture), out port) || port < 1 || port > 65535)
+                            continue;
+                        string mode = r.ContainsKey("mode") && string.Equals(r["mode"] as string, "direct", StringComparison.OrdinalIgnoreCase) ? "direct" : "mihomo";
+                        string grp = (mode == "mihomo" && r.ContainsKey("group") && r["group"] is string) ? ((string)r["group"]).Trim() : "";
+                        string reg = "";
+                        if (r.ContainsKey("region") && r["region"] is string)
+                        {
+                            string up = ((string)r["region"]).Trim().ToUpperInvariant();
+                            if (up == "US" || up == "SG") reg = up;
+                        }
+                        cfg.Routes.Add(new RouteEntry { Name = name.Trim(), Port = port, Mode = mode, Group = grp, Region = reg });
+                    }
+                }
+                if (cfg.Routes.Count == 0) cfg = GetDefaultRoutesConfig();
+                return cfg;
+            }
+            catch
+            {
+                return GetDefaultRoutesConfig();
+            }
+        }
+
+        public static void SaveRoutesConfig(RoutesConfig cfg)
+        {
+            SaveRoutesConfig(cfg, GetRoutesFilePath());
+        }
+
+        public static void SaveRoutesConfig(RoutesConfig cfg, string path)
+        {
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            Dictionary<string, object> doc = new Dictionary<string, object>();
+            doc["version"] = 1;
+            Dictionary<string, object> ctrl = new Dictionary<string, object>();
+            ctrl["mode"] = string.IsNullOrWhiteSpace(cfg.ControllerMode) ? "auto" : cfg.ControllerMode;
+            ctrl["clashVergeDataDir"] = cfg.ClashVergeDataDir ?? "";
+            ctrl["httpUrl"] = cfg.HttpUrl ?? "";
+            ctrl["secret"] = cfg.Secret ?? "";
+            doc["controller"] = ctrl;
+
+            ArrayList list = new ArrayList();
+            foreach (RouteEntry r in cfg.Routes)
+            {
+                Dictionary<string, object> item = new Dictionary<string, object>();
+                item["name"] = r.Name;
+                item["port"] = r.Port;
+                item["mode"] = r.Mode;
+                item["group"] = string.IsNullOrWhiteSpace(r.Group) ? null : r.Group;
+                item["region"] = string.IsNullOrWhiteSpace(r.Region) ? null : r.Region.ToUpperInvariant();
+                list.Add(item);
+            }
+            doc["routes"] = list;
+
+            string json = ConfigHelper.FormatJsonIndented(doc);
+            string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(tmp, json, new UTF8Encoding(false));
+                if (File.Exists(path))
+                    File.Replace(tmp, path, null);
+                else
+                    File.Move(tmp, path);
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+
+        public static string ParseYamlScalar(string raw)
+        {
+            if (raw == null) return "";
+            string s = raw.Trim();
+            if (s.Length == 0) return "";
+            if (s[0] == '"')
+            {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 1; i < s.Length; i++)
+                {
+                    char c = s[i];
+                    if (c == '\\' && i + 1 < s.Length)
+                    {
+                        i++;
+                        char nx = s[i];
+                        if (nx == 'n') sb.Append('\n');
+                        else if (nx == 'r') sb.Append('\r');
+                        else if (nx == 't') sb.Append('\t');
+                        else sb.Append(nx);
+                    }
+                    else if (c == '"') break;
+                    else sb.Append(c);
+                }
+                return sb.ToString();
+            }
+            if (s[0] == '\'')
+            {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 1; i < s.Length; i++)
+                {
+                    char c = s[i];
+                    if (c == '\'' && i + 1 < s.Length && s[i + 1] == '\'') { sb.Append('\''); i++; }
+                    else if (c == '\'') break;
+                    else sb.Append(c);
+                }
+                return sb.ToString();
+            }
+            int commentIdx = s.IndexOf(" #", StringComparison.Ordinal);
+            if (commentIdx >= 0) s = s.Substring(0, commentIdx).TrimEnd();
+            else if (s[0] == '#') return "";
+            if (string.Equals(s, "null", StringComparison.OrdinalIgnoreCase) || s == "~") return "";
+            return s;
+        }
+
+        public static string NormalizeHttpControllerUrl(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string v = raw.Trim().TrimEnd('/');
+            if (v.StartsWith(":", StringComparison.Ordinal)) v = "127.0.0.1" + v;
+            else if (Regex.IsMatch(v, @"^0\.0\.0\.0:\d+$")) v = "127.0.0.1" + v.Substring(7);
+            else if (Regex.IsMatch(v, @"^https?://0\.0\.0\.0:\d+$", RegexOptions.IgnoreCase))
+                v = Regex.Replace(v, @"^(https?://)0\.0\.0\.0(:)", "${1}127.0.0.1$2", RegexOptions.IgnoreCase);
+            if (!v.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !v.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                v = "http://" + v;
+            return v;
+        }
+
+        public static MihomoControllerInfo ResolveController(RoutesConfig cfg)
+        {
+            string envEp = Environment.GetEnvironmentVariable("XQ_WINTUN_MIHOMO_ENDPOINT");
+            if (!string.IsNullOrWhiteSpace(envEp))
+            {
+                string ep = envEp.Trim();
+                string sec = Environment.GetEnvironmentVariable("XQ_WINTUN_MIHOMO_SECRET") ?? "";
+                if (ep.StartsWith("pipe://", StringComparison.OrdinalIgnoreCase))
+                    return new MihomoControllerInfo { IsPipe = true, PipeName = ep.Substring(7), Secret = sec, Source = "env" };
+                if (ep.StartsWith(@"\\.\pipe\", StringComparison.OrdinalIgnoreCase))
+                    return new MihomoControllerInfo { IsPipe = true, PipeName = ep.Substring(9), Secret = sec, Source = "env" };
+                return new MihomoControllerInfo { IsPipe = false, BaseUrl = NormalizeHttpControllerUrl(ep), Secret = sec, Source = "env" };
+            }
+
+            if (cfg != null && !string.IsNullOrWhiteSpace(cfg.HttpUrl))
+            {
+                return new MihomoControllerInfo { IsPipe = false, BaseUrl = NormalizeHttpControllerUrl(cfg.HttpUrl), Secret = cfg.Secret ?? "", Source = "routes.json" };
+            }
+
+            string cvDir = (cfg != null && !string.IsNullOrWhiteSpace(cfg.ClashVergeDataDir))
+                ? cfg.ClashVergeDataDir.Trim()
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "io.github.clash-verge-rev.clash-verge-rev");
+            string cvYaml = Path.Combine(cvDir, "clash-verge.yaml");
+            if (File.Exists(cvYaml))
+            {
+                try
+                {
+                    string text = File.ReadAllText(cvYaml, Encoding.UTF8);
+                    // 仅匹配水平空白 [ \t]*，避免空值键跨行吞噬下一行。
+                    Match pm = Regex.Match(text, @"(?m)^external-controller-pipe:[ \t]*([^\r\n]*)");
+                    Match hm = Regex.Match(text, @"(?m)^external-controller:[ \t]*([^\r\n]*)");
+                    Match sm = Regex.Match(text, @"(?m)^secret:[ \t]*([^\r\n]*)");
+                    string pipeVal = pm.Success ? ParseYamlScalar(pm.Groups[1].Value) : "";
+                    string httpVal = hm.Success ? ParseYamlScalar(hm.Groups[1].Value) : "";
+                    string secretVal = sm.Success ? ParseYamlScalar(sm.Groups[1].Value) : "";
+                    if (pipeVal.StartsWith(@"\\.\pipe\", StringComparison.OrdinalIgnoreCase))
+                        return new MihomoControllerInfo { IsPipe = true, PipeName = pipeVal.Substring(9), Secret = secretVal, Source = "Clash Verge Pipe" };
+                    if (!string.IsNullOrEmpty(httpVal))
+                        return new MihomoControllerInfo { IsPipe = false, BaseUrl = NormalizeHttpControllerUrl(httpVal), Secret = secretVal, Source = "Clash Verge HTTP" };
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        internal static bool SendRequest(MihomoControllerInfo ctrl, string method, string relPath, string bodyJson, int timeoutMs, out string responseBody, out string error)
+        {
+            responseBody = null;
+            error = null;
+            if (ctrl == null)
+            {
+                error = "未发现 Clash Verge Rev / Mihomo 控制接口";
+                return false;
+            }
+            if (!relPath.StartsWith("/", StringComparison.Ordinal)) relPath = "/" + relPath;
+            byte[] bodyBytes = string.IsNullOrEmpty(bodyJson) ? new byte[0] : Encoding.UTF8.GetBytes(bodyJson);
+
+            if (ctrl.IsPipe)
+            {
+                return SendPipeRequest(ctrl, method, relPath, bodyBytes, timeoutMs, out responseBody, out error);
+            }
+            return SendHttpRequest(ctrl, method, relPath, bodyBytes, timeoutMs, out responseBody, out error);
+        }
+
+        private static bool SendPipeRequest(MihomoControllerInfo ctrl, string method, string relPath, byte[] bodyBytes, int timeoutMs, out string responseBody, out string error)
+        {
+            responseBody = null;
+            error = null;
+            CancellationTokenSource cts = null;
+            try
+            {
+                cts = new CancellationTokenSource(timeoutMs);
+                using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", ctrl.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous))
+                {
+                    pipe.Connect(timeoutMs);
+                    // .NET Framework 4.x 的 NamedPipeClientStream.ReadAsync/WriteAsync 不响应 CancellationToken，
+                    // 必须在超时回调中显式调用 CancelIoEx + Close 中止底层重叠 I/O，防止后台线程永久卡死。
+                    using (cts.Token.Register(delegate
+                    {
+                        try
+                        {
+                            SafeHandle h = pipe.SafePipeHandle;
+                            if (h != null && !h.IsClosed && !h.IsInvalid)
+                                NativeMethods.CancelIoEx(h, IntPtr.Zero);
+                        }
+                        catch { }
+                        try { pipe.Close(); } catch { }
+                    }))
+                    {
+                        StringBuilder sb = new StringBuilder();
+                        sb.Append(method).Append(' ').Append(relPath).Append(" HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n");
+                        if (!string.IsNullOrEmpty(ctrl.Secret))
+                            sb.Append("Authorization: Bearer ").Append(ctrl.Secret).Append("\r\n");
+                        if (bodyBytes.Length > 0)
+                            sb.Append("Content-Type: application/json; charset=utf-8\r\nContent-Length: ").Append(bodyBytes.Length).Append("\r\n");
+                        sb.Append("\r\n");
+                        byte[] header = Encoding.ASCII.GetBytes(sb.ToString());
+                        pipe.WriteAsync(header, 0, header.Length, cts.Token).GetAwaiter().GetResult();
+                        if (bodyBytes.Length > 0)
+                            pipe.WriteAsync(bodyBytes, 0, bodyBytes.Length, cts.Token).GetAwaiter().GetResult();
+                        pipe.FlushAsync(cts.Token).GetAwaiter().GetResult();
+
+                        using (MemoryStream ms = new MemoryStream())
+                        {
+                            byte[] buf = new byte[8192];
+                            while (true)
+                            {
+                                int n = pipe.ReadAsync(buf, 0, buf.Length, cts.Token).GetAwaiter().GetResult();
+                                if (n <= 0) break;
+                                ms.Write(buf, 0, n);
+                            }
+                            byte[] raw = ms.ToArray();
+                            if (raw.Length == 0)
+                            {
+                                error = "Mihomo IPC 返回空响应";
+                                return false;
+                            }
+                            int sep = -1;
+                            for (int i = 0; i <= raw.Length - 4; i++)
+                            {
+                                if (raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10)
+                                {
+                                    sep = i;
+                                    break;
+                                }
+                            }
+                            string headText = sep >= 0 ? Encoding.ASCII.GetString(raw, 0, sep) : Encoding.ASCII.GetString(raw);
+                            string firstLine = headText.Split(new[] { "\r\n" }, StringSplitOptions.None)[0];
+                            int code = 0;
+                            Match cm = Regex.Match(firstLine, @"^HTTP/\d\.\d\s+(\d{3})");
+                            if (cm.Success) int.TryParse(cm.Groups[1].Value, out code);
+                            string bodyText = (sep >= 0 && sep + 4 < raw.Length) ? Encoding.UTF8.GetString(raw, sep + 4, raw.Length - sep - 4) : "";
+                            if (code < 200 || code >= 300)
+                            {
+                                error = "HTTP " + code + ": " + bodyText.Trim();
+                                return false;
+                            }
+                            responseBody = bodyText;
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                error = "Mihomo IPC 请求超时 (" + timeoutMs + "ms)";
+                return false;
+            }
+            catch (System.TimeoutException)
+            {
+                error = "Mihomo IPC 连接超时 (" + timeoutMs + "ms)";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                if (cts != null && cts.IsCancellationRequested)
+                {
+                    error = "Mihomo IPC 请求超时 (" + timeoutMs + "ms)";
+                    return false;
+                }
+                error = ex.Message;
+                return false;
+            }
+            finally
+            {
+                if (cts != null) cts.Dispose();
+            }
+        }
+
+        private static bool SendHttpRequest(MihomoControllerInfo ctrl, string method, string relPath, byte[] bodyBytes, int timeoutMs, out string responseBody, out string error)
+        {
+            responseBody = null;
+            error = null;
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(ctrl.BaseUrl + relPath);
+                req.Method = method;
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.Proxy = null; // 显式绕过任何系统或环境变量代理
+                if (!string.IsNullOrEmpty(ctrl.Secret))
+                    req.Headers["Authorization"] = "Bearer " + ctrl.Secret;
+                if (bodyBytes.Length > 0)
+                {
+                    req.ContentType = "application/json; charset=utf-8";
+                    req.ContentLength = bodyBytes.Length;
+                    using (Stream rs = req.GetRequestStream())
+                        rs.Write(bodyBytes, 0, bodyBytes.Length);
+                }
+                else if (method == "PUT" || method == "POST")
+                {
+                    req.ContentLength = 0;
+                }
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream s = resp.GetResponseStream())
+                using (StreamReader sr = s != null ? new StreamReader(s, Encoding.UTF8) : null)
+                {
+                    responseBody = sr != null ? sr.ReadToEnd() : "";
+                    return true;
+                }
+            }
+            catch (WebException wex)
+            {
+                string detail = wex.Message;
+                try
+                {
+                    using (WebResponse errResp = wex.Response)
+                    {
+                        if (errResp != null)
+                        {
+                            using (Stream s = errResp.GetResponseStream())
+                            using (StreamReader sr = s != null ? new StreamReader(s, Encoding.UTF8) : null)
+                            {
+                                string b = sr != null ? sr.ReadToEnd().Trim() : "";
+                                if (!string.IsNullOrEmpty(b)) detail = b;
+                            }
+                        }
+                    }
+                }
+                catch { }
+                error = detail;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        public static bool GetProxiesSnapshot(MihomoControllerInfo ctrl, out Dictionary<string, MihomoProxyInfo> result, out string error)
+        {
+            result = new Dictionary<string, MihomoProxyInfo>(StringComparer.OrdinalIgnoreCase);
+            string body;
+            if (!SendRequest(ctrl, "GET", "/proxies", null, 3000, out body, out error))
+                return false;
+            try
+            {
+                Dictionary<string, object> root = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(body);
+                Dictionary<string, object> proxies = root != null && root.ContainsKey("proxies") ? root["proxies"] as Dictionary<string, object> : null;
+                if (proxies == null) return true;
+                foreach (KeyValuePair<string, object> kv in proxies)
+                {
+                    Dictionary<string, object> p = kv.Value as Dictionary<string, object>;
+                    if (p == null) continue;
+                    MihomoProxyInfo info = new MihomoProxyInfo();
+                    info.Name = p.ContainsKey("name") && p["name"] is string ? (string)p["name"] : kv.Key;
+                    info.Type = p.ContainsKey("type") && p["type"] is string ? (string)p["type"] : "";
+                    info.Now = p.ContainsKey("now") && p["now"] is string ? (string)p["now"] : "";
+                    ArrayList all = p.ContainsKey("all") ? p["all"] as ArrayList : null;
+                    if (all != null)
+                    {
+                        foreach (object a in all)
+                        {
+                            string s = a as string;
+                            if (!string.IsNullOrEmpty(s)) info.All.Add(s);
+                        }
+                    }
+                    ArrayList hist = p.ContainsKey("history") ? p["history"] as ArrayList : null;
+                    if (hist != null && hist.Count > 0)
+                    {
+                        Dictionary<string, object> last = hist[hist.Count - 1] as Dictionary<string, object>;
+                        int d;
+                        if (last != null && last.ContainsKey("delay") && int.TryParse(Convert.ToString(last["delay"], CultureInfo.InvariantCulture), out d))
+                            info.LastDelay = d;
+                    }
+                    result[info.Name] = info;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "解析 /proxies 失败: " + ex.Message;
+                return false;
+            }
+        }
+
+        public static bool SwitchGroupNode(MihomoControllerInfo ctrl, string groupName, string nodeName, out string error)
+        {
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["name"] = nodeName;
+            string bodyJson = new JavaScriptSerializer().Serialize(payload);
+            string resp;
+            string path = "/proxies/" + Uri.EscapeDataString(groupName);
+            return SendRequest(ctrl, "PUT", path, bodyJson, 3000, out resp, out error);
+        }
+
+        public static bool MeasureGroupDelays(MihomoControllerInfo ctrl, string groupName, out Dictionary<string, int> delays, out string error)
+        {
+            delays = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            string testUrl = Uri.EscapeDataString("https://www.gstatic.com/generate_204");
+            string path = "/group/" + Uri.EscapeDataString(groupName) + "/delay?url=" + testUrl + "&timeout=5000";
+            string resp;
+            if (!SendRequest(ctrl, "GET", path, null, 10000, out resp, out error))
+                return false;
+            try
+            {
+                Dictionary<string, object> map = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(resp);
+                if (map != null)
+                {
+                    foreach (KeyValuePair<string, object> kv in map)
+                    {
+                        int d;
+                        if (int.TryParse(Convert.ToString(kv.Value, CultureInfo.InvariantCulture), out d))
+                            delays[kv.Key] = d;
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "解析测速结果失败: " + ex.Message;
+                return false;
+            }
+        }
+
+        public static bool RefreshHttpProviders(MihomoControllerInfo ctrl, out int refreshedCount, out string error)
+        {
+            refreshedCount = 0;
+            string resp;
+            if (!SendRequest(ctrl, "GET", "/providers/proxies", null, 3000, out resp, out error))
+                return false;
+            List<string> httpProviders = new List<string>();
+            try
+            {
+                Dictionary<string, object> root = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(resp);
+                Dictionary<string, object> provs = root != null && root.ContainsKey("providers") ? root["providers"] as Dictionary<string, object> : null;
+                if (provs != null)
+                {
+                    foreach (KeyValuePair<string, object> kv in provs)
+                    {
+                        Dictionary<string, object> item = kv.Value as Dictionary<string, object>;
+                        if (item != null && item.ContainsKey("vehicleType") && string.Equals(item["vehicleType"] as string, "HTTP", StringComparison.OrdinalIgnoreCase))
+                            httpProviders.Add(kv.Key);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                error = "解析订阅提供者失败: " + ex.Message;
+                return false;
+            }
+            foreach (string pn in httpProviders)
+            {
+                string r2;
+                if (!SendRequest(ctrl, "PUT", "/providers/proxies/" + Uri.EscapeDataString(pn), null, 15000, out r2, out error))
+                    return false;
+                refreshedCount++;
+            }
+            return true;
         }
     }
 }

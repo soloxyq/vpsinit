@@ -40,7 +40,7 @@ function Uninstall-MsiByName([string]$Pattern) {
     }
 }
 
-Get-Process -Name "xq-tun-tray", "xq-tun-run" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'xq-tun-tray' -or $_.ProcessName -eq 'xq-tun-run' -or $_.ProcessName -like 'xq-tun-run-*' } | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 300
 
 if (Get-Service -Name "ProxiFyreService" -ErrorAction SilentlyContinue) {
@@ -95,7 +95,19 @@ try {
 
 $launcherDir = Join-Path $env:LOCALAPPDATA "xq-wintun"
 if (Test-Path -LiteralPath $launcherDir) {
-    Remove-Item -LiteralPath $launcherDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($PurgeConfig) {
+        Remove-Item -LiteralPath $launcherDir -Recurse -Force -ErrorAction SilentlyContinue
+    } else {
+        # 默认保留用户路由别名配置 routes.json，仅清理编译产物、脚本与槽位启动壳副本
+        $routesJson = Join-Path $launcherDir "routes.json"
+        $hasRoutesJson = Test-Path -LiteralPath $routesJson -PathType Leaf
+        Get-ChildItem -LiteralPath $launcherDir -Force -ErrorAction SilentlyContinue | Where-Object {
+            -not ($hasRoutesJson -and $_.FullName -ieq $routesJson)
+        } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        if (-not $hasRoutesJson) {
+            Remove-Item -LiteralPath $launcherDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 if ($PurgeConfig) {
     $guiPref = Join-Path $env:LOCALAPPDATA "ProxiFyreUI"

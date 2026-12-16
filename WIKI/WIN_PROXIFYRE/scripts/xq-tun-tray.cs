@@ -7081,6 +7081,48 @@ try {
                     }
                     result[info.Name] = info;
                 }
+                // Mihomo v1.19+ 中 proxy-providers 节点仅位于 /providers/proxies 下，best-effort 合并以显示订阅节点的类型与历史延迟。
+                string provBody, provErr;
+                if (SendRequest(ctrl, "GET", "/providers/proxies", null, 3000, out provBody, out provErr) && !string.IsNullOrEmpty(provBody))
+                {
+                    try
+                    {
+                        Dictionary<string, object> pRoot = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(provBody);
+                        Dictionary<string, object> provs = pRoot != null && pRoot.ContainsKey("providers") ? pRoot["providers"] as Dictionary<string, object> : null;
+                        if (provs != null)
+                        {
+                            foreach (KeyValuePair<string, object> kv in provs)
+                            {
+                                Dictionary<string, object> pv = kv.Value as Dictionary<string, object>;
+                                if (pv == null) continue;
+                                string vType = pv.ContainsKey("vehicleType") ? pv["vehicleType"] as string : null;
+                                if (string.Equals(vType, "Compatible", StringComparison.OrdinalIgnoreCase)) continue;
+                                ArrayList pList = pv.ContainsKey("proxies") ? pv["proxies"] as ArrayList : null;
+                                if (pList == null) continue;
+                                foreach (object itemObj in pList)
+                                {
+                                    Dictionary<string, object> p = itemObj as Dictionary<string, object>;
+                                    if (p == null) continue;
+                                    string pName = p.ContainsKey("name") ? p["name"] as string : null;
+                                    if (string.IsNullOrEmpty(pName) || result.ContainsKey(pName)) continue;
+                                    MihomoProxyInfo info = new MihomoProxyInfo();
+                                    info.Name = pName;
+                                    info.Type = p.ContainsKey("type") && p["type"] is string ? (string)p["type"] : "";
+                                    ArrayList hist = p.ContainsKey("history") ? p["history"] as ArrayList : null;
+                                    if (hist != null && hist.Count > 0)
+                                    {
+                                        Dictionary<string, object> last = hist[hist.Count - 1] as Dictionary<string, object>;
+                                        int d;
+                                        if (last != null && last.ContainsKey("delay") && int.TryParse(Convert.ToString(last["delay"], CultureInfo.InvariantCulture), out d))
+                                            info.LastDelay = d;
+                                    }
+                                    result[info.Name] = info;
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
                 return true;
             }
             catch (Exception ex)

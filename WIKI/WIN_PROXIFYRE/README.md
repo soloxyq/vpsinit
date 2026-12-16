@@ -168,7 +168,7 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
   - **生命周期边界**：`xq_wintun on` / `off` 仅启停 `ProxiFyreService` 与状态托盘，不会强关常驻的 Clash Verge Rev 客户端。
 
 1. **导入多端口模板到 Clash Verge Rev**：
-   - 将仓库中的 [`mihomo/mihomo-profile.template.yaml`](mihomo/mihomo-profile.template.yaml) 复制一份到本地（不要把私人订阅 URL 写回仓库），替换其中的 `<YOUR_SUBSCRIPTION_URL>` 与 `<YOUR_SUBSCRIPTION_HOST>`，导入 Clash Verge Rev 并设为当前 Profile。模板通过 Mihomo 原生 `proxy-providers` 兼容 Base64 编码的个人订阅（`Vless`/`Hysteria2`/`Trojan`/`SS` 等），并通过 `proxy: DIRECT` 防止冷启动拉取订阅自锁。
+   - 将仓库中的 [`mihomo/mihomo-profile.template.yaml`](mihomo/mihomo-profile.template.yaml) 复制一份到本地（不要把私人订阅 URL 写回仓库），替换其中的 `<YOUR_SUBSCRIPTION_URL>` 与 `<YOUR_SUBSCRIPTION_HOST>`，导入 Clash Verge Rev 并设为当前 Profile。模板通过 Mihomo 原生 `proxy-providers` 兼容 Base64 编码的个人订阅（`Vless`/`Hysteria2`/`Trojan`/`SS` 等），通过 `proxy: DIRECT` 防止冷启动拉取订阅自锁，并内置 `override-expr` 自动为所有 VLESS + REALITY 节点注入 `reality-opts.support-x25519mlkem768: true` 以兼容新版 Xray-core 后量子握手要求。
 2. **一次性同步 7 个槽位到 `ProxiFyre`**（或打开托盘第 5 页点击「同步槽位到 ProxiFyre」）：
    ```powershell
    xq_wintun route sync-pf

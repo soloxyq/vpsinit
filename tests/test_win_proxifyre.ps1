@@ -1173,7 +1173,7 @@ class Probe {
         $httpPs = [powershell]::Create().AddScript({
             param($Listener, $ExpectedSecret, $State)
             try {
-                for ($n = 0; $n -lt 8; $n++) {
+                for ($n = 0; $n -lt 17; $n++) {
                     $cli = $Listener.AcceptTcpClient()
                     try {
                         $ns = $cli.GetStream()
@@ -1205,7 +1205,7 @@ class Probe {
                         if ($headText -notmatch ("(?i)Authorization:\s*Bearer\s+" + [regex]::Escape($ExpectedSecret))) {
                             $resp = "HTTP/1.1 401 Unauthorized`r`nConnection: close`r`n`r`n{`"message`":`"unauthorized`"}"
                         } elseif ($meth -eq 'GET' -and $path -eq '/proxies') {
-                            $json = '{"proxies":{"Slot-1":{"name":"Slot-1","type":"Selector","now":"' + $State.Selected + '","all":["AUTO","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]},"JP-VLESS+Reality":{"name":"JP-VLESS+Reality","type":"Vless","history":[{"delay":55}]}}}'
+                            $json = '{"proxies":{"Slot-1":{"name":"Slot-1","type":"Selector","now":"' + $State.Selected + '","all":["AUTO","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]},"AUTO":{"name":"AUTO","type":"URLTest","now":"dmit","history":[{"delay":46}]},"JP-VLESS+Reality":{"name":"JP-VLESS+Reality","type":"Vless","history":[{"delay":55}]}}}'
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n$json"
                         } elseif ($meth -eq 'GET' -and $path -eq '/proxies/Slot-1') {
                             $json = '{"name":"Slot-1","type":"Selector","now":"' + $State.Selected + '","all":["AUTO","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]}'
@@ -1217,8 +1217,12 @@ class Probe {
                             $resp = "HTTP/1.1 204 No Content`r`nConnection: close`r`n`r`n"
                         } elseif ($meth -eq 'GET' -and $path -like '/group/Slot-1/delay*') {
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"dmit`":145,`"JP-VLESS+Reality`":52}"
+                        } elseif ($meth -eq 'GET' -and $path -like '/proxies/AUTO/delay*') {
+                            $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"delay`":46}"
+                        } elseif ($meth -eq 'GET' -and $path -like '/providers/proxies/my-sub/dmit/healthcheck*') {
+                            $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"delay`":160}"
                         } elseif ($meth -eq 'GET' -and $path -eq '/providers/proxies') {
-                            $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"providers`":{`"my-sub`":{`"name`":`"my-sub`",`"vehicleType`":`"HTTP`"}}}"
+                            $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"providers`":{`"my-sub`":{`"name`":`"my-sub`",`"vehicleType`":`"HTTP`",`"proxies`":[{`"name`":`"dmit`",`"type`":`"Vless`",`"history`":[{`"delay`":160}]},{`"name`":`"节点中文`",`"type`":`"Vless`",`"history`":[{`"delay`":88}]}]}}}"
                         } elseif ($meth -eq 'PUT' -and $path -eq '/providers/proxies/my-sub') {
                             $State.Refreshed = $true
                             $resp = "HTTP/1.1 204 No Content`r`nConnection: close`r`n`r`n"
@@ -1267,12 +1271,27 @@ class Probe {
             if (-not $httpState.Refreshed -or $refOut -notmatch 'my-sub') {
                 throw "route refresh failed: $refOut"
             }
-            # 5. route list (1 call -> total 8 HTTP calls)
+            # 5. route list (2 calls: /proxies + /providers/proxies -> merges provider delay 88ms)
             $listOut = xq_wintun route list 6>&1 | Out-String
-            if ($listOut -notmatch '节点中文' -or $listOut -notmatch 'v2rayn') {
-                throw "route list output unexpected: $listOut"
+            if ($listOut -notmatch '节点中文' -or $listOut -notmatch '88ms' -or $listOut -notmatch 'v2rayn') {
+                throw "route list output unexpected (missing provider delay?): $listOut"
             }
-            # 6. route alias (pure local, no API call)
+            # 6. route nodes (2 calls -> merges provider node type Vless & delay 160ms for dmit)
+            $nodesOut = xq_wintun route nodes dmit 6>&1 | Out-String
+            if ($nodesOut -notmatch 'dmit' -or $nodesOut -notmatch 'Vless' -or $nodesOut -notmatch '160ms') {
+                throw "route nodes did not merge provider metadata: $nodesOut"
+            }
+            # 7. route ping dmit (3 calls -> uses /providers/proxies/my-sub/dmit/healthcheck instead of 404 /proxies/dmit/delay)
+            $pingProvOut = xq_wintun route ping dmit 6>&1 | Out-String
+            if ($pingProvOut -notmatch '\[OK\].*dmit.*160 ms') {
+                throw "route ping provider node failed: $pingProvOut"
+            }
+            # 8. route ping AUTO (3 calls -> top-level group still uses /proxies/AUTO/delay -> total 17 calls)
+            $pingTopOut = xq_wintun route ping AUTO 6>&1 | Out-String
+            if ($pingTopOut -notmatch '\[OK\].*AUTO.*46 ms') {
+                throw "route ping top-level proxy failed: $pingTopOut"
+            }
+            # 9. route alias (pure local, no API call)
             $aliasOut = xq_wintun route alias us claude-us -Region SG 6>&1 | Out-String
             $reloadedCfg = Get-XqRoutesConfig
             $renamed = @($reloadedCfg.routes | Where-Object { $_.port -eq 17001 }) | Select-Object -First 1

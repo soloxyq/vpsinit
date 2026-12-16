@@ -33,6 +33,11 @@ proxy-providers:
       url: https://www.gstatic.com/generate_204
       interval: 300
       lazy: true
+    # 为所有 VLESS + REALITY 节点注入 support-x25519mlkem768: true（兼容新版 Xray-core 后量子握手要求；
+    # 精准限定 type == "vless" 且存在 reality-opts，不影响 Hysteria2 / VLESS+WS 等非 REALITY 节点）。
+    override:
+      override-expr:
+        - '(select(.type == "vless" and .["reality-opts"] != null) | .["reality-opts"]["support-x25519mlkem768"]) = true'
 
 proxies:
   # 接入本地 v2rayN（或其他兼容 SOCKS5 + UDP 的本地代理）作为策略组内的可选上游之一

@@ -403,7 +403,7 @@ internal static class TrayTests
             {
                 try
                 {
-                    for (int n = 0; n < 5; n++)
+                    for (int n = 0; n < 6; n++)
                     {
                         using (var client = tcpListener.AcceptTcpClient())
                         using (var ns = client.GetStream())
@@ -453,7 +453,7 @@ internal static class TrayTests
                                 else if (meth == "GET" && path.StartsWith("/group/Slot-1/delay?", StringComparison.Ordinal))
                                     resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"JP-VLESS+Reality\":48,\"中文节点\":92}";
                                 else if (meth == "GET" && path == "/providers/proxies")
-                                    resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"providers\":{\"my-sub\":{\"vehicleType\":\"HTTP\"}}}";
+                                    resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"providers\":{\"my-sub\":{\"vehicleType\":\"HTTP\",\"proxies\":[{\"name\":\"dmit\",\"type\":\"Vless\",\"history\":[{\"delay\":160}]}]}}}";
                                 else if (meth == "PUT" && path == "/providers/proxies/my-sub")
                                 {
                                     httpRefreshed = true;
@@ -482,8 +482,9 @@ internal static class TrayTests
             {
                 // .NET Framework WebProxy hardcodes IsBypassed(loopback)=true; use custom IWebProxy to force proxy if req.Proxy=null is omitted.
                 WebRequest.DefaultWebProxy = new ForcedBlackholeProxy();
-                Check(MihomoApiClient.GetProxiesSnapshot(httpCtrl, out snap, out apiErr) && snap.ContainsKey("Slot-1") && snap["Slot-1"].Now == "AUTO",
-                      "C# HTTP GetProxiesSnapshot failed: " + apiErr);
+                Check(MihomoApiClient.GetProxiesSnapshot(httpCtrl, out snap, out apiErr) && snap.ContainsKey("Slot-1") && snap["Slot-1"].Now == "AUTO" &&
+                      snap.ContainsKey("dmit") && snap["dmit"].Type == "Vless" && snap["dmit"].LastDelay == 160,
+                      "C# HTTP GetProxiesSnapshot (including provider merge) failed: " + apiErr);
                 Check(MihomoApiClient.SwitchGroupNode(httpCtrl, "Slot-1", "中文节点", out apiErr) && httpSelected == "中文节点",
                       "C# HTTP SwitchGroupNode UTF-8 failed: " + apiErr);
                 Check(MihomoApiClient.MeasureGroupDelays(httpCtrl, "Slot-1", out delays, out apiErr) && delays["JP-VLESS+Reality"] == 48,
@@ -524,7 +525,7 @@ internal static class TrayTests
                 {
                     try
                     {
-                        for (int n = 0; n < 5; n++)
+                        for (int n = 0; n < 6; n++)
                         {
                             using (var srv = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1))
                             {
@@ -574,7 +575,7 @@ internal static class TrayTests
                                     else if (meth == "GET" && path.StartsWith("/group/Slot-1/delay?", StringComparison.Ordinal))
                                         resp = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{\"JP-VLESS+Reality\":48,\"中文节点\":92}";
                                     else if (meth == "GET" && path == "/providers/proxies")
-                                        resp = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{\"providers\":{\"my-sub\":{\"vehicleType\":\"HTTP\"}}}";
+                                        resp = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{\"providers\":{\"my-sub\":{\"vehicleType\":\"HTTP\",\"proxies\":[{\"name\":\"dmit\",\"type\":\"Vless\",\"history\":[{\"delay\":160}]}]}}}";
                                     else if (meth == "PUT" && path == "/providers/proxies/my-sub")
                                     {
                                         refreshed = true;
@@ -593,8 +594,9 @@ internal static class TrayTests
                 });
                 Thread.Sleep(80);
                 var ctrl = new MihomoControllerInfo { IsPipe = true, PipeName = pipeName, Secret = "cs-sec", Source = "test" };
-                Check(MihomoApiClient.GetProxiesSnapshot(ctrl, out snap, out apiErr) && snap.ContainsKey("Slot-1") && snap["Slot-1"].Now == "AUTO",
-                      "C# Pipe GetProxiesSnapshot failed: " + apiErr);
+                Check(MihomoApiClient.GetProxiesSnapshot(ctrl, out snap, out apiErr) && snap.ContainsKey("Slot-1") && snap["Slot-1"].Now == "AUTO" &&
+                      snap.ContainsKey("dmit") && snap["dmit"].Type == "Vless" && snap["dmit"].LastDelay == 160,
+                      "C# Pipe GetProxiesSnapshot (including provider merge) failed: " + apiErr);
                 Check(MihomoApiClient.SwitchGroupNode(ctrl, "Slot-1", "中文节点", out apiErr) && selectedNode == "中文节点",
                       "C# Pipe SwitchGroupNode UTF-8 failed: " + apiErr);
                 Check(MihomoApiClient.MeasureGroupDelays(ctrl, "Slot-1", out delays, out apiErr) && delays["JP-VLESS+Reality"] == 48,

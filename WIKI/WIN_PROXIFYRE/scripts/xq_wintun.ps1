@@ -1211,6 +1211,42 @@ if ($env:XQ_WINTUN_ACTIVE -eq "1") {
     }
 }
 
+function Get-XqMihomoProxiesSnapshot {
+    param([Parameter(Mandatory)]$Controller)
+    $allResp = Invoke-XqMihomoApi -Method GET -Path '/proxies' -Controller $Controller
+    $nodes = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $topNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $providerByNode = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+    if ($allResp -and $allResp.proxies) {
+        foreach ($prop in $allResp.proxies.PSObject.Properties) {
+            $nodes[$prop.Name] = $prop.Value
+            [void]$topNames.Add($prop.Name)
+        }
+    }
+    # Mihomo v1.19+ 中 proxy-providers 节点仅位于 /providers/proxies 下，需合并以获取节点类型、延迟历史及单节点测速路由。
+    try {
+        $provResp = Invoke-XqMihomoApi -Method GET -Path '/providers/proxies' -Controller $Controller
+        if ($provResp -and $provResp.providers) {
+            foreach ($pp in $provResp.providers.PSObject.Properties) {
+                $pv = $pp.Value
+                if (-not $pv -or [string]::Equals([string]$pv.vehicleType, 'Compatible', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+                if (-not $pv.proxies) { continue }
+                foreach ($item in @($pv.proxies)) {
+                    if ($null -eq $item -or [string]::IsNullOrWhiteSpace([string]$item.name)) { continue }
+                    $pName = [string]$item.name
+                    if (-not $nodes.ContainsKey($pName)) { $nodes[$pName] = $item }
+                    if (-not $providerByNode.ContainsKey($pName)) { $providerByNode[$pName] = $pp.Name }
+                }
+            }
+        }
+    } catch { }
+    return [pscustomobject]@{
+        Proxies        = $nodes
+        TopNames       = $topNames
+        ProviderByNode = $providerByNode
+    }
+}
+
 function Invoke-XqRouteSubcommand {
     param(
         [string[]]$SubArgs,
@@ -1227,8 +1263,8 @@ function Invoke-XqRouteSubcommand {
             $apiErr = $null
             if ($ctrl) {
                 try {
-                    $allResp = Invoke-XqMihomoApi -Method GET -Path '/proxies' -Controller $ctrl
-                    $proxiesMap = $allResp.proxies
+                    $snap = Get-XqMihomoProxiesSnapshot -Controller $ctrl
+                    $proxiesMap = $snap.Proxies
                 } catch {
                     $apiErr = $_.Exception.Message
                 }
@@ -1252,11 +1288,11 @@ function Invoke-XqRouteSubcommand {
                 $delayText = "-"
                 if ($r.mode -eq "direct") {
                     $currentNode = "直连 127.0.0.1:$($r.port)"
-                } elseif ($proxiesMap -and $r.group -and $proxiesMap.PSObject.Properties[$r.group]) {
-                    $grpObj = $proxiesMap.PSObject.Properties[$r.group].Value
+                } elseif ($proxiesMap -and $r.group -and $proxiesMap.ContainsKey($r.group)) {
+                    $grpObj = $proxiesMap[$r.group]
                     $currentNode = [string]$grpObj.now
-                    if ($currentNode -and $proxiesMap.PSObject.Properties[$currentNode]) {
-                        $nodeObj = $proxiesMap.PSObject.Properties[$currentNode].Value
+                    if ($currentNode -and $proxiesMap.ContainsKey($currentNode)) {
+                        $nodeObj = $proxiesMap[$currentNode]
                         if ($nodeObj.history -and @($nodeObj.history).Count -gt 0) {
                             $lastDelay = @($nodeObj.history)[-1].delay
                             if ($lastDelay -gt 0) { $delayText = "${lastDelay}ms" }
@@ -1283,19 +1319,20 @@ function Invoke-XqRouteSubcommand {
         "nodes" {
             $filter = if ($SubArgs.Count -ge 2) { $SubArgs[1] } else { "" }
             $ctrl = Resolve-XqMihomoController -RoutesConfig $routesCfg
-            $allResp = Invoke-XqMihomoApi -Method GET -Path '/proxies' -Controller $ctrl
+            $snap = Get-XqMihomoProxiesSnapshot -Controller $ctrl
+            $proxiesMap = $snap.Proxies
             $mihomoRoute = @($routesCfg.routes | Where-Object { $_.mode -eq "mihomo" -and $_.group }) | Select-Object -First 1
             $groupName = if ($mihomoRoute) { $mihomoRoute.group } else { "Slot-1" }
-            $candidates = if ($allResp.proxies.PSObject.Properties[$groupName]) {
-                @($allResp.proxies.PSObject.Properties[$groupName].Value.all)
+            $candidates = if ($proxiesMap.ContainsKey($groupName)) {
+                @($proxiesMap[$groupName].all)
             } else {
-                @($allResp.proxies.PSObject.Properties.Name)
+                @($proxiesMap.Keys)
             }
             if ($filter) {
                 $candidates = @($candidates | Where-Object { $_.IndexOf($filter, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 })
             }
             $rows = foreach ($name in $candidates) {
-                $pObj = if ($allResp.proxies.PSObject.Properties[$name]) { $allResp.proxies.PSObject.Properties[$name].Value } else { $null }
+                $pObj = if ($proxiesMap.ContainsKey($name)) { $proxiesMap[$name] } else { $null }
                 $lastDelay = "-"
                 if ($pObj -and $pObj.history -and @($pObj.history).Count -gt 0) {
                     $d = @($pObj.history)[-1].delay
@@ -1303,7 +1340,7 @@ function Invoke-XqRouteSubcommand {
                 }
                 [pscustomobject]@{
                     节点名 = $name
-                    类型   = if ($pObj) { $pObj.type } else { "-" }
+                    类型   = if ($pObj -and $pObj.type) { $pObj.type } else { "-" }
                     延迟   = $lastDelay
                 }
             }
@@ -1355,19 +1392,24 @@ function Invoke-XqRouteSubcommand {
                 Write-Host ("=== 并发测速结果 ({0} 项在线) ===" -f @($rows).Count) -ForegroundColor Cyan
                 ($rows | Sort-Object 延迟ms) | Format-Table -AutoSize | Out-String | Write-Host
             } else {
-                # 既支持传路由别名（测其当前节点），也支持传节点名/关键词
+                # 既支持传路由别名（测其当前节点），也支持传节点名/关键词；provider 节点改走 /providers/proxies/{prov}/{node}/healthcheck。
                 $entry = @($routesCfg.routes | Where-Object { $_.name -ieq $target -or [string]$_.port -eq $target }) | Select-Object -First 1
-                $allResp = Invoke-XqMihomoApi -Method GET -Path '/proxies' -Controller $ctrl
+                $snap = Get-XqMihomoProxiesSnapshot -Controller $ctrl
+                $proxiesMap = $snap.Proxies
                 $nodeName = $null
-                if ($entry -and $entry.mode -eq "mihomo" -and $entry.group -and $allResp.proxies.PSObject.Properties[$entry.group]) {
-                    $nodeName = [string]$allResp.proxies.PSObject.Properties[$entry.group].Value.now
+                if ($entry -and $entry.mode -eq "mihomo" -and $entry.group -and $proxiesMap.ContainsKey($entry.group)) {
+                    $nodeName = [string]$proxiesMap[$entry.group].now
                 } else {
                     $mihomoRoute = @($routesCfg.routes | Where-Object { $_.mode -eq "mihomo" -and $_.group }) | Select-Object -First 1
                     $groupName = if ($mihomoRoute) { $mihomoRoute.group } else { "Slot-1" }
-                    $cands = if ($allResp.proxies.PSObject.Properties[$groupName]) { @($allResp.proxies.PSObject.Properties[$groupName].Value.all) } else { @($allResp.proxies.PSObject.Properties.Name) }
+                    $cands = if ($proxiesMap.ContainsKey($groupName)) { @($proxiesMap[$groupName].all) } else { @($proxiesMap.Keys) }
                     $nodeName = Resolve-XqMihomoNodeName -Query $target -Candidates $cands
                 }
-                $delayPath = "/proxies/{0}/delay?url={1}&timeout=5000" -f [Uri]::EscapeDataString($nodeName), $testUrl
+                $delayPath = if ((-not $snap.TopNames.Contains($nodeName)) -and $snap.ProviderByNode.ContainsKey($nodeName)) {
+                    "/providers/proxies/{0}/{1}/healthcheck?url={2}&timeout=5000" -f [Uri]::EscapeDataString($snap.ProviderByNode[$nodeName]), [Uri]::EscapeDataString($nodeName), $testUrl
+                } else {
+                    "/proxies/{0}/delay?url={1}&timeout=5000" -f [Uri]::EscapeDataString($nodeName), $testUrl
+                }
                 try {
                     $dRes = Invoke-XqMihomoApi -Method GET -Path $delayPath -TimeoutMs 7000 -Controller $ctrl
                     Write-Host ("[OK] {0} 延迟: {1} ms" -f $nodeName, $dRes.delay) -ForegroundColor Green

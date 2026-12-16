@@ -39,26 +39,15 @@ proxy-providers:
       override-expr:
         - '(select(.type == "vless" and .["reality-opts"] != null) | .["reality-opts"]["support-x25519mlkem768"]) = true'
 
-proxies:
-  # 接入本地 v2rayN（或其他兼容 SOCKS5 + UDP 的本地代理）作为策略组内的可选上游之一
-  - name: "v2rayN-16880"
-    type: socks5
-    server: 127.0.0.1
-    port: 16880
-    udp: true
-
 proxy-groups:
   - name: "默认总代理"
     type: select
-    proxies:
-      - "v2rayN-16880"
     use:
       - my-sub
 
   - name: "美国出口"
     type: select
     proxies:
-      - "v2rayN-16880"
       - "DIRECT"
     use:
       - my-sub
@@ -66,7 +55,6 @@ proxy-groups:
   - name: "新加坡出口"
     type: select
     proxies:
-      - "v2rayN-16880"
       - "DIRECT"
     use:
       - my-sub
@@ -74,7 +62,6 @@ proxy-groups:
   - name: "日本出口"
     type: select
     proxies:
-      - "v2rayN-16880"
       - "DIRECT"
     use:
       - my-sub
@@ -82,7 +69,6 @@ proxy-groups:
   - name: "香港出口"
     type: select
     proxies:
-      - "v2rayN-16880"
       - "DIRECT"
     use:
       - my-sub
@@ -90,7 +76,6 @@ proxy-groups:
   - name: "德国出口"
     type: select
     proxies:
-      - "v2rayN-16880"
       - "DIRECT"
     use:
       - my-sub
@@ -98,7 +83,6 @@ proxy-groups:
   - name: "英国出口"
     type: select
     proxies:
-      - "v2rayN-16880"
       - "DIRECT"
     use:
       - my-sub
@@ -106,7 +90,6 @@ proxy-groups:
   - name: "韩国出口"
     type: select
     proxies:
-      - "v2rayN-16880"
       - "DIRECT"
     use:
       - my-sub

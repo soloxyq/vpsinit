@@ -635,12 +635,27 @@ namespace XqWinTunTray
         private void RebuildShellSubmenu()
         {
             _shellMenu.DropDownItems.Clear();
-            _shellMenu.DropDownItems.Add(new ToolStripMenuItem("默认 (继承当前时区与语言)", null, OnOpenShellDefault));
+            RoutesConfig rcfg = null;
+            try { rcfg = MihomoApiClient.LoadRoutesConfig(); } catch { }
+            string defLabel = "默认 (继承当前时区与语言)";
+            if (rcfg != null && !string.IsNullOrEmpty(rcfg.DefaultRoute))
+            {
+                RouteEntry defEntry = null;
+                foreach (RouteEntry re in rcfg.Routes)
+                {
+                    if (string.Equals(re.Name, rcfg.DefaultRoute, StringComparison.OrdinalIgnoreCase)) { defEntry = re; break; }
+                }
+                if (defEntry != null)
+                {
+                    string regPart = string.IsNullOrEmpty(defEntry.Region) ? "" : (" · " + defEntry.Region);
+                    defLabel = string.Format("默认 (走路由 {0} · :{1}{2})", defEntry.Name, defEntry.Port, regPart);
+                }
+            }
+            _shellMenu.DropDownItems.Add(new ToolStripMenuItem(defLabel, null, OnOpenShellDefault));
             _shellMenu.DropDownItems.Add(new ToolStripMenuItem("US · 洛杉矶时区 · 英文 (-US)", null, OnOpenShellUS));
             _shellMenu.DropDownItems.Add(new ToolStripMenuItem("SG · 新加坡时区 · 中文 (-SG)", null, OnOpenShellSG));
             try
             {
-                RoutesConfig rcfg = MihomoApiClient.LoadRoutesConfig();
                 if (rcfg == null || rcfg.Routes == null || rcfg.Routes.Count == 0) return;
                 string cfgJson = File.Exists(Program.ConfigPath) ? File.ReadAllText(Program.ConfigPath, Encoding.UTF8) : null;
                 if (string.IsNullOrEmpty(cfgJson)) return;
@@ -726,13 +741,24 @@ namespace XqWinTunTray
             }
 
             string targetEp = liveEp;
-            if (!string.IsNullOrEmpty(routeName))
+            string effectiveRoute = routeName;
+            if (string.IsNullOrEmpty(effectiveRoute) && string.IsNullOrEmpty(region))
+            {
+                try
+                {
+                    RoutesConfig defRcfg = MihomoApiClient.LoadRoutesConfig();
+                    if (defRcfg != null && !string.IsNullOrEmpty(defRcfg.DefaultRoute))
+                        effectiveRoute = defRcfg.DefaultRoute;
+                }
+                catch { }
+            }
+            if (!string.IsNullOrEmpty(effectiveRoute))
             {
                 RoutesConfig rcfg = MihomoApiClient.LoadRoutesConfig();
                 RouteEntry matched = null;
                 foreach (RouteEntry re in rcfg.Routes)
                 {
-                    if (string.Equals(re.Name, routeName, StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(re.Name, effectiveRoute, StringComparison.OrdinalIgnoreCase))
                     {
                         matched = re;
                         break;
@@ -740,7 +766,7 @@ namespace XqWinTunTray
                 }
                 if (matched == null)
                 {
-                    MessageBox.Show("未在 routes.json 中找到路由别名: " + routeName, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show("未在 routes.json 中找到路由别名: " + effectiveRoute, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
                 }
                 string cfgJson = File.ReadAllText(Program.ConfigPath, Encoding.UTF8);
@@ -3858,8 +3884,9 @@ namespace XqWinTunTray
                                 }
                             }
                             _routeStatusLabel.ForeColor = _theme.SuccessFg;
-                            _routeStatusLabel.Text = string.Format("已连接 {0} · 可选节点 {1} 项 · PF 已同步 {2}/{3}",
-                                ctrl.Source, nodeCnt, syncedCount, rcfg.Routes.Count);
+                            string defNote = string.IsNullOrEmpty(rcfg.DefaultRoute) ? "" : (" · 默认 shell: " + rcfg.DefaultRoute);
+                            _routeStatusLabel.Text = string.Format("已连接 {0} · 可选节点 {1} 项 · PF 已同步 {2}/{3}{4}",
+                                ctrl.Source, nodeCnt, syncedCount, rcfg.Routes.Count, defNote);
                             if (showToast) _footerStatus.Text = "多路路由状态已刷新";
                         }
                         else
@@ -4167,8 +4194,14 @@ namespace XqWinTunTray
             }
             int selIdx = _routeRegionCombo.SelectedIndex;
             string selReg = (selIdx >= 1 && selIdx <= Program.SupportedRegions.Length) ? Program.SupportedRegions[selIdx - 1] : "";
+            string prevAlias = r.Name;
             r.Name = newAlias;
             r.Region = selReg;
+            if (!string.IsNullOrEmpty(_routesConfig.DefaultRoute) &&
+                string.Equals(_routesConfig.DefaultRoute, prevAlias, StringComparison.OrdinalIgnoreCase))
+            {
+                _routesConfig.DefaultRoute = newAlias;
+            }
             try
             {
                 MihomoApiClient.SaveRoutesConfig(_routesConfig);
@@ -6643,6 +6676,7 @@ try {
 
     internal sealed class RoutesConfig
     {
+        public string DefaultRoute = "";
         public string ControllerMode = "auto";
         public string ClashVergeDataDir = "";
         public string HttpUrl = "";
@@ -6716,6 +6750,11 @@ try {
                 if (root == null) return GetDefaultRoutesConfig();
 
                 RoutesConfig cfg = new RoutesConfig();
+                if (root.ContainsKey("defaultRoute") && root["defaultRoute"] is string)
+                {
+                    string dr = ((string)root["defaultRoute"]).Trim();
+                    if (IsValidRouteName(dr)) cfg.DefaultRoute = dr;
+                }
                 Dictionary<string, object> ctrl = root.ContainsKey("controller") ? root["controller"] as Dictionary<string, object> : null;
                 if (ctrl != null)
                 {
@@ -6768,6 +6807,7 @@ try {
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             Dictionary<string, object> doc = new Dictionary<string, object>();
             doc["version"] = 1;
+            doc["defaultRoute"] = cfg.DefaultRoute ?? "";
             Dictionary<string, object> ctrl = new Dictionary<string, object>();
             ctrl["mode"] = string.IsNullOrWhiteSpace(cfg.ControllerMode) ? "auto" : cfg.ControllerMode;
             ctrl["clashVergeDataDir"] = cfg.ClashVergeDataDir ?? "";

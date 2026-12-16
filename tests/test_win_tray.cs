@@ -344,9 +344,10 @@ internal static class TrayTests
                   "Unexpected default routes config");
             defCfg.Routes[0].Name = "my-us";
             defCfg.Routes[0].Region = "DE";
+            defCfg.DefaultRoute = "my-us";
             MihomoApiClient.SaveRoutesConfig(defCfg, routesPath);
             RoutesConfig loaded = MihomoApiClient.LoadRoutesConfig(routesPath);
-            Check(loaded.Routes[0].Name == "my-us" && loaded.Routes[0].Region == "DE" && loaded.Routes[2].Region == "JP",
+            Check(loaded.Routes[0].Name == "my-us" && loaded.Routes[0].Region == "DE" && loaded.Routes[2].Region == "JP" && loaded.DefaultRoute == "my-us",
                   "routes.json round-trip failed");
 
             // Slot merge & launcher sync

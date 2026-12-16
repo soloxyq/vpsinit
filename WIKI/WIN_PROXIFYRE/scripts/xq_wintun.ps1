@@ -516,8 +516,9 @@ $script:XqRegionSpecs = @{
 
 function Get-XqDefaultRoutesConfig {
     return [pscustomobject]@{
-        version    = 1
-        controller = [pscustomobject]@{
+        version      = 1
+        defaultRoute = ""
+        controller   = [pscustomobject]@{
             mode              = "auto"
             clashVergeDataDir = ""
             httpUrl           = ""
@@ -544,7 +545,7 @@ function Test-XqRouteNameValid {
 function Get-XqRoutesConfig {
     param([string]$RoutesPath = (Get-XqRoutesFilePath))
     $defaultCfg = Get-XqDefaultRoutesConfig
-    if (-not (Test-Path -LiteralPath $RoutesPath -PathType Leaf)) {
+    if (-not [IO.File]::Exists($RoutesPath)) {
         return $defaultCfg
     }
     try {
@@ -584,10 +585,15 @@ function Get-XqRoutesConfig {
     if ($normRoutes.Count -eq 0) {
         $normRoutes.AddRange(@($defaultCfg.routes))
     }
+    $defRoute = ""
+    if ($parsed.defaultRoute -and (Test-XqRouteNameValid -Name ([string]$parsed.defaultRoute).Trim())) {
+        $defRoute = ([string]$parsed.defaultRoute).Trim()
+    }
     return [pscustomobject]@{
-        version    = 1
-        controller = $ctrl
-        routes     = @($normRoutes)
+        version      = 1
+        defaultRoute = $defRoute
+        controller   = $ctrl
+        routes       = @($normRoutes)
     }
 }
 
@@ -611,8 +617,9 @@ function Save-XqRoutesConfig {
         }
     }
     $doc = [ordered]@{
-        version    = 1
-        controller = [ordered]@{
+        version      = 1
+        defaultRoute = if ($RoutesConfig.defaultRoute) { [string]$RoutesConfig.defaultRoute } else { "" }
+        controller   = [ordered]@{
             mode              = if ($RoutesConfig.controller -and $RoutesConfig.controller.mode) { [string]$RoutesConfig.controller.mode } else { "auto" }
             clashVergeDataDir = if ($RoutesConfig.controller -and $RoutesConfig.controller.clashVergeDataDir) { [string]$RoutesConfig.controller.clashVergeDataDir } else { "" }
             httpUrl           = if ($RoutesConfig.controller -and $RoutesConfig.controller.httpUrl) { [string]$RoutesConfig.controller.httpUrl } else { "" }
@@ -1284,6 +1291,14 @@ function Invoke-XqRouteSubcommand {
             } else {
                 Write-Host ("  Mihomo 控制面 : 未连接 ({0})" -f $(if ($apiErr) { $apiErr } else { "未发现 Clash Verge / Mihomo" })) -ForegroundColor Yellow
             }
+            if ($routesCfg.defaultRoute) {
+                $defObj = @($routesCfg.routes | Where-Object { $_.name -ieq $routesCfg.defaultRoute }) | Select-Object -First 1
+                $defInfo = if ($defObj) {
+                    $regPart = if ($defObj.region) { ", 默认地区=$($defObj.region)" } else { "" }
+                    "$($defObj.name) (:$($defObj.port)$regPart)"
+                } else { "$($routesCfg.defaultRoute) (未在路由表中找到)" }
+                Write-Host "  默认 shell    : $defInfo（无参 xq_wintun shell 自动使用）" -ForegroundColor Cyan
+            }
             $rows = foreach ($r in @($routesCfg.routes)) {
                 $slotExe = Get-XqRouteLauncherPath -Port ([int]$r.port) -BaseLauncherPath $LauncherPath
                 $pfSynced = $false
@@ -1470,9 +1485,44 @@ function Invoke-XqRouteSubcommand {
             $prevName = $targetEntry.name
             $targetEntry.name = $newAlias
             if ($setRegion) { $targetEntry.region = $newRegion }
+            if ($routesCfg.defaultRoute -and $routesCfg.defaultRoute -ieq $prevName) {
+                $routesCfg.defaultRoute = $newAlias
+            }
             Save-XqRoutesConfig -RoutesConfig $routesCfg
             $regInfo = if ($targetEntry.region) { "，默认地区=$($targetEntry.region)" } else { "" }
             Write-Host ("[OK] 已将端口 {0} 的别名由 '{1}' 更新为 '{2}'{3}（免 UAC，立即生效）。" -f $targetEntry.port, $prevName, $newAlias, $regInfo) -ForegroundColor Green
+        }
+
+        "default" {
+            if ($SubArgs.Count -lt 2) {
+                if ($routesCfg.defaultRoute) {
+                    Write-Host ("当前无参 xq_wintun shell 默认路由: {0}（清空请运行 xq_wintun route default none）" -f $routesCfg.defaultRoute) -ForegroundColor Cyan
+                } else {
+                    Write-Host "当前无参 xq_wintun shell 使用 ProxiFyre 主出口（未指定默认路由槽位；可运行 xq_wintun route default us 绑定）。" -ForegroundColor Cyan
+                }
+                return
+            }
+            $val = $SubArgs[1].Trim()
+            if ($val -in @("none", "null", "-", "off", "clear")) {
+                $routesCfg.defaultRoute = ""
+                Save-XqRoutesConfig -RoutesConfig $routesCfg
+                Write-Host "[OK] 已清除默认 shell 路由；无参 xq_wintun shell 将恢复走 ProxiFyre 主出口（免 UAC，立即生效）。" -ForegroundColor Green
+                return
+            }
+            $slotPort = 0
+            $targetEntry = if ([int]::TryParse($val, [ref]$slotPort)) {
+                @($routesCfg.routes | Where-Object { [int]$_.port -eq $slotPort }) | Select-Object -First 1
+            } else {
+                @($routesCfg.routes | Where-Object { $_.name -ieq $val }) | Select-Object -First 1
+            }
+            if (-not $targetEntry) {
+                Write-Host "[X] 未找到路由 '$val'。请运行 xq_wintun route list 查看。" -ForegroundColor Red
+                return
+            }
+            $routesCfg.defaultRoute = $targetEntry.name
+            Save-XqRoutesConfig -RoutesConfig $routesCfg
+            $regNote = if ($targetEntry.region) { "，并自动应用默认地区 $($targetEntry.region)" } else { "" }
+            Write-Host ("[OK] 已将无参 xq_wintun shell 默认路由设为 '{0}' (127.0.0.1:{1}{2})（免 UAC，立即生效）。" -f $targetEntry.name, $targetEntry.port, $regNote) -ForegroundColor Green
         }
 
         "refresh" {
@@ -1824,10 +1874,26 @@ function xq_wintun {
                 Mode          = "default"
             }
             $routesCfg = $null
-            if ($RouteName -or $RoutePort -gt 0) {
+            $effectiveRouteName = $RouteName
+            # 未显式传 -Route / -Port / 地区开关且不在嵌套会话中时，若 routes.json 配置了 defaultRoute，自动切到该默认路由及其默认地区。
+            if (-not $effectiveRouteName -and $RoutePort -le 0 -and -not $Region -and $env:XQ_WINTUN_ACTIVE -ne "1") {
+                $rFile = Get-XqRoutesFilePath
+                if ([IO.File]::Exists($rFile)) {
+                    try {
+                        $routesCfg = Get-XqRoutesConfig -RoutesPath $rFile
+                        if ($routesCfg -and $routesCfg.defaultRoute) {
+                            $effectiveRouteName = [string]$routesCfg.defaultRoute
+                        }
+                    } catch {
+                        Write-Host "[X] $($_.Exception.Message)" -ForegroundColor Red
+                        return
+                    }
+                }
+            }
+            if ($effectiveRouteName -or $RoutePort -gt 0) {
                 try {
-                    $routesCfg = Get-XqRoutesConfig
-                    $target = Resolve-XqRouteTarget -RouteName $RouteName -RoutePort $RoutePort -RoutesConfig $routesCfg -ProxiFyreConfig $cfgCheck -BaseLauncherPath $launcher
+                    if ($null -eq $routesCfg) { $routesCfg = Get-XqRoutesConfig }
+                    $target = Resolve-XqRouteTarget -RouteName $effectiveRouteName -RoutePort $RoutePort -RoutesConfig $routesCfg -ProxiFyreConfig $cfgCheck -BaseLauncherPath $launcher
                 } catch {
                     Write-Host "[X] $($_.Exception.Message)" -ForegroundColor Red
                     return
@@ -1852,7 +1918,7 @@ function xq_wintun {
                     return
                 }
                 $curTag = "[" + (Get-XqTunPromptTag) + "]"
-                if ($target.IsCustom) {
+                if ($RouteName -or $RoutePort -gt 0) {
                     $reRunHint = if ($RouteName) { "xq_wintun shell -Route $($target.Name)" } else { "xq_wintun shell -Port $($target.Port)" }
                     Write-Host "[!] 已在 $curTag 会话内，路由设置未改变。请先 exit 返回原窗口，再执行 $reRunHint。" -ForegroundColor Yellow
                 } elseif ($Region) {
@@ -2043,13 +2109,15 @@ Register-ArgumentCompleter -CommandName 'xq_wintun' -Native:$false -ScriptBlock 
         switch ($sub) {
             'route' {
                 if ($rest.Count -eq 0) {
-                    $candidates = @('list', 'nodes', 'set', 'ping', 'alias', 'refresh', 'sync-pf')
+                    $candidates = @('list', 'nodes', 'set', 'ping', 'alias', 'default', 'refresh', 'sync-pf')
                 } else {
                     $rAct = $rest[0].ToLowerInvariant()
                     if ($rest.Count -eq 1 -and $rAct -in @('set', 'alias')) {
                         $candidates = $routeNames
                     } elseif ($rest.Count -eq 1 -and $rAct -eq 'ping') {
                         $candidates = @('all') + $routeNames
+                    } elseif ($rest.Count -eq 1 -and $rAct -eq 'default') {
+                        $candidates = $routeNames + @('none')
                     } elseif ($rAct -eq 'alias' -and $prevTok -ieq '-Region') {
                         $candidates = @('US', 'SG', 'JP', 'HK', 'DE', 'UK', 'KR', 'none')
                     } elseif ($rAct -eq 'alias' -and $rest.Count -ge 3) {

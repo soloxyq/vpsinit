@@ -1026,8 +1026,11 @@ class Probe {
         if (((Get-XqCompletions 'xq_wintun ro') -join ',') -cne 'route') {
             throw 'Prefix completion for ro failed'
         }
-        if (((Get-XqCompletions 'xq_wintun route ') -join ',') -cne 'list,nodes,set,ping,alias,refresh,sync-pf') {
+        if (((Get-XqCompletions 'xq_wintun route ') -join ',') -cne 'list,nodes,set,ping,alias,default,refresh,sync-pf') {
             throw 'Unexpected route subcommand completions'
+        }
+        if (((Get-XqCompletions 'xq_wintun route default u') -join ',') -cne 'us,uk') {
+            throw 'Route default completion failed'
         }
         if (((Get-XqCompletions 'xq_wintun route set u') -join ',') -cne 'us,uk') {
             throw 'Route name completion after route set failed'
@@ -1487,6 +1490,31 @@ class Probe {
                 # Explicit -US must override route's default region SG
                 $null = xq_wintun shell -Port 17001 -US 6>&1
                 if ($entered.Region -cne 'US') { throw "shell -Port 17001 -US did not override default region: '$($entered.Region)'" }
+                # defaultRoute: plain `xq_wintun shell` routes to defaultRoute + its default region; explicit -JP does NOT hijack; alias rename updates defaultRoute
+                $null = xq_wintun route default claude-us 6>&1
+                $probedPorts.Clear()
+                $null = xq_wintun shell 6>&1
+                if ($probedPorts.Count -ne 1 -or $probedPorts[0] -ne 17001 -or $entered.Port -ne 17001 -or $entered.RouteName -cne 'claude-us' -or $entered.Region -cne 'SG') {
+                    throw "Plain shell did not honor defaultRoute=claude-us: ports=$($probedPorts -join ',') entered=$($entered | ConvertTo-Json -Compress)"
+                }
+                $null = xq_wintun shell -NoRegion 6>&1
+                if ($entered.Port -ne 17001 -or $entered.RouteName -cne 'claude-us' -or $entered.Region -cne '') {
+                    throw "Plain shell -NoRegion should keep defaultRoute port while suppressing region"
+                }
+                $probedPorts.Clear()
+                $null = xq_wintun shell -JP 6>&1
+                if ($probedPorts.Count -ne 1 -or $probedPorts[0] -ne 3066 -or $entered.Port -ne 3066 -or $entered.Region -cne 'JP') {
+                    throw "Explicit region -JP should not be hijacked by defaultRoute: ports=$($probedPorts -join ',') entered=$($entered | ConvertTo-Json -Compress)"
+                }
+                $null = xq_wintun route alias claude-us claude-us2 6>&1
+                if ((Get-XqRoutesConfig).defaultRoute -cne 'claude-us2') {
+                    throw "Renaming defaultRoute alias did not update defaultRoute"
+                }
+                $null = xq_wintun route alias claude-us2 claude-us 6>&1
+                $null = xq_wintun route default none 6>&1
+                if ((Get-XqRoutesConfig).defaultRoute -cne '') {
+                    throw "route default none did not clear defaultRoute"
+                }
                 # Conflicting -Route and -Port must be rejected
                 $conflictOut = xq_wintun shell -Route claude-us -Port 17002 6>&1 | Out-String
                 if ($conflictOut -notmatch '互斥') { throw "Expected mutual exclusion error for -Route + -Port, got: $conflictOut" }

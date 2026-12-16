@@ -32,7 +32,7 @@ xq_wintun shell / run  ──▶ xq-tun-run.exe (默认) 或 routes\xq-tun-run-<
 | [scripts/xq-tun-run.cs](scripts/xq-tun-run.cs) | 驻留启动壳明文 C# 源码；安装时由 Windows 内置 `.NET Framework csc.exe` 编译到 `%LOCALAPPDATA%\xq-wintun\xq-tun-run.exe`，注入 `XQ_WINTUN_ACTIVE=1` 与 `XQ_WINTUN_ROOT_PID`。必须指定要启动的程序，不带参数时直接报错退出（退出码 `2`），不再自动打开默认 shell |
 | [scripts/xq-tun-tray.cs](scripts/xq-tun-tray.cs) | 右下角状态托盘与现代化配置窗口（跟随 Win11 系统深浅色与高 DPI），提供「概览与上游」「代理程序」「排除列表」「高级 JSON」「多路路由」五页导航（`Ctrl+1~5`），支持公网出口 IP 与国家探测、进程/文件/文件夹选择与拖放、经 Clash Verge Named Pipe / HTTP API 免 UAC 热切换槽位节点与测速、托盘右键多路快捷入口、配置待重载检测、窗口内启停重载服务及服务意外停摆留驻告警 |
 | [scripts/install.ps1](scripts/install.ps1) | `-Check` 只读预检（占用检查同时覆盖 `routes\xq-tun-run-*.exe`）。正式运行下载并核对两份固定版本 MSI 的字节长度、SHA-256 及 WinpkFilter 签名，编译启动壳与托盘并同步刷新已有槽位启动壳副本，部署 `xq_wintun.ps1`，调用 [install-admin.ps1](scripts/install-admin.ps1) 完成提权安装。重装默认保留配置 |
-| [scripts/xq_wintun.ps1](scripts/xq_wintun.ps1) | 日常控制函数 `xq_wintun`（PowerShell 7.3+，内置动态 `Tab` 参数自动补全），支持 `on` / `off`（仅开关 `ProxiFyreService` 与托盘，不强关常驻 Clash Verge）、`status`（含配置未重载检测与多路路由摘要）、`ui`、`route [list\|nodes\|set\|ping\|alias\|refresh\|sync-pf]`、`shell [-Route <别名> \| -Port <端口>] [-US/-SG/-JP/-HK/-DE/-UK/-KR/-NoRegion] [-NoEnv]`、`run`、`start` |
+| [scripts/xq_wintun.ps1](scripts/xq_wintun.ps1) | 日常控制函数 `xq_wintun`（PowerShell 7.3+，内置动态 `Tab` 参数自动补全），支持 `on` / `off`（仅开关 `ProxiFyreService` 与托盘，不强关常驻 Clash Verge）、`status`（含配置未重载检测与多路路由摘要）、`ui`、`route [list\|nodes\|set\|ping\|alias\|default\|refresh\|sync-pf]`、`shell [-Route <别名> \| -Port <端口>] [-US/-SG/-JP/-HK/-DE/-UK/-KR/-NoRegion] [-NoEnv]`、`run`、`start` |
 | [mihomo/mihomo-profile.template.yaml](mihomo/mihomo-profile.template.yaml) | Clash Verge Rev（Mihomo Meta 内核）多端口路由脱敏配置模板：内置 `proxy-providers` 订阅拉取（`proxy: DIRECT` 防冷启动自锁与 `support-x25519mlkem768` 后量子兼容）、中文策略组（`默认总代理`/`美国出口`..`韩国出口`）及 `0.0.0.0:17001..17007`（本机与局域网/WSL 均可访问）混合监听端口，并预留停用 Karing 后接管 `3066`（仅本机）/`4066`（局域网全局，不分流）的注释配置段 |
 | [scripts/verify.ps1](scripts/verify.ps1) | 6 项真机对照验收脚本：强制校验单行合法 IPv4 响应防异常假阳性；只读对比普通进程与 `-NoEnv` 代理会话的裸 TCP 出口、裸 UDP STUN 出口、公网 IPv6 连通与阻断（宿主机本身无可用公网 IPv6 时标 `UNVERIFIED`）、对默认网关的 `bypassLan` 探测结果（网关既不回 HTTP 也不拒绝关闭端口时标 `UNVERIFIED`）及三级子进程树继承；公网 IP 自动脱敏显示 |
 | [scripts/uninstall.ps1](scripts/uninstall.ps1) | 一键卸载与回退：停止服务、托盘及槽位启动壳、卸载 `ProxiFyre` MSI（自动移除服务与 2 条入站防火墙规则）、清理本地启动壳与托盘编译产物，**默认保留 `C:\Program Files\ProxiFyre` 下的配置、备份、日志与 `%LOCALAPPDATA%\xq-wintun\routes.json`**（加 `-PurgeConfig` 才一并清除）；加 `-RemoveDriver` 一并卸载 `Windows Packet Filter`，加 `-RestoreProxifier` 恢复启动 `ProxifierDrv` |
@@ -113,7 +113,7 @@ xq_wintun start "D:\...\Code.exe"       # 后台启动 GUI/IDE 进透明代理�
 
 运行 npm 命令时直接传命令名即可。对于 `.cmd` 和 `.bat`，`run`、`start` 都按独立参数传给批处理入口。在 PowerShell 中用单引号包住含特殊字符的参数，例如 `'https://example.com/?a=1&b=2'`。含内嵌双引号、换行或空字符的批处理参数会被拒绝，此时请直接调用目标 `.exe`。显式调用 `cmd.exe /c` 时，命令解释器仍按自己的语法解析命令。
 
-加载 `xq_wintun.ps1` 后自动注册 **PowerShell `Tab` 参数补全**：输入 `xq_wintun ` 按 `Tab` 可补全全部子命令（含 `route`）；`route` 后可补全 `list`/`nodes`/`set`/`ping`/`alias`/`refresh`/`sync-pf`、`routes.json` 中的动态别名与端口及 `-Region` 7 国地区；`shell` 后可补全 `-Route`、`-Port`、`-US`/`-SG`/`-JP`/`-HK`/`-DE`/`-UK`/`-KR`/`-NoRegion`（自动过滤互斥项）与 `-NoEnv`；`run` 和 `start` 在输入 `-` 前缀时补全 `-Route`、`-Port`、`-NoEnv` 与 `--`，在空词或路径前缀（如 `.\`）下保留 PowerShell 原生文件路径补全。
+加载 `xq_wintun.ps1` 后自动注册 **PowerShell `Tab` 参数补全**：输入 `xq_wintun ` 按 `Tab` 可补全全部子命令（含 `route`）；`route` 后可补全 `list`/`nodes`/`set`/`ping`/`alias`/`default`/`refresh`/`sync-pf`、`routes.json` 中的动态别名与端口及 `-Region` 7 国地区；`shell` 后可补全 `-Route`、`-Port`、`-US`/`-SG`/`-JP`/`-HK`/`-DE`/`-UK`/`-KR`/`-NoRegion`（自动过滤互斥项）与 `-NoEnv`；`run` 和 `start` 在输入 `-` 前缀时补全 `-Route`、`-Port`、`-NoEnv` 与 `--`，在空词或路径前缀（如 `.\`）下保留 PowerShell 原生文件路径补全。
 
 手工或外部工具直接修改 `C:\Program Files\ProxiFyre\app-config.json` 而未重启 `ProxiFyreService` 时，控制脚本与托盘均会通过免提权比对配置文件修改时间与 Session 0 服务进程启动时间（500 ms 容差）识别出**配置待重载**状态：`xq_wintun status` 输出黄色 `[WARN]`，`xq_wintun shell` / `run` / `start` 拒绝启动新会话，托盘右键打开终端时则会弹窗支持一键重载服务后再打开终端。
 
@@ -185,6 +185,7 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
    xq_wintun route ping all                # 并发测速全部节点并按延迟排序（也支持 route ping <节点|别名>）
    xq_wintun route set us SG-VLESS         # 模糊/精确匹配节点名，免 UAC 秒切 us 槽位出口
    xq_wintun route alias kr kr-work -Region US   # 免 UAC 重命名槽位别名并设默认地区
+   xq_wintun route default us              # 免 UAC 指定无参 xq_wintun shell 默认走 us 槽位及其默认地区（none 可恢复主出口 3066）
    xq_wintun route refresh                 # 刷新 Clash Verge HTTP 订阅源
 
    # 并行开启不同出口的透明代理窗口或单次命令（-Route 与 -Port 互斥）

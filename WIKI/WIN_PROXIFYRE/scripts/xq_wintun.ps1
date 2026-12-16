@@ -1295,7 +1295,7 @@ function Invoke-XqRouteSubcommand {
                 $currentNode = "-"
                 $delayText = "-"
                 if ($r.mode -eq "direct") {
-                    $currentNode = "直连 127.0.0.1:$($r.port)"
+                    $currentNode = "混合端口 127.0.0.1:$($r.port)"
                 } elseif ($proxiesMap -and $r.group -and $proxiesMap.ContainsKey($r.group)) {
                     $grpObj = $proxiesMap[$r.group]
                     $currentNode = [string]$grpObj.now
@@ -1374,7 +1374,7 @@ function Invoke-XqRouteSubcommand {
                 return
             }
             if ($entry.mode -ne "mihomo" -or [string]::IsNullOrWhiteSpace($entry.group)) {
-                Write-Host "[X] 路由 '$($entry.name)' (:$($entry.port)) 为直连外部端口模式，不能通过 Mihomo 切换上游节点。" -ForegroundColor Red
+                Write-Host "[X] 路由 '$($entry.name)' (:$($entry.port)) 为外部混合端口模式，不能通过 Mihomo 切换上游节点。" -ForegroundColor Red
                 return
             }
             $ctrl = Resolve-XqMihomoController -RoutesConfig $routesCfg

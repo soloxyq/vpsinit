@@ -659,7 +659,7 @@ namespace XqWinTunTray
                     }
                     string capturedName = entry.Name;
                     string regHint = string.IsNullOrEmpty(entry.Region) ? "" : (" · " + entry.Region);
-                    string modeHint = string.Equals(entry.Mode, "direct", StringComparison.OrdinalIgnoreCase) ? "直连" : (entry.Group ?? "Mihomo");
+                    string modeHint = string.Equals(entry.Mode, "direct", StringComparison.OrdinalIgnoreCase) ? "混合端口" : (entry.Group ?? "Mihomo");
                     string label = string.Format("路由 {0} (:{1} · {2}{3})", entry.Name, entry.Port, modeHint, regHint);
                     _shellMenu.DropDownItems.Add(new ToolStripMenuItem(label, null, delegate { OpenShell("", capturedName); }));
                 }
@@ -1987,7 +1987,8 @@ namespace XqWinTunTray
         {
             if (index >= 0 && index < Items.Count)
             {
-                try { Invalidate(GetItemRect(index, ItemBoundsPortion.Entire)); } catch { }
+                // 使用 LVM_REDRAWITEMS 通知 SysListView32 同步重绘整行所有子项，避免局部失效时漏画其他列。
+                try { RedrawItems(index, index, false); } catch { }
             }
         }
 
@@ -2009,22 +2010,8 @@ namespace XqWinTunTray
 
         protected override void OnDrawItem(DrawListViewItemEventArgs e)
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            float s = GdiHelper.GetDpiScale(this);
-            using (SolidBrush baseBg = new SolidBrush(_theme.Card)) g.FillRectangle(baseBg, e.Bounds);
-
-            bool selected = e.Item.Selected;
-            bool hovered = e.ItemIndex == _hoverIndex;
-            if (selected || hovered)
-            {
-                float mx = 4f * s;
-                float my = 2f * s;
-                RectangleF rowRect = new RectangleF(e.Bounds.Left + mx, e.Bounds.Top + my, Math.Max(4f, e.Bounds.Width - mx * 2f), Math.Max(4f, e.Bounds.Height - my * 2f));
-                using (GraphicsPath rp = GdiHelper.CreateRoundRect(rowRect, 6f * s))
-                using (SolidBrush br = new SolidBrush(selected ? _theme.ListSelected : _theme.ListHover))
-                    g.FillPath(br, rp);
-            }
+            // View.Details 模式下不在 OnDrawItem 中涂抹整行背景：悬停局部重绘时系统可能不重触发其他列的 OnDrawSubItem，
+            // 统一交由 OnDrawSubItem 按列裁剪绘制背景与文字，彻底杜绝鼠标移入时其他列文字消失。
         }
 
         protected override void OnDrawSubItem(DrawListViewSubItemEventArgs e)
@@ -2035,19 +2022,58 @@ namespace XqWinTunTray
             float s = GdiHelper.GetDpiScale(this);
             bool locked = e.Item.ForeColor == SystemColors.GrayText;
 
+            Rectangle fullBounds = e.Item.GetBounds(ItemBoundsPortion.Entire);
+            // WinForms View.Details 中 ColumnIndex == 0 的 e.Bounds 实际为整行宽度，必须收缩为第 0 列真实宽度，防止覆写后续列！
+            Rectangle cellBounds = e.Bounds;
+            if (e.ColumnIndex == 0 && Columns.Count > 1)
+            {
+                cellBounds = new Rectangle(e.Bounds.Left, e.Bounds.Top, Columns[0].Width, e.Bounds.Height);
+            }
+            else if (e.ColumnIndex == Columns.Count - 1 && fullBounds.Right > cellBounds.Right)
+            {
+                cellBounds = new Rectangle(cellBounds.Left, cellBounds.Top, fullBounds.Right - cellBounds.Left, cellBounds.Height);
+            }
+
+            System.Drawing.Drawing2D.GraphicsState savedState = g.Save();
+            try
+            {
+                g.SetClip(cellBounds);
+                using (SolidBrush baseBg = new SolidBrush(_theme.Card))
+                    g.FillRectangle(baseBg, cellBounds);
+                bool selected = e.Item.Selected;
+                bool hovered = e.ItemIndex == _hoverIndex;
+                if (selected || hovered)
+                {
+                    float mx = 4f * s;
+                    float my = 2f * s;
+                    RectangleF rowRect = new RectangleF(
+                        fullBounds.Left + mx,
+                        fullBounds.Top + my,
+                        Math.Max(4f, fullBounds.Width - mx * 2f),
+                        Math.Max(4f, fullBounds.Height - my * 2f));
+                    using (GraphicsPath rp = GdiHelper.CreateRoundRect(rowRect, 6f * s))
+                    using (SolidBrush br = new SolidBrush(selected ? _theme.ListSelected : _theme.ListHover))
+                        g.FillPath(br, rp);
+                }
+            }
+            finally
+            {
+                g.Restore(savedState);
+            }
+
             if (e.ColumnIndex == 0)
             {
-                int left = e.Bounds.Left + (int)Math.Round(12 * s);
+                int left = cellBounds.Left + (int)Math.Round(12 * s);
                 Bitmap icon = IconProvider != null ? IconProvider(e.Item) : null;
                 if (icon != null)
                 {
-                    int iconSize = Math.Min((int)Math.Round(20 * s), Math.Max((int)Math.Round(16 * s), e.Bounds.Height - (int)Math.Round(14 * s)));
-                    int top = e.Bounds.Top + (e.Bounds.Height - iconSize) / 2;
+                    int iconSize = Math.Min((int)Math.Round(20 * s), Math.Max((int)Math.Round(16 * s), cellBounds.Height - (int)Math.Round(14 * s)));
+                    int top = cellBounds.Top + (cellBounds.Height - iconSize) / 2;
                     g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                     g.DrawImage(icon, new Rectangle(left, top, iconSize, iconSize));
                     left += iconSize + (int)Math.Round(10 * s);
                 }
-                Rectangle textRect = new Rectangle(left, e.Bounds.Top, Math.Max(10, e.Bounds.Right - left - (int)Math.Round(8 * s)), e.Bounds.Height);
+                Rectangle textRect = new Rectangle(left, cellBounds.Top, Math.Max(10, cellBounds.Right - left - (int)Math.Round(8 * s)), cellBounds.Height);
                 Color fg = !Enabled ? _theme.TextMuted : (locked ? _theme.TextSecondary : _theme.TextPrimary);
                 TextRenderer.DrawText(g, e.SubItem.Text, Font, textRect, fg,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.PathEllipsis | TextFormatFlags.SingleLine);
@@ -3885,7 +3911,7 @@ namespace XqWinTunTray
                     string delayTxt = "-";
                     if (string.Equals(r.Mode, "direct", StringComparison.OrdinalIgnoreCase))
                     {
-                        nowNode = "直连 127.0.0.1:" + r.Port;
+                        nowNode = "混合端口 127.0.0.1:" + r.Port;
                     }
                     else if (!string.IsNullOrEmpty(r.Group) && _mihomoSnapshot != null)
                     {
@@ -3902,7 +3928,7 @@ namespace XqWinTunTray
                     ListViewItem item = new ListViewItem(r.Name);
                     item.Tag = r;
                     item.SubItems.Add(r.Port.ToString());
-                    item.SubItems.Add(string.Equals(r.Mode, "direct", StringComparison.OrdinalIgnoreCase) ? "直连" : (r.Group ?? "Mihomo"));
+                    item.SubItems.Add(string.Equals(r.Mode, "direct", StringComparison.OrdinalIgnoreCase) ? "混合端口" : (r.Group ?? "Mihomo"));
                     item.SubItems.Add(nowNode);
                     item.SubItems.Add(delayTxt);
                     item.SubItems.Add(string.IsNullOrEmpty(r.Region) ? "-" : r.Region);

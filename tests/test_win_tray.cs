@@ -251,7 +251,7 @@ internal static class TrayTests
     private static void CheckShellLaunch(string realScript)
     {
         bool rejected = false;
-        try { Program.BuildShellArguments("x.ps1", "JP"); } catch (ArgumentException) { rejected = true; }
+        try { Program.BuildShellArguments("x.ps1", "ZZ"); } catch (ArgumentException) { rejected = true; }
         Check(rejected, "Unsupported region accepted");
         bool badRouteRejected = false;
         try { Program.BuildShellArguments("x.ps1", "", "us; calc"); } catch (ArgumentException) { badRouteRejected = true; }
@@ -276,7 +276,12 @@ internal static class TrayTests
             // From a regional session: session markers, route and region variables must not leak.
             Check(RunShell(pwsh, stub, "US", "", true) == "ARGS|shell -US|||||", "US launch from a regional session");
             Check(RunShell(pwsh, stub, "SG", "", true) == "ARGS|shell -SG|||||", "SG launch from a regional session");
+            Check(RunShell(pwsh, stub, "JP", "", true) == "ARGS|shell -JP|||||", "JP launch from a regional session");
+            Check(RunShell(pwsh, stub, "UK", "", true) == "ARGS|shell -UK|||||", "UK launch from a regional session");
             Check(RunShell(pwsh, stub, "", "us", true) == "ARGS|shell -Route us|||||", "Route launch from a regional session");
+            bool badRegionRejected = false;
+            try { Program.BuildShellArguments(stub, "XX", ""); } catch (ArgumentException) { badRegionRejected = true; }
+            Check(badRegionRejected, "Unsupported region XX should be rejected");
             // Default launch from a plain tray keeps the inherited timezone (both "" and null region).
             Check(RunShell(pwsh, stub, "", "", false) == "ARGS|shell|||||UTC", "Default launch keeps inherited TZ");
             Check(RunShell(pwsh, stub, null, null, false) == "ARGS|shell|||||UTC", "Null-region default launch keeps inherited TZ");
@@ -334,13 +339,14 @@ internal static class TrayTests
         {
             string routesPath = Path.Combine(tmpDir, "routes.json");
             RoutesConfig defCfg = MihomoApiClient.LoadRoutesConfig(routesPath);
-            Check(defCfg.Routes.Count == 8 && defCfg.Routes[0].Name == "us" && defCfg.Routes[0].Port == 17001 && defCfg.Routes[0].Group == "美国出口",
+            Check(defCfg.Routes.Count == 8 && defCfg.Routes[0].Name == "us" && defCfg.Routes[0].Port == 17001 && defCfg.Routes[0].Group == "美国出口" &&
+                  defCfg.Routes[2].Region == "JP" && defCfg.Routes[5].Region == "UK" && defCfg.Routes[6].Region == "KR",
                   "Unexpected default routes config");
             defCfg.Routes[0].Name = "my-us";
-            defCfg.Routes[0].Region = "SG";
+            defCfg.Routes[0].Region = "DE";
             MihomoApiClient.SaveRoutesConfig(defCfg, routesPath);
             RoutesConfig loaded = MihomoApiClient.LoadRoutesConfig(routesPath);
-            Check(loaded.Routes[0].Name == "my-us" && loaded.Routes[0].Region == "SG",
+            Check(loaded.Routes[0].Name == "my-us" && loaded.Routes[0].Region == "DE" && loaded.Routes[2].Region == "JP",
                   "routes.json round-trip failed");
 
             // Slot merge & launcher sync

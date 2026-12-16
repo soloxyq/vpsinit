@@ -1,6 +1,6 @@
 ﻿#requires -Version 7.3
-# xq_wintun-tray-api: 2
-# (上一行供托盘确认脚本支持 shell -US/-SG/-Route；托盘与本脚本的调用约定变化时同步修改两处)
+# xq_wintun-tray-api: 3
+# (上一行供托盘确认脚本支持 shell 7国地区参数与 -Route；托盘与本脚本的调用约定变化时同步修改两处)
 # ProxiFyre 单终端进程树透明代理与多路路由控制函数 (Windows 11 原生，PowerShell 7.3+)
 # 用法:
 #   xq_wintun on                                             # 开启后台 ProxiFyreService 与右下角托盘 (不自动进入子会话)
@@ -8,7 +8,7 @@
 #   xq_wintun status                                         # 免提权查看驱动、服务、托盘、配置、多路路由与当前窗口状态
 #   xq_wintun ui                                             # 打开右下角托盘配置界面 (代理出口 + 多路路由 + 热重载)
 #   xq_wintun route [list|nodes|set|ping|alias|refresh|sync-pf] # 管理多端口可调路由 (Named Pipe / Clash API 免 UAC 热切换)
-#   xq_wintun shell [-Route <name>|-Port <port>] [-US|-SG|-NoRegion] [-NoEnv]
+#   xq_wintun shell [-Route <name>|-Port <port>] [-US|-SG|-JP|-HK|-DE|-UK|-KR|-NoRegion] [-NoEnv]
 #   xq_wintun run   [-Route <name>|-Port <port>] [-NoEnv] <cmd> [args...]
 #   xq_wintun start [-Route <name>|-Port <port>] [-NoEnv] <exe> [args...]
 
@@ -502,6 +502,18 @@ function Get-XqRoutesFilePath {
     return (Join-Path $env:LOCALAPPDATA "xq-wintun\routes.json")
 }
 
+# 7 国地区预设（单一数据源）：US/UK 在 Node 与 Windows Python 下均精准；JP/DE/KR 切当地时区并保持英文终端避免 CLI 报错非英文。
+$script:XqRegionOrder = @("US", "SG", "JP", "HK", "DE", "UK", "KR")
+$script:XqRegionSpecs = @{
+    US = [pscustomobject]@{ Zone = "Pacific Standard Time";   Tz = "PST8PDT";        Culture = "en-US"; UseLocalIfZoneMatch = $false }
+    SG = [pscustomobject]@{ Zone = "Singapore Standard Time"; Tz = "Asia/Singapore"; Culture = "zh-SG"; UseLocalIfZoneMatch = $true  }
+    JP = [pscustomobject]@{ Zone = "Tokyo Standard Time";     Tz = "Asia/Tokyo";     Culture = "en-US"; UseLocalIfZoneMatch = $false }
+    HK = [pscustomobject]@{ Zone = "China Standard Time";     Tz = "Asia/Hong_Kong"; Culture = "zh-HK"; UseLocalIfZoneMatch = $false }
+    DE = [pscustomobject]@{ Zone = "W. Europe Standard Time"; Tz = "Europe/Berlin";  Culture = "en-US"; UseLocalIfZoneMatch = $false }
+    UK = [pscustomobject]@{ Zone = "GMT Standard Time";       Tz = "Europe/London";  Culture = "en-GB"; UseLocalIfZoneMatch = $false }
+    KR = [pscustomobject]@{ Zone = "Korea Standard Time";     Tz = "Asia/Seoul";     Culture = "en-US"; UseLocalIfZoneMatch = $false }
+}
+
 function Get-XqDefaultRoutesConfig {
     return [pscustomobject]@{
         version    = 1
@@ -514,11 +526,11 @@ function Get-XqDefaultRoutesConfig {
         routes     = @(
             [pscustomobject]@{ name = "us";     port = 17001; mode = "mihomo"; group = "美国出口";   region = "US" }
             [pscustomobject]@{ name = "sg";     port = 17002; mode = "mihomo"; group = "新加坡出口"; region = "SG" }
-            [pscustomobject]@{ name = "jp";     port = 17003; mode = "mihomo"; group = "日本出口";   region = "" }
-            [pscustomobject]@{ name = "hk";     port = 17004; mode = "mihomo"; group = "香港出口";   region = "" }
-            [pscustomobject]@{ name = "de";     port = 17005; mode = "mihomo"; group = "德国出口";   region = "" }
-            [pscustomobject]@{ name = "uk";     port = 17006; mode = "mihomo"; group = "英国出口";   region = "" }
-            [pscustomobject]@{ name = "kr";     port = 17007; mode = "mihomo"; group = "韩国出口";   region = "" }
+            [pscustomobject]@{ name = "jp";     port = 17003; mode = "mihomo"; group = "日本出口";   region = "JP" }
+            [pscustomobject]@{ name = "hk";     port = 17004; mode = "mihomo"; group = "香港出口";   region = "HK" }
+            [pscustomobject]@{ name = "de";     port = 17005; mode = "mihomo"; group = "德国出口";   region = "DE" }
+            [pscustomobject]@{ name = "uk";     port = 17006; mode = "mihomo"; group = "英国出口";   region = "UK" }
+            [pscustomobject]@{ name = "kr";     port = 17007; mode = "mihomo"; group = "韩国出口";   region = "KR" }
             [pscustomobject]@{ name = "v2rayn"; port = 16880; mode = "direct"; group = "";           region = "" }
         )
     }
@@ -557,7 +569,7 @@ function Get-XqRoutesConfig {
             $mode = if ([string]::Equals([string]$r.mode, "direct", [System.StringComparison]::OrdinalIgnoreCase)) { "direct" } else { "mihomo" }
             $grp = if ($mode -eq "mihomo" -and -not [string]::IsNullOrWhiteSpace([string]$r.group)) { [string]$r.group } else { "" }
             $reg = ""
-            if ($r.region -and ([string]$r.region).ToUpperInvariant() -in @("US", "SG")) {
+            if ($r.region -and ([string]$r.region).ToUpperInvariant() -in $script:XqRegionOrder) {
                 $reg = ([string]$r.region).ToUpperInvariant()
             }
             $normRoutes.Add([pscustomobject]@{
@@ -1122,7 +1134,7 @@ function Enter-XqWinTunSubShell {
         [string]$ProxyHost,
         [int]$ProxyPort,
         [bool]$NoEnv,
-        [ValidateSet("", "US", "SG")][string]$Region = "",
+        [ValidateSet("", "US", "SG", "JP", "HK", "DE", "UK", "KR")][string]$Region = "",
         [string]$RouteName = "",
         [string]$NodeLabel = ""
     )
@@ -1140,16 +1152,11 @@ function Enter-XqWinTunSubShell {
 
     try {
         if ($Region) {
-            if ($Region -eq "US") {
-                $zone = "Pacific Standard Time"
-                $tzVal = "PST8PDT"
-                $culture = "en-US"
-            } else {
-                $zone = "Singapore Standard Time"
-                # Windows Python 和 Git 会误读 Asia/Singapore；本机已用新加坡时区时直接用系统值。
-                $tzVal = if ([TimeZoneInfo]::Local.Id -ne $zone) { "Asia/Singapore" } else { $null }
-                $culture = "zh-SG"
-            }
+            $spec = $script:XqRegionSpecs[$Region]
+            $zone = $spec.Zone
+            # Windows Python 和 Git 会误读带斜杠的 IANA 时区名；SG 本机已用新加坡时区时直接沿用系统值。
+            $tzVal = if ($spec.UseLocalIfZoneMatch -and [TimeZoneInfo]::Local.Id -eq $zone) { $null } else { $spec.Tz }
+            $culture = $spec.Culture
             $posixLocale = $culture.Replace("-", "_") + ".UTF-8"
             $overrides["TZ"] = $tzVal
             $overrides["LANG"] = $posixLocale
@@ -1181,8 +1188,8 @@ function Enter-XqWinTunSubShell {
 
 # 当处于 xq-tun-run 透明代理子进程树内时：按会话地区同步语言区域，并无损为提示符加上青色 [TUN]/[TUN:us]/[TUN:US] 前缀；服务未运行时改为红色 [-OFF]
 if ($env:XQ_WINTUN_ACTIVE -eq "1") {
-    if ($env:XQ_WINTUN_REGION -in "US", "SG") {
-        $xqCulture = if ($env:XQ_WINTUN_REGION -eq "US") { "en-US" } else { "zh-SG" }
+    if ($env:XQ_WINTUN_REGION -and $script:XqRegionSpecs.ContainsKey($env:XQ_WINTUN_REGION)) {
+        $xqCulture = $script:XqRegionSpecs[$env:XQ_WINTUN_REGION].Culture
         [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($xqCulture)
         [Globalization.CultureInfo]::CurrentUICulture = [Globalization.CultureInfo]::CurrentCulture
         Remove-Variable -Name xqCulture -ErrorAction SilentlyContinue
@@ -1422,7 +1429,7 @@ function Invoke-XqRouteSubcommand {
 
         "alias" {
             if ($SubArgs.Count -lt 3) {
-                Write-Host "[X] 用法: xq_wintun route alias <旧别名|端口> <新别名> [-Region US|SG|none]" -ForegroundColor Red
+                Write-Host "[X] 用法: xq_wintun route alias <旧别名|端口> <新别名> [-Region US|SG|JP|HK|DE|UK|KR|none]" -ForegroundColor Red
                 return
             }
             $oldKey = $SubArgs[1]
@@ -1437,11 +1444,11 @@ function Invoke-XqRouteSubcommand {
                 if ($SubArgs[$i] -ieq "-Region" -and ($i + 1) -lt $SubArgs.Count) {
                     $i++
                     $rv = $SubArgs[$i].ToUpperInvariant()
-                    if ($rv -in @("US", "SG")) { $newRegion = $rv; $setRegion = $true }
+                    if ($rv -in $script:XqRegionOrder) { $newRegion = $rv; $setRegion = $true }
                     elseif ($rv -in @("NONE", "NULL", "-")) { $newRegion = ""; $setRegion = $true }
-                    else { Write-Host "[X] -Region 仅支持 US、SG 或 none。" -ForegroundColor Red; return }
+                    else { Write-Host "[X] -Region 仅支持 US、SG、JP、HK、DE、UK、KR 或 none。" -ForegroundColor Red; return }
                 } else {
-                    Write-Host "[X] 用法: xq_wintun route alias <旧别名|端口> <新别名> [-Region US|SG|none]" -ForegroundColor Red
+                    Write-Host "[X] 用法: xq_wintun route alias <旧别名|端口> <新别名> [-Region US|SG|JP|HK|DE|UK|KR|none]" -ForegroundColor Red
                     return
                 }
             }
@@ -1575,15 +1582,16 @@ function xq_wintun {
                 $NoEnv = $true
             } elseif ($tok -ieq "-NoRegion") {
                 $NoRegion = $true
-            } elseif ($tok -ieq "-US" -or $tok -ieq "-SG") {
+            } elseif ($tok.StartsWith("-") -and $tok.Length -gt 1 -and $script:XqRegionSpecs.ContainsKey($tok.Substring(1).ToUpperInvariant())) {
+                $candReg = $tok.Substring(1).ToUpperInvariant()
                 if ($Region) {
-                    Write-Host "[X] -US 与 -SG 互斥，一次只能指定一个地区。" -ForegroundColor Red
+                    Write-Host "[X] -$Region 与 -$candReg 互斥，一次只能指定一个地区。" -ForegroundColor Red
                     return
                 }
-                $Region = $tok.Substring(1).ToUpperInvariant()
+                $Region = $candReg
             } elseif ($tok -ieq "-Route") {
                 if (($i + 1) -ge $args.Count -or [string]::IsNullOrWhiteSpace([string]$args[$i + 1])) {
-                    Write-Host "[X] -Route 缺少有效的路由别名。用法: xq_wintun shell [-Route <别名> | -Port <端口>] [-US | -SG | -NoRegion] [-NoEnv]" -ForegroundColor Red
+                    Write-Host "[X] -Route 缺少有效的路由别名。用法: xq_wintun shell [-Route <别名> | -Port <端口>] [-US|-SG|-JP|-HK|-DE|-UK|-KR|-NoRegion] [-NoEnv]" -ForegroundColor Red
                     return
                 }
                 if ($RouteName -or $RoutePort -gt 0) {
@@ -1594,7 +1602,7 @@ function xq_wintun {
                 $RouteName = ([string]$args[$i]).Trim()
             } elseif ($tok -ieq "-Port") {
                 if (($i + 1) -ge $args.Count) {
-                    Write-Host "[X] -Port 缺少端口号。用法: xq_wintun shell [-Route <别名> | -Port <端口>] [-US | -SG | -NoRegion] [-NoEnv]" -ForegroundColor Red
+                    Write-Host "[X] -Port 缺少端口号。用法: xq_wintun shell [-Route <别名> | -Port <端口>] [-US|-SG|-JP|-HK|-DE|-UK|-KR|-NoRegion] [-NoEnv]" -ForegroundColor Red
                     return
                 }
                 if ($RouteName -or $RoutePort -gt 0) {
@@ -1609,7 +1617,7 @@ function xq_wintun {
                 }
                 $RoutePort = $parsedPort
             } else {
-                Write-Host "[X] 用法: xq_wintun shell [-Route <别名> | -Port <端口>] [-US | -SG | -NoRegion] [-NoEnv]" -ForegroundColor Red
+                Write-Host "[X] 用法: xq_wintun shell [-Route <别名> | -Port <端口>] [-US|-SG|-JP|-HK|-DE|-UK|-KR|-NoRegion] [-NoEnv]" -ForegroundColor Red
                 return
             }
         }
@@ -2043,7 +2051,7 @@ Register-ArgumentCompleter -CommandName 'xq_wintun' -Native:$false -ScriptBlock 
                     } elseif ($rest.Count -eq 1 -and $rAct -eq 'ping') {
                         $candidates = @('all') + $routeNames
                     } elseif ($rAct -eq 'alias' -and $prevTok -ieq '-Region') {
-                        $candidates = @('US', 'SG', 'none')
+                        $candidates = @('US', 'SG', 'JP', 'HK', 'DE', 'UK', 'KR', 'none')
                     } elseif ($rAct -eq 'alias' -and $rest.Count -ge 3) {
                         if (-not ($rest | Where-Object { $_ -ieq '-Region' })) { $candidates = @('-Region') }
                     }
@@ -2055,11 +2063,12 @@ Register-ArgumentCompleter -CommandName 'xq_wintun' -Native:$false -ScriptBlock 
                 } elseif ($prevTok -ieq '-Port') {
                     $candidates = $routePorts
                 } else {
-                    $hasRegion   = [bool]($rest | Where-Object { $_ -ieq '-US' -or $_ -ieq '-SG' -or $_ -ieq '-NoRegion' })
+                    $regionFlags = @('-US', '-SG', '-JP', '-HK', '-DE', '-UK', '-KR')
+                    $hasRegion   = [bool]($rest | Where-Object { $t = $_; ($t -ieq '-NoRegion') -or ($regionFlags | Where-Object { $_ -ieq $t }) })
                     $hasNoEnv    = [bool]($rest | Where-Object { $_ -ieq '-NoEnv' })
                     $hasRouteSel = [bool]($rest | Where-Object { $_ -ieq '-Route' -or $_ -ieq '-Port' })
                     if (-not $hasRouteSel) { $candidates += '-Route', '-Port' }
-                    if (-not $hasRegion)   { $candidates += '-US', '-SG', '-NoRegion' }
+                    if (-not $hasRegion)   { $candidates += $regionFlags + @('-NoRegion') }
                     if (-not $hasNoEnv)    { $candidates += '-NoEnv' }
                 }
             }

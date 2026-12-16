@@ -225,6 +225,16 @@ namespace XqWinTunTray
             return File.Exists(fallback) ? fallback : null;
         }
 
+        public static readonly string[] SupportedRegions = new[] { "US", "SG", "JP", "HK", "DE", "UK", "KR" };
+
+        public static bool IsSupportedRegion(string region)
+        {
+            if (string.IsNullOrEmpty(region)) return false;
+            for (int i = 0; i < SupportedRegions.Length; i++)
+                if (string.Equals(SupportedRegions[i], region, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
         // 托盘只拼命令，地区/路由设置与启动前检查都由 xq_wintun shell 完成。
         public static string BuildShellArguments(string scriptPath, string region)
         {
@@ -234,7 +244,7 @@ namespace XqWinTunTray
         public static string BuildShellArguments(string scriptPath, string region, string routeName)
         {
             if (region == null) region = "";
-            if (region != "" && region != "US" && region != "SG")
+            if (region != "" && !IsSupportedRegion(region))
                 throw new ArgumentException("Unsupported region: " + region);
             if (routeName == null) routeName = "";
             if (routeName != "" && !MihomoApiClient.IsValidRouteName(routeName))
@@ -247,8 +257,8 @@ namespace XqWinTunTray
             return "-NoLogo -NoProfile -Command \"" + command + "\"";
         }
 
-        // 旧版脚本会静默忽略 -US/-SG/-Route，只接受带匹配标记的脚本。
-        public const string TrayApiMarker = "# xq_wintun-tray-api: 2";
+        // 旧版脚本会静默忽略 7 国地区参数或 -Route，只接受带匹配标记的脚本。
+        public const string TrayApiMarker = "# xq_wintun-tray-api: 3";
 
         public static bool IsControlScriptCompatible(string path)
         {
@@ -778,7 +788,7 @@ namespace XqWinTunTray
             }
             if (!Program.IsControlScriptCompatible(script))
             {
-                MessageBox.Show("控制脚本与托盘版本不匹配（旧版脚本不支持 -US/-SG/-Route）: " + script + "\n请重新运行 install.ps1，或从仓库复制最新的 xq_wintun.ps1 后重试。", "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("控制脚本与托盘版本不匹配（旧版脚本不支持 7 国地区参数或 -Route）: " + script + "\n请重新运行 install.ps1，或从仓库复制最新的 xq_wintun.ps1 后重试。", "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -2528,7 +2538,7 @@ namespace XqWinTunTray
             presetLbl.Margin = new Padding(0, 6, 10, 0);
             chipRow.Controls.Add(presetLbl);
             AddPresetChip(chipRow, "本机全局 · 3066", "127.0.0.1:3066");
-            AddPresetChip(chipRow, "本机规则 · 16789", "127.0.0.1:16789");
+            AddPresetChip(chipRow, "本机规则 · 7897", "127.0.0.1:7897");
             AddPresetChip(chipRow, "v2rayN 混合 · 16880", "127.0.0.1:16880");
             upBody.Controls.Add(chipRow, 0, 2);
 
@@ -2901,8 +2911,8 @@ namespace XqWinTunTray
             _routeRegionCombo.Width = 96;
             _routeRegionCombo.Margin = new Padding(0, 2, 0, 0);
             _routeRegionCombo.Items.Add("无");
-            _routeRegionCombo.Items.Add("US");
-            _routeRegionCombo.Items.Add("SG");
+            foreach (string reg in Program.SupportedRegions)
+                _routeRegionCombo.Items.Add(reg);
             _routeRegionCombo.SelectedIndex = 0;
             regRow.Controls.Add(_routeRegionCombo);
             raGrid.Controls.Add(regRow, 2, 1);
@@ -3927,9 +3937,19 @@ namespace XqWinTunTray
                 return;
             }
             _routeAliasBox.Text = r.Name;
-            if (string.Equals(r.Region, "US", StringComparison.OrdinalIgnoreCase)) _routeRegionCombo.SelectedIndex = 1;
-            else if (string.Equals(r.Region, "SG", StringComparison.OrdinalIgnoreCase)) _routeRegionCombo.SelectedIndex = 2;
-            else _routeRegionCombo.SelectedIndex = 0;
+            int regIdx = 0;
+            if (!string.IsNullOrEmpty(r.Region))
+            {
+                for (int i = 0; i < Program.SupportedRegions.Length; i++)
+                {
+                    if (string.Equals(r.Region, Program.SupportedRegions[i], StringComparison.OrdinalIgnoreCase))
+                    {
+                        regIdx = i + 1;
+                        break;
+                    }
+                }
+            }
+            _routeRegionCombo.SelectedIndex = regIdx;
 
             bool isMihomo = !string.Equals(r.Mode, "direct", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(r.Group);
             _selectedRouteCandidates.Clear();
@@ -4119,7 +4139,8 @@ namespace XqWinTunTray
                     return;
                 }
             }
-            string selReg = _routeRegionCombo.SelectedIndex == 1 ? "US" : (_routeRegionCombo.SelectedIndex == 2 ? "SG" : "");
+            int selIdx = _routeRegionCombo.SelectedIndex;
+            string selReg = (selIdx >= 1 && selIdx <= Program.SupportedRegions.Length) ? Program.SupportedRegions[selIdx - 1] : "";
             r.Name = newAlias;
             r.Region = selReg;
             try
@@ -6643,11 +6664,11 @@ try {
             RoutesConfig cfg = new RoutesConfig();
             cfg.Routes.Add(new RouteEntry { Name = "us",     Port = 17001, Mode = "mihomo", Group = "美国出口",   Region = "US" });
             cfg.Routes.Add(new RouteEntry { Name = "sg",     Port = 17002, Mode = "mihomo", Group = "新加坡出口", Region = "SG" });
-            cfg.Routes.Add(new RouteEntry { Name = "jp",     Port = 17003, Mode = "mihomo", Group = "日本出口",   Region = "" });
-            cfg.Routes.Add(new RouteEntry { Name = "hk",     Port = 17004, Mode = "mihomo", Group = "香港出口",   Region = "" });
-            cfg.Routes.Add(new RouteEntry { Name = "de",     Port = 17005, Mode = "mihomo", Group = "德国出口",   Region = "" });
-            cfg.Routes.Add(new RouteEntry { Name = "uk",     Port = 17006, Mode = "mihomo", Group = "英国出口",   Region = "" });
-            cfg.Routes.Add(new RouteEntry { Name = "kr",     Port = 17007, Mode = "mihomo", Group = "韩国出口",   Region = "" });
+            cfg.Routes.Add(new RouteEntry { Name = "jp",     Port = 17003, Mode = "mihomo", Group = "日本出口",   Region = "JP" });
+            cfg.Routes.Add(new RouteEntry { Name = "hk",     Port = 17004, Mode = "mihomo", Group = "香港出口",   Region = "HK" });
+            cfg.Routes.Add(new RouteEntry { Name = "de",     Port = 17005, Mode = "mihomo", Group = "德国出口",   Region = "DE" });
+            cfg.Routes.Add(new RouteEntry { Name = "uk",     Port = 17006, Mode = "mihomo", Group = "英国出口",   Region = "UK" });
+            cfg.Routes.Add(new RouteEntry { Name = "kr",     Port = 17007, Mode = "mihomo", Group = "韩国出口",   Region = "KR" });
             cfg.Routes.Add(new RouteEntry { Name = "v2rayn", Port = 16880, Mode = "direct", Group = "",           Region = "" });
             return cfg;
         }
@@ -6696,7 +6717,7 @@ try {
                         if (r.ContainsKey("region") && r["region"] is string)
                         {
                             string up = ((string)r["region"]).Trim().ToUpperInvariant();
-                            if (up == "US" || up == "SG") reg = up;
+                            if (Program.IsSupportedRegion(up)) reg = up;
                         }
                         cfg.Routes.Add(new RouteEntry { Name = name.Trim(), Port = port, Mode = mode, Group = grp, Region = reg });
                     }

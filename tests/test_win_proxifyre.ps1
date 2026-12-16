@@ -267,10 +267,28 @@ class Args {
                     throw "Unexpected Singapore session: $sg"
                 }
                 Assert-XqParentEnv
-                Write-Output 'PASS regional shells, child pwsh inheritance, prompt tags and -NoEnv'
+
+                # Verify all 5 additional country regions (JP/DE/KR keep en-US terminal language; HK uses zh-HK; UK uses en-GB)
+                foreach ($rc in @(
+                    @{ Code='JP'; Tz='Asia/Tokyo';     Loc='en_US.UTF-8'; Cul='en-US' },
+                    @{ Code='HK'; Tz='Asia/Hong_Kong'; Loc='zh_HK.UTF-8'; Cul='zh-HK' },
+                    @{ Code='DE'; Tz='Europe/Berlin';  Loc='en_US.UTF-8'; Cul='en-US' },
+                    @{ Code='UK'; Tz='Europe/London';  Loc='en_GB.UTF-8'; Cul='en-GB' },
+                    @{ Code='KR'; Tz='Asia/Seoul';     Loc='en_US.UTF-8'; Cul='en-US' }
+                )) {
+                    $resR = xq_wintun shell ("-$($rc.Code)") 6>$null
+                    $want = "RESULT|1|$($rc.Code)|$($rc.Tz)|test-parent|$($rc.Loc)|$($rc.Loc)|$($rc.Loc)|$($rc.Cul)|$($rc.Cul)"
+                    if ($resR -notcontains $want -or $resR -notcontains "CHILD|$($rc.Cul)|$($rc.Cul)" -or ($resR -join "`n") -notmatch "\[TUN:$($rc.Code)\]") {
+                        throw "Unexpected $($rc.Code) session: $resR (expected $want)"
+                    }
+                    Assert-XqParentEnv
+                }
+                Write-Output 'PASS regional shells (7 countries), child pwsh inheritance, prompt tags and -NoEnv'
 
                 $conflict = xq_wintun shell -US -SG 6>&1 | Out-String
                 if ($conflict -notmatch '\[X\]' -or $conflict -match 'RESULT') { throw 'Conflicting regions accepted' }
+                $conflict2 = xq_wintun shell -JP -DE 6>&1 | Out-String
+                if ($conflict2 -notmatch '\[X\]' -or $conflict2 -match 'RESULT') { throw 'Conflicting JP/DE regions accepted' }
                 $env:XQ_WINTUN_ACTIVE = '1'
                 $nested = xq_wintun shell -US 6>&1 | Out-String
                 if ($nested -notmatch 'exit' -or $nested -match 'RESULT') { throw 'Unexpected nested shell' }
@@ -1028,8 +1046,11 @@ class Probe {
         if (((Get-XqCompletions "xq_wintun 'shell' '-US' ") -join ',') -cne '-Route,-Port,-NoEnv') {
             throw 'Quoted region argument failed mutual-exclusion filtering'
         }
-        if (((Get-XqCompletions 'xq_wintun shell ') -join ',') -cne '-Route,-Port,-US,-SG,-NoRegion,-NoEnv') {
+        if (((Get-XqCompletions 'xq_wintun shell ') -join ',') -cne '-Route,-Port,-US,-SG,-JP,-HK,-DE,-UK,-KR,-NoRegion,-NoEnv') {
             throw 'Unexpected shell completions'
+        }
+        if (((Get-XqCompletions 'xq_wintun route alias us my-us -Region ') -join ',') -cne 'US,SG,JP,HK,DE,UK,KR,none') {
+            throw 'Unexpected route alias -Region completions'
         }
         if (((Get-XqCompletions 'xq_wintun shell -Route ') -join ',') -cne 'us,sg,jp,hk,de,uk,kr,v2rayn') {
             throw 'Route alias completion after shell -Route failed'

@@ -189,54 +189,44 @@ foreach ($pkg in @($WinpkMsi, $ProxiFyreMsi)) {
     }
 }
 
-Write-Host "=== 3. 编译驻留启动壳与状态托盘，部署控制脚本 xq_wintun.ps1 ===" -ForegroundColor Cyan
-New-Item -ItemType Directory -Force -Path $launcherDir | Out-Null
-$trayExe     = Join-Path $launcherDir "xq-tun-tray.exe"
-$csSource    = Join-Path $PSScriptRoot "xq-tun-run.cs"
-$traySource  = Join-Path $PSScriptRoot "xq-tun-tray.cs"
+Write-Host "=== 3. 暂存编译驻留启动壳与状态托盘 ===" -ForegroundColor Cyan
+New-Item -ItemType Directory -Force -Path $launcherDir -ErrorAction Stop | Out-Null
+$trayExe       = Join-Path $launcherDir "xq-tun-tray.exe"
+$csSource      = Join-Path $PSScriptRoot "xq-tun-run.cs"
+$traySource    = Join-Path $PSScriptRoot "xq-tun-tray.cs"
+$sourceScript  = Join-Path $PSScriptRoot "xq_wintun.ps1"
+$controlScript = Join-Path $launcherDir "xq_wintun.ps1"
 
-# 编译启动壳失败时无需退出旧托盘。只关闭本次要更新的当前会话托盘。
-& $cscPath /nologo /target:exe /optimize+ /out:$launcherExe $csSource
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $launcherExe)) {
-    throw "编译 xq-tun-run.exe 失败 (exit code $LASTEXITCODE)"
-}
-Write-Host "  [PASS] 已生成: $launcherExe"
-if (Test-Path -LiteralPath $routeLauncherDir -PathType Container) {
-    $slotExes = @(Get-ChildItem -LiteralPath $routeLauncherDir -Filter 'xq-tun-run-*.exe' -File -ErrorAction SilentlyContinue)
-    foreach ($slotExe in $slotExes) {
-        Copy-Item -LiteralPath $launcherExe -Destination $slotExe.FullName -Force
-    }
-    if ($slotExes.Count -gt 0) {
-        Write-Host ("  [PASS] 已同步更新 {0} 个路由槽位启动壳副本" -f $slotExes.Count)
-    }
-}
-
-$oldTray = @(Get-XqSessionProcess -Name 'xq-tun-tray')
-$installed = $false
+# 先在暂存目录完成编译，待 UAC 提权安装全部成功后再原子替换线上文件；
+# 这样无论编译报错、取消 UAC 还是 MSI/重载失败，都不会留下半升级状态。
+$stageDir      = Join-Path $launcherDir (".stage-" + [guid]::NewGuid().ToString('N'))
+$stageLauncher = Join-Path $stageDir "xq-tun-run.exe"
+$stageTray     = Join-Path $stageDir "xq-tun-tray.exe"
+$oldTray       = @()
+$installed     = $false
 try {
-    foreach ($tray in $oldTray) {
-        Stop-Process -InputObject $tray -Force
-        if (-not $tray.WaitForExit(3000)) { throw "等待旧托盘退出超时" }
+    New-Item -ItemType Directory -Force -Path $stageDir -ErrorAction Stop | Out-Null
+
+    & $cscPath /nologo /target:exe /optimize+ /out:$stageLauncher $csSource
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stageLauncher)) {
+        throw "编译 xq-tun-run.exe 失败 (exit code $LASTEXITCODE)"
     }
+    Write-Host "  [PASS] 启动壳编译通过（已暂存，待提权成功后部署）"
 
     & $cscPath /nologo /target:winexe /optimize+ `
         /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /r:System.Web.Extensions.dll `
-        /out:$trayExe $traySource
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $trayExe)) {
+        /out:$stageTray $traySource
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stageTray)) {
         throw "编译 xq-tun-tray.exe 失败 (exit code $LASTEXITCODE)"
     }
-    Write-Host "  [PASS] 已生成: $trayExe"
+    Write-Host "  [PASS] 状态托盘编译通过（已暂存，待提权成功后部署）"
 
-    # 托盘的终端菜单要加载这份脚本，必须和刚编译的托盘同步更新。
-    $sourceScript  = Join-Path $PSScriptRoot "xq_wintun.ps1"
-    $controlScript = Join-Path $launcherDir "xq_wintun.ps1"
-    if ((Test-Path -LiteralPath $controlScript) -and
-        (Get-FileHash -LiteralPath $controlScript).Hash -ne (Get-FileHash -LiteralPath $sourceScript).Hash) {
-        Copy-Item -LiteralPath $controlScript -Destination "$controlScript.bak" -Force
-        Write-Host "  [INFO] 原控制脚本与仓库版本不同，已备份到: $controlScript.bak"
+    # 仅关闭本次要更新的当前会话托盘，避免提权期间 MSI/重载服务触发旧托盘误告警；若取消 UAC 或失败将在 finally 中恢复原托盘。
+    $oldTray = @(Get-XqSessionProcess -Name 'xq-tun-tray')
+    foreach ($tray in $oldTray) {
+        Stop-Process -InputObject $tray -Force -ErrorAction Stop
+        if (-not $tray.WaitForExit(3000)) { throw "等待旧托盘退出超时" }
     }
-    Copy-Item -LiteralPath $sourceScript -Destination $controlScript -Force
-    Write-Host "  [PASS] 已部署: $controlScript"
 
     Write-Host "=== 4. 执行提权安装 ===" -ForegroundColor Cyan
     $adminScript = Join-Path $PSScriptRoot 'install-admin.ps1'
@@ -273,8 +263,36 @@ try {
             Remove-Item -LiteralPath $errorFile -Force -ErrorAction SilentlyContinue
         }
     }
+
+    Write-Host "=== 5. 提交部署启动壳、托盘与控制脚本 ===" -ForegroundColor Cyan
+    Move-Item -LiteralPath $stageLauncher -Destination $launcherExe -Force -ErrorAction Stop
+    Write-Host "  [PASS] 已部署: $launcherExe"
+    if (Test-Path -LiteralPath $routeLauncherDir -PathType Container) {
+        $slotExes = @(Get-ChildItem -LiteralPath $routeLauncherDir -Filter 'xq-tun-run-*.exe' -File -ErrorAction SilentlyContinue)
+        foreach ($slotExe in $slotExes) {
+            Copy-Item -LiteralPath $launcherExe -Destination $slotExe.FullName -Force -ErrorAction Stop
+        }
+        if ($slotExes.Count -gt 0) {
+            Write-Host ("  [PASS] 已同步更新 {0} 个路由槽位启动壳副本" -f $slotExes.Count)
+        }
+    }
+
+    Move-Item -LiteralPath $stageTray -Destination $trayExe -Force -ErrorAction Stop
+    Write-Host "  [PASS] 已部署: $trayExe"
+
+    # 托盘的终端菜单要加载这份脚本，必须和刚编译的托盘同步更新。
+    if ((Test-Path -LiteralPath $controlScript) -and
+        (Get-FileHash -LiteralPath $controlScript).Hash -ne (Get-FileHash -LiteralPath $sourceScript).Hash) {
+        Copy-Item -LiteralPath $controlScript -Destination "$controlScript.bak" -Force -ErrorAction Stop
+        Write-Host "  [INFO] 原控制脚本与仓库版本不同，已备份到: $controlScript.bak"
+    }
+    Copy-Item -LiteralPath $sourceScript -Destination $controlScript -Force -ErrorAction Stop
+    Write-Host "  [PASS] 已部署: $controlScript"
     $installed = $true
 } finally {
+    if (Test-Path -LiteralPath $stageDir) {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     if ($installed -or $oldTray.Count) {
         try { Start-XqTrayIfAvailable }
         catch { Write-Warning "未能恢复托盘。可在服务运行后执行 xq_wintun tray。$($_.Exception.Message)" }

@@ -53,9 +53,12 @@ function Start-Process($FilePath, $ArgumentList, $Verb, $WindowStyle, [switch]$W
         }
     }
     if ($FilePath -ne 'msiexec.exe') { throw "Unexpected process $FilePath" }
-    # The elevated helper starts in System32, so a relative package path would point there.
+    # The elevated helper starts in System32 and must install from its own admin-only staging copy under ProgramFiles.
     if ($ArgumentList -notmatch '^/i "([^"]+)"' -or -not [IO.Path]::IsPathFullyQualified($Matches[1])) {
         throw "Relative MSI path: $ArgumentList"
+    }
+    if (-not $Matches[1].StartsWith($env:ProgramFiles, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "MSI was not copied to admin staging under ProgramFiles: $($Matches[1])"
     }
     if ($ArgumentList -match 'ProxiFyre-') {
         $events.Add('MSI')
@@ -70,14 +73,26 @@ function Invoke-WebRequest($Uri, $OutFile, $Proxy) {
     if ($Proxy -ne "socks5://$($sim.Host):$($sim.Port)") { throw "Wrong download proxy $Proxy" }
     [IO.File]::WriteAllBytes($OutFile, [byte[]]::new($pkg.Bytes))
 }
+$msiHashes = @{
+    'Windows.Packet.Filter.3.6.2.1.x64.msi' = '9c388c0b7f189f7fa98720bae2caecf7d64f30910838b80b438ecf8956b8502c'
+    'ProxiFyre-2.10.0-win-x64.msi'          = '8e161a37c492cdaf6ccdacc41f7fe1f818a3e3037f65c39d1842a792cd6e7a31'
+}
 function Get-FileHash($LiteralPath, $Algorithm) {
-    if ($LiteralPath -match '\.msi(\.part)?$') { return @{Hash=$pkg.Sha256} }
+    if ($LiteralPath -match '\.msi(\.part)?$') {
+        if ($sim.TamperMsiHash) { return @{Hash=('0' * 64)} }
+        $leaf = [IO.Path]::GetFileName($LiteralPath) -replace '\.part$', ''
+        if ($msiHashes.ContainsKey($leaf)) { return @{Hash=$msiHashes[$leaf]} }
+        if ($pkg) { return @{Hash=$pkg.Sha256} }
+    }
     Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath
 }
 function Get-AuthenticodeSignature([string]$FilePath, [string]$LiteralPath) {
     # Like the real cmdlet, -FilePath takes wildcards: a path they do not match gives no result and no error.
     $path = if ($LiteralPath) { $LiteralPath } else { @(Resolve-Path -Path $FilePath -ErrorAction SilentlyContinue)[0].ProviderPath }
-    if ($path -and [IO.File]::Exists($path)) { @{Status='Valid'} }
+    if ($path -and [IO.File]::Exists($path)) {
+        if ($sim.InvalidMsiSig) { return @{Status='NotSigned'} }
+        @{Status='Valid'}
+    }
 }
 function Get-ItemProperty { @{Release=533509} }
 function Get-Item($LiteralPath) {
@@ -320,11 +335,18 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Go); $i++) { Start-Sleep -
 '@)
     $state = [hashtable]::Synchronized(@{})
     $helper = [powershell]::Create().AddScript({
-        param($Admin, $Config, $State, $Hash, $Launcher, $StandIn, $Go)
+        param($Admin, $Config, $State, $Hash, $Launcher, $StandIn, $Go, $WinpkMsiPath, $PfMsiPath)
         function Get-Service { }
         function Start-Service { throw 'Unexpected Start-Service' }
         function Restart-Service { throw 'Unexpected Restart-Service' }
         function Stop-Service { throw 'Unexpected Stop-Service' }
+        function Get-FileHash($LiteralPath, $Algorithm) {
+            $leaf = [IO.Path]::GetFileName($LiteralPath)
+            if ($leaf -eq 'Windows.Packet.Filter.3.6.2.1.x64.msi') { return @{Hash='9c388c0b7f189f7fa98720bae2caecf7d64f30910838b80b438ecf8956b8502c'} }
+            if ($leaf -eq 'ProxiFyre-2.10.0-win-x64.msi') { return @{Hash='8e161a37c492cdaf6ccdacc41f7fe1f818a3e3037f65c39d1842a792cd6e7a31'} }
+            Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath
+        }
+        function Get-AuthenticodeSignature([string]$LiteralPath) { @{Status='Valid'} }
         function Start-Process($FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThru) {
             if (-not $PassThru) { throw "Start-Process without -PassThru: $FilePath" }
             if ($ArgumentList -notmatch 'ProxiFyre-') { return [pscustomobject]@{ExitCode=0} }
@@ -335,11 +357,13 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Go); $i++) { Start-Sleep -
             if ($Wait) { while (-not $msi.HasExited) { Start-Sleep -Milliseconds 20 } }
             $msi
         }
-        & $Admin -WinpkPath 'C:\packages\winpk.msi' -PfPath 'C:\packages\ProxiFyre-2.10.0-win-x64.msi' `
+        & $Admin -WinpkPath $WinpkMsiPath -PfPath $PfMsiPath `
             -LauncherPath $Launcher -Endpoint 'proxy.test:16789' -OriginalHash $Hash
     }).AddParameters(@{
         Admin = (Join-Path $root 'install-admin.ps1'); Config = $config; State = $state
         Hash = (Get-FileHash -LiteralPath $config).Hash; Launcher = $exe; StandIn = $standIn; Go = $go
+        WinpkMsiPath = (Join-Path $cache 'Windows.Packet.Filter.3.6.2.1.x64.msi')
+        PfMsiPath = (Join-Path $cache 'ProxiFyre-2.10.0-win-x64.msi')
     })
     try {
         $run = $helper.BeginInvoke()
@@ -366,6 +390,29 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Go); $i++) { Start-Sleep -
     }
     if ([IO.File]::ReadAllText($config) -cne $custom) { throw 'Ctrl+C during the MSI lost settings' }
     Write-Output 'PASS preserve custom endpoint and download proxy, launcher in use, missing launcher, script backup, option conflicts, relative cache and MSI recovery after failure and Ctrl+C'
+
+    # Elevated MSI re-verification: tampering with cached MSI hash, length or Authenticode signature before elevation must block msiexec.
+    $sim.TamperMsiHash = $true
+    Invoke-XqAdmin 'elevated tampered MSI hash' @{} '' '提权复验失败'
+    $sim.TamperMsiHash = $false
+    $pfCacheMsi = Join-Path $cache 'ProxiFyre-2.10.0-win-x64.msi'
+    $savedPfMsiBytes = [IO.File]::ReadAllBytes($pfCacheMsi)
+    try {
+        [IO.File]::WriteAllBytes($pfCacheMsi, [byte[]](1, 2, 3))
+        Invoke-XqAdmin 'elevated tampered MSI length' @{} '' '提权复验失败'
+    } finally {
+        [IO.File]::WriteAllBytes($pfCacheMsi, $savedPfMsiBytes)
+    }
+    # Force WinpkFilter install branch ($needWinpk=$true because Get-Service mock returns null for NDISRD) with invalid Authenticode signature
+    $sim.InvalidMsiSig = $true
+    try {
+        Invoke-XqAdmin 'elevated invalid WinpkFilter signature' @{} '' '数字签名无效'
+    } finally {
+        $sim.InvalidMsiSig = $false
+    }
+    if (Get-ChildItem -LiteralPath $env:ProgramFiles -Filter 'xq-wintun-msi-stage-*' -ErrorAction SilentlyContinue) {
+        throw 'Admin MSI staging directory was left behind'
+    }
 
     [IO.File]::WriteAllText((Join-Path $pfDir 'ProxiFyre.exe'), '')
     $before = [IO.File]::GetLastWriteTimeUtc($config)
@@ -432,15 +479,27 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Quit); $i++) { Start-Sleep
     }
     Write-Output 'PASS bracketed cache folder, refusal while another elevated install runs, abandoned install lock'
 
+    $trayDeployed = Join-Path $env:LOCALAPPDATA 'xq-wintun\xq-tun-tray.exe'
+    [IO.File]::WriteAllText($deployed, 'pre-uac-script')
+    [IO.File]::WriteAllText($slotExe, 'pre-uac-slot')
+    $preExeHash = (Get-FileHash -LiteralPath $exe).Hash
+    $preTrayHash = (Get-FileHash -LiteralPath $trayDeployed).Hash
     $sim.SaveDuringInstall = $true
     Test-XqInstall 'concurrent save, keep config' @{} 'Probe,StopTray,Tray' '预检后'
+    if ([IO.File]::ReadAllText($deployed) -cne 'pre-uac-script' -or [IO.File]::ReadAllText($slotExe) -cne 'pre-uac-slot' -or
+        (Get-FileHash -LiteralPath $exe).Hash -ne $preExeHash -or (Get-FileHash -LiteralPath $trayDeployed).Hash -ne $preTrayHash) {
+        throw 'Failed/cancelled elevation left half-upgraded launcher, tray or control script on disk'
+    }
+    if (Get-ChildItem -LiteralPath (Split-Path -Parent $exe) -Filter '.stage-*' -ErrorAction SilentlyContinue) {
+        throw 'Temporary staging directory left behind after failed elevation'
+    }
     $sim.Host = '127.0.0.1'
     Test-XqInstall 'concurrent save' @{ResetConfig=$true; ProxyPort=16789} 'Probe,StopTray,Tray' '预检后'
     if ([IO.File]::ReadAllText($config) -cne "$custom  " -or [IO.File]::ReadAllText("$config.bak") -ne 'prior backup') {
         throw 'Install overwrote a concurrent save'
     }
     $sim.SaveDuringInstall = $false
-    Write-Output 'PASS scripts-only update and changed config between preflight and elevation'
+    Write-Output 'PASS scripts-only update, admin MSI re-verification, atomic post-UAC commit and changed config between preflight and elevation'
 
     [IO.File]::WriteAllText($config, 'broken JSON')
     Test-XqInstall 'broken' @{} '' '-ResetConfig'

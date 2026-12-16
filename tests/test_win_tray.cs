@@ -245,6 +245,37 @@ internal static class TrayTests
         Check(!ConfigHelper.EvaluateUnexpectedStopState(false, false, false, 1, 2, false, out latched, out alert) &&
               !latched && !alert,
               "Already-stopped service at startup must not trigger crash latch");
+        // Expected-stop notice must NOT be cleared while service is still running (e.g., while user reviews xq_wintun off UAC prompt)
+        Check(!ConfigHelper.ShouldClearExpectedStop(true, true),
+              "ShouldClearExpectedStop must stay false when service was already running");
+        Check(ConfigHelper.ShouldClearExpectedStop(false, true),
+              "ShouldClearExpectedStop must return true only when service transitions from stopped to running");
+        Check(!ConfigHelper.ShouldClearExpectedStop(true, false) && !ConfigHelper.ShouldClearExpectedStop(false, false),
+              "ShouldClearExpectedStop must stay false while service is stopped");
+
+        // HTTP status parsing for egress probe
+        int httpStatus;
+        string httpBody;
+        Check(ConfigHelper.TryParseHttpResponseBody("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nip=1.2.3.4\nloc=US\n", out httpStatus, out httpBody) &&
+              httpStatus == 200 && httpBody.IndexOf("ip=1.2.3.4", StringComparison.Ordinal) >= 0,
+              "Valid HTTP 200 trace must parse");
+        Check(!ConfigHelper.TryParseHttpResponseBody("HTTP/1.1 502 Bad Gateway\r\n\r\nip=1.2.3.4", out httpStatus, out httpBody) &&
+              httpStatus == 502,
+              "HTTP 502 must be rejected even if body contains ip=");
+        Check(!ConfigHelper.TryParseHttpResponseBody("HTTP/1.1 403 Forbidden\r\n\r\nAccess denied", out httpStatus, out httpBody) &&
+              httpStatus == 403,
+              "HTTP 403 must be rejected");
+        Check(!ConfigHelper.TryParseHttpResponseBody("garbage without headers", out httpStatus, out httpBody) &&
+              httpStatus == 0,
+              "Malformed HTTP response without headers must be rejected");
+        // ParseCloudflareTrace must reject non-IP HTML/portal pages even when HTTP 200
+        string parsedIp, parsedLoc;
+        ConfigHelper.ParseCloudflareTrace("<!DOCTYPE html><html><body>Login</body></html>", out parsedIp, out parsedLoc);
+        Check(parsedIp == null, "ParseCloudflareTrace must reject HTML portal body");
+        ConfigHelper.ParseCloudflareTrace("ip=not-an-ip\nloc=US\n", out parsedIp, out parsedLoc);
+        Check(parsedIp == null, "ParseCloudflareTrace must reject invalid ip= value");
+        ConfigHelper.ParseCloudflareTrace("ip=203.0.113.9\nloc=JP\n", out parsedIp, out parsedLoc);
+        Check(parsedIp == "203.0.113.9" && parsedLoc == "JP", "ParseCloudflareTrace must accept valid IPv4 trace");
     }
 
     // Run the exact command line the tray builds against a stub control script.
@@ -349,6 +380,30 @@ internal static class TrayTests
             RoutesConfig loaded = MihomoApiClient.LoadRoutesConfig(routesPath);
             Check(loaded.Routes[0].Name == "my-us" && loaded.Routes[0].Region == "DE" && loaded.Routes[2].Region == "JP" && loaded.DefaultRoute == "my-us",
                   "routes.json round-trip failed");
+
+            // TryLoadRoutesConfig strict structural validation (never silently swallow corrupt/invalid structure)
+            string[] badRouteDocs = new[] {
+                "{ broken json",
+                "[1, 2, 3]",
+                "{\"version\":1}",
+                "{\"version\":1,\"routes\":[]}",
+                "{\"version\":1,\"routes\":[{\"name\":\"us\",\"port\":17001},{\"name\":\"US\",\"port\":17002}]}",
+                "{\"version\":1,\"routes\":[{\"name\":\"us\",\"port\":17001},{\"name\":\"sg\",\"port\":17001}]}",
+                "{\"version\":1,\"routes\":[{\"name\":\"bad;name\",\"port\":17001}]}",
+                "{\"version\":1,\"routes\":[{\"name\":\"us\",\"port\":99999}]}"
+            };
+            for (int bi = 0; bi < badRouteDocs.Length; bi++)
+            {
+                string badPath = Path.Combine(tmpDir, "bad-routes-" + bi + ".json");
+                File.WriteAllText(badPath, badRouteDocs[bi], Encoding.UTF8);
+                RoutesConfig badCfg;
+                string badErr;
+                Check(!MihomoApiClient.TryLoadRoutesConfig(badPath, out badCfg, out badErr) && !string.IsNullOrEmpty(badErr),
+                      "TryLoadRoutesConfig must reject malformed/invalid routes.json case " + bi);
+            }
+
+            // Elevated script hash-pinning & .bak verification executed under real Windows PowerShell 5.1 (-EncodedCommand)
+            CheckElevatedHashPinnedWriteScript(tmpDir);
 
             // Slot merge & launcher sync
             string baseExe = Path.Combine(tmpDir, "xq-tun-run.exe");
@@ -663,6 +718,70 @@ internal static class TrayTests
         finally
         {
             Directory.Delete(tmpDir, true);
+        }
+    }
+
+    private static void CheckElevatedHashPinnedWriteScript(string tmpDir)
+    {
+        // Include ASCII single quote and all Unicode curly single quotes (U+2018-U+201B) in path to verify safe PowerShell quoting.
+        string quotedDir = Path.Combine(tmpDir, "O'Brien \u2018a\u2019 \u201ab\u201b");
+        Directory.CreateDirectory(quotedDir);
+        string destPath = Path.Combine(quotedDir, "app-config.json");
+        string stagedPath = Path.Combine(quotedDir, "staged.json");
+        string errPath = Path.Combine(quotedDir, "elev.err");
+        byte[] origBytes = new UTF8Encoding(false).GetBytes("{\"orig\":1}");
+        byte[] newBytes = new UTF8Encoding(false).GetBytes("{\"updated\":2}");
+        File.WriteAllBytes(destPath, origBytes);
+        File.WriteAllBytes(stagedPath, newBytes);
+        string origHash = ConfigHelper.ComputeSha256Hex(origBytes);
+        string newHash = ConfigHelper.ComputeSha256Hex(newBytes);
+
+        // 1. Tampered staged payload must be rejected before writing dest or creating .bak
+        File.WriteAllBytes(stagedPath, new UTF8Encoding(false).GetBytes("{\"tampered\":9}"));
+        string tamperScript = ConfigHelper.BuildSyncRoutesScript(stagedPath, destPath, errPath, origHash, newHash);
+        int code1 = RunWinPsEncoded(tamperScript);
+        Check(code1 != 0 && File.Exists(errPath) && File.ReadAllText(errPath, Encoding.UTF8).IndexOf("SHA-256", StringComparison.Ordinal) >= 0,
+              "Tampered staged JSON was not rejected by elevated script");
+        Check(File.ReadAllText(destPath, Encoding.UTF8) == "{\"orig\":1}" && !File.Exists(destPath + ".bak"),
+              "Tampered staged JSON modified dest or bak");
+
+        // 2. Concurrent disk modification must be rejected without overwriting dest
+        File.WriteAllBytes(stagedPath, newBytes);
+        File.WriteAllText(destPath, "{\"concurrent\":3}", new UTF8Encoding(false));
+        if (File.Exists(errPath)) File.Delete(errPath);
+        string conflictScript = ConfigHelper.BuildSaveAndReloadScript(stagedPath, destPath, errPath, origHash, newHash);
+        int code2 = RunWinPsEncoded(conflictScript);
+        Check(code2 != 0 && File.Exists(errPath) && File.ReadAllText(errPath, Encoding.UTF8).IndexOf("已被其他程序修改", StringComparison.Ordinal) >= 0,
+              "Concurrent disk edit was not blocked by elevated script");
+        Check(File.ReadAllText(destPath, Encoding.UTF8) == "{\"concurrent\":3}",
+              "Concurrent disk edit was overwritten");
+
+        // 3. Matching hashes succeed (with stubbed service cmdlets), create .bak and write exact staged bytes
+        File.WriteAllBytes(destPath, origBytes);
+        if (File.Exists(errPath)) File.Delete(errPath);
+        string okBody = "function Restart-Service {}\r\nfunction Get-Service { $o = New-Object PSObject -Property @{ Status = 'Running' }; $o | Add-Member ScriptMethod WaitForStatus {}; $o | Add-Member ScriptMethod Refresh {}; $o }\r\n" +
+            ConfigHelper.BuildSaveAndReloadScript(stagedPath, destPath, errPath, origHash, newHash);
+        int code3 = RunWinPsEncoded(okBody);
+        Check(code3 == 0, "Matching-hash elevated write script failed: " + (File.Exists(errPath) ? File.ReadAllText(errPath, Encoding.UTF8) : ("exit " + code3)));
+        Check(File.ReadAllText(destPath, Encoding.UTF8) == "{\"updated\":2}", "Matching-hash elevated write did not update dest");
+        Check(File.Exists(destPath + ".bak") && File.ReadAllText(destPath + ".bak", Encoding.UTF8) == "{\"orig\":1}",
+              "SaveAndReload elevated script did not create .bak backup");
+    }
+
+    private static int RunWinPsEncoded(string script)
+    {
+        string encoded = ConfigHelper.EncodePowerShellCommand(script);
+        var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded);
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        using (Process p = Process.Start(psi))
+        {
+            if (!p.WaitForExit(15000))
+            {
+                try { p.Kill(); } catch { }
+                throw new Exception("powershell.exe -EncodedCommand timed out");
+            }
+            return p.ExitCode;
         }
     }
 

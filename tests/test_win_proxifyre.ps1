@@ -110,7 +110,7 @@ function Test-XqConfigCase([string]$Label, [bool]$Expected, [scriptblock]$Change
 
     $oldPath = $env:Path
     $savedEnv = @{}
-    foreach ($name in 'XQ_WINTUN_ACTIVE','XQ_WINTUN_REGION','XQ_TEST_WINTUN_SCRIPT','TZ','LANG','LC_ALL','LC_CTYPE','HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY') {
+    foreach ($name in 'XQ_WINTUN_ACTIVE','XQ_WINTUN_REGION','XQ_WINTUN_ROUTE','XQ_WINTUN_PORT','XQ_WINTUN_ROUTES_FILE','XQ_TEST_WINTUN_SCRIPT','TZ','LANG','LC_ALL','LC_CTYPE','HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY') {
         $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name)
     }
     $temp = Join-Path ([IO.Path]::GetTempPath()) ('xq test ' + [guid]::NewGuid().ToString('N'))
@@ -127,6 +127,9 @@ function Test-XqConfigCase([string]$Label, [bool]$Expected, [scriptblock]$Change
     $null = [IO.Directory]::CreateDirectory($bin)
     try {
         $env:Path = "$bin;$oldPath"
+        $env:XQ_WINTUN_ROUTES_FILE = Join-Path $temp 'isolated-nonexistent-routes.json'
+        $env:XQ_WINTUN_ROUTE = $null
+        $env:XQ_WINTUN_PORT = $null
         $env:HTTP_PROXY = 'test-parent'
         $env:HTTPS_PROXY = ''
         $env:NO_PROXY = $null
@@ -514,8 +517,12 @@ class Args {
     }
     # Nested shell must also recheck the service after probing, instead of reporting [OK] on a stale snapshot.
     $savedActive = $env:XQ_WINTUN_ACTIVE
+    $savedRoute  = $env:XQ_WINTUN_ROUTE
+    $savedPort   = $env:XQ_WINTUN_PORT
     try {
         $env:XQ_WINTUN_ACTIVE = '1'
+        $env:XQ_WINTUN_ROUTE  = $null
+        $env:XQ_WINTUN_PORT   = $null
         $state = @{ Service='Running'; Exists=$false }
         $log = xq_wintun shell 6>&1 | Out-String
         if ($log -notmatch '\[X\] ProxiFyreService' -or $log -match '\[OK\]') {
@@ -523,12 +530,20 @@ class Args {
         }
     } finally {
         $env:XQ_WINTUN_ACTIVE = $savedActive
+        $env:XQ_WINTUN_ROUTE  = $savedRoute
+        $env:XQ_WINTUN_PORT   = $savedPort
     }
     function Test-XqSocks5Upstream { [pscustomobject]@{Socks5Tcp=$true; UdpAssociate=$true} }
     function Invoke-XqServiceControl { throw 'Already running service should not be restarted' }
     $savedActive = $env:XQ_WINTUN_ACTIVE
+    $savedRoute  = $env:XQ_WINTUN_ROUTE
+    $savedPort   = $env:XQ_WINTUN_PORT
+    $savedRoutesFileForTrayTest = $env:XQ_WINTUN_ROUTES_FILE
     try {
         $env:XQ_WINTUN_ACTIVE = $null
+        $env:XQ_WINTUN_ROUTE  = $null
+        $env:XQ_WINTUN_PORT   = $null
+        $env:XQ_WINTUN_ROUTES_FILE = Join-Path ([IO.Path]::GetTempPath()) ("xq-isolated-routes-" + [guid]::NewGuid().ToString('N') + '.json')
         foreach ($command in @(@('on'), @('shell'), @('run','pwsh.exe'), @('start','pwsh.exe'))) {
             $state = @{ Service='Running'; Exists=$true; Desktop=$false; StopsDuringLaunch=$true }
             $calls.Clear()
@@ -539,6 +554,9 @@ class Args {
         }
     } finally {
         $env:XQ_WINTUN_ACTIVE = $savedActive
+        $env:XQ_WINTUN_ROUTE  = $savedRoute
+        $env:XQ_WINTUN_PORT   = $savedPort
+        $env:XQ_WINTUN_ROUTES_FILE = $savedRoutesFileForTrayTest
     }
     Write-Output 'PASS optional tray for on and service stop during tray launch for on, shell, run and start'
 }
@@ -1530,6 +1548,209 @@ class Probe {
                 if ($nestedRunOut -notmatch '\[X\].*嵌套') {
                     throw "Nested run -Route inside active [TUN] must be refused: $nestedRunOut"
                 }
+
+                # Nested plain run/shell inside a custom slot [TUN:claude-us] (17001) must KEEP slot 17001 (never fall back to 3066)
+                $savedRouteEnv = $env:XQ_WINTUN_ROUTE
+                $savedPortEnv  = $env:XQ_WINTUN_PORT
+                try {
+                    $env:XQ_WINTUN_ACTIVE = '1'
+                    $env:XQ_WINTUN_ROUTE  = 'claude-us'
+                    $env:XQ_WINTUN_PORT   = '17001'
+                    $probedPorts.Clear()
+                    $nestedShellOut = xq_wintun shell 6>&1 | Out-String
+                    if ($probedPorts.Count -ne 1 -or $probedPorts[0] -ne 17001 -or $nestedShellOut -notmatch '\[OK\].*TUN:claude-us') {
+                        throw "Nested plain shell in slot session did not probe slot 17001: ports=$($probedPorts -join ',') out=$nestedShellOut"
+                    }
+                    # Verify plain `xq_wintun run` inside slot session picks slot launcher xq-tun-run-17001.exe and probes 17001
+                    $invokedLaunchers = [System.Collections.Generic.List[string]]::new()
+                    function Invoke-XqWinTunProcess {
+                        param([scriptblock]$Command, [bool]$NoEnv, [hashtable]$Overrides = @{})
+                        $invokedLaunchers.Add([string]$chosenLauncher)
+                    }
+                    $probedPorts.Clear()
+                    $null = xq_wintun run cmd.exe /c echo 6>&1
+                    if ($probedPorts.Count -ne 1 -or $probedPorts[0] -ne 17001 -or $invokedLaunchers.Count -ne 1 -or $invokedLaunchers[0] -ine $fakeSlot17001) {
+                        throw "Nested plain run in slot session drifted from 17001: ports=$($probedPorts -join ',') launchers=$($invokedLaunchers -join ',')"
+                    }
+                    # If slot launcher is missing while inside slot session, fail closed instead of silently switching to 3066
+                    [IO.File]::Delete($fakeSlot17001)
+                    try {
+                        $missingSlotOut = xq_wintun run cmd.exe /c echo 6>&1 | Out-String
+                        $missingSlotShellOut = xq_wintun shell 6>&1 | Out-String
+                        if ($missingSlotOut -notmatch '\[X\].*拒绝回落' -or $missingSlotShellOut -notmatch '\[X\].*槽位') {
+                            throw "Missing slot launcher inside slot session did not fail closed: run=$missingSlotOut shell=$missingSlotShellOut"
+                        }
+                    } finally {
+                        [IO.File]::WriteAllText($fakeSlot17001, 'slot-exe')
+                    }
+                    # Same-port custom rule whose appNames does NOT contain xq-tun-run-17001.exe must also fail closed for run/shell/status -Verify
+                    & {
+                        $hijackPfRes = [pscustomobject]@{
+                            Valid           = $true
+                            Reason          = 'OK'
+                            Host            = '127.0.0.1'
+                            Port            = 3066
+                            Endpoint        = '127.0.0.1:3066'
+                            AddressFamilies = 'IPv4'
+                            DnsMode         = 'Direct'
+                            AppCount        = 1
+                            RuleCount       = 2
+                            Rules           = @(
+                                [pscustomobject]@{ Index = 0; Id = 'default';   Host = '127.0.0.1'; Port = 3066;  Endpoint = '127.0.0.1:3066';  AppNames = @($fakeBaseExe);        AddressFamilies = 'IPv4' }
+                                [pscustomobject]@{ Index = 1; Id = 'other-app'; Host = '127.0.0.1'; Port = 17001; Endpoint = '127.0.0.1:17001'; AppNames = @('other-custom.exe'); AddressFamilies = 'IPv4' }
+                            )
+                            ConfigWriteUtc  = $null
+                        }
+                        function Test-XqProxiFyreConfig { $hijackPfRes }
+                        $hRun = xq_wintun run cmd.exe /c echo 6>&1 | Out-String
+                        $hShell = xq_wintun shell 6>&1 | Out-String
+                        $hVerify = xq_wintun status -Verify 6>&1 | Out-String
+                        if ($hRun -notmatch '\[X\].*缺少绑定' -or $hShell -notmatch '\[X\].*已失效' -or $hVerify -notmatch '端到端保护自检\s*:\s*FAIL.*规则或启动壳缺失') {
+                            throw "Same-port rule without slot launcher was not rejected: run=$hRun shell=$hShell verify=$hVerify"
+                        }
+                    }
+                    # Verify route ping for direct mode (v2rayn) uses Test-XqSocks5Upstream without Mihomo
+                    $probedPorts.Clear()
+                    $pingDirectOut = xq_wintun route ping v2rayn 6>&1 | Out-String
+                    if ($probedPorts.Count -ne 1 -or $probedPorts[0] -ne 16880 -or $pingDirectOut -notmatch '\[OK\].*混合端口') {
+                        throw "route ping v2rayn did not probe mixed port 16880: ports=$($probedPorts -join ',') out=$pingDirectOut"
+                    }
+                    # Verify status -Verify end-to-end check (both PASS in slot session and FAIL on mismatch)
+                    $e2eCalls = [System.Collections.Generic.List[string]]::new()
+                    function Get-XqPublicIpv4ViaProxy { param($ProxyHost, $ProxyPort) $e2eCalls.Add("proxy:$ProxyPort"); '203.0.113.42' }
+                    function Get-XqPublicIpv4ViaLauncher { param($LauncherPath) $e2eCalls.Add("launcher:$(Split-Path -Leaf $LauncherPath)"); '203.0.113.42' }
+                    $verifyPassOut = xq_wintun status -Verify 6>&1 | Out-String
+                    if ($verifyPassOut -notmatch '端到端保护自检\s*:\s*PASS.*203\.0\.\*\.\*' -or
+                        ($e2eCalls -join ',') -ne 'proxy:17001,launcher:xq-tun-run-17001.exe') {
+                        throw "status -Verify PASS failed in slot session: calls=$($e2eCalls -join ',') out=$verifyPassOut"
+                    }
+                    function Get-XqPublicIpv4ViaLauncher { param($LauncherPath) '198.51.100.7' }
+                    $verifyFailOut = xq_wintun status -Verify 6>&1 | Out-String
+                    if ($verifyFailOut -notmatch '端到端保护自检\s*:\s*FAIL.*198\.51\.\*\.\*.*203\.0\.\*\.\*') {
+                        throw "status -Verify did not flag IP mismatch (ETW/rule failure): $verifyFailOut"
+                    }
+                } finally {
+                    $env:XQ_WINTUN_ROUTE = $savedRouteEnv
+                    $env:XQ_WINTUN_PORT  = $savedPortEnv
+                }
+
+                # Structural validation in Get-XqRoutesConfig: invalid/corrupt routes.json must throw, never silently reset to default
+                foreach ($badDoc in @('[1,2]', '{"version":1}', '{"version":1,"routes":[]}', '{"version":1,"routes":[{"name":"us","port":17001},{"name":"US","port":17002}]}', '{"version":1,"routes":[{"name":"us","port":17001},{"name":"sg","port":17001}]}', '{"version":1,"routes":[{"name":"bad;name","port":17001}]}')) {
+                    $badRoutesFile = Join-Path $routeTmp ("bad-routes-" + [guid]::NewGuid().ToString('N') + '.json')
+                    [IO.File]::WriteAllText($badRoutesFile, $badDoc, [Text.UTF8Encoding]::new($false))
+                    $threw = $false
+                    try { $null = Get-XqRoutesConfig -RoutesPath $badRoutesFile } catch { $threw = $true }
+                    if (-not $threw) { throw "Get-XqRoutesConfig silently accepted invalid structure: $badDoc" }
+                }
+
+                # Sync-XqProxiFyreRoutes must use -EncodedCommand (zero .ps1 in %TEMP%), handle Unicode curly quotes in path, and pin both staged + original SHA-256 hashes
+                & {
+                    $syncDir = Join-Path $routeTmp ("sync-pin O'Brien $([char]0x2018)q$([char]0x2019)")
+                    $null = [IO.Directory]::CreateDirectory($syncDir)
+                    $syncCfg = Join-Path $syncDir 'app-config.json'
+                    [IO.File]::WriteAllText($syncCfg, (ConvertTo-Json -InputObject $fakeBaseObj -Depth 6), [Text.UTF8Encoding]::new($false))
+                    $capturedArgs = $null
+                    $tamperMode = 'staged'
+                    function Start-Process {
+                        param($FilePath, $ArgumentList, $Verb, $WindowStyle, [switch]$Wait, [switch]$PassThru)
+                        $capturedArgs = @($ArgumentList)
+                        $encIdx = $capturedArgs.IndexOf('-EncodedCommand')
+                        if ($encIdx -lt 0 -or $capturedArgs -contains '-File') {
+                            throw "Sync-XqProxiFyreRoutes must use -EncodedCommand without -File: $($capturedArgs -join ' ')"
+                        }
+                        $decoded = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($capturedArgs[$encIdx + 1]))
+                        if ($decoded -match '\$Src\s*=\s*''((?:[^'']|'''')+)''') {
+                            $srcFile = $Matches[1].Replace("''", "'")
+                            if ($tamperMode -eq 'staged') {
+                                [IO.File]::AppendAllText($srcFile, ' ')
+                            } elseif ($tamperMode -eq 'orig') {
+                                [IO.File]::AppendAllText($syncCfg, ' ')
+                            }
+                        }
+                        # Run the decoded elevated block in a child pwsh to verify real hash rejection and curly-quote parsing
+                        $p = Microsoft.PowerShell.Management\Start-Process -FilePath "$PSHOME\pwsh.exe" -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $capturedArgs[$encIdx + 1]
+                        return $p
+                    }
+                    $isAdminNow = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+                    if (-not $isAdminNow) {
+                        $threwStaged = $false
+                        try { Sync-XqProxiFyreRoutes -ConfigPath $syncCfg -BaseLauncherPath $fakeBaseExe -RoutesPath $routesFile 6>$null }
+                        catch { $threwStaged = $_.Exception.Message -match 'SHA-256' }
+                        if (-not $threwStaged) { throw 'Sync-XqProxiFyreRoutes did not block tampered staged JSON (or failed curly-quote parsing)' }
+                        $tamperMode = 'orig'
+                        $threwOrig = $false
+                        try { Sync-XqProxiFyreRoutes -ConfigPath $syncCfg -BaseLauncherPath $fakeBaseExe -RoutesPath $routesFile 6>$null }
+                        catch { $threwOrig = $_.Exception.Message -match '已被其他程序修改' }
+                        if (-not $threwOrig) { throw 'Sync-XqProxiFyreRoutes did not block concurrent edit to app-config.json' }
+                    }
+                }
+
+                # Verify status -Verify Tab completion
+                $statusComp = [System.Management.Automation.CommandCompletion]::CompleteInput('xq_wintun status -', 18, $null).CompletionMatches | ForEach-Object { $_.CompletionText }
+                if ($statusComp -notcontains '-Verify') {
+                    throw "Tab completion missing -Verify for status: $($statusComp -join ',')"
+                }
+
+                # Exercise uninstall.ps1 behavior with isolated LOCALAPPDATA/ProgramFiles: failed elevation must NOT delete local files, and locked local file must fail loudly (not print [OK])
+                & {
+                    $unTmp = Join-Path $routeTmp 'uninstall-test'
+                    $unLocal = Join-Path $unTmp 'Local'
+                    $unPf = Join-Path $unTmp 'ProgramFiles'
+                    $unTunDir = Join-Path $unLocal 'xq-wintun'
+                    $null = [IO.Directory]::CreateDirectory($unTunDir)
+                    $null = [IO.Directory]::CreateDirectory($unPf)
+                    $unLauncher = Join-Path $unTunDir 'xq-tun-run.exe'
+                    $unRoutes = Join-Path $unTunDir 'routes.json'
+                    [IO.File]::WriteAllText($unLauncher, 'bin')
+                    [IO.File]::WriteAllText($unRoutes, '{"version":1}')
+                    $unScript = Join-Path $PSScriptRoot '..\WIKI\WIN_PROXIFYRE\scripts\uninstall.ps1'
+                    $savedUnLocal = $env:LOCALAPPDATA
+                    $savedUnPf = $env:ProgramFiles
+                    $isAdminNow = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+                    try {
+                        $env:LOCALAPPDATA = $unLocal
+                        $env:ProgramFiles = $unPf
+                        if (-not $isAdminNow) {
+                            $mockElevExit = 1
+                            function Start-Process {
+                                param($FilePath, $ArgumentList, $Verb, [switch]$Wait, [switch]$PassThru)
+                                $argsArr = @($ArgumentList)
+                                if ($argsArr -notcontains '-EncodedCommand' -or $argsArr -contains '-File') {
+                                    throw "uninstall.ps1 must elevate via -EncodedCommand without -File: $($argsArr -join ' ')"
+                                }
+                                [pscustomobject]@{ ExitCode = $mockElevExit }
+                            }
+                            $elevFailed = $false
+                            try { & $unScript 6>$null } catch { $elevFailed = $true }
+                            if (-not $elevFailed -or -not (Test-Path -LiteralPath $unLauncher)) {
+                                throw 'uninstall.ps1 deleted local artifacts or failed silently when elevation failed'
+                            }
+                            # When elevation succeeds but a local file is locked, uninstall.ps1 must fail loudly and preserve routes.json
+                            $mockElevExit = 0
+                            $lockStream = [IO.File]::Open($unLauncher, 'Open', 'Read', 'None')
+                            try {
+                                $lockFailed = $false
+                                try { & $unScript 6>$null } catch { $lockFailed = $true }
+                                if (-not $lockFailed -or -not (Test-Path -LiteralPath $unRoutes)) {
+                                    throw 'uninstall.ps1 swallowed local deletion error or deleted routes.json'
+                                }
+                            } finally { $lockStream.Dispose() }
+                            # Once unlocked, default uninstall succeeds while preserving routes.json
+                            & $unScript 6>$null
+                            if ((Test-Path -LiteralPath $unLauncher) -or -not (Test-Path -LiteralPath $unRoutes)) {
+                                throw 'uninstall.ps1 did not clean launcher or failed to preserve routes.json'
+                            }
+                        }
+                    } finally {
+                        $env:LOCALAPPDATA = $savedUnLocal
+                        $env:ProgramFiles = $savedUnPf
+                    }
+                }
+                $verifySrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\WIKI\WIN_PROXIFYRE\scripts\verify.ps1'), [Text.UTF8Encoding]::new($false))
+                if ($verifySrc -notmatch 'xq-tun-run\(\?:-\\d\+\)\?\\\.exe' -or $verifySrc -notmatch 'Get-NetAdapter' -or $verifySrc -notmatch 'visitedPids') {
+                    throw 'verify.ps1 must guard slot launchers, prevent PID loops, and filter virtual adapters for gateway'
+                }
+
                 # YAML scalar & controller normalization: empty secret newline must NOT swallow next line
                 $yamlDir = Join-Path $routeTmp 'cv-yaml-test'
                 $null = [IO.Directory]::CreateDirectory($yamlDir)

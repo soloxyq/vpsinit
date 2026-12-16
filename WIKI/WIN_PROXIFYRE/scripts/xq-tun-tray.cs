@@ -13,6 +13,8 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Authentication;
+using System.Security.Cryptography;
 using System.ServiceProcess;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -127,8 +129,12 @@ namespace XqWinTunTray
     internal static class Program
     {
         public const string ServiceName = "ProxiFyreService";
-        public const string ConfigPath = @"C:\Program Files\ProxiFyre\app-config.json";
-        public const string OfficialUiPath = @"C:\Program Files\ProxiFyre\ProxiFyreUI.exe";
+        public static readonly string ConfigPath = Path.Combine(
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ProxiFyre"),
+            "app-config.json");
+        public static readonly string OfficialUiPath = Path.Combine(
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ProxiFyre"),
+            "ProxiFyreUI.exe");
         private const string MutexName = @"Local\XqWinTunTray_Singleton_v1";
         private const string ShowEventName = @"Local\XqWinTunTray_ShowEvent_v1";
         private const string StopNoticeEventName = @"Local\XqWinTunTray_StopNotice_v1";
@@ -299,6 +305,7 @@ namespace XqWinTunTray
         private bool _unexpectedStopLatched;
         private int _consecutiveStoppedPolls;
         private int _serviceOpDepth;
+        private int _elevatedOpBusy;
         private long _expectedStopDeadlineTicks;
         private readonly System.Windows.Forms.Timer _pollTimer;
         private readonly ToolStripMenuItem _statusItem;
@@ -359,8 +366,12 @@ namespace XqWinTunTray
             _menu.Opening += delegate
             {
                 bool svcUp = Program.IsServiceRunning();
+                bool opBusy = IsElevatedOpBusy();
                 _reloadItem.Text = svcUp ? "刷新重加载配置 (Restart Service)" : "重新启动服务 (Start Service)";
                 _stopItem.Text = svcUp ? "关闭 xq_wintun (停止服务)" : "退出托盘";
+                _reloadItem.Enabled = !opBusy;
+                _stopItem.Enabled = !opBusy;
+                _shellMenu.Enabled = !opBusy;
                 RebuildShellSubmenu();
                 RefreshCurrentEndpoint();
                 ApplyMenuTheme(_menu);
@@ -393,12 +404,46 @@ namespace XqWinTunTray
             }
         }
 
+        internal bool IsElevatedOpBusy()
+        {
+            return Thread.VolatileRead(ref _elevatedOpBusy) != 0;
+        }
+
+        internal bool TryAcquireElevatedOp()
+        {
+            return Interlocked.CompareExchange(ref _elevatedOpBusy, 1, 0) == 0;
+        }
+
+        internal void ReleaseElevatedOp()
+        {
+            Interlocked.Exchange(ref _elevatedOpBusy, 0);
+        }
+
+        internal void ReleaseAndEndServiceOperationFromWorker(bool clearExpectedStopOnRunning = true)
+        {
+            MethodInvoker cleanup = delegate
+            {
+                ReleaseElevatedOp();
+                if (!_disposing) EndServiceOperation(clearExpectedStopOnRunning);
+            };
+            try
+            {
+                if (!_disposing && _menu != null && !_menu.IsDisposed && _menu.IsHandleCreated)
+                {
+                    _menu.BeginInvoke(cleanup);
+                    return;
+                }
+            }
+            catch { }
+            ReleaseElevatedOp();
+        }
+
         internal void MarkExpectedStop()
         {
             Interlocked.Exchange(ref _expectedStopDeadlineTicks, DateTime.UtcNow.AddSeconds(20).Ticks);
         }
 
-        private void ClearExpectedStop()
+        internal void ClearExpectedStop()
         {
             Interlocked.Exchange(ref _expectedStopDeadlineTicks, 0);
         }
@@ -413,14 +458,14 @@ namespace XqWinTunTray
             _serviceOpDepth++;
         }
 
-        internal void EndServiceOperation()
+        internal void EndServiceOperation(bool clearExpectedStopOnRunning = true)
         {
             if (_serviceOpDepth > 0) _serviceOpDepth--;
             ConfigHelper.InvalidateServiceCache();
             bool nowUp = Program.IsServiceRunning();
             if (nowUp)
             {
-                ClearExpectedStop();
+                if (clearExpectedStopOnRunning) ClearExpectedStop();
                 _wasServiceRunning = true;
                 _unexpectedStopLatched = false;
                 _consecutiveStoppedPolls = 0;
@@ -555,7 +600,12 @@ namespace XqWinTunTray
             bool runningOrStarting = running || Program.IsServiceRunning(includeStarting: true);
             if (running)
             {
-                ClearExpectedStop();
+                // 仅在服务从停止状态重新恢复运行时才清除“预期停服”标记；
+                // 服务尚未停下（例如用户正在查看 xq_wintun off 弹出的 UAC 对话框的数秒内）绝不提前清零。
+                if (ConfigHelper.ShouldClearExpectedStop(_wasServiceRunning, running))
+                {
+                    ClearExpectedStop();
+                }
                 _consecutiveStoppedPolls = 0;
             }
             else if (!runningOrStarting)
@@ -624,7 +674,7 @@ namespace XqWinTunTray
             _configForm.FormClosed += (s, args) =>
             {
                 _configForm = null;
-                if (!Program.IsServiceRunning(includeStarting: true) && !_unexpectedStopLatched)
+                if (!Program.IsServiceRunning(includeStarting: true) && !_unexpectedStopLatched && _serviceOpDepth == 0 && !IsElevatedOpBusy())
                     ExitCleanly();
             };
             _configForm.Show();
@@ -721,40 +771,100 @@ namespace XqWinTunTray
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question);
                 if (dr != DialogResult.Yes) return;
-                string reloadErr;
-                bool reloaded;
-                BeginServiceOperation();
-                try
+                if (!TryAcquireElevatedOp())
                 {
-                    reloaded = ConfigHelper.RestartServiceElevated(out reloadErr);
-                }
-                finally
-                {
-                    EndServiceOperation();
-                }
-                if (!reloaded)
-                {
-                    if (!string.IsNullOrEmpty(reloadErr))
-                        MessageBox.Show("重载服务失败，已取消打开终端:\n" + reloadErr, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show("当前已有管理员操作正在进行中，请等待完成后再打开终端。", "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
+                _reloadItem.Enabled = false;
+                _stopItem.Enabled = false;
+                _shellMenu.Enabled = false;
+                BeginServiceOperation();
+                string capRegion = region;
+                string capRoute = routeName;
+                string capLauncher = launcher;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    string reloadErr = null;
+                    bool reloaded = false;
+                    try
+                    {
+                        reloaded = ConfigHelper.RestartServiceElevated(out reloadErr);
+                    }
+                    catch (Exception ex)
+                    {
+                        reloadErr = ex.Message;
+                    }
+                    MethodInvoker finish = delegate
+                    {
+                        ReleaseElevatedOp();
+                        if (_disposing) return;
+                        _reloadItem.Enabled = true;
+                        _stopItem.Enabled = true;
+                        _shellMenu.Enabled = true;
+                        EndServiceOperation();
+                        if (_configForm != null && !_configForm.IsDisposed)
+                        {
+                            _configForm.UpdateServiceStatusBanner(Program.IsServiceRunning(), _lastEndpoint, _configStale);
+                        }
+                        if (!reloaded)
+                        {
+                            if (!string.IsNullOrEmpty(reloadErr))
+                                MessageBox.Show("重载服务失败，已取消打开终端:\n" + reloadErr, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            return;
+                        }
+                        string freshEp;
+                        string freshErr;
+                        if (!ConfigHelper.ValidateLiveLauncherConfig(Program.ConfigPath, capLauncher, out freshEp, out freshErr))
+                        {
+                            MessageBox.Show("规则配置校验未通过，已拒绝打开代理终端（防止静默直连）:\n" + freshErr, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            return;
+                        }
+                        ContinueOpenShell(capRegion, capRoute, capLauncher, freshEp);
+                    };
+                    try
+                    {
+                        if (!_disposing && _menu != null && !_menu.IsDisposed && _menu.IsHandleCreated)
+                            _menu.BeginInvoke(finish);
+                        else
+                            ReleaseAndEndServiceOperationFromWorker();
+                    }
+                    catch { ReleaseAndEndServiceOperationFromWorker(); }
+                });
+                return;
             }
 
+            ContinueOpenShell(region, routeName, launcher, liveEp);
+        }
+
+        private void ContinueOpenShell(string region, string routeName, string launcher, string liveEp)
+        {
             string targetEp = liveEp;
             string effectiveRoute = routeName;
+            string routesPath = MihomoApiClient.GetRoutesFilePath();
+            RoutesConfig rcfg = null;
             if (string.IsNullOrEmpty(effectiveRoute) && string.IsNullOrEmpty(region))
             {
-                try
+                string loadErr;
+                if (!MihomoApiClient.TryLoadRoutesConfig(routesPath, out rcfg, out loadErr))
                 {
-                    RoutesConfig defRcfg = MihomoApiClient.LoadRoutesConfig();
-                    if (defRcfg != null && !string.IsNullOrEmpty(defRcfg.DefaultRoute))
-                        effectiveRoute = defRcfg.DefaultRoute;
+                    MessageBox.Show("路由配置 routes.json 格式或结构损坏，已拒绝打开代理终端（防止走错出口）:\n" + loadErr, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
                 }
-                catch { }
+                if (rcfg != null && !string.IsNullOrEmpty(rcfg.DefaultRoute))
+                    effectiveRoute = rcfg.DefaultRoute;
             }
             if (!string.IsNullOrEmpty(effectiveRoute))
             {
-                RoutesConfig rcfg = MihomoApiClient.LoadRoutesConfig();
+                if (rcfg == null)
+                {
+                    string loadErr;
+                    if (!MihomoApiClient.TryLoadRoutesConfig(routesPath, out rcfg, out loadErr))
+                    {
+                        MessageBox.Show("路由配置 routes.json 格式或结构损坏，已拒绝打开代理终端:\n" + loadErr, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        return;
+                    }
+                }
                 RouteEntry matched = null;
                 foreach (RouteEntry re in rcfg.Routes)
                 {
@@ -843,38 +953,65 @@ namespace XqWinTunTray
 
         private void OnReloadService(object sender, EventArgs e)
         {
+            if (_disposing || !TryAcquireElevatedOp()) return;
             bool wasUp = Program.IsServiceRunning();
-            string err;
-            bool ok;
+            _reloadItem.Enabled = false;
+            _stopItem.Enabled = false;
+            _shellMenu.Enabled = false;
             BeginServiceOperation();
-            try
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                ok = wasUp
-                    ? ConfigHelper.RestartServiceElevated(out err)
-                    : ConfigHelper.StartServiceElevated(out err);
-            }
-            finally
-            {
-                EndServiceOperation();
-            }
-            if (ok)
-            {
-                if (_configForm != null && !_configForm.IsDisposed)
+                string err = null;
+                bool ok = false;
+                try
                 {
-                    _configForm.UpdateServiceStatusBanner(Program.IsServiceRunning(), _lastEndpoint, _configStale);
+                    ok = wasUp
+                        ? ConfigHelper.RestartServiceElevated(out err)
+                        : ConfigHelper.StartServiceElevated(out err);
                 }
-                _tray.ShowBalloonTip(2000, "xq_wintun",
-                    (wasUp ? "ProxiFyreService 已刷新重载 (" : "ProxiFyreService 已重新启动 (") + _lastEndpoint + ")",
-                    ToolTipIcon.Info);
-            }
-            else if (!string.IsNullOrEmpty(err))
-            {
-                if (_configForm != null && !_configForm.IsDisposed)
+                catch (Exception ex)
                 {
-                    _configForm.UpdateServiceStatusBanner(Program.IsServiceRunning(), _lastEndpoint, _configStale);
+                    err = ex.Message;
                 }
-                MessageBox.Show((wasUp ? "刷新重载" : "启动") + "服务失败:\n" + err, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
+                MethodInvoker finish = delegate
+                {
+                    ReleaseElevatedOp();
+                    if (_disposing) return;
+                    _reloadItem.Enabled = true;
+                    _stopItem.Enabled = true;
+                    _shellMenu.Enabled = true;
+                    EndServiceOperation();
+                    if (ok)
+                    {
+                        if (_configForm != null && !_configForm.IsDisposed)
+                        {
+                            _configForm.UpdateServiceStatusBanner(Program.IsServiceRunning(), _lastEndpoint, _configStale);
+                        }
+                        if (_tray != null)
+                        {
+                            _tray.ShowBalloonTip(2000, "xq_wintun",
+                                (wasUp ? "ProxiFyreService 已刷新重载 (" : "ProxiFyreService 已重新启动 (") + _lastEndpoint + ")",
+                                ToolTipIcon.Info);
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(err))
+                    {
+                        if (_configForm != null && !_configForm.IsDisposed)
+                        {
+                            _configForm.UpdateServiceStatusBanner(Program.IsServiceRunning(), _lastEndpoint, _configStale);
+                        }
+                        MessageBox.Show((wasUp ? "刷新重载" : "启动") + "服务失败:\n" + err, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                };
+                try
+                {
+                    if (!_disposing && _menu != null && !_menu.IsDisposed && _menu.IsHandleCreated)
+                        _menu.BeginInvoke(finish);
+                    else
+                        ReleaseAndEndServiceOperationFromWorker();
+                }
+                catch { ReleaseAndEndServiceOperationFromWorker(); }
+            });
         }
 
         private void OnOpenOfficialUi(object sender, EventArgs e)
@@ -898,31 +1035,56 @@ namespace XqWinTunTray
 
         private void OnStopServiceAndExit(object sender, EventArgs e)
         {
+            if (_disposing || !TryAcquireElevatedOp()) return;
             if (!Program.IsServiceRunning(includeStarting: true))
             {
+                ReleaseElevatedOp();
                 ExitCleanly();
                 return;
             }
             MarkExpectedStop();
-            string err;
-            bool stopped;
+            _reloadItem.Enabled = false;
+            _stopItem.Enabled = false;
+            _shellMenu.Enabled = false;
             BeginServiceOperation();
-            try
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                stopped = ConfigHelper.StopServiceElevated(out err);
-            }
-            finally
-            {
-                EndServiceOperation();
-            }
-            if (stopped)
-            {
-                ExitCleanly();
-            }
-            else if (!string.IsNullOrEmpty(err))
-            {
-                MessageBox.Show("停止服务失败:\n" + err, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
+                string err = null;
+                bool stopped = false;
+                try
+                {
+                    stopped = ConfigHelper.StopServiceElevated(out err);
+                }
+                catch (Exception ex)
+                {
+                    err = ex.Message;
+                }
+                MethodInvoker finish = delegate
+                {
+                    ReleaseElevatedOp();
+                    if (_disposing) return;
+                    _reloadItem.Enabled = true;
+                    _stopItem.Enabled = true;
+                    _shellMenu.Enabled = true;
+                    EndServiceOperation(clearExpectedStopOnRunning: !stopped);
+                    if (stopped)
+                    {
+                        ExitCleanly();
+                    }
+                    else if (!string.IsNullOrEmpty(err))
+                    {
+                        MessageBox.Show("停止服务失败:\n" + err, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                };
+                try
+                {
+                    if (!_disposing && _menu != null && !_menu.IsDisposed && _menu.IsHandleCreated)
+                        _menu.BeginInvoke(finish);
+                    else
+                        ReleaseAndEndServiceOperationFromWorker(clearExpectedStopOnRunning: !stopped);
+                }
+                catch { ReleaseAndEndServiceOperationFromWorker(clearExpectedStopOnRunning: !stopped); }
+            });
         }
 
         private void CloseIpcEvents()
@@ -2258,8 +2420,11 @@ namespace XqWinTunTray
         private RoutesConfig _routesConfig;
         private Dictionary<string, MihomoProxyInfo> _mihomoSnapshot = new Dictionary<string, MihomoProxyInfo>(StringComparer.OrdinalIgnoreCase);
         private List<string> _selectedRouteCandidates = new List<string>();
-        private bool _routesBusy;
+        private volatile bool _routesBusy;
         private bool _routesLoadedOnce;
+        private bool _routesConfigCorrupt;
+        private volatile bool _elevatedBusy;
+        private string _loadedDiskHash = "MISSING";
 
         // 概览与上游页
         private readonly CardPanel _upstreamCard;
@@ -3023,6 +3188,7 @@ namespace XqWinTunTray
             }
             if (keyData == Keys.F5)
             {
+                if (_elevatedBusy || (_ctx != null && _ctx.IsElevatedOpBusy())) return true;
                 if (ConfirmDiscard("重新读取磁盘配置")) LoadConfigFromDisk();
                 return true;
             }
@@ -3407,8 +3573,17 @@ namespace XqWinTunTray
 
         private void OnFormClosingConfirm(object sender, FormClosingEventArgs e)
         {
-            if (e.CloseReason == CloseReason.UserClosing && !ConfirmDiscard("关闭窗口"))
-                e.Cancel = true;
+            if (e.CloseReason == CloseReason.UserClosing)
+            {
+                if (_elevatedBusy || (_ctx != null && _ctx.IsElevatedOpBusy()))
+                {
+                    _footerStatus.Text = "正在等待管理员操作完成，请稍候...";
+                    e.Cancel = true;
+                    return;
+                }
+                if (!ConfirmDiscard("关闭窗口"))
+                    e.Cancel = true;
+            }
         }
 
         public void UpdateServiceStatusBanner(bool running, string endpoint, bool configStale = false)
@@ -3428,40 +3603,101 @@ namespace XqWinTunTray
             _serviceCard.Invalidate();
         }
 
-        private void OnToggleService(object sender, EventArgs e)
+        private bool TryBeginFormElevatedOp()
         {
-            bool stopping = _serviceRunning;
-            if (stopping && _ctx != null) _ctx.MarkExpectedStop();
-            _footerStatus.Text = stopping ? "正在停止 ProxiFyreService ..." : "正在启动 ProxiFyreService ...";
-            string err;
-            bool ok;
+            if (_elevatedBusy) return false;
+            if (_ctx != null && !_ctx.TryAcquireElevatedOp()) return false;
+            _elevatedBusy = true;
+            SetElevatedButtonsEnabled(false);
             if (_ctx != null) _ctx.BeginServiceOperation();
-            try
+            return true;
+        }
+
+        private void EndFormElevatedOp(bool clearExpectedStopOnRunning = true)
+        {
+            _elevatedBusy = false;
+            if (_ctx != null)
             {
-                ok = stopping
-                    ? ConfigHelper.StopServiceElevated(out err)
-                    : ConfigHelper.StartServiceElevated(out err);
-            }
-            finally
-            {
-                if (_ctx != null) _ctx.EndServiceOperation();
-                else ConfigHelper.InvalidateServiceCache();
-            }
-            if (ok)
-            {
-                bool nowUp = Program.IsServiceRunning();
-                UpdateServiceStatusBanner(nowUp, _liveEndpoint, nowUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
-                _footerStatus.Text = string.Format("ProxiFyreService 已{0} ({1})", stopping ? "停止" : "启动", DateTime.Now.ToString("HH:mm:ss"));
-            }
-            else if (!string.IsNullOrEmpty(err))
-            {
-                _footerStatus.Text = stopping ? "停止服务失败" : "启动服务失败";
-                MessageBox.Show(this, (stopping ? "停止" : "启动") + "服务失败:\n" + err, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                _ctx.ReleaseElevatedOp();
+                _ctx.EndServiceOperation(clearExpectedStopOnRunning);
             }
             else
             {
-                _footerStatus.Text = "已取消 UAC 授权，未做更改";
+                ConfigHelper.InvalidateServiceCache();
             }
+            if (!IsDisposed) SetElevatedButtonsEnabled(true);
+        }
+
+        private void EndFormElevatedOpFromWorker(bool clearExpectedStopOnRunning = true)
+        {
+            _elevatedBusy = false;
+            if (_ctx != null) _ctx.ReleaseAndEndServiceOperationFromWorker(clearExpectedStopOnRunning);
+            else ConfigHelper.InvalidateServiceCache();
+        }
+
+        private void SetElevatedButtonsEnabled(bool enabled)
+        {
+            _toggleServiceBtn.Enabled = enabled;
+            _reloadDiskBtn.Enabled = enabled;
+            _restartOnlyBtn.Enabled = enabled;
+            _saveReloadBtn.Enabled = enabled;
+            _openShellBtn.Enabled = enabled;
+            _openShellUsBtn.Enabled = enabled;
+            _openShellSgBtn.Enabled = enabled;
+            _routeOpenShellBtn.Enabled = enabled;
+            if (!_routesBusy)
+            {
+                _routeSyncPfBtn.Enabled = enabled && !_routesConfigCorrupt;
+            }
+        }
+
+        private void OnToggleService(object sender, EventArgs e)
+        {
+            if (!TryBeginFormElevatedOp()) return;
+            bool stopping = _serviceRunning;
+            if (stopping && _ctx != null) _ctx.MarkExpectedStop();
+            _footerStatus.Text = stopping ? "正在停止 ProxiFyreService ..." : "正在启动 ProxiFyreService ...";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err = null;
+                bool ok = false;
+                try
+                {
+                    ok = stopping
+                        ? ConfigHelper.StopServiceElevated(out err)
+                        : ConfigHelper.StartServiceElevated(out err);
+                }
+                catch (Exception ex)
+                {
+                    err = ex.Message;
+                }
+                MethodInvoker finish = delegate
+                {
+                    EndFormElevatedOp(clearExpectedStopOnRunning: !(stopping && ok));
+                    if (IsDisposed) return;
+                    if (ok)
+                    {
+                        bool nowUp = Program.IsServiceRunning();
+                        UpdateServiceStatusBanner(nowUp, _liveEndpoint, nowUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
+                        _footerStatus.Text = string.Format("ProxiFyreService 已{0} ({1})", stopping ? "停止" : "启动", DateTime.Now.ToString("HH:mm:ss"));
+                    }
+                    else if (!string.IsNullOrEmpty(err))
+                    {
+                        _footerStatus.Text = stopping ? "停止服务失败" : "启动服务失败";
+                        MessageBox.Show(this, (stopping ? "停止" : "启动") + "服务失败:\n" + err, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                    else
+                    {
+                        _footerStatus.Text = "已取消 UAC 授权，未做更改";
+                    }
+                };
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated) BeginInvoke(finish);
+                    else EndFormElevatedOpFromWorker(clearExpectedStopOnRunning: !(stopping && ok));
+                }
+                catch { EndFormElevatedOpFromWorker(clearExpectedStopOnRunning: !(stopping && ok)); }
+            });
         }
 
         private void OpenConfigFolder()
@@ -3507,12 +3743,16 @@ namespace XqWinTunTray
             {
                 if (!File.Exists(Program.ConfigPath))
                 {
+                    _loadedDiskHash = "MISSING";
                     if (_jsonEditor.Text.Length == 0 && !EndpointEdited) RefreshVisualFromJson();
                     _footerStatus.Text = "未找到配置文件: " + Program.ConfigPath;
                     UpdateDirtyIndicator();
                     return;
                 }
-                string raw = File.ReadAllText(Program.ConfigPath, Encoding.UTF8);
+                byte[] rawBytes = File.ReadAllBytes(Program.ConfigPath);
+                _loadedDiskHash = ConfigHelper.ComputeSha256Hex(rawBytes);
+                string raw = Encoding.UTF8.GetString(rawBytes);
+                if (raw.Length > 0 && raw[0] == '\uFEFF') raw = raw.Substring(1);
                 _jsonEditor.Text = raw.Replace("\r\n", "\n").Replace("\n", "\r\n");
                 _savedText = _jsonEditor.Text;
                 string status = "已加载磁盘配置 (" + DateTime.Now.ToString("HH:mm:ss") + ")";
@@ -3681,51 +3921,63 @@ namespace XqWinTunTray
 
             ThreadPool.QueueUserWorkItem(delegate
             {
-                ProbeResult res = ConfigHelper.ProbeSocks5AndEgress(host, port, 4000);
-                if (IsDisposed || !IsHandleCreated) return;
-                BeginInvoke(new MethodInvoker(delegate
+                ProbeResult res;
+                try
                 {
-                    if (IsDisposed) return;
-                    _probeBtn.Enabled = true;
-                    _probeBtn.Text = "立即探测";
-                    if (res.Socks5Tcp)
+                    res = ConfigHelper.ProbeSocks5AndEgress(host, port, 4000);
+                }
+                catch (Exception ex)
+                {
+                    res = new ProbeResult { Error = ex.Message };
+                }
+                if (IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new MethodInvoker(delegate
                     {
-                        _metricTcp.SetValue("正常", MetricTone.Success);
-                        _metricUdp.SetValue(res.UdpAssociate ? "正常" : "不支持", res.UdpAssociate ? MetricTone.Success : MetricTone.Warning);
-                        _metricHttp.SetValue(res.HttpProxy ? "支持" : "纯 SOCKS5", res.HttpProxy ? MetricTone.Success : MetricTone.Neutral);
-                        if (!string.IsNullOrEmpty(res.EgressIp))
+                        if (IsDisposed) return;
+                        _probeBtn.Enabled = true;
+                        _probeBtn.Text = "立即探测";
+                        if (res.Socks5Tcp)
                         {
-                            string country = ConfigHelper.FormatCountryLabel(res.EgressCountry);
-                            _lastEgressIp = res.EgressIp;
-                            _lastEgressCountry = country;
-                            _metricIp.Clickable = true;
-                            _toolTip.SetToolTip(_metricIp, "点击复制公网出口 IP: " + res.EgressIp);
-                            _metricIp.SetValue(res.EgressIp, MetricTone.Success, country);
-                            string ipWithCountry = string.IsNullOrEmpty(country)
-                                ? res.EgressIp
-                                : string.Format("{0}（{1}）", res.EgressIp, country);
-                            _probeDetailLabel.ForeColor = res.UdpAssociate ? _theme.SuccessFg : _theme.WarningFg;
-                            _probeDetailLabel.Text = res.UdpAssociate
-                                ? string.Format("探测完成 ({0})：出口 {1}，点击右侧 IP 卡片可快速复制。", DateTime.Now.ToString("HH:mm:ss"), ipWithCountry)
-                                : string.Format("出口 {0} 连通正常，但上游不支持 UDP ASSOCIATE（裸 UDP 无法转发）。", ipWithCountry);
+                            _metricTcp.SetValue("正常", MetricTone.Success);
+                            _metricUdp.SetValue(res.UdpAssociate ? "正常" : "不支持", res.UdpAssociate ? MetricTone.Success : MetricTone.Warning);
+                            _metricHttp.SetValue(res.HttpProxy ? "支持" : "纯 SOCKS5", res.HttpProxy ? MetricTone.Success : MetricTone.Neutral);
+                            if (!string.IsNullOrEmpty(res.EgressIp))
+                            {
+                                string country = ConfigHelper.FormatCountryLabel(res.EgressCountry);
+                                _lastEgressIp = res.EgressIp;
+                                _lastEgressCountry = country;
+                                _metricIp.Clickable = true;
+                                _toolTip.SetToolTip(_metricIp, "点击复制公网出口 IP: " + res.EgressIp);
+                                _metricIp.SetValue(res.EgressIp, MetricTone.Success, country);
+                                string ipWithCountry = string.IsNullOrEmpty(country)
+                                    ? res.EgressIp
+                                    : string.Format("{0}（{1}）", res.EgressIp, country);
+                                _probeDetailLabel.ForeColor = res.UdpAssociate ? _theme.SuccessFg : _theme.WarningFg;
+                                _probeDetailLabel.Text = res.UdpAssociate
+                                    ? string.Format("探测完成 ({0})：出口 {1}，点击右侧 IP 卡片可快速复制。", DateTime.Now.ToString("HH:mm:ss"), ipWithCountry)
+                                    : string.Format("出口 {0} 连通正常，但上游不支持 UDP ASSOCIATE（裸 UDP 无法转发）。", ipWithCountry);
+                            }
+                            else
+                            {
+                                _metricIp.SetValue("未获取", MetricTone.Warning);
+                                _probeDetailLabel.ForeColor = _theme.WarningFg;
+                                _probeDetailLabel.Text = "公网出口 IP 未获取：" + (res.Error ?? "未知原因");
+                            }
                         }
                         else
                         {
-                            _metricIp.SetValue("未获取", MetricTone.Warning);
-                            _probeDetailLabel.ForeColor = _theme.WarningFg;
-                            _probeDetailLabel.Text = "公网出口 IP 未获取：" + (res.Error ?? "未知原因");
+                            _metricTcp.SetValue("失败", MetricTone.Danger);
+                            _metricUdp.SetValue("未通过", MetricTone.Danger);
+                            _metricHttp.SetValue("未通过", MetricTone.Neutral);
+                            _metricIp.SetValue("不可用", MetricTone.Danger);
+                            _probeDetailLabel.ForeColor = _theme.DangerFg;
+                            _probeDetailLabel.Text = "探测失败: " + (res.Error ?? "无法连接到上游代理");
                         }
-                    }
-                    else
-                    {
-                        _metricTcp.SetValue("失败", MetricTone.Danger);
-                        _metricUdp.SetValue("未通过", MetricTone.Danger);
-                        _metricHttp.SetValue("未通过", MetricTone.Neutral);
-                        _metricIp.SetValue("不可用", MetricTone.Danger);
-                        _probeDetailLabel.ForeColor = _theme.DangerFg;
-                        _probeDetailLabel.Text = "探测失败: " + (res.Error ?? "无法连接到上游代理");
-                    }
-                }));
+                    }));
+                }
+                catch { }
             });
         }
 
@@ -3798,36 +4050,49 @@ namespace XqWinTunTray
 
         private void OnRestartOnly(object sender, EventArgs e)
         {
+            if (!TryBeginFormElevatedOp()) return;
             _footerStatus.Text = "正在重启 ProxiFyreService ...";
-            string err;
-            bool ok;
-            if (_ctx != null) _ctx.BeginServiceOperation();
-            try
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                ok = ConfigHelper.RestartServiceElevated(out err);
-            }
-            finally
-            {
-                if (_ctx != null) _ctx.EndServiceOperation();
-                else ConfigHelper.InvalidateServiceCache();
-            }
-            if (ok)
-            {
-                bool nowUp = Program.IsServiceRunning();
-                UpdateServiceStatusBanner(nowUp, ConfigHelper.ExtractPrimaryEndpoint(_savedText), nowUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
-                _footerStatus.Text = "服务已重启重载 (" + DateTime.Now.ToString("HH:mm:ss") + ")";
-            }
-            else if (!string.IsNullOrEmpty(err))
-            {
-                bool nowUp = Program.IsServiceRunning();
-                UpdateServiceStatusBanner(nowUp, ConfigHelper.ExtractPrimaryEndpoint(_savedText), nowUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
-                _footerStatus.Text = "重启失败";
-                MessageBox.Show(this, "重启服务失败:\n" + err, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-            else
-            {
-                _footerStatus.Text = "已取消 UAC 授权，未做更改";
-            }
+                string err = null;
+                bool ok = false;
+                try
+                {
+                    ok = ConfigHelper.RestartServiceElevated(out err);
+                }
+                catch (Exception ex)
+                {
+                    err = ex.Message;
+                }
+                MethodInvoker finish = delegate
+                {
+                    EndFormElevatedOp();
+                    if (IsDisposed) return;
+                    if (ok)
+                    {
+                        bool nowUp = Program.IsServiceRunning();
+                        UpdateServiceStatusBanner(nowUp, ConfigHelper.ExtractPrimaryEndpoint(_savedText), nowUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
+                        _footerStatus.Text = "服务已重启重载 (" + DateTime.Now.ToString("HH:mm:ss") + ")";
+                    }
+                    else if (!string.IsNullOrEmpty(err))
+                    {
+                        bool nowUp = Program.IsServiceRunning();
+                        UpdateServiceStatusBanner(nowUp, ConfigHelper.ExtractPrimaryEndpoint(_savedText), nowUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
+                        _footerStatus.Text = "重启失败";
+                        MessageBox.Show(this, "重启服务失败:\n" + err, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                    else
+                    {
+                        _footerStatus.Text = "已取消 UAC 授权，未做更改";
+                    }
+                };
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated) BeginInvoke(finish);
+                    else EndFormElevatedOpFromWorker();
+                }
+                catch { EndFormElevatedOpFromWorker(); }
+            });
         }
 
         private void RefreshRoutesAsync(bool showToast)
@@ -3841,26 +4106,45 @@ namespace XqWinTunTray
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string diskJson = "";
+                RoutesConfig rcfg = null;
+                string routesErr = null;
+                bool routesValid = false;
+                MihomoControllerInfo ctrl = null;
+                Dictionary<string, MihomoProxyInfo> snap = new Dictionary<string, MihomoProxyInfo>(StringComparer.OrdinalIgnoreCase);
+                string err = null;
+                bool ok = false;
                 try
                 {
                     if (File.Exists(Program.ConfigPath))
                         diskJson = File.ReadAllText(Program.ConfigPath, Encoding.UTF8);
                 }
                 catch { }
-                RoutesConfig rcfg = MihomoApiClient.LoadRoutesConfig();
-                MihomoControllerInfo ctrl = MihomoApiClient.ResolveController(rcfg);
-                Dictionary<string, MihomoProxyInfo> snap = new Dictionary<string, MihomoProxyInfo>(StringComparer.OrdinalIgnoreCase);
-                string err = null;
-                bool ok = ctrl != null && MihomoApiClient.GetProxiesSnapshot(ctrl, out snap, out err);
-                if (ctrl == null) err = "未发现 Clash Verge / Mihomo 控制接口";
+                try
+                {
+                    routesValid = MihomoApiClient.TryLoadRoutesConfig(MihomoApiClient.GetRoutesFilePath(), out rcfg, out routesErr);
+                    if (!routesValid || rcfg == null)
+                    {
+                        rcfg = MihomoApiClient.GetDefaultRoutesConfig();
+                    }
+                    ctrl = MihomoApiClient.ResolveController(rcfg);
+                    ok = ctrl != null && MihomoApiClient.GetProxiesSnapshot(ctrl, out snap, out err);
+                    if (ctrl == null) err = "未发现 Clash Verge / Mihomo 控制接口";
+                }
+                catch (Exception ex)
+                {
+                    if (rcfg == null) rcfg = MihomoApiClient.GetDefaultRoutesConfig();
+                    err = ex.Message;
+                    ok = false;
+                }
 
-                if (IsDisposed || !IsHandleCreated) return;
+                if (IsDisposed || !IsHandleCreated) { _routesBusy = false; return; }
                 try
                 {
                     BeginInvoke(new MethodInvoker(delegate
                     {
-                        if (IsDisposed) return;
+                        if (IsDisposed) { _routesBusy = false; return; }
                         _routesBusy = false;
+                        _routesConfigCorrupt = !routesValid;
                         SetRoutesButtonsEnabled(true);
                         _routesConfig = rcfg;
                         _mihomoSnapshot = snap;
@@ -3871,7 +4155,14 @@ namespace XqWinTunTray
                         _routeSyncPfBtn.Variant = allSynced ? ButtonVariant.Secondary : ButtonVariant.Primary;
                         _routeSyncPfBtn.UpdatePreferredWidth();
 
-                        if (ok)
+                        if (!routesValid)
+                        {
+                            _routeStatusLabel.ForeColor = _theme.DangerFg;
+                            _routeStatusLabel.Text = "routes.json 损坏（已阻止保存覆盖，当前仅预览默认槽位）: " + (routesErr ?? "结构无效");
+                            _routeSaveAliasBtn.Enabled = false;
+                            _routeSyncPfBtn.Enabled = false;
+                        }
+                        else if (ok)
                         {
                             int nodeCnt = 0;
                             foreach (RouteEntry re in rcfg.Routes)
@@ -3892,7 +4183,7 @@ namespace XqWinTunTray
                         else
                         {
                             _routeStatusLabel.ForeColor = _theme.WarningFg;
-                            _routeStatusLabel.Text = "Mihomo 未连接 (" + (err ?? "不可达") + ") · 直连槽位仍可使用";
+                            _routeStatusLabel.Text = "Mihomo 未连接 (" + (err ?? "不可达") + ") · 外部混合端口槽位仍可使用";
                         }
                         PopulateSelectedRouteEditor();
                     }));
@@ -3906,18 +4197,18 @@ namespace XqWinTunTray
             _routeRefreshBtn.Enabled = enabled;
             _routeSubRefreshBtn.Enabled = enabled;
             _routePingAllBtn.Enabled = enabled;
-            _routeSyncPfBtn.Enabled = enabled;
+            _routeSyncPfBtn.Enabled = enabled && !_elevatedBusy && !_routesConfigCorrupt;
             _routeSwitchBtn.Enabled = enabled;
-            _routeSaveAliasBtn.Enabled = enabled;
+            _routeSaveAliasBtn.Enabled = enabled && !_routesConfigCorrupt;
         }
 
         private int RenderRoutesList(string cfgJson, string baseLauncher)
         {
-            string prevSelectedName = null;
+            int prevSelectedPort = -1;
             if (_routeListView.SelectedItems.Count > 0)
             {
                 RouteEntry prev = _routeListView.SelectedItems[0].Tag as RouteEntry;
-                if (prev != null) prevSelectedName = prev.Name;
+                if (prev != null) prevSelectedPort = prev.Port;
             }
 
             _routeListView.BeginUpdate();
@@ -3961,7 +4252,7 @@ namespace XqWinTunTray
                     item.SubItems.Add(string.IsNullOrEmpty(r.Region) ? "-" : r.Region);
                     item.SubItems.Add(synced ? "OK" : "未同步");
                     _routeListView.Items.Add(item);
-                    if (prevSelectedName != null && string.Equals(r.Name, prevSelectedName, StringComparison.OrdinalIgnoreCase))
+                    if (prevSelectedPort > 0 && r.Port == prevSelectedPort)
                         toSelect = item;
                 }
             }
@@ -4063,15 +4354,20 @@ namespace XqWinTunTray
 
             ThreadPool.QueueUserWorkItem(delegate
             {
-                MihomoControllerInfo ctrl = MihomoApiClient.ResolveController(rcfg);
-                string err;
-                bool ok = MihomoApiClient.SwitchGroupNode(ctrl, groupName, node, out err);
-                if (IsDisposed || !IsHandleCreated) return;
+                string err = null;
+                bool ok = false;
+                try
+                {
+                    MihomoControllerInfo ctrl = MihomoApiClient.ResolveController(rcfg);
+                    ok = MihomoApiClient.SwitchGroupNode(ctrl, groupName, node, out err);
+                }
+                catch (Exception ex) { err = ex.Message; }
+                if (IsDisposed || !IsHandleCreated) { _routesBusy = false; return; }
                 try
                 {
                     BeginInvoke(new MethodInvoker(delegate
                     {
-                        if (IsDisposed) return;
+                        if (IsDisposed) { _routesBusy = false; return; }
                         _routesBusy = false;
                         SetRoutesButtonsEnabled(true);
                         if (ok)
@@ -4108,16 +4404,21 @@ namespace XqWinTunTray
             _routeStatusLabel.Text = "正在并发测速全部节点...";
             ThreadPool.QueueUserWorkItem(delegate
             {
-                MihomoControllerInfo ctrl = MihomoApiClient.ResolveController(rcfg);
-                Dictionary<string, int> delays;
-                string err;
-                bool ok = MihomoApiClient.MeasureGroupDelays(ctrl, grpName, out delays, out err);
-                if (IsDisposed || !IsHandleCreated) return;
+                Dictionary<string, int> delays = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                string err = null;
+                bool ok = false;
+                try
+                {
+                    MihomoControllerInfo ctrl = MihomoApiClient.ResolveController(rcfg);
+                    ok = MihomoApiClient.MeasureGroupDelays(ctrl, grpName, out delays, out err);
+                }
+                catch (Exception ex) { err = ex.Message; }
+                if (IsDisposed || !IsHandleCreated) { _routesBusy = false; return; }
                 try
                 {
                     BeginInvoke(new MethodInvoker(delegate
                     {
-                        if (IsDisposed) return;
+                        if (IsDisposed) { _routesBusy = false; return; }
                         _routesBusy = false;
                         SetRoutesButtonsEnabled(true);
                         if (ok)
@@ -4146,16 +4447,21 @@ namespace XqWinTunTray
             _routeStatusLabel.Text = "正在触发 Mihomo 刷新远程订阅...";
             ThreadPool.QueueUserWorkItem(delegate
             {
-                MihomoControllerInfo ctrl = MihomoApiClient.ResolveController(rcfg);
-                int count;
-                string err;
-                bool ok = MihomoApiClient.RefreshHttpProviders(ctrl, out count, out err);
-                if (IsDisposed || !IsHandleCreated) return;
+                int count = 0;
+                string err = null;
+                bool ok = false;
+                try
+                {
+                    MihomoControllerInfo ctrl = MihomoApiClient.ResolveController(rcfg);
+                    ok = MihomoApiClient.RefreshHttpProviders(ctrl, out count, out err);
+                }
+                catch (Exception ex) { err = ex.Message; }
+                if (IsDisposed || !IsHandleCreated) { _routesBusy = false; return; }
                 try
                 {
                     BeginInvoke(new MethodInvoker(delegate
                     {
-                        if (IsDisposed) return;
+                        if (IsDisposed) { _routesBusy = false; return; }
                         _routesBusy = false;
                         SetRoutesButtonsEnabled(true);
                         if (ok)
@@ -4177,16 +4483,39 @@ namespace XqWinTunTray
         private void OnSaveRouteAliasClick(object sender, EventArgs e)
         {
             RouteEntry r = GetSelectedRouteEntry();
-            if (r == null || _routesConfig == null) return;
+            if (r == null) return;
             string newAlias = (_routeAliasBox.Text ?? "").Trim();
             if (!MihomoApiClient.IsValidRouteName(newAlias))
             {
                 MessageBox.Show(this, "路由别名仅允许字母/数字开头，包含字母、数字、.、_、-，最多 32 字符。", "别名无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            foreach (RouteEntry other in _routesConfig.Routes)
+            // 保存前实时重读磁盘最新 routes.json，保留命令行刚改过的 defaultRoute 与其他槽位，绝不拿旧窗口快照覆盖。
+            string routesPath = MihomoApiClient.GetRoutesFilePath();
+            RoutesConfig freshCfg;
+            string loadErr;
+            if (!MihomoApiClient.TryLoadRoutesConfig(routesPath, out freshCfg, out loadErr))
             {
-                if (other != r && string.Equals(other.Name, newAlias, StringComparison.OrdinalIgnoreCase))
+                MessageBox.Show(this, "磁盘 routes.json 格式或结构损坏，已阻止覆盖保存:\n" + loadErr, "读取失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            RouteEntry target = null;
+            foreach (RouteEntry item in freshCfg.Routes)
+            {
+                if (item.Port == r.Port)
+                {
+                    target = item;
+                    break;
+                }
+            }
+            if (target == null)
+            {
+                MessageBox.Show(this, "磁盘 routes.json 中已不存在端口 " + r.Port + "，请先点击“刷新状态”。", "槽位已变更", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            foreach (RouteEntry other in freshCfg.Routes)
+            {
+                if (other != target && string.Equals(other.Name, newAlias, StringComparison.OrdinalIgnoreCase))
                 {
                     MessageBox.Show(this, "别名 '" + newAlias + "' 已被端口 " + other.Port + " 使用。", "别名冲突", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
@@ -4194,21 +4523,23 @@ namespace XqWinTunTray
             }
             int selIdx = _routeRegionCombo.SelectedIndex;
             string selReg = (selIdx >= 1 && selIdx <= Program.SupportedRegions.Length) ? Program.SupportedRegions[selIdx - 1] : "";
-            string prevAlias = r.Name;
-            r.Name = newAlias;
-            r.Region = selReg;
-            if (!string.IsNullOrEmpty(_routesConfig.DefaultRoute) &&
-                string.Equals(_routesConfig.DefaultRoute, prevAlias, StringComparison.OrdinalIgnoreCase))
+            string prevAlias = target.Name;
+            target.Name = newAlias;
+            target.Region = selReg;
+            if (!string.IsNullOrEmpty(freshCfg.DefaultRoute) &&
+                string.Equals(freshCfg.DefaultRoute, prevAlias, StringComparison.OrdinalIgnoreCase))
             {
-                _routesConfig.DefaultRoute = newAlias;
+                freshCfg.DefaultRoute = newAlias;
             }
             try
             {
-                MihomoApiClient.SaveRoutesConfig(_routesConfig);
+                MihomoApiClient.SaveRoutesConfig(freshCfg, routesPath);
+                _routesConfig = freshCfg;
+                _routesConfigCorrupt = false;
                 string diskJson = File.Exists(Program.ConfigPath) ? File.ReadAllText(Program.ConfigPath, Encoding.UTF8) : "";
                 RenderRoutesList(diskJson, Program.GetLauncherPath());
                 PopulateSelectedRouteEditor();
-                _footerStatus.Text = string.Format("已更新端口 {0} 别名为 '{1}'（免 UAC，立即生效）", r.Port, newAlias);
+                _footerStatus.Text = string.Format("已更新端口 {0} 别名为 '{1}'（免 UAC，立即生效）", target.Port, newAlias);
             }
             catch (Exception ex)
             {
@@ -4218,7 +4549,7 @@ namespace XqWinTunTray
 
         private void OnSyncRoutesToProxiFyreClick(object sender, EventArgs e)
         {
-            if (_routesBusy) return;
+            if (_routesBusy || _elevatedBusy || (_ctx != null && _ctx.IsElevatedOpBusy())) return;
             if (HasUnsavedChanges(_jsonEditor.Text, _savedText, EndpointEdited))
             {
                 MessageBox.Show(this,
@@ -4232,9 +4563,13 @@ namespace XqWinTunTray
                 return;
             }
             string diskJson;
+            string diskHash;
             try
             {
-                diskJson = File.ReadAllText(Program.ConfigPath, Encoding.UTF8);
+                byte[] diskBytes = File.ReadAllBytes(Program.ConfigPath);
+                diskHash = ConfigHelper.ComputeSha256Hex(diskBytes);
+                diskJson = Encoding.UTF8.GetString(diskBytes);
+                if (diskJson.Length > 0 && diskJson[0] == '\uFEFF') diskJson = diskJson.Substring(1);
             }
             catch (Exception ex)
             {
@@ -4242,7 +4577,13 @@ namespace XqWinTunTray
                 return;
             }
 
-            RoutesConfig rcfg = _routesConfig ?? MihomoApiClient.LoadRoutesConfig();
+            RoutesConfig rcfg;
+            string routesErr;
+            if (!MihomoApiClient.TryLoadRoutesConfig(MihomoApiClient.GetRoutesFilePath(), out rcfg, out routesErr))
+            {
+                MessageBox.Show(this, "routes.json 格式损坏，已阻止同步:\n" + routesErr, "同步失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
             string baseLauncher = Program.GetLauncherPath();
             string copyErr;
             if (!ConfigHelper.SyncRouteLaunchers(rcfg, baseLauncher, out copyErr))
@@ -4270,29 +4611,57 @@ namespace XqWinTunTray
                 return;
             }
 
-            if (_ctx != null) _ctx.BeginServiceOperation();
-            string saveErr;
-            bool ok;
-            try
+            if (!TryBeginFormElevatedOp()) return;
+            _footerStatus.Text = "正在写入路由槽位并重载 ProxiFyreService ...";
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                ok = ConfigHelper.SaveAndSyncRoutesElevated(merged, out saveErr);
-            }
-            finally
-            {
-                if (_ctx != null) _ctx.EndServiceOperation();
-                else ConfigHelper.InvalidateServiceCache();
-            }
-            if (!ok)
-            {
-                if (!string.IsNullOrEmpty(saveErr))
-                    MessageBox.Show(this, "同步路由槽位到 ProxiFyre 失败:\n" + saveErr, "同步失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
-            }
-            LoadConfigFromDisk();
-            bool svcUp = Program.IsServiceRunning();
-            UpdateServiceStatusBanner(svcUp, ConfigHelper.ExtractPrimaryEndpoint(_jsonEditor.Text), svcUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
-            RefreshRoutesAsync(false);
-            _footerStatus.Text = "已同步全部路由槽位（备份位于 app-config.json.bak，后续切节点免 UAC）";
+                string saveErr = null;
+                bool ok = false;
+                try
+                {
+                    ok = ConfigHelper.SaveAndSyncRoutesElevated(merged, diskHash, out saveErr);
+                }
+                catch (Exception ex)
+                {
+                    saveErr = ex.Message;
+                }
+                MethodInvoker finish = delegate
+                {
+                    EndFormElevatedOp();
+                    if (IsDisposed) return;
+                    if (!ok)
+                    {
+                        if (!string.IsNullOrEmpty(saveErr))
+                        {
+                            _footerStatus.Text = "同步路由槽位失败";
+                            MessageBox.Show(this, "同步路由槽位到 ProxiFyre 失败:\n" + saveErr, "同步失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        }
+                        else
+                        {
+                            _footerStatus.Text = "已取消 UAC 授权，未做更改";
+                        }
+                        return;
+                    }
+                    if (!HasUnsavedChanges(_jsonEditor.Text, _savedText, EndpointEdited))
+                    {
+                        LoadConfigFromDisk();
+                        _footerStatus.Text = "已同步全部路由槽位（备份位于 app-config.json.bak，后续切节点免 UAC）";
+                    }
+                    else
+                    {
+                        _footerStatus.Text = "路由槽位已同步到磁盘，但检测到窗口存在新草稿未自动覆盖；请核对或点击“重新读取”";
+                    }
+                    bool svcUp = Program.IsServiceRunning();
+                    UpdateServiceStatusBanner(svcUp, ConfigHelper.ExtractPrimaryEndpoint(_jsonEditor.Text), svcUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
+                    RefreshRoutesAsync(false);
+                };
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated) BeginInvoke(finish);
+                    else EndFormElevatedOpFromWorker();
+                }
+                catch { EndFormElevatedOpFromWorker(); }
+            });
         }
 
         private void OpenSelectedRouteShell()
@@ -4304,6 +4673,7 @@ namespace XqWinTunTray
 
         private void OnSaveAndReload(object sender, EventArgs e)
         {
+            if (_elevatedBusy) return;
             // 普通页直接校验当前输入。高级页允许先在 JSON 中修复损坏的配置。
             if (_activePage == 3) RefreshAfterJsonEdit();
             if ((_activePage != 3 || EndpointEdited) && !SyncEndpointBoxesIntoEditor(true))
@@ -4317,43 +4687,82 @@ namespace XqWinTunTray
                 return;
             }
 
-            _footerStatus.Text = "正在写入配置并重启 ProxiFyreService ...";
-            string applyErr;
-            bool applied;
-            if (_ctx != null) _ctx.BeginServiceOperation();
+            // 磁盘并发修改预检：防止在打开本窗口期间，终端执行 route sync-pf 或 ProxiFyreUI 改动了 app-config.json 而被旧快照静默覆盖。
+            string currentDiskHash;
             try
             {
-                applied = ConfigHelper.SaveAndReloadElevated(_jsonEditor.Text, out applyErr);
+                currentDiskHash = ConfigHelper.ComputeFileSha256Hex(Program.ConfigPath);
             }
-            finally
+            catch (Exception ex)
             {
-                if (_ctx != null) _ctx.EndServiceOperation();
-                else ConfigHelper.InvalidateServiceCache();
+                MessageBox.Show(this, "读取磁盘配置哈希失败，已阻止保存:\n" + ex.Message, "读取失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
             }
-            if (applied)
+            if (!string.Equals(currentDiskHash, _loadedDiskHash, StringComparison.OrdinalIgnoreCase))
             {
-                _savedText = _jsonEditor.Text;
-                bool nowUp = Program.IsServiceRunning();
-                UpdateServiceStatusBanner(nowUp, validEp, nowUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
-                _footerStatus.Text = "已保存并成功重载 (" + DateTime.Now.ToString("HH:mm:ss") + ")";
-                UpdateDirtyIndicator();
-                MessageBox.Show(
-                    this,
-                    "app-config.json 已保存，ProxiFyreService 重载成功！",
-                    "应用成功",
+                MessageBox.Show(this,
+                    "检测到磁盘上的 app-config.json 在打开本窗口后已被其他程序修改（例如 xq_wintun route sync-pf 或 ProxiFyreUI）。\n\n为防止丢失路由槽位或外部规则，已阻止保存。请先点击左下角“重新读取”载入最新配置后再修改保存。",
+                    "磁盘配置已变更",
                     MessageBoxButtons.OK,
-                    MessageBoxIcon.Information);
+                    MessageBoxIcon.Warning);
+                _footerStatus.Text = "磁盘配置已变更，已阻止覆盖（请先重新读取）";
+                return;
             }
-            else if (!string.IsNullOrEmpty(applyErr))
+
+            if (!TryBeginFormElevatedOp()) return;
+            string jsonToSave = _jsonEditor.Text;
+            string expectedOrigHash = _loadedDiskHash;
+            _footerStatus.Text = "正在写入配置并重启 ProxiFyreService ...";
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                UpdateServiceStatusBanner(Program.IsServiceRunning(), "未确认");
-                _footerStatus.Text = "保存或重载失败";
-                MessageBox.Show(this, "保存或重载失败:\n" + applyErr, "应用失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-            else
-            {
-                _footerStatus.Text = "已取消 UAC 授权，未做更改";
-            }
+                string applyErr = null;
+                bool applied = false;
+                try
+                {
+                    applied = ConfigHelper.SaveAndReloadElevated(jsonToSave, expectedOrigHash, out applyErr);
+                }
+                catch (Exception ex)
+                {
+                    applyErr = ex.Message;
+                }
+                MethodInvoker finish = delegate
+                {
+                    EndFormElevatedOp();
+                    if (IsDisposed) return;
+                    if (applied)
+                    {
+                        _savedText = jsonToSave;
+                        try { _loadedDiskHash = ConfigHelper.ComputeFileSha256Hex(Program.ConfigPath); }
+                        catch { _loadedDiskHash = "UNKNOWN"; }
+                        bool nowUp = Program.IsServiceRunning();
+                        UpdateServiceStatusBanner(nowUp, validEp, nowUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
+                        _footerStatus.Text = "已保存并成功重载 (" + DateTime.Now.ToString("HH:mm:ss") + ")";
+                        UpdateDirtyIndicator();
+                        MessageBox.Show(
+                            this,
+                            "app-config.json 已保存（旧配置已备份至 app-config.json.bak），ProxiFyreService 重载成功！",
+                            "应用成功",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Information);
+                    }
+                    else if (!string.IsNullOrEmpty(applyErr))
+                    {
+                        UpdateServiceStatusBanner(Program.IsServiceRunning(), "未确认");
+                        _footerStatus.Text = "保存或重载失败";
+                        MessageBox.Show(this, "保存或重载失败:\n" + applyErr, "应用失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                    else
+                    {
+                        _footerStatus.Text = "已取消 UAC 授权，未做更改";
+                    }
+                };
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated) BeginInvoke(finish);
+                    else EndFormElevatedOpFromWorker();
+                }
+                catch { EndFormElevatedOpFromWorker(); }
+            });
         }
     }
 
@@ -4616,7 +5025,19 @@ namespace XqWinTunTray
             if (!_list.Enabled || e.Data == null || !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
             string[] dropped = e.Data.GetData(DataFormats.FileDrop) as string[];
             List<string> entries = ConfigHelper.NormalizeDroppedPaths(dropped);
-            if (entries.Count > 0) RequestAdd(entries);
+            if (entries.Count == 0) return;
+            // 异步分发添加动作，确保 OLE DragDrop 立刻返回而不因后续提示弹窗冻结资源管理器。
+            if (IsHandleCreated)
+            {
+                BeginInvoke(new MethodInvoker(delegate
+                {
+                    if (!IsDisposed && _list.Enabled) RequestAdd(entries);
+                }));
+            }
+            else
+            {
+                RequestAdd(entries);
+            }
         }
 
         private static bool TryResolveLocalPath(string entry, out string localPath, out bool isFile)
@@ -6152,6 +6573,12 @@ namespace XqWinTunTray
             {
                 ip = lines[0].Trim();
             }
+            if (!string.IsNullOrEmpty(ip))
+            {
+                IPAddress parsedIp;
+                if (!IPAddress.TryParse(ip, out parsedIp))
+                    ip = null;
+            }
         }
 
         public static string FormatCountryLabel(string countryCode)
@@ -6169,6 +6596,29 @@ namespace XqWinTunTray
             }
             catch { }
             return code;
+        }
+
+        public static bool TryParseHttpResponseBody(string rawHttp, out int statusCode, out string body)
+        {
+            statusCode = 0;
+            body = null;
+            if (string.IsNullOrEmpty(rawHttp)) return false;
+            int headerEnd = rawHttp.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+            int sepLen = 4;
+            if (headerEnd < 0)
+            {
+                headerEnd = rawHttp.IndexOf("\n\n", StringComparison.Ordinal);
+                sepLen = 2;
+            }
+            if (headerEnd < 0) return false;
+            string headers = rawHttp.Substring(0, headerEnd);
+            int firstLineEnd = headers.IndexOfAny(new[] { '\r', '\n' });
+            string statusLine = firstLineEnd >= 0 ? headers.Substring(0, firstLineEnd) : headers;
+            Match m = Regex.Match(statusLine, @"\AHTTP/\d+(?:\.\d+)?\s+(\d{3})(?:\s|\z)", RegexOptions.IgnoreCase);
+            if (!m.Success || !int.TryParse(m.Groups[1].Value, out statusCode))
+                return false;
+            body = rawHttp.Substring(headerEnd + sepLen).Trim();
+            return statusCode == 200;
         }
 
         public static ProbeResult ProbeSocks5AndEgress(string host, int port, int timeoutMs)
@@ -6205,21 +6655,43 @@ namespace XqWinTunTray
                     s2.WriteTimeout = timeoutMs;
                     using (SslStream ssl = new SslStream(s2, false))
                     {
-                        ssl.AuthenticateAsClient(targetHost);
-                        byte[] httpReq = Encoding.ASCII.GetBytes("GET /cdn-cgi/trace HTTP/1.1\r\nHost: icanhazip.com\r\nUser-Agent: curl/8.0\r\nConnection: close\r\n\r\n");
+                        // 显式使用 TLS 1.2 / TLS 1.3，避免 .NET Framework 4.x 默认回退到 TLS 1.0。
+                        SslProtocols tlsModern = SslProtocols.Tls12 | (SslProtocols)12288;
+                        try
+                        {
+                            ssl.AuthenticateAsClient(targetHost, null, tlsModern, false);
+                        }
+                        catch (ArgumentException)
+                        {
+                            ssl.AuthenticateAsClient(targetHost, null, SslProtocols.Tls12, false);
+                        }
+                        catch (NotSupportedException)
+                        {
+                            ssl.AuthenticateAsClient(targetHost, null, SslProtocols.Tls12, false);
+                        }
+                        // 使用 HTTP/1.0（保留 Host）避免 chunked 编码帧污染正文
+                        byte[] httpReq = Encoding.ASCII.GetBytes("GET /cdn-cgi/trace HTTP/1.0\r\nHost: icanhazip.com\r\nUser-Agent: curl/8.0\r\nConnection: close\r\n\r\n");
                         ssl.Write(httpReq, 0, httpReq.Length);
                         using (StreamReader sr = new StreamReader(ssl, Encoding.UTF8))
                         {
                             string all = sr.ReadToEnd();
-                            int bodyIdx = all.IndexOf("\r\n\r\n", StringComparison.Ordinal);
-                            if (bodyIdx >= 0)
+                            int statusCode;
+                            string body;
+                            if (TryParseHttpResponseBody(all, out statusCode, out body))
                             {
-                                string body = all.Substring(bodyIdx + 4).Trim();
                                 ParseCloudflareTrace(body, out res.EgressIp, out res.EgressCountry);
+                            }
+                            else if (statusCode > 0)
+                            {
+                                res.Error = "出口探测 HTTP 状态异常: " + statusCode;
+                            }
+                            else
+                            {
+                                res.Error = "出口响应格式无效";
                             }
                         }
                     }
-                    if (string.IsNullOrEmpty(res.EgressIp))
+                    if (string.IsNullOrEmpty(res.EgressIp) && string.IsNullOrEmpty(res.Error))
                         res.Error = "出口响应为空";
                 }
             }
@@ -6411,6 +6883,12 @@ namespace XqWinTunTray
             return count;
         }
 
+        // 仅在服务从非运行恢复为运行状态时清除“预期停服”标记；服务仍未停下时绝不提前清零（避免 xq_wintun off 弹 UAC 期间误报崩溃）。
+        public static bool ShouldClearExpectedStop(bool wasRunning, bool nowRunning)
+        {
+            return !wasRunning && nowRunning;
+        }
+
         public static bool EvaluateUnexpectedStopState(
             bool wasRunning,
             bool nowRunningOrStarting,
@@ -6483,41 +6961,75 @@ $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(10))
             return RunElevatedPowerShell(script, out error);
         }
 
-        public static string BuildSaveAndReloadScript()
+        public static string ComputeSha256Hex(byte[] data)
         {
-            return @"
-param([string]$StagedPath, [string]$DestPath, [string]$ErrFile)
-$ErrorActionPreference = 'Stop'
-try {
-    Copy-Item -LiteralPath $StagedPath -Destination $DestPath -Force
-    Restart-Service -Name 'ProxiFyreService' -Force
-    $svc = Get-Service -Name 'ProxiFyreService'
-    $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
-    Start-Sleep -Milliseconds 400
-    $svc.Refresh()
-    if ($svc.Status -ne 'Running') {
-        throw ('ProxiFyreService 未能保持 Running 状态 (当前: ' + $svc.Status + ')，请检查配置字段。')
-    }
-} catch {
-    [System.IO.File]::WriteAllText($ErrFile, $_.Exception.Message, [System.Text.UTF8Encoding]::new($false))
-    exit 1
-}
-";
+            if (data == null) data = new byte[0];
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(data);
+                StringBuilder sb = new StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++)
+                    sb.Append(hash[i].ToString("X2"));
+                return sb.ToString();
+            }
         }
 
-        public static string BuildSyncRoutesScript()
+        public static string ComputeFileSha256Hex(string path)
         {
-            return @"
-param([string]$StagedPath, [string]$DestPath, [string]$ErrFile)
-$ErrorActionPreference = 'Stop'
-try {
-    if (Test-Path -LiteralPath $DestPath -PathType Leaf) {
-        Copy-Item -LiteralPath $DestPath -Destination ($DestPath + '.bak') -Force
-    }
-    Copy-Item -LiteralPath $StagedPath -Destination $DestPath -Force
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                return "MISSING";
+            return ComputeSha256Hex(File.ReadAllBytes(path));
+        }
+
+        public static string EncodePowerShellCommand(string script)
+        {
+            return Convert.ToBase64String(Encoding.Unicode.GetBytes(script ?? string.Empty));
+        }
+
+        private static string EscapePsSingleQuoted(string value)
+        {
+            // PowerShell 将 ASCII 单引号和 Unicode 弯单引号 (U+2018-U+201B) 均视作单引号定界符，必须全部双写转义。
+            return Regex.Replace(value ?? string.Empty, "['\u2018\u2019\u201A\u201B]", "$0$0");
+        }
+
+        private static string GetWinPowerShellPath()
+        {
+            return Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        }
+
+        public static string BuildSaveAndReloadScript(
+            string stagedPath,
+            string destPath,
+            string errFile,
+            string expectedOrigHash,
+            string expectedStagedHash)
+        {
+            return BuildElevatedConfigWriteScript(stagedPath, destPath, errFile, expectedOrigHash, expectedStagedHash, restartOnlyIfRunning: false);
+        }
+
+        public static string BuildSyncRoutesScript(
+            string stagedPath,
+            string destPath,
+            string errFile,
+            string expectedOrigHash,
+            string expectedStagedHash)
+        {
+            return BuildElevatedConfigWriteScript(stagedPath, destPath, errFile, expectedOrigHash, expectedStagedHash, restartOnlyIfRunning: true);
+        }
+
+        private static string BuildElevatedConfigWriteScript(
+            string stagedPath,
+            string destPath,
+            string errFile,
+            string expectedOrigHash,
+            string expectedStagedHash,
+            bool restartOnlyIfRunning)
+        {
+            string restartBlock = restartOnlyIfRunning
+                ? @"
     $svc = Get-Service -Name 'ProxiFyreService' -ErrorAction SilentlyContinue
     if ($svc -and $svc.Status -eq 'Running') {
-        Restart-Service -Name 'ProxiFyreService' -Force
+        Restart-Service -Name 'ProxiFyreService' -Force -ErrorAction Stop
         $svc.Refresh()
         $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
         Start-Sleep -Milliseconds 400
@@ -6525,50 +7037,119 @@ try {
         if ($svc.Status -ne 'Running') {
             throw ('ProxiFyreService 重载后未能保持 Running 状态 (当前: ' + $svc.Status + ')，请检查配置。')
         }
-    }
+    }"
+                : @"
+    Restart-Service -Name 'ProxiFyreService' -Force -ErrorAction Stop
+    $svc = Get-Service -Name 'ProxiFyreService' -ErrorAction Stop
+    $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
+    Start-Sleep -Milliseconds 400
+    $svc.Refresh()
+    if ($svc.Status -ne 'Running') {
+        throw ('ProxiFyreService 未能保持 Running 状态 (当前: ' + $svc.Status + ')，请检查配置字段。')
+    }";
+
+            return string.Format(@"
+$ErrorActionPreference = 'Stop'
+$StagedPath = '{0}'
+$DestPath = '{1}'
+$ErrFile = '{2}'
+$ExpectedOrigHash = '{3}'
+$ExpectedStagedHash = '{4}'
+function Get-Sha256Hex([byte[]]$data) {{
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {{
+        return [BitConverter]::ToString($sha.ComputeHash($data)).Replace('-', '')
+    }} finally {{
+        $sha.Dispose()
+    }}
+}}
+try {{
+    $bytes = [System.IO.File]::ReadAllBytes($StagedPath)
+    $actualStaged = Get-Sha256Hex $bytes
+    if ($actualStaged -ine $ExpectedStagedHash) {{
+        throw '临时配置载荷 SHA-256 校验失败（文件可能在提权前被篡改），已拒绝写入。'
+    }}
+    $actualOrig = if (Test-Path -LiteralPath $DestPath -PathType Leaf) {{
+        Get-Sha256Hex ([System.IO.File]::ReadAllBytes($DestPath))
+    }} else {{
+        'MISSING'
+    }}
+    if ($actualOrig -ine $ExpectedOrigHash) {{
+        throw '磁盘 app-config.json 在保存前已被其他程序修改，已阻止覆盖；请先点击“重新读取”后再试。'
+    }}
+    if (Test-Path -LiteralPath $DestPath -PathType Leaf) {{
+        Copy-Item -LiteralPath $DestPath -Destination ($DestPath + '.bak') -Force -ErrorAction Stop
+    }}
+    [System.IO.File]::WriteAllBytes($DestPath, $bytes)
+{5}
     exit 0
-} catch {
-    [System.IO.File]::WriteAllText($ErrFile, $_.Exception.Message, [System.Text.UTF8Encoding]::new($false))
+}} catch {{
+    try {{ [System.IO.File]::WriteAllText($ErrFile, $_.Exception.Message, [System.Text.UTF8Encoding]::new($false)) }} catch {{ }}
     exit 1
-}
-";
+}}
+",
+                EscapePsSingleQuoted(stagedPath),
+                EscapePsSingleQuoted(destPath),
+                EscapePsSingleQuoted(errFile),
+                EscapePsSingleQuoted(expectedOrigHash),
+                EscapePsSingleQuoted(expectedStagedHash),
+                restartBlock);
         }
 
         public static bool SaveAndSyncRoutesElevated(string newJsonContent, out string error)
         {
-            return RunConfigWriteElevated(newJsonContent, BuildSyncRoutesScript(), out error);
+            return SaveAndSyncRoutesElevated(newJsonContent, ComputeFileSha256Hex(Program.ConfigPath), out error);
+        }
+
+        public static bool SaveAndSyncRoutesElevated(string newJsonContent, string expectedOrigHash, out string error)
+        {
+            return RunConfigWriteElevated(newJsonContent, expectedOrigHash, restartOnlyIfRunning: true, error: out error);
         }
 
         public static bool SaveAndReloadElevated(string newJsonContent, out string error)
         {
-            return RunConfigWriteElevated(newJsonContent, BuildSaveAndReloadScript(), out error);
+            return SaveAndReloadElevated(newJsonContent, ComputeFileSha256Hex(Program.ConfigPath), out error);
         }
 
-        private static bool RunConfigWriteElevated(string newJsonContent, string scriptBody, out string error)
+        public static bool SaveAndReloadElevated(string newJsonContent, string expectedOrigHash, out string error)
+        {
+            return RunConfigWriteElevated(newJsonContent, expectedOrigHash, restartOnlyIfRunning: false, error: out error);
+        }
+
+        private static bool RunConfigWriteElevated(string newJsonContent, string expectedOrigHash, bool restartOnlyIfRunning, out string error)
         {
             error = null;
             string token = Guid.NewGuid().ToString("N");
             string stagedPath = null;
             string errLogPath = null;
-            string psPath = null;
             try
             {
                 string tempDir = Path.Combine(Path.GetTempPath(), "xq-wintun-ui");
                 Directory.CreateDirectory(tempDir);
                 stagedPath = Path.Combine(tempDir, "app-config." + token + ".json");
                 errLogPath = Path.Combine(tempDir, "apply-error." + token + ".txt");
-                psPath = Path.Combine(tempDir, "apply-config." + token + ".ps1");
 
-                File.WriteAllText(stagedPath, newJsonContent, new UTF8Encoding(false));
-                File.WriteAllText(psPath, scriptBody, new UTF8Encoding(true));
+                byte[] payloadBytes = new UTF8Encoding(false).GetBytes(newJsonContent ?? string.Empty);
+                string stagedHash = ComputeSha256Hex(payloadBytes);
+                File.WriteAllBytes(stagedPath, payloadBytes);
+
+                // 提权脚本经 UTF-16LE Base64 -EncodedCommand 直接传递（零 .ps1 写进 %TEMP%），
+                // 并锚定 staged JSON 与磁盘原文件双 SHA-256 哈希，杜绝提权等待期篡改与并发覆盖。
+                string scriptBody = BuildElevatedConfigWriteScript(
+                    stagedPath,
+                    Program.ConfigPath,
+                    errLogPath,
+                    expectedOrigHash ?? "MISSING",
+                    stagedHash,
+                    restartOnlyIfRunning);
+                string encoded = EncodePowerShellCommand(scriptBody);
 
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = "powershell.exe";
+                psi.FileName = GetWinPowerShellPath();
                 psi.Verb = "runas";
                 psi.WindowStyle = ProcessWindowStyle.Hidden;
                 psi.UseShellExecute = true;
-                psi.Arguments = string.Format("-NoProfile -ExecutionPolicy Bypass -File \"{0}\" -StagedPath \"{1}\" -DestPath \"{2}\" -ErrFile \"{3}\"",
-                    psPath, stagedPath, Program.ConfigPath, errLogPath);
+                psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded;
 
                 using (Process p = Process.Start(psi))
                 {
@@ -6606,7 +7187,6 @@ try {
             finally
             {
                 try { if (stagedPath != null && File.Exists(stagedPath)) File.Delete(stagedPath); } catch { }
-                try { if (psPath != null && File.Exists(psPath)) File.Delete(psPath); } catch { }
                 try { if (errLogPath != null && File.Exists(errLogPath)) File.Delete(errLogPath); } catch { }
             }
         }
@@ -6615,32 +7195,32 @@ try {
         {
             error = null;
             string token = Guid.NewGuid().ToString("N");
-            string psPath = null;
             string errFile = null;
             try
             {
                 string tempDir = Path.Combine(Path.GetTempPath(), "xq-wintun-ui");
                 Directory.CreateDirectory(tempDir);
-                psPath = Path.Combine(tempDir, "svc-op." + token + ".ps1");
                 errFile = Path.Combine(tempDir, "svc-err." + token + ".txt");
 
-                string wrapped = string.Format("try {{\r\n{0}\r\n}} catch {{\r\n[System.IO.File]::WriteAllText('{1}', $_.Exception.Message)\r\nexit 1\r\n}}",
-                    commandBody, errFile.Replace("'", "''"));
-                File.WriteAllText(psPath, wrapped, new UTF8Encoding(true));
+                string wrapped = string.Format(
+                    "try {{\r\n{0}\r\nexit 0\r\n}} catch {{\r\ntry {{ [System.IO.File]::WriteAllText('{1}', $_.Exception.Message, [System.Text.UTF8Encoding]::new($false)) }} catch {{ }}\r\nexit 1\r\n}}",
+                    commandBody,
+                    EscapePsSingleQuoted(errFile));
+                string encoded = EncodePowerShellCommand(wrapped);
 
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = "powershell.exe";
+                psi.FileName = GetWinPowerShellPath();
                 psi.Verb = "runas";
                 psi.WindowStyle = ProcessWindowStyle.Hidden;
                 psi.UseShellExecute = true;
-                psi.Arguments = string.Format("-NoProfile -ExecutionPolicy Bypass -File \"{0}\"", psPath);
+                psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded;
                 using (Process p = Process.Start(psi))
                 {
                     if (p == null) { error = "无法启动提权进程"; return false; }
                     p.WaitForExit();
                     if (p.ExitCode != 0)
                     {
-                        error = File.Exists(errFile) ? File.ReadAllText(errFile) : ("退出码 " + p.ExitCode);
+                        error = File.Exists(errFile) ? File.ReadAllText(errFile, Encoding.UTF8) : ("退出码 " + p.ExitCode);
                         return false;
                     }
                 }
@@ -6659,7 +7239,6 @@ try {
             }
             finally
             {
-                try { if (psPath != null && File.Exists(psPath)) File.Delete(psPath); } catch { }
                 try { if (errFile != null && File.Exists(errFile)) File.Delete(errFile); } catch { }
             }
         }
@@ -6740,59 +7319,118 @@ try {
 
         public static RoutesConfig LoadRoutesConfig(string path)
         {
+            RoutesConfig cfg;
+            string err;
+            if (TryLoadRoutesConfig(path, out cfg, out err))
+                return cfg;
+            return GetDefaultRoutesConfig();
+        }
+
+        public static bool TryLoadRoutesConfig(string path, out RoutesConfig cfg, out string error)
+        {
+            error = null;
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-                return GetDefaultRoutesConfig();
+            {
+                cfg = GetDefaultRoutesConfig();
+                return true;
+            }
             try
             {
                 string raw = File.ReadAllText(path, Encoding.UTF8);
-                if (string.IsNullOrWhiteSpace(raw)) return GetDefaultRoutesConfig();
-                Dictionary<string, object> root = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(raw);
-                if (root == null) return GetDefaultRoutesConfig();
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    cfg = GetDefaultRoutesConfig();
+                    return true;
+                }
+                object parsedObj = new JavaScriptSerializer().DeserializeObject(raw);
+                Dictionary<string, object> root = parsedObj as Dictionary<string, object>;
+                if (root == null)
+                {
+                    cfg = null;
+                    error = "顶层 JSON 必须为对象";
+                    return false;
+                }
 
-                RoutesConfig cfg = new RoutesConfig();
+                RoutesConfig res = new RoutesConfig();
                 if (root.ContainsKey("defaultRoute") && root["defaultRoute"] is string)
                 {
                     string dr = ((string)root["defaultRoute"]).Trim();
-                    if (IsValidRouteName(dr)) cfg.DefaultRoute = dr;
+                    if (IsValidRouteName(dr)) res.DefaultRoute = dr;
                 }
                 Dictionary<string, object> ctrl = root.ContainsKey("controller") ? root["controller"] as Dictionary<string, object> : null;
                 if (ctrl != null)
                 {
-                    if (ctrl.ContainsKey("mode") && ctrl["mode"] is string) cfg.ControllerMode = (string)ctrl["mode"];
-                    if (ctrl.ContainsKey("clashVergeDataDir") && ctrl["clashVergeDataDir"] is string) cfg.ClashVergeDataDir = (string)ctrl["clashVergeDataDir"];
-                    if (ctrl.ContainsKey("httpUrl") && ctrl["httpUrl"] is string) cfg.HttpUrl = (string)ctrl["httpUrl"];
-                    if (ctrl.ContainsKey("secret") && ctrl["secret"] is string) cfg.Secret = (string)ctrl["secret"];
+                    if (ctrl.ContainsKey("mode") && ctrl["mode"] is string) res.ControllerMode = (string)ctrl["mode"];
+                    if (ctrl.ContainsKey("clashVergeDataDir") && ctrl["clashVergeDataDir"] is string) res.ClashVergeDataDir = (string)ctrl["clashVergeDataDir"];
+                    if (ctrl.ContainsKey("httpUrl") && ctrl["httpUrl"] is string) res.HttpUrl = (string)ctrl["httpUrl"];
+                    if (ctrl.ContainsKey("secret") && ctrl["secret"] is string) res.Secret = (string)ctrl["secret"];
                 }
 
-                ArrayList arr = root.ContainsKey("routes") ? root["routes"] as ArrayList : null;
-                if (arr != null)
+                object routesRaw = root.ContainsKey("routes") ? root["routes"] : null;
+                object[] arr = routesRaw as object[];
+                if (arr == null || arr.Length == 0)
                 {
-                    foreach (object item in arr)
-                    {
-                        Dictionary<string, object> r = item as Dictionary<string, object>;
-                        if (r == null) continue;
-                        string name = r.ContainsKey("name") ? (r["name"] as string) : null;
-                        if (string.IsNullOrWhiteSpace(name)) continue;
-                        int port = 0;
-                        if (!r.ContainsKey("port") || !int.TryParse(Convert.ToString(r["port"], CultureInfo.InvariantCulture), out port) || port < 1 || port > 65535)
-                            continue;
-                        string mode = r.ContainsKey("mode") && string.Equals(r["mode"] as string, "direct", StringComparison.OrdinalIgnoreCase) ? "direct" : "mihomo";
-                        string grp = (mode == "mihomo" && r.ContainsKey("group") && r["group"] is string) ? ((string)r["group"]).Trim() : "";
-                        string reg = "";
-                        if (r.ContainsKey("region") && r["region"] is string)
-                        {
-                            string up = ((string)r["region"]).Trim().ToUpperInvariant();
-                            if (Program.IsSupportedRegion(up)) reg = up;
-                        }
-                        cfg.Routes.Add(new RouteEntry { Name = name.Trim(), Port = port, Mode = mode, Group = grp, Region = reg });
-                    }
+                    cfg = null;
+                    error = "缺少非空 routes 数组";
+                    return false;
                 }
-                if (cfg.Routes.Count == 0) cfg = GetDefaultRoutesConfig();
-                return cfg;
+
+                HashSet<string> seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                HashSet<int> seenPorts = new HashSet<int>();
+                for (int i = 0; i < arr.Length; i++)
+                {
+                    Dictionary<string, object> r = arr[i] as Dictionary<string, object>;
+                    if (r == null)
+                    {
+                        cfg = null;
+                        error = "routes[" + i + "] 不是有效对象";
+                        return false;
+                    }
+                    string name = r.ContainsKey("name") ? (r["name"] as string) : null;
+                    string trimmedName = name != null ? name.Trim() : "";
+                    if (!IsValidRouteName(trimmedName))
+                    {
+                        cfg = null;
+                        error = "routes[" + i + "].name 无效";
+                        return false;
+                    }
+                    int port = 0;
+                    if (!r.ContainsKey("port") || !int.TryParse(Convert.ToString(r["port"], CultureInfo.InvariantCulture), out port) || port < 1 || port > 65535)
+                    {
+                        cfg = null;
+                        error = "routes[" + i + "].port 无效";
+                        return false;
+                    }
+                    if (!seenNames.Add(trimmedName))
+                    {
+                        cfg = null;
+                        error = "存在重复路由别名: " + trimmedName;
+                        return false;
+                    }
+                    if (!seenPorts.Add(port))
+                    {
+                        cfg = null;
+                        error = "存在重复路由端口: " + port;
+                        return false;
+                    }
+                    string mode = r.ContainsKey("mode") && string.Equals(r["mode"] as string, "direct", StringComparison.OrdinalIgnoreCase) ? "direct" : "mihomo";
+                    string grp = (mode == "mihomo" && r.ContainsKey("group") && r["group"] is string) ? ((string)r["group"]).Trim() : "";
+                    string reg = "";
+                    if (r.ContainsKey("region") && r["region"] is string)
+                    {
+                        string up = ((string)r["region"]).Trim().ToUpperInvariant();
+                        if (Program.IsSupportedRegion(up)) reg = up;
+                    }
+                    res.Routes.Add(new RouteEntry { Name = trimmedName, Port = port, Mode = mode, Group = grp, Region = reg });
+                }
+                cfg = res;
+                return true;
             }
-            catch
+            catch (Exception ex)
             {
-                return GetDefaultRoutesConfig();
+                cfg = null;
+                error = ex.Message;
+                return false;
             }
         }
 

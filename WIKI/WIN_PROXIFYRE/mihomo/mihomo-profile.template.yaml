@@ -5,9 +5,16 @@
 # 3. 过渡期（与 Karing 并行时）仅开放 17001..17007（7 个国家出口分组）与默认 7897（带分流规则）；准备停用 Karing 全面切换时，取消下方 compat-* 注释即可无缝接管 3066 / 4066（全局代理，不分流）。
 
 mode: rule
-log-level: info
+log-level: warning
 ipv6: true
 unified-delay: true
+# 仅放行本机回环与可信局域网/WSL 网段，防止公网或不可信网段连入任何代理端口（对 7897/3066/4066/17001..17007 全部生效）。
+# 请按你的实际局域网网段调整下方条目（如公司/家庭局域网 192.168.x.0/24）。
+lan-allowed-ips:
+  - 127.0.0.0/8
+  - ::1/128
+  - 192.168.0.0/16
+  - 172.16.0.0/12
 
 sniffer:
   enable: true
@@ -45,52 +52,54 @@ proxy-groups:
     use:
       - my-sub
 
+  # 注意：各国家组首位必须为 REJECT（绝不用 DIRECT），避免未选节点或订阅刷新节点消失时静默回落真实 IP 直连，
+  # 同时也防止绑定策略组的端口绕过 rules 成为访问本机回环服务的跳板。如需手动临时直连，可将 DIRECT 放在 REJECT 之后。
   - name: "美国出口"
     type: select
     proxies:
-      - "DIRECT"
+      - "REJECT"
     use:
       - my-sub
 
   - name: "新加坡出口"
     type: select
     proxies:
-      - "DIRECT"
+      - "REJECT"
     use:
       - my-sub
 
   - name: "日本出口"
     type: select
     proxies:
-      - "DIRECT"
+      - "REJECT"
     use:
       - my-sub
 
   - name: "香港出口"
     type: select
     proxies:
-      - "DIRECT"
+      - "REJECT"
     use:
       - my-sub
 
   - name: "德国出口"
     type: select
     proxies:
-      - "DIRECT"
+      - "REJECT"
     use:
       - my-sub
 
   - name: "英国出口"
     type: select
     proxies:
-      - "DIRECT"
+      - "REJECT"
     use:
       - my-sub
 
   - name: "韩国出口"
     type: select
     proxies:
-      - "DIRECT"
+      - "REJECT"
     use:
       - my-sub
 
@@ -154,6 +163,9 @@ listeners:
   #   proxy: 默认总代理
 
 rules:
+  # 禁止非本机回环来源经规则端口 (7897) 访问本机只监听回环或未指定地址的服务（如 Syncthing、本地开发端口等）；
+  # 外层已限定非回环源，去掉 no-resolve 不会影响本机流量，且可封堵解析到 127.0.0.1/::1 的 DNS 重绑定绕过。
+  - AND,((NOT,((SRC-IP-CIDR,127.0.0.0/8))),(NOT,((SRC-IP-CIDR,::1/128))),(OR,((IP-CIDR,127.0.0.0/8),(IP-CIDR,0.0.0.0/8),(IP-CIDR6,::1/128),(IP-CIDR6,::/128),(IP-CIDR6,::ffff:127.0.0.0/104),(DOMAIN,localhost),(DOMAIN-SUFFIX,localhost)))),REJECT
   # 订阅域名直连，防止冷启动或切换策略时更新订阅自锁（请替换为实际订阅域名或删除）
   - DOMAIN,<YOUR_SUBSCRIPTION_HOST>,DIRECT
   - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve

@@ -30,13 +30,14 @@ if (-not $svc -or $svc.Status -ne "Running") {
     throw "ProxiFyreService 未运行，请先执行: xq_wintun on"
 }
 
-# 确保本验收脚本运行在普通直连进程树中，否则第 1/3/4 项“宿主普通进程”也会被当前父壳透明代理而失去对照基准
+# 确保本验收脚本运行在普通直连进程树中，否则第 1/3/4 项“宿主普通进程”也会被当前父壳（含槽位启动壳 xq-tun-run-<port>.exe）透明代理而失去对照基准
 $checkPid = $PID
-while ($checkPid) {
+$visitedPids = [System.Collections.Generic.HashSet[int]]::new()
+while ($checkPid -and $visitedPids.Add([int]$checkPid)) {
     $anc = Get-CimInstance Win32_Process -Filter "ProcessId=$checkPid" -ErrorAction SilentlyContinue
     if (-not $anc) { break }
-    if ($anc.Name -ieq "xq-tun-run.exe") {
-        throw "当前终端本身处于 xq-tun-run.exe (PID $($anc.ProcessId)) 透明代理进程树内；请在普通直连 PowerShell 窗口运行 verify.ps1 以验证直连 vs 代理对照。"
+    if ($anc.Name -match '^xq-tun-run(?:-\d+)?\.exe$') {
+        throw "当前终端本身处于 $($anc.Name) (PID $($anc.ProcessId)) 透明代理进程树内；请在普通直连 PowerShell 窗口运行 verify.ps1 以验证直连 vs 代理对照。"
     }
     $checkPid = $anc.ParentProcessId
 }
@@ -241,9 +242,24 @@ if ($hostV6 -match '^CONNECTED\(') {
     Report-Unverified "4. 代理会话公网 IPv6 阻断防泄漏" ("宿主机当前无可用公网 IPv6 ($hostV6)，跳过正反对照 (代理会话=$proxyV6)")
 }
 
-# 5. 局域网直连 bypassLan 对照：对端必须是另一台局域网主机 (这里用默认网关)。
-#    发往本机自身地址的流量由协议栈本地回环、不经过 NDIS 过滤层，测不出 bypassLan
-$gateway = (Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1).NextHop
+# 5. 局域网直连 bypassLan 对照：对端必须是另一台局域网主机 (这里用物理网卡的默认网关)。
+#    发往本机自身地址的流量由协议栈本地回环、不经过 NDIS 过滤层，测不出 bypassLan；
+#    同时过滤 WSL / Hyper-V 虚拟网卡，避免误选到虚拟交换机网关导致漏测或误判。
+$physIfIndexes = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+    $_.Status -eq 'Up' -and (-not $_.Virtual) -and $_.Name -notmatch '^(vEthernet|WSL)' -and $_.InterfaceDescription -notmatch 'Hyper-V|Virtual|WSL|TAP|Wintun'
+} | ForEach-Object { $_.ifIndex })
+$defaultRoutes = @(Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue |
+    Where-Object { $_.NextHop -and $_.NextHop -ne '0.0.0.0' } |
+    Sort-Object { [int]$_.RouteMetric + [int]$_.InterfaceMetric }, RouteMetric, InterfaceMetric)
+$chosenRoute = if ($physIfIndexes.Count -gt 0) {
+    $defaultRoutes | Where-Object { $_.InterfaceIndex -in $physIfIndexes } | Select-Object -First 1
+} else {
+    $null
+}
+if (-not $chosenRoute) {
+    $chosenRoute = $defaultRoutes | Where-Object { $_.InterfaceAlias -notmatch '^(vEthernet|WSL)' } | Select-Object -First 1
+}
+$gateway = if ($chosenRoute) { $chosenRoute.NextHop } else { $null }
 if ($gateway -match '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)') {
     $hostLan  = (& python $pyProbePath "lan_probe" $gateway 2>&1 | Out-String).Trim()
     $proxyLan = (xq_wintun run -NoEnv python $pyProbePath "lan_probe" $gateway 2>&1 | Out-String).Trim()

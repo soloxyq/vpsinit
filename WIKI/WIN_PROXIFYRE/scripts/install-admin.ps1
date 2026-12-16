@@ -12,10 +12,54 @@ param(
     [string]$ErrorFile
 )
 $ErrorActionPreference = 'Stop'
+# 固定版本 MSI 清单（在提权上下文内二次校验并复制到管理员独占目录后才交给 msiexec，防止 UAC 等待期 %TEMP% 篡改）
+$WinpkExpected = @{
+    Name   = 'Windows.Packet.Filter.3.6.2.1.x64.msi'
+    Bytes  = 819200
+    Sha256 = '9c388c0b7f189f7fa98720bae2caecf7d64f30910838b80b438ecf8956b8502c'
+    Signed = $true
+}
+$PfExpected = @{
+    Name   = 'ProxiFyre-2.10.0-win-x64.msi'
+    Bytes  = 1937408
+    Sha256 = '8e161a37c492cdaf6ccdacc41f7fe1f818a3e3037f65c39d1842a792cd6e7a31'
+    Signed = $false
+}
+
+function Copy-VerifiedMsiToStaging {
+    param(
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][hashtable]$Expected,
+        [Parameter(Mandatory)][string]$StagingDir
+    )
+    if (-not [IO.Path]::IsPathFullyQualified($SourcePath) -or -not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) {
+        throw "$($Expected.Name) 不存在或路径无效: $SourcePath"
+    }
+    if (-not (Test-Path -LiteralPath $StagingDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $StagingDir -Force -ErrorAction Stop | Out-Null
+    }
+    $staged = Join-Path $StagingDir $Expected.Name
+    Copy-Item -LiteralPath $SourcePath -Destination $staged -Force -ErrorAction Stop
+    $len = (Get-Item -LiteralPath $staged -ErrorAction Stop).Length
+    $hash = (Get-FileHash -LiteralPath $staged -Algorithm SHA256 -ErrorAction Stop).Hash
+    if ($len -ne $Expected.Bytes -or $hash -ine $Expected.Sha256) {
+        throw "$($Expected.Name) 提权复验失败! 大小=$len (预期 $($Expected.Bytes)), SHA256=$hash (预期 $($Expected.Sha256))"
+    }
+    if ($Expected.Signed) {
+        $sig = Get-AuthenticodeSignature -LiteralPath $staged
+        if (-not $sig -or $sig.Status -ne 'Valid') {
+            $status = if ($sig) { $sig.Status } else { 'Unknown' }
+            throw "$($Expected.Name) 提权复验 Authenticode 数字签名无效: $status"
+        }
+    }
+    return $staged
+}
+
 # 同一时间只允许一个提权安装。在普通窗口按 Ctrl+C 后，隐藏的提权进程仍会做完 MSI 和服务操作；这时再装，两次安装会同时
 # 操作 MSI、配置和服务，各自的恢复逻辑也会互相干扰。拿不到锁就在任何改动之前停下。锁名须与 install.ps1 的预检一致；
 # 持有它的进程一退出，锁就随之消失。
 $installLock = $null
+$msiStageDir = $null
 try {
     $busyMessage = '另一个提权安装仍在运行，本次未改动 ProxiFyre 的配置和服务。请等它结束后再重新运行安装。'
     # 别的令牌（例如另一个用户）建的锁，本进程可能打不开，同样说明那个安装还在。
@@ -47,22 +91,27 @@ try {
     $ndis = Get-Service -Name "NDISRD" -ErrorAction SilentlyContinue
     $drvFile = Join-Path $env:WINDIR "System32\drivers\ndisrd.sys"
     $needWinpk = (-not $ndis) -or (-not (Test-Path -LiteralPath $drvFile)) -or ([Version]((Get-Item -LiteralPath $drvFile).VersionInfo.FileVersion -split ' ')[0] -lt [Version]"3.6.1.0")
+    $pfExe = Join-Path $installDir 'ProxiFyre.exe'
+    $needPf = (-not (Test-Path -LiteralPath $pfExe)) -or ([Version]((Get-Item -LiteralPath $pfExe).VersionInfo.FileVersion -split ' ')[0] -lt [Version]"2.10.0")
+    if ($needWinpk -or $needPf) {
+        $msiStageDir = Join-Path $env:ProgramFiles ("xq-wintun-msi-stage-" + [guid]::NewGuid().ToString('N'))
+    }
     if ($needWinpk) {
-        $msiArgs1 = "/i `"$WinpkPath`" /qn /norestart"
+        $stagedWinpk = Copy-VerifiedMsiToStaging -SourcePath $WinpkPath -Expected $WinpkExpected -StagingDir $msiStageDir
+        $msiArgs1 = "/i `"$stagedWinpk`" /qn /norestart"
         $p1 = Start-Process -FilePath "msiexec.exe" -ArgumentList $msiArgs1 -Wait -PassThru
         if ($p1.ExitCode -notin @(0, 3010)) { throw "WinpkFilter MSI 安装失败: $($p1.ExitCode)" }
     }
 
-    $pfExe = Join-Path $installDir 'ProxiFyre.exe'
-    $needPf = (-not (Test-Path -LiteralPath $pfExe)) -or ([Version]((Get-Item -LiteralPath $pfExe).VersionInfo.FileVersion -split ' ')[0] -lt [Version]"2.10.0")
     $restoredConfig = $false
     if ($needPf) {
+        $stagedPf = Copy-VerifiedMsiToStaging -SourcePath $PfPath -Expected $PfExpected -StagingDir $msiStageDir
         # 卸载后可能仍留有用户配置。MSI 写入示例文件、安装失败或被 Ctrl+C 中断时都要保留原始内容。
         if (-not $firstInstall) { $original = [IO.File]::ReadAllBytes($destCfg) }
         $msiError = $null
         $msiCompleted = $false
         try {
-            $msiArgs2 = "/i `"$PfPath`" /qn /norestart"
+            $msiArgs2 = "/i `"$stagedPf`" /qn /norestart"
             # Ctrl+C 会打断 Start-Process -Wait，MSI 却继续运行；WaitForExit() 不会被打断，MSI 退出后才轮到 finally 写回。
             $p2 = Start-Process -FilePath "msiexec.exe" -ArgumentList $msiArgs2 -PassThru
             $p2.WaitForExit()
@@ -148,6 +197,9 @@ try {
     if ($ErrorFile) { [IO.File]::WriteAllText($ErrorFile, $_.Exception.Message) }
     throw
 } finally {
+    if ($msiStageDir -and (Test-Path -LiteralPath $msiStageDir)) {
+        Remove-Item -LiteralPath $msiStageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     # Ctrl+C 会跳过 catch，但仍执行这里。释放失败（理应不会）时不掩盖原错误；关闭句柄或进程退出后，下一个安装照样拿得到锁。
     if ($installLock) {
         try { $installLock.ReleaseMutex() } catch { }

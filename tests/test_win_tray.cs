@@ -334,7 +334,7 @@ internal static class TrayTests
         {
             string routesPath = Path.Combine(tmpDir, "routes.json");
             RoutesConfig defCfg = MihomoApiClient.LoadRoutesConfig(routesPath);
-            Check(defCfg.Routes.Count == 7 && defCfg.Routes[0].Name == "us" && defCfg.Routes[0].Port == 17001,
+            Check(defCfg.Routes.Count == 8 && defCfg.Routes[0].Name == "us" && defCfg.Routes[0].Port == 17001 && defCfg.Routes[0].Group == "美国出口",
                   "Unexpected default routes config");
             defCfg.Routes[0].Name = "my-us";
             defCfg.Routes[0].Region = "SG";
@@ -399,6 +399,7 @@ internal static class TrayTests
             var tcpListener = new TcpListener(IPAddress.Loopback, 0);
             tcpListener.Start();
             int httpPort = ((IPEndPoint)tcpListener.LocalEndpoint).Port;
+            string usGrpEnc = Uri.EscapeDataString("美国出口");
             Task httpServerTask = Task.Run(delegate()
             {
                 try
@@ -443,14 +444,14 @@ internal static class TrayTests
                                 if (head.IndexOf("Authorization: Bearer http-sec", StringComparison.Ordinal) < 0)
                                     resp = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n{\"message\":\"unauthorized\"}";
                                 else if (meth == "GET" && path == "/proxies")
-                                    resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"proxies\":{\"Slot-1\":{\"name\":\"Slot-1\",\"type\":\"Selector\",\"now\":\"" + httpSelected + "\",\"all\":[\"AUTO\",\"JP-VLESS+Reality\",\"中文节点\"]},\"JP-VLESS+Reality\":{\"name\":\"JP-VLESS+Reality\",\"type\":\"Vless\",\"history\":[{\"delay\":48}]}}}";
-                                else if (meth == "PUT" && path == "/proxies/Slot-1")
+                                    resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"proxies\":{\"美国出口\":{\"name\":\"美国出口\",\"type\":\"Selector\",\"now\":\"" + httpSelected + "\",\"all\":[\"自动选优\",\"JP-VLESS+Reality\",\"中文节点\"]},\"JP-VLESS+Reality\":{\"name\":\"JP-VLESS+Reality\",\"type\":\"Vless\",\"history\":[{\"delay\":48}]}}}";
+                                else if (meth == "PUT" && path == "/proxies/" + usGrpEnc)
                                 {
                                     var d = serializer.Deserialize<Dictionary<string, object>>(body);
                                     httpSelected = (string)d["name"];
                                     resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
                                 }
-                                else if (meth == "GET" && path.StartsWith("/group/Slot-1/delay?", StringComparison.Ordinal))
+                                else if (meth == "GET" && path.StartsWith("/group/" + usGrpEnc + "/delay?", StringComparison.Ordinal))
                                     resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"JP-VLESS+Reality\":48,\"中文节点\":92}";
                                 else if (meth == "GET" && path == "/providers/proxies")
                                     resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"providers\":{\"my-sub\":{\"vehicleType\":\"HTTP\",\"proxies\":[{\"name\":\"dmit\",\"type\":\"Vless\",\"history\":[{\"delay\":160}]}]}}}";
@@ -482,12 +483,12 @@ internal static class TrayTests
             {
                 // .NET Framework WebProxy hardcodes IsBypassed(loopback)=true; use custom IWebProxy to force proxy if req.Proxy=null is omitted.
                 WebRequest.DefaultWebProxy = new ForcedBlackholeProxy();
-                Check(MihomoApiClient.GetProxiesSnapshot(httpCtrl, out snap, out apiErr) && snap.ContainsKey("Slot-1") && snap["Slot-1"].Now == "AUTO" &&
+                Check(MihomoApiClient.GetProxiesSnapshot(httpCtrl, out snap, out apiErr) && snap.ContainsKey("美国出口") && snap["美国出口"].Now == "AUTO" &&
                       snap.ContainsKey("dmit") && snap["dmit"].Type == "Vless" && snap["dmit"].LastDelay == 160,
                       "C# HTTP GetProxiesSnapshot (including provider merge) failed: " + apiErr);
-                Check(MihomoApiClient.SwitchGroupNode(httpCtrl, "Slot-1", "中文节点", out apiErr) && httpSelected == "中文节点",
+                Check(MihomoApiClient.SwitchGroupNode(httpCtrl, "美国出口", "中文节点", out apiErr) && httpSelected == "中文节点",
                       "C# HTTP SwitchGroupNode UTF-8 failed: " + apiErr);
-                Check(MihomoApiClient.MeasureGroupDelays(httpCtrl, "Slot-1", out delays, out apiErr) && delays["JP-VLESS+Reality"] == 48,
+                Check(MihomoApiClient.MeasureGroupDelays(httpCtrl, "美国出口", out delays, out apiErr) && delays["JP-VLESS+Reality"] == 48,
                       "C# HTTP MeasureGroupDelays failed: " + apiErr);
                 Check(MihomoApiClient.RefreshHttpProviders(httpCtrl, out refCnt, out apiErr) && refCnt == 1 && httpRefreshed,
                       "C# HTTP RefreshHttpProviders failed: " + apiErr);
@@ -565,14 +566,14 @@ internal static class TrayTests
                                     if (head.IndexOf("Authorization: Bearer cs-sec", StringComparison.Ordinal) < 0)
                                         resp = "HTTP/1.0 401 Unauthorized\r\nConnection: close\r\n\r\n{\"message\":\"unauthorized\"}";
                                     else if (meth == "GET" && path == "/proxies")
-                                        resp = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{\"proxies\":{\"Slot-1\":{\"name\":\"Slot-1\",\"type\":\"Selector\",\"now\":\"" + selectedNode + "\",\"all\":[\"AUTO\",\"JP-VLESS+Reality\",\"中文节点\"]},\"JP-VLESS+Reality\":{\"name\":\"JP-VLESS+Reality\",\"type\":\"Vless\",\"history\":[{\"delay\":48}]}}}";
-                                    else if (meth == "PUT" && path == "/proxies/Slot-1")
+                                        resp = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{\"proxies\":{\"美国出口\":{\"name\":\"美国出口\",\"type\":\"Selector\",\"now\":\"" + selectedNode + "\",\"all\":[\"自动选优\",\"JP-VLESS+Reality\",\"中文节点\"]},\"JP-VLESS+Reality\":{\"name\":\"JP-VLESS+Reality\",\"type\":\"Vless\",\"history\":[{\"delay\":48}]}}}";
+                                    else if (meth == "PUT" && path == "/proxies/" + usGrpEnc)
                                     {
                                         var d = serializer.Deserialize<Dictionary<string, object>>(body);
                                         selectedNode = (string)d["name"];
                                         resp = "HTTP/1.0 204 No Content\r\nConnection: close\r\n\r\n";
                                     }
-                                    else if (meth == "GET" && path.StartsWith("/group/Slot-1/delay?", StringComparison.Ordinal))
+                                    else if (meth == "GET" && path.StartsWith("/group/" + usGrpEnc + "/delay?", StringComparison.Ordinal))
                                         resp = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{\"JP-VLESS+Reality\":48,\"中文节点\":92}";
                                     else if (meth == "GET" && path == "/providers/proxies")
                                         resp = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{\"providers\":{\"my-sub\":{\"vehicleType\":\"HTTP\",\"proxies\":[{\"name\":\"dmit\",\"type\":\"Vless\",\"history\":[{\"delay\":160}]}]}}}";
@@ -594,12 +595,12 @@ internal static class TrayTests
                 });
                 Thread.Sleep(80);
                 var ctrl = new MihomoControllerInfo { IsPipe = true, PipeName = pipeName, Secret = "cs-sec", Source = "test" };
-                Check(MihomoApiClient.GetProxiesSnapshot(ctrl, out snap, out apiErr) && snap.ContainsKey("Slot-1") && snap["Slot-1"].Now == "AUTO" &&
+                Check(MihomoApiClient.GetProxiesSnapshot(ctrl, out snap, out apiErr) && snap.ContainsKey("美国出口") && snap["美国出口"].Now == "AUTO" &&
                       snap.ContainsKey("dmit") && snap["dmit"].Type == "Vless" && snap["dmit"].LastDelay == 160,
                       "C# Pipe GetProxiesSnapshot (including provider merge) failed: " + apiErr);
-                Check(MihomoApiClient.SwitchGroupNode(ctrl, "Slot-1", "中文节点", out apiErr) && selectedNode == "中文节点",
+                Check(MihomoApiClient.SwitchGroupNode(ctrl, "美国出口", "中文节点", out apiErr) && selectedNode == "中文节点",
                       "C# Pipe SwitchGroupNode UTF-8 failed: " + apiErr);
-                Check(MihomoApiClient.MeasureGroupDelays(ctrl, "Slot-1", out delays, out apiErr) && delays["JP-VLESS+Reality"] == 48,
+                Check(MihomoApiClient.MeasureGroupDelays(ctrl, "美国出口", out delays, out apiErr) && delays["JP-VLESS+Reality"] == 48,
                       "C# Pipe MeasureGroupDelays failed: " + apiErr);
                 Check(MihomoApiClient.RefreshHttpProviders(ctrl, out refCnt, out apiErr) && refCnt == 1 && refreshed,
                       "C# Pipe RefreshHttpProviders failed: " + apiErr);

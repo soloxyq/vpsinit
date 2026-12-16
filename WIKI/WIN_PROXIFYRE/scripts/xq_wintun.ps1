@@ -512,13 +512,14 @@ function Get-XqDefaultRoutesConfig {
             secret            = ""
         }
         routes     = @(
-            [pscustomobject]@{ name = "us";     port = 17001; mode = "mihomo"; group = "Slot-1"; region = "US" }
-            [pscustomobject]@{ name = "sg";     port = 17002; mode = "mihomo"; group = "Slot-2"; region = "SG" }
-            [pscustomobject]@{ name = "jp";     port = 17003; mode = "mihomo"; group = "Slot-3"; region = "" }
-            [pscustomobject]@{ name = "hk";     port = 17004; mode = "mihomo"; group = "Slot-4"; region = "" }
-            [pscustomobject]@{ name = "eu";     port = 17005; mode = "mihomo"; group = "Slot-5"; region = "" }
-            [pscustomobject]@{ name = "slot6";  port = 17006; mode = "mihomo"; group = "Slot-6"; region = "" }
-            [pscustomobject]@{ name = "v2rayn"; port = 16880; mode = "direct"; group = "";       region = "" }
+            [pscustomobject]@{ name = "us";     port = 17001; mode = "mihomo"; group = "美国出口";   region = "US" }
+            [pscustomobject]@{ name = "sg";     port = 17002; mode = "mihomo"; group = "新加坡出口"; region = "SG" }
+            [pscustomobject]@{ name = "jp";     port = 17003; mode = "mihomo"; group = "日本出口";   region = "" }
+            [pscustomobject]@{ name = "hk";     port = 17004; mode = "mihomo"; group = "香港出口";   region = "" }
+            [pscustomobject]@{ name = "de";     port = 17005; mode = "mihomo"; group = "德国出口";   region = "" }
+            [pscustomobject]@{ name = "uk";     port = 17006; mode = "mihomo"; group = "英国出口";   region = "" }
+            [pscustomobject]@{ name = "kr";     port = 17007; mode = "mihomo"; group = "韩国出口";   region = "" }
+            [pscustomobject]@{ name = "v2rayn"; port = 16880; mode = "direct"; group = "";           region = "" }
         )
     }
 }
@@ -1322,7 +1323,7 @@ function Invoke-XqRouteSubcommand {
             $snap = Get-XqMihomoProxiesSnapshot -Controller $ctrl
             $proxiesMap = $snap.Proxies
             $mihomoRoute = @($routesCfg.routes | Where-Object { $_.mode -eq "mihomo" -and $_.group }) | Select-Object -First 1
-            $groupName = if ($mihomoRoute) { $mihomoRoute.group } else { "Slot-1" }
+            $groupName = if ($mihomoRoute) { $mihomoRoute.group } else { "美国出口" }
             $candidates = if ($proxiesMap.ContainsKey($groupName)) {
                 @($proxiesMap[$groupName].all)
             } else {
@@ -1383,7 +1384,7 @@ function Invoke-XqRouteSubcommand {
             $testUrl = [Uri]::EscapeDataString("https://www.gstatic.com/generate_204")
             if ($target -ieq "all") {
                 $mihomoRoute = @($routesCfg.routes | Where-Object { $_.mode -eq "mihomo" -and $_.group }) | Select-Object -First 1
-                $groupName = if ($mihomoRoute) { $mihomoRoute.group } else { "Slot-1" }
+                $groupName = if ($mihomoRoute) { $mihomoRoute.group } else { "美国出口" }
                 $grpDelayPath = "/group/{0}/delay?url={1}&timeout=5000" -f [Uri]::EscapeDataString($groupName), $testUrl
                 $res = Invoke-XqMihomoApi -Method GET -Path $grpDelayPath -TimeoutMs 10000 -Controller $ctrl
                 $rows = foreach ($prop in $res.PSObject.Properties) {
@@ -1401,7 +1402,7 @@ function Invoke-XqRouteSubcommand {
                     $nodeName = [string]$proxiesMap[$entry.group].now
                 } else {
                     $mihomoRoute = @($routesCfg.routes | Where-Object { $_.mode -eq "mihomo" -and $_.group }) | Select-Object -First 1
-                    $groupName = if ($mihomoRoute) { $mihomoRoute.group } else { "Slot-1" }
+                    $groupName = if ($mihomoRoute) { $mihomoRoute.group } else { "美国出口" }
                     $cands = if ($proxiesMap.ContainsKey($groupName)) { @($proxiesMap[$groupName].all) } else { @($proxiesMap.Keys) }
                     $nodeName = Resolve-XqMihomoNodeName -Query $target -Candidates $cands
                 }
@@ -2005,8 +2006,8 @@ Register-ArgumentCompleter -CommandName 'xq_wintun' -Native:$false -ScriptBlock 
     }
 
     # 自包含读取路由别名与端口，避免跨脚本作用域调用 Get-XqRoutesConfig 时解析失败。
-    $routeNames = @('us', 'sg', 'jp', 'hk', 'eu', 'slot6', 'v2rayn')
-    $routePorts = @('17001', '17002', '17003', '17004', '17005', '17006', '16880')
+    $routeNames = @('us', 'sg', 'jp', 'hk', 'de', 'uk', 'kr', 'v2rayn')
+    $routePorts = @('17001', '17002', '17003', '17004', '17005', '17006', '17007', '16880')
     try {
         $rPath = if (-not [string]::IsNullOrWhiteSpace($env:XQ_WINTUN_ROUTES_FILE)) {
             $env:XQ_WINTUN_ROUTES_FILE

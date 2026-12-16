@@ -2819,13 +2819,13 @@ namespace XqWinTunTray
             _routeListView = new ModernListView(_theme, _fonts);
             _routeListView.Dock = DockStyle.Fill;
             _routeListView.MultiSelect = false;
-            _routeListView.Columns.Add("别名", 76);
-            _routeListView.Columns.Add("端口", 60);
-            _routeListView.Columns.Add("模式", 64);
-            _routeListView.Columns.Add("当前上游节点", 232);
-            _routeListView.Columns.Add("延迟", 62);
+            _routeListView.Columns.Add("别名", 68);
+            _routeListView.Columns.Add("端口", 66);
+            _routeListView.Columns.Add("分组", 88);
+            _routeListView.Columns.Add("当前上游节点", 200);
+            _routeListView.Columns.Add("延迟", 68);
             _routeListView.Columns.Add("地区", 48);
-            _routeListView.Columns.Add("PF", 68);
+            _routeListView.Columns.Add("PF", 72);
             _routeListView.SelectedIndexChanged += delegate { PopulateSelectedRouteEditor(); };
             _routeListView.DoubleClick += delegate { OpenSelectedRouteShell(); };
             _routesListCard.Controls.Add(_routeListView);
@@ -4021,7 +4021,7 @@ namespace XqWinTunTray
         {
             if (_routesBusy) return;
             RoutesConfig rcfg = _routesConfig ?? MihomoApiClient.LoadRoutesConfig();
-            string grpName = "Slot-1";
+            string grpName = "美国出口";
             foreach (RouteEntry re in rcfg.Routes)
             {
                 if (!string.Equals(re.Mode, "direct", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(re.Group))
@@ -6641,13 +6641,14 @@ try {
         public static RoutesConfig GetDefaultRoutesConfig()
         {
             RoutesConfig cfg = new RoutesConfig();
-            cfg.Routes.Add(new RouteEntry { Name = "us",     Port = 17001, Mode = "mihomo", Group = "Slot-1", Region = "US" });
-            cfg.Routes.Add(new RouteEntry { Name = "sg",     Port = 17002, Mode = "mihomo", Group = "Slot-2", Region = "SG" });
-            cfg.Routes.Add(new RouteEntry { Name = "jp",     Port = 17003, Mode = "mihomo", Group = "Slot-3", Region = "" });
-            cfg.Routes.Add(new RouteEntry { Name = "hk",     Port = 17004, Mode = "mihomo", Group = "Slot-4", Region = "" });
-            cfg.Routes.Add(new RouteEntry { Name = "eu",     Port = 17005, Mode = "mihomo", Group = "Slot-5", Region = "" });
-            cfg.Routes.Add(new RouteEntry { Name = "slot6",  Port = 17006, Mode = "mihomo", Group = "Slot-6", Region = "" });
-            cfg.Routes.Add(new RouteEntry { Name = "v2rayn", Port = 16880, Mode = "direct", Group = "",       Region = "" });
+            cfg.Routes.Add(new RouteEntry { Name = "us",     Port = 17001, Mode = "mihomo", Group = "美国出口",   Region = "US" });
+            cfg.Routes.Add(new RouteEntry { Name = "sg",     Port = 17002, Mode = "mihomo", Group = "新加坡出口", Region = "SG" });
+            cfg.Routes.Add(new RouteEntry { Name = "jp",     Port = 17003, Mode = "mihomo", Group = "日本出口",   Region = "" });
+            cfg.Routes.Add(new RouteEntry { Name = "hk",     Port = 17004, Mode = "mihomo", Group = "香港出口",   Region = "" });
+            cfg.Routes.Add(new RouteEntry { Name = "de",     Port = 17005, Mode = "mihomo", Group = "德国出口",   Region = "" });
+            cfg.Routes.Add(new RouteEntry { Name = "uk",     Port = 17006, Mode = "mihomo", Group = "英国出口",   Region = "" });
+            cfg.Routes.Add(new RouteEntry { Name = "kr",     Port = 17007, Mode = "mihomo", Group = "韩国出口",   Region = "" });
+            cfg.Routes.Add(new RouteEntry { Name = "v2rayn", Port = 16880, Mode = "direct", Group = "",           Region = "" });
             return cfg;
         }
 

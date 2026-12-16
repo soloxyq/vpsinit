@@ -1011,7 +1011,7 @@ class Probe {
         if (((Get-XqCompletions 'xq_wintun route ') -join ',') -cne 'list,nodes,set,ping,alias,refresh,sync-pf') {
             throw 'Unexpected route subcommand completions'
         }
-        if (((Get-XqCompletions 'xq_wintun route set u') -join ',') -cne 'us') {
+        if (((Get-XqCompletions 'xq_wintun route set u') -join ',') -cne 'us,uk') {
             throw 'Route name completion after route set failed'
         }
         if (((Get-XqCompletions 'xq_wintun route ping a') -join ',') -cne 'all') {
@@ -1031,10 +1031,10 @@ class Probe {
         if (((Get-XqCompletions 'xq_wintun shell ') -join ',') -cne '-Route,-Port,-US,-SG,-NoRegion,-NoEnv') {
             throw 'Unexpected shell completions'
         }
-        if (((Get-XqCompletions 'xq_wintun shell -Route ') -join ',') -cne 'us,sg,jp,hk,eu,slot6,v2rayn') {
+        if (((Get-XqCompletions 'xq_wintun shell -Route ') -join ',') -cne 'us,sg,jp,hk,de,uk,kr,v2rayn') {
             throw 'Route alias completion after shell -Route failed'
         }
-        if (((Get-XqCompletions 'xq_wintun shell -Port 1700') -join ',') -cne '17001,17002,17003,17004,17005,17006') {
+        if (((Get-XqCompletions 'xq_wintun shell -Port 1700') -join ',') -cne '17001,17002,17003,17004,17005,17006,17007') {
             throw 'Port completion after shell -Port failed'
         }
         if (((Get-XqCompletions 'xq_wintun shell -Route us -US ') -join ',') -cne '-NoEnv') {
@@ -1115,8 +1115,8 @@ class Probe {
         $merged = Merge-XqProxiFyreRouteSlots -ConfigJson (ConvertTo-Json -InputObject $baseObj -Depth 8) -RoutesConfig $rcfg -BaseLauncherPath $baseExe
         [IO.File]::WriteAllText($cfgFile, $merged, [Text.UTF8Encoding]::new($false))
         $pfRes = Test-XqProxiFyreConfig -ConfigPath $cfgFile -LauncherPath $baseExe
-        if (-not $pfRes.Valid -or $pfRes.RuleCount -ne 9) {
-            throw "Expected 9 valid rules (primary + custom + 7 slots), got Valid=$($pfRes.Valid) Count=$($pfRes.RuleCount) Reason=$($pfRes.Reason)"
+        if (-not $pfRes.Valid -or $pfRes.RuleCount -ne 10) {
+            throw "Expected 10 valid rules (primary + custom + 8 slots), got Valid=$($pfRes.Valid) Count=$($pfRes.RuleCount) Reason=$($pfRes.Reason)"
         }
         $mergedObj = ConvertFrom-Json -InputObject $merged -NoEnumerate
         if (($mergedObj.proxies[0].appNames -join ',') -notmatch 'ms-teams\.exe' -or $mergedObj.proxies[1].id -ne 'user-custom-rule') {
@@ -1127,7 +1127,7 @@ class Probe {
         }
         # Idempotent re-merge must produce identical rule count
         $merged2 = Merge-XqProxiFyreRouteSlots -ConfigJson $merged -RoutesConfig $rcfg -BaseLauncherPath $baseExe
-        if ((ConvertFrom-Json $merged2 -NoEnumerate).proxies.Count -ne 9) {
+        if ((ConvertFrom-Json $merged2 -NoEnumerate).proxies.Count -ne 10) {
             throw 'Re-merging route slots duplicated managed rules'
         }
 
@@ -1202,22 +1202,24 @@ class Probe {
                         $bodyText = if ($contentLen -gt 0) { [Text.Encoding]::UTF8.GetString($bytes, $headerEnd + 4, $contentLen) } else { '' }
                         $parts = (($headText -split "`r`n")[0]) -split ' '
                         $meth = $parts[0]; $path = $parts[1]
+                        $usGrpEnc = [Uri]::EscapeDataString('美国出口')
+                        $autoEnc  = [Uri]::EscapeDataString('自动选优')
                         if ($headText -notmatch ("(?i)Authorization:\s*Bearer\s+" + [regex]::Escape($ExpectedSecret))) {
                             $resp = "HTTP/1.1 401 Unauthorized`r`nConnection: close`r`n`r`n{`"message`":`"unauthorized`"}"
                         } elseif ($meth -eq 'GET' -and $path -eq '/proxies') {
-                            $json = '{"proxies":{"Slot-1":{"name":"Slot-1","type":"Selector","now":"' + $State.Selected + '","all":["AUTO","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]},"AUTO":{"name":"AUTO","type":"URLTest","now":"dmit","history":[{"delay":46}]},"JP-VLESS+Reality":{"name":"JP-VLESS+Reality","type":"Vless","history":[{"delay":55}]}}}'
+                            $json = '{"proxies":{"美国出口":{"name":"美国出口","type":"Selector","now":"' + $State.Selected + '","all":["自动选优","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]},"自动选优":{"name":"自动选优","type":"URLTest","now":"dmit","history":[{"delay":46}]},"JP-VLESS+Reality":{"name":"JP-VLESS+Reality","type":"Vless","history":[{"delay":55}]}}}'
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n$json"
-                        } elseif ($meth -eq 'GET' -and $path -eq '/proxies/Slot-1') {
-                            $json = '{"name":"Slot-1","type":"Selector","now":"' + $State.Selected + '","all":["AUTO","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]}'
+                        } elseif ($meth -eq 'GET' -and $path -eq "/proxies/$usGrpEnc") {
+                            $json = '{"name":"美国出口","type":"Selector","now":"' + $State.Selected + '","all":["自动选优","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]}'
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n$json"
-                        } elseif ($meth -eq 'PUT' -and $path -eq '/proxies/Slot-1') {
+                        } elseif ($meth -eq 'PUT' -and $path -eq "/proxies/$usGrpEnc") {
                             $State.LastPutBody = $bodyText
                             $pObj = ConvertFrom-Json -InputObject $bodyText
                             $State.Selected = [string]$pObj.name
                             $resp = "HTTP/1.1 204 No Content`r`nConnection: close`r`n`r`n"
-                        } elseif ($meth -eq 'GET' -and $path -like '/group/Slot-1/delay*') {
+                        } elseif ($meth -eq 'GET' -and $path -like "/group/$usGrpEnc/delay*") {
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"dmit`":145,`"JP-VLESS+Reality`":52}"
-                        } elseif ($meth -eq 'GET' -and $path -like '/proxies/AUTO/delay*') {
+                        } elseif ($meth -eq 'GET' -and $path -like "/proxies/$autoEnc/delay*") {
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"delay`":46}"
                         } elseif ($meth -eq 'GET' -and $path -like '/providers/proxies/my-sub/dmit/healthcheck*') {
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"delay`":160}"
@@ -1286,9 +1288,9 @@ class Probe {
             if ($pingProvOut -notmatch '\[OK\].*dmit.*160 ms') {
                 throw "route ping provider node failed: $pingProvOut"
             }
-            # 8. route ping AUTO (3 calls -> top-level group still uses /proxies/AUTO/delay -> total 17 calls)
-            $pingTopOut = xq_wintun route ping AUTO 6>&1 | Out-String
-            if ($pingTopOut -notmatch '\[OK\].*AUTO.*46 ms') {
+            # 8. route ping 自动选优 (3 calls -> top-level group still uses /proxies/{urlenc}/delay -> total 17 calls)
+            $pingTopOut = xq_wintun route ping 自动选优 6>&1 | Out-String
+            if ($pingTopOut -notmatch '\[OK\].*自动选优.*46 ms') {
                 throw "route ping top-level proxy failed: $pingTopOut"
             }
             # 9. route alias (pure local, no API call)
@@ -1364,14 +1366,15 @@ class Probe {
                             $bodyText = if ($contentLen -gt 0) { [Text.Encoding]::UTF8.GetString($bytes, $headerEnd + 4, $contentLen) } else { '' }
                             $parts = (($headText -split "`r`n")[0]) -split ' '
                             $meth = $parts[0]; $path = $parts[1]
+                            $usGrpEnc = [Uri]::EscapeDataString('美国出口')
                             if ($headText -notmatch ("(?i)Authorization:\s*Bearer\s+" + [regex]::Escape($ExpectedSecret))) {
                                 $resp = "HTTP/1.0 401 Unauthorized`r`nConnection: close`r`n`r`n{`"message`":`"unauthorized`"}"
-                            } elseif ($meth -eq 'GET' -and $path -eq '/proxies/Slot-1') {
-                                $resp = "HTTP/1.0 200 OK`r`nConnection: close`r`n`r`n{`"name`":`"Slot-1`",`"now`":`"AUTO`",`"all`":[`"AUTO`",`"dmit`",`"JP-VLESS+Reality`"]}"
-                            } elseif ($meth -eq 'PUT' -and $path -eq '/proxies/Slot-1') {
+                            } elseif ($meth -eq 'GET' -and $path -eq "/proxies/$usGrpEnc") {
+                                $resp = "HTTP/1.0 200 OK`r`nConnection: close`r`n`r`n{`"name`":`"美国出口`",`"now`":`"自动选优`",`"all`":[`"自动选优`",`"dmit`",`"JP-VLESS+Reality`"]}"
+                            } elseif ($meth -eq 'PUT' -and $path -eq "/proxies/$usGrpEnc") {
                                 $State.Selected = [string](ConvertFrom-Json -InputObject $bodyText).name
                                 $resp = "HTTP/1.0 204 No Content`r`nConnection: close`r`n`r`n"
-                            } elseif ($meth -eq 'GET' -and $path -like '/group/Slot-1/delay*') {
+                            } elseif ($meth -eq 'GET' -and $path -like "/group/$usGrpEnc/delay*") {
                                 $resp = "HTTP/1.0 200 OK`r`nConnection: close`r`n`r`n{`"dmit`":142,`"JP-VLESS+Reality`":51}"
                             } else {
                                 $resp = "HTTP/1.0 404 Not Found`r`nConnection: close`r`n`r`n{}"

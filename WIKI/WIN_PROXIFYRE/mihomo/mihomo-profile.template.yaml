@@ -95,47 +95,47 @@ proxy-groups:
       - my-sub
 
 listeners:
-  # 7 路国家独立路由槽位端口（每个端口绑定各自中文策略组，支持 TCP + UDP + HTTP Mixed，保留全部节点便于跨区热切换）
+  # 7 路国家独立路由槽位端口（每个端口绑定各自中文策略组，listen: 0.0.0.0 同时开放本机与局域网/WSL，支持 TCP + UDP + HTTP Mixed）
   - name: route-us
     type: mixed
     port: 17001
-    listen: 127.0.0.1
+    listen: 0.0.0.0
     udp: true
     proxy: 美国出口
   - name: route-sg
     type: mixed
     port: 17002
-    listen: 127.0.0.1
+    listen: 0.0.0.0
     udp: true
     proxy: 新加坡出口
   - name: route-jp
     type: mixed
     port: 17003
-    listen: 127.0.0.1
+    listen: 0.0.0.0
     udp: true
     proxy: 日本出口
   - name: route-hk
     type: mixed
     port: 17004
-    listen: 127.0.0.1
+    listen: 0.0.0.0
     udp: true
     proxy: 香港出口
   - name: route-de
     type: mixed
     port: 17005
-    listen: 127.0.0.1
+    listen: 0.0.0.0
     udp: true
     proxy: 德国出口
   - name: route-uk
     type: mixed
     port: 17006
-    listen: 127.0.0.1
+    listen: 0.0.0.0
     udp: true
     proxy: 英国出口
   - name: route-kr
     type: mixed
     port: 17007
-    listen: 127.0.0.1
+    listen: 0.0.0.0
     udp: true
     proxy: 韩国出口
 

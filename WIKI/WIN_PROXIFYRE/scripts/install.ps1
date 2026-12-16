@@ -30,6 +30,7 @@ if ($cacheProvider.Name -ne 'FileSystem') {
 }
 
 . (Join-Path $PSScriptRoot "xq_wintun.ps1")
+. (Join-Path $PSScriptRoot "setup-elevation.ps1")
 
 $WinpkMsi = [ordered]@{
     Name   = "Windows.Packet.Filter.3.6.2.1.x64.msi"
@@ -74,25 +75,27 @@ $cscPath = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path -LiteralPath $cscPath)) { throw "未找到内置 C# 编译器: $cscPath" }
 Write-Host "  [PASS] 内置 C# 编译器: $cscPath"
 
-# 在普通窗口按 Ctrl+C 后，隐藏的提权安装仍在后台运行，并持有 install-admin.ps1 的安装锁，配置和服务可能正在变化。
-# 这里先查一次，免得白弹一次 UAC；真正把关的是 install-admin.ps1，判断也和它一致：锁有人持有才算在装，持有者没释放
-# 就退出（锁被遗弃）时照常安装。这里不建锁。提权进程建的锁，普通权限可能打不开，同样说明它还在。
-$installLock = $null
-$installRunning = $false
-try {
-    if ([Threading.Mutex]::TryOpenExisting('Global\XqWinTunInstall_v1', [ref]$installLock)) {
-        $lockFree = $false
-        try { $lockFree = $installLock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $lockFree = $true }
-        if ($lockFree) { $installLock.ReleaseMutex() } else { $installRunning = $true }
+# 预检和关闭托盘前都检查安装锁与配置锁。这里只试开，不建锁；提权后由 install-admin.ps1 持锁执行。
+function Assert-XqSetupIdle {
+    $locks = [ordered]@{
+        'Global\XqWinTunInstall_v1' = '另一个提权安装仍在运行（在普通窗口按 Ctrl+C 后，隐藏的提权窗口会继续把安装做完）。请等它结束后再重新运行安装。'
+        'Global\XqWinTunConfig_v1' = '配置锁已被占用或无法打开，请稍后重新运行安装。'
     }
-} catch [UnauthorizedAccessException] {
-    $installRunning = $true
-} finally {
-    if ($installLock) { $installLock.Dispose() }
+    foreach ($name in $locks.Keys) {
+        $lock = $null
+        try {
+            if (-not [Threading.Mutex]::TryOpenExisting($name, [ref]$lock)) { continue }
+            try { $free = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $free = $true }
+            if (-not $free) { throw $locks[$name] }
+            $lock.ReleaseMutex()
+        } catch [UnauthorizedAccessException] {
+            throw $locks[$name]
+        } finally {
+            if ($lock) { $lock.Dispose() }
+        }
+    }
 }
-if ($installRunning) {
-    throw "另一个提权安装仍在运行（在普通窗口按 Ctrl+C 后，隐藏的提权窗口会继续把安装做完）。请等它结束后再重新运行安装。"
-}
+Assert-XqSetupIdle
 
 # 在下载和 MSI 安装前确定配置来源，避免把 MSI 随附的初始文件当成用户配置。
 $launcherDir = Join-Path $env:LOCALAPPDATA "xq-wintun"
@@ -149,9 +152,6 @@ if ($Check) {
 
 Write-Host "=== 2. 下载并校验固定版本 MSI 安装包 ===" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
-# 缓存目录名可能含方括号，不能把它拼进通配路径。
-Get-ChildItem -LiteralPath $CacheDir -Filter 'install-admin-*.err' -File -ErrorAction SilentlyContinue |
-    Remove-Item -Force -ErrorAction SilentlyContinue
 $proxyUrl = "socks5://${ProxyHost}:${ProxyPort}"
 
 foreach ($pkg in @($WinpkMsi, $ProxiFyreMsi)) {
@@ -221,6 +221,7 @@ try {
     }
     Write-Host "  [PASS] 状态托盘编译通过（已暂存，待提权成功后部署）"
 
+    Assert-XqSetupIdle
     # 仅关闭本次要更新的当前会话托盘，避免提权期间 MSI/重载服务触发旧托盘误告警；若取消 UAC 或失败将在 finally 中恢复原托盘。
     $oldTray = @(Get-XqSessionProcess -Name 'xq-tun-tray')
     foreach ($tray in $oldTray) {
@@ -240,29 +241,23 @@ try {
         StopProxifier = [int]$StopProxifier.IsPresent
         StartService = [int]$StartService.IsPresent
     }
-    if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        & $adminScript @options
-    } else {
-        Write-Host "  即将请求管理员权限 (UAC) 完成安装 ..." -ForegroundColor Yellow
-        $errorFile = Join-Path $CacheDir ("install-admin-{0}.err" -f [guid]::NewGuid().ToString('N'))
-        $options.ErrorFile = $errorFile
-        try {
-            $argList = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $adminScript))
-            foreach ($item in $options.GetEnumerator()) {
-                $argList += "-$($item.Key)", ('"{0}"' -f $item.Value)
-            }
-            $proc = Start-Process -FilePath "$PSHOME\pwsh.exe" -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList $argList
-            if ($proc.ExitCode -ne 0) {
-                $detail = if (Test-Path -LiteralPath $errorFile) { [IO.File]::ReadAllText($errorFile).Trim() }
-                if ($detail) { throw $detail }
-                $message = "提权安装失败 (exit code $($proc.ExitCode))，配置和服务状态未确认。"
-                if ($ResetConfig -and $configHash -ne 'Missing') { $message += "如已重置，原配置备份位于 $configPath.bak。" }
-                throw $message
-            }
-        } finally {
-            Remove-Item -LiteralPath $errorFile -Force -ErrorAction SilentlyContinue
-        }
-    }
+    # 在 UAC 前固定脚本摘要，提权后只执行已验过的那份字节，避免复验后再按路径打开。
+    $adminHash = (Get-FileHash -LiteralPath $adminScript -Algorithm SHA256).Hash
+    $payload = @{Path=$adminScript; Options=$options} | ConvertTo-Json -Compress
+    $encodedPayload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payload))
+    $command = @"
+`$payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$encodedPayload')) | ConvertFrom-Json -AsHashtable
+`$bytes = [IO.File]::ReadAllBytes(`$payload.Path)
+if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(`$bytes)) -ne '$adminHash') {
+    throw 'install-admin.ps1 在提权前后发生变化，请检查后重新安装。'
+}
+`$options = `$payload.Options
+& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString(`$bytes).TrimStart([char]0xFEFF))) @options
+"@
+    $hint = '，配置和服务状态未确认。'
+    if ($ResetConfig -and $configHash -ne 'Missing') { $hint += "如已重置，原配置备份位于 $configPath.bak。" }
+    try { Invoke-XqSetupAdmin -Command $command -FailureHint $hint }
+    catch { throw "提权安装失败: $($_.Exception.Message)" }
 
     Write-Host "=== 5. 提交部署启动壳、托盘与控制脚本 ===" -ForegroundColor Cyan
     Move-Item -LiteralPath $stageLauncher -Destination $launcherExe -Force -ErrorAction Stop

@@ -17,10 +17,9 @@ $pfDir = Join-Path $env:ProgramFiles "ProxiFyre"
 $rmDrvFlag  = if ($RemoveDriver)     { 1 } else { 0 }
 $resPxfFlag = if ($RestoreProxifier) { 1 } else { 0 }
 $purgeFlag  = if ($PurgeConfig)      { 1 } else { 0 }
-$errFile    = Join-Path ([System.IO.Path]::GetTempPath()) ("xq-wintun-uninstall-{0}.err" -f [guid]::NewGuid().ToString('N'))
+. (Join-Path $PSScriptRoot "setup-elevation.ps1")
 
 $escPfDir   = $pfDir -replace "['\u2018\u2019\u201A\u201B]", '$&$&'
-$escErrFile = $errFile -replace "['\u2018\u2019\u201A\u201B]", '$&$&'
 
 # 提权脚本直接经 UTF-16LE Base64 -EncodedCommand 传递，绝不把 .ps1 写入共享 %TEMP%，消除 UAC 等待期篡改风险。
 $elevatedCore = @"
@@ -49,7 +48,22 @@ function Uninstall-MsiByName([string]`$Pattern) {
     }
 }
 
+# 和 install-admin.ps1 顺序一致，在结束托盘和启动壳之前拿到两把锁，持有到提权阶段结束。
+`$installLock = `$configLock = `$null
+`$ownsInstallLock = `$ownsConfigLock = `$false
 try {
+    `$installBusy = '安装锁已被占用或无法打开，请稍后重新运行卸载。'
+    try { `$installLock = [Threading.Mutex]::new(`$false, 'Global\XqWinTunInstall_v1') }
+    catch [UnauthorizedAccessException], [Threading.WaitHandleCannotBeOpenedException] { throw `$installBusy }
+    try { `$ownsInstallLock = `$installLock.WaitOne(0) } catch [Threading.AbandonedMutexException] { `$ownsInstallLock = `$true }
+    if (-not `$ownsInstallLock) { throw `$installBusy }
+
+    `$configBusy = '配置锁已被占用或无法打开，请稍后重新运行卸载。'
+    try { `$configLock = [Threading.Mutex]::new(`$false, 'Global\XqWinTunConfig_v1') }
+    catch [UnauthorizedAccessException], [Threading.WaitHandleCannotBeOpenedException] { throw `$configBusy }
+    try { `$ownsConfigLock = `$configLock.WaitOne(0) } catch [Threading.AbandonedMutexException] { `$ownsConfigLock = `$true }
+    if (-not `$ownsConfigLock) { throw `$configBusy }
+
     `$procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
         `$_.ProcessName -eq 'xq-tun-tray' -or `$_.ProcessName -eq 'xq-tun-run' -or `$_.ProcessName -like 'xq-tun-run-*'
     })
@@ -95,6 +109,15 @@ try {
     }
 } catch {
     `$errs.Add(`$_.Exception.Message)
+} finally {
+    if (`$configLock) {
+        if (`$ownsConfigLock) { try { `$configLock.ReleaseMutex() } catch { } }
+        `$configLock.Dispose()
+    }
+    if (`$installLock) {
+        if (`$ownsInstallLock) { try { `$installLock.ReleaseMutex() } catch { } }
+        `$installLock.Dispose()
+    }
 }
 
 if (`$errs.Count -gt 0) {
@@ -102,43 +125,9 @@ if (`$errs.Count -gt 0) {
 }
 "@
 
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $allErrors = [System.Collections.Generic.List[string]]::new()
-try {
-    if ($isAdmin) {
-        try {
-            & ([scriptblock]::Create($elevatedCore))
-        } catch {
-            $allErrors.Add("提权卸载阶段失败: $($_.Exception.Message)")
-        }
-    } else {
-        Write-Host "即将请求管理员权限 (UAC) 执行卸载与清理，请在弹窗点击'是' ..." -ForegroundColor Yellow
-        $elevatedWrapped = @"
-try {
-$elevatedCore
-    exit 0
-} catch {
-    try { [System.IO.File]::WriteAllText('$escErrFile', `$_.Exception.Message, [System.Text.UTF8Encoding]::new(`$false)) } catch { }
-    exit 1
-}
-"@
-        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($elevatedWrapped))
-        $argList = @(
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy", "Bypass",
-            "-EncodedCommand", $encoded
-        )
-        $proc = Start-Process -FilePath "$PSHOME\pwsh.exe" -Verb RunAs -Wait -PassThru -ArgumentList $argList
-        if ($proc.ExitCode -ne 0) {
-            $rawErr = if (Test-Path -LiteralPath $errFile) { [System.IO.File]::ReadAllText($errFile, [System.Text.UTF8Encoding]::new($false)).Trim() } else { "" }
-            $detail = if (-not [string]::IsNullOrWhiteSpace($rawErr)) { $rawErr } else { "exit code $($proc.ExitCode)" }
-            $allErrors.Add("提权卸载阶段失败: $detail")
-        }
-    }
-} finally {
-    Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
-}
+try { Invoke-XqSetupAdmin -Command $elevatedCore }
+catch { $allErrors.Add("提权卸载阶段失败: $($_.Exception.Message)") }
 
 # 若提权阶段已失败（例如用户取消 UAC 或 MSI 卸载报错），不再擅自删除本地产物并明确报错退出。
 if ($allErrors.Count -gt 0) {

@@ -38,15 +38,13 @@ function Start-Process($FilePath, $ArgumentList, $Verb, $WindowStyle, [switch]$W
     # Every caller reads the exit code, which the real cmdlet returns only with -PassThru.
     if (-not $PassThru) { throw "Start-Process without -PassThru: $FilePath" }
     if ($FilePath -eq "$PSHOME\pwsh.exe" -and $Verb -eq 'RunAs') {
-        $file = $ArgumentList.IndexOf('-File') + 1
-        if ($ArgumentList[$file].Trim('"') -ne (Join-Path $root 'install-admin.ps1')) { throw 'Unexpected UAC helper' }
-        $options = @{}
-        for ($i = $file + 1; $i -lt $ArgumentList.Count; $i += 2) {
-            $options[$ArgumentList[$i].TrimStart('-')] = $ArgumentList[$i + 1].Trim('"')
-        }
+        $position = $ArgumentList.IndexOf('-EncodedCommand')
+        if ($position -lt 0 -or $ArgumentList -contains '-File') { throw 'Unexpected UAC command' }
+        $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($ArgumentList[$position + 1]))
         if ($sim.CrashAdmin) { return [pscustomobject]@{ExitCode=23} }
+        if ($sim.ChangeAdmin) { [IO.File]::AppendAllText((Join-Path $root 'install-admin.ps1'), ' ') }
         try {
-            & (Join-Path $root 'install-admin.ps1') @options
+            & ([scriptblock]::Create($command))
             return [pscustomobject]@{ExitCode=0}
         } catch {
             return [pscustomobject]@{ExitCode=1}
@@ -113,31 +111,48 @@ function Test-XqInstall($label, $params, $expected, $errorPattern) {
         throw "$label events=$($events -join ',') error=$failure"
     }
 }
-# Run the elevated helper directly, as the UAC branch does, and check what it reports through its error file.
+# Exercise the helper independently of the UAC wrapper.
 function Invoke-XqAdmin($label, $params, $expected, $errorPattern) {
     $events.Clear()
     $failure = $null
-    $errorFile = Join-Path $root 'admin.err'
-    [IO.File]::Delete($errorFile)
     $splat = @{
         WinpkPath = Join-Path $cache 'Windows.Packet.Filter.3.6.2.1.x64.msi'
         PfPath = Join-Path $cache 'ProxiFyre-2.10.0-win-x64.msi'
         LauncherPath = $exe
         Endpoint = "$($sim.Host):$($sim.Port)"
         OriginalHash = (Get-FileHash -LiteralPath $config).Hash
-        ErrorFile = $errorFile
     }
     foreach ($key in $params.Keys) { $splat[$key] = $params[$key] }
     try { & (Join-Path $root 'install-admin.ps1') @splat }
     catch { $failure = $_.Exception.Message }
-    $reported = if ([IO.File]::Exists($errorFile)) { [IO.File]::ReadAllText($errorFile) }
     if (($events -join ',') -ne $expected -or ($errorPattern -and $failure -notmatch $errorPattern) -or
-        ($failure -and -not $errorPattern) -or $reported -ne $failure) {
-        throw "$label events=$($events -join ',') error=$failure reported=$reported"
+        ($failure -and -not $errorPattern)) {
+        throw "$label events=$($events -join ',') error=$failure"
     }
 }
-# The install lock that install-admin.ps1 holds while it runs, and install.ps1 looks for first.
-$lockName = 'Global\XqWinTunInstall_v1'
+function Test-XqUninstallBlocked($errorPattern) {
+    # 模拟提权命令，锁冲突必须发生在枚举进程之前。
+    function Get-Process { $events.Add('Get-Process'); throw 'Unexpected process lookup during uninstall' }
+    $events.Clear()
+    $failure = $null
+    try { & (Join-Path $root 'uninstall.ps1') 6>$null }
+    catch { $failure = $_.Exception.Message }
+    if ($events.Count -or $failure -notmatch $errorPattern -or -not [IO.File]::Exists($exe)) {
+        throw "Uninstall should have stopped at $errorPattern, events=$($events -join ',') error=$failure"
+    }
+}
+
+$setupScripts = 'install.ps1','install-admin.ps1','uninstall.ps1'
+function Assert-XqPrivateSetupLocks {
+    foreach ($file in $setupScripts) {
+        $copy = [IO.File]::ReadAllText((Join-Path $root $file))
+        if ($copy.Contains('Global\XqWinTunInstall_v1') -or $copy.Contains('Global\XqWinTunConfig_v1')) {
+            throw "Production mutex name found in test copy of $file"
+        }
+    }
+}
+
+$lockName = 'Global\XqWinTunInstallTest_' + [guid]::NewGuid().ToString('N')
 function Test-XqLockOpen {
     $lock = $null
     try { $open = [Threading.Mutex]::TryOpenExisting($lockName, [ref]$lock) }
@@ -147,11 +162,11 @@ function Test-XqLockOpen {
 }
 # Another process takes the lock, as a hidden elevated helper does while it runs on after Ctrl+C in a normal window.
 # -Restricted gives it a lock that this user cannot open, as one made by an elevated process may be.
-function Start-XqLockHolder([switch]$Restricted) {
+function Start-XqLockHolder([switch]$Restricted, [string]$Name = $lockName) {
     $id = [guid]::NewGuid().ToString('N')
     $holder = @{Ready = Join-Path $root "lock-$id.ready"; Quit = Join-Path $root "lock-$id.quit"}
     $start = [Diagnostics.ProcessStartInfo]::new("$PSHOME\pwsh.exe")
-    foreach ($arg in '-NoProfile', '-NonInteractive', '-File', $holderScript, '-Name', $lockName, '-Ready', $holder.Ready, '-Quit', $holder.Quit) {
+    foreach ($arg in '-NoProfile', '-NonInteractive', '-File', $holderScript, '-Name', $Name, '-Ready', $holder.Ready, '-Quit', $holder.Quit) {
         $start.ArgumentList.Add($arg)
     }
     if ($Restricted) { $start.ArgumentList.Add('-Restricted') }
@@ -206,26 +221,8 @@ function Test-XqAbandonedLock([scriptblock]$install) {
         if ($keep) { $keep.Dispose() }
     }
 }
-# Every run of this test takes the machine-wide install lock, so runs must not overlap: a second run waits here for
-# the first to end. It polls, so that Ctrl+C works while it waits. An elevated run's lock may not open from here, and
-# is waited for the same way.
-$testLock = $null
-$ownsTestLock = $false
-$clock = [Diagnostics.Stopwatch]::StartNew()
 try {
-    while (-not $ownsTestLock) {
-        try {
-            $testLock ??= [Threading.Mutex]::new($false, 'Global\XqWinTunInstallTest_v1')
-            $ownsTestLock = $testLock.WaitOne(0)
-        } catch [Threading.AbandonedMutexException] { $ownsTestLock = $true } catch [UnauthorizedAccessException] { }
-        if (-not $ownsTestLock) {
-            if ($clock.Elapsed.TotalMinutes -ge 5) { throw 'Another run of this test has not ended after 5 minutes' }
-            Start-Sleep -Milliseconds 200
-        }
-    }
     $null = [IO.Directory]::CreateDirectory($root)
-    # A real install that is running holds the install lock too, and would make the cases below fail.
-    if (Test-XqLockOpen) { throw "$lockName is held: an install is running. Run the tests after it ends." }
     $env:ProgramFiles = Join-Path $root 'Program Files'
     $env:LOCALAPPDATA = Join-Path $root 'Local'
     $env:XQ_WINTUN_ACTIVE = $null
@@ -234,9 +231,15 @@ try {
     $config = Join-Path $pfDir 'app-config.json'
     $deployed = Join-Path $env:LOCALAPPDATA 'xq-wintun\xq_wintun.ps1'
     $exe = Join-Path $env:LOCALAPPDATA 'xq-wintun\xq-tun-run.exe'
-    foreach ($file in 'install.ps1','install-admin.ps1','xq_wintun.ps1','xq-tun-run.cs','xq-tun-tray.cs') {
+    foreach ($file in 'setup-elevation.ps1','xq_wintun.ps1','xq-tun-run.cs','xq-tun-tray.cs') {
         Copy-Item -LiteralPath (Join-Path $scripts $file) -Destination $root
     }
+    $configMutex = 'Local\XqWinTunConfigTest_' + [guid]::NewGuid().ToString('N')
+    foreach ($file in $setupScripts) {
+        $source = [IO.File]::ReadAllText((Join-Path $scripts $file))
+        [IO.File]::WriteAllText((Join-Path $root $file), $source.Replace('Global\XqWinTunInstall_v1', $lockName).Replace('Global\XqWinTunConfig_v1', $configMutex))
+    }
+    Assert-XqPrivateSetupLocks
     # The installer dot-sources the control script. Replace only the external operations in its private copy.
     $fakeTray = [pscustomobject]@{Id=1}
     $fakeTray | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $true }
@@ -244,6 +247,7 @@ try {
 function Test-XqSocks5Upstream($ProxyHost,$ProxyPort) {
     if ($ProxyHost -ne $sim.Host -or $ProxyPort -ne $sim.Port) { throw "Wrong probe $ProxyHost $ProxyPort" }
     $events.Add('Probe')
+    if ($sim.LockDuringProbe) { $sim.Holder = Start-XqLockHolder -Name $sim.LockDuringProbe }
     @{Socks5Tcp=$true; UdpAssociate=$true}
 }
 function Get-XqSessionProcess { if ($sim.Tray) { $fakeTray } }
@@ -256,13 +260,17 @@ function xq_wintun { $events.Add('Status') }
     Test-XqInstall 'preflight' @{Check=$true} 'Probe'
     if ((Test-Path -LiteralPath $cache) -or (Test-Path -LiteralPath $deployed)) { throw '-Check changed disk' }
     Test-XqInstall 'first' @{} 'Probe,MSI,Tray,Status'
-    if ((Test-Path -LiteralPath "$config.bak") -or (Get-Content -Raw $config | ConvertFrom-Json).proxies[0].socks5ProxyEndpoint -ne '127.0.0.1:3066') {
+    $first = Get-Content -Raw $config | ConvertFrom-Json
+    if ((Test-Path -LiteralPath "$config.bak") -or $first.proxies[0].socks5ProxyEndpoint -ne '127.0.0.1:3066') {
         throw 'First install kept MSI defaults or backed them up as user data'
     }
+    if ($first.excludes -notcontains 'verge-mihomo-alpha.exe') { throw 'Missing alpha kernel exclusion' }
     if ((Get-FileHash $deployed).Hash -ne (Get-FileHash $control).Hash) { throw 'Control script not deployed' }
     Write-Output 'PASS read-only preflight, first install over MSI defaults and control script deployment'
 
-    $custom = [IO.File]::ReadAllText($config).Replace('127.0.0.1:3066', 'proxy.test:16789').Replace('Info', 'Debug')
+    # 旧版本的排除列表没有 Alpha 内核，重装时应仍能保留原配置。
+    $first.excludes = @($first.excludes -ne 'verge-mihomo-alpha.exe')
+    $custom = ($first | ConvertTo-Json -Depth 6).Replace('127.0.0.1:3066', 'proxy.test:16789').Replace('Info', 'Debug')
     [IO.File]::WriteAllText($config, $custom)
     [IO.File]::WriteAllText("$config.bak", 'prior backup')
     [IO.File]::WriteAllText($deployed, 'old script')
@@ -416,11 +424,7 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Go); $i++) { Start-Sleep -
 
     [IO.File]::WriteAllText((Join-Path $pfDir 'ProxiFyre.exe'), '')
     $before = [IO.File]::GetLastWriteTimeUtc($config)
-    [IO.File]::WriteAllText((Join-Path $cache 'install-admin-stale.err'), 'left after Ctrl+C')
-    Test-XqInstall 'check keeps stale err' @{Check=$true} 'Probe'
-    if (-not (Test-Path -LiteralPath (Join-Path $cache 'install-admin-stale.err'))) { throw '-Check deleted stale err' }
     Test-XqInstall 'scripts only' @{} 'Probe,StopTray,Tray,Status'
-    if (Test-Path -LiteralPath (Join-Path $cache 'install-admin-stale.err')) { throw 'Stale err file not cleaned' }
     if ([IO.File]::GetLastWriteTimeUtc($config) -ne $before -or [IO.File]::ReadAllText("$config.bak") -ne 'prior backup') {
         throw 'Updating only scripts modified config or backup'
     }
@@ -429,9 +433,7 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Go); $i++) { Start-Sleep -
     # downloaded into it afresh, so the signature check runs there too.
     $bracketCache = Join-Path $root 'packages [1]'
     $null = [IO.Directory]::CreateDirectory($bracketCache)
-    [IO.File]::WriteAllText((Join-Path $bracketCache 'install-admin-stale.err'), 'left after Ctrl+C')
     Test-XqInstall 'bracketed cache' @{CacheDir=$bracketCache} 'Probe,StopTray,Tray,Status'
-    if (Test-Path -LiteralPath (Join-Path $bracketCache 'install-admin-stale.err')) { throw 'Stale err file not cleaned from a bracketed cache' }
 
     # While another install holds the lock, install.ps1 stops before its upstream probe, downloads and the tray, and
     # the helper stops before it changes anything. With the service stopped and -StartService, a helper that went on
@@ -461,12 +463,31 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Quit); $i++) { Start-Sleep
         Test-XqInstall 'install running, preflight' @{Check=$true} '' '另一个提权安装'
         Test-XqInstall 'install running' @{StartService=$true} '' '另一个提权安装'
         Invoke-XqAdmin 'helper while install running' @{StartService=1} '' '另一个提权安装'
+        Test-XqUninstallBlocked '安装锁'
     } finally { Stop-XqLockHolder $holder }
     $holder = Start-XqLockHolder -Restricted
     try {
         Test-XqInstall 'elevated install running' @{StartService=$true} '' '另一个提权安装'
         Invoke-XqAdmin 'helper while elevated install running' @{StartService=1} '' '另一个提权安装'
+        Test-XqUninstallBlocked '安装锁'
     } finally { Stop-XqLockHolder $holder }
+    foreach ($restricted in $false, $true) {
+        $holder = Start-XqLockHolder -Name $configMutex -Restricted:$restricted
+        try {
+            Test-XqInstall 'config busy at preflight' @{} '' '配置锁'
+            Invoke-XqAdmin 'helper with a busy or inaccessible config lock' @{StartService=1; ResetConfig=1} '' '配置锁'
+            Test-XqUninstallBlocked '配置锁'
+            if (Test-XqLockOpen) { throw 'Setup leaked install lock when config lock was busy' }
+        } finally { Stop-XqLockHolder $holder }
+    }
+    $sim.LockDuringProbe = $configMutex
+    try {
+        Test-XqInstall 'config busy after preflight' @{} 'Probe' '配置锁'
+    } finally {
+        $sim.LockDuringProbe = $null
+        if ($sim.Holder) { Stop-XqLockHolder $sim.Holder }
+    }
+    Write-Output 'PASS private install and config locks block install and uninstall before tray shutdown'
     # The holder has ended and nobody else had the lock open, so it is gone.
     Invoke-XqAdmin 'helper after install ended' @{StartService=1} 'Start'
     # An abandoned lock, met first by install.ps1 and then by the helper alone: both take it over.
@@ -519,21 +540,66 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Quit); $i++) { Start-Sleep
         throw 'Restart failure did not leave both new config and recovery copy'
     }
     $sim.FailRestart = $false
+    # 只授予生产代码中的管理员写入权限，避免当前用户的完全控制权限掩盖 Connect 失败。
+    & {
+        . (Join-Path $root 'setup-elevation.ps1')
+        $name = 'XqSetupTest-' + [guid]::NewGuid().ToString('N')
+        $rule = New-XqSetupPipeWriterRule ([Security.Principal.WindowsIdentity]::GetCurrent().User)
+        if ($rule.PipeAccessRights -band [IO.Pipes.PipeAccessRights]::CreateNewInstance) { throw 'Pipe writer can create instances' }
+        $acl = [IO.Pipes.PipeSecurity]::new()
+        $acl.AddAccessRule($rule)
+        $pipe = [IO.Pipes.NamedPipeServerStreamAcl]::Create($name, 'In', 1, 'Byte', 'Asynchronous', 64KB, 0, $acl)
+        try {
+            $connection = $pipe.WaitForConnectionAsync()
+            $client = [IO.Pipes.NamedPipeClientStream]::new('.', $name, 'Out', 'None', 'Anonymous')
+            $message = '错' * 16384
+            try {
+                $client.Connect(1000)
+                $bytes = [Text.Encoding]::UTF8.GetBytes($message)
+                $client.Write($bytes, 0, $bytes.Length)
+            } finally { $client.Dispose() }
+            if (-not $connection.Wait(1000)) { throw 'Pipe writer failed to connect' }
+            $reader = [IO.StreamReader]::new($pipe, [Text.Encoding]::UTF8)
+            try {
+                $detail = $reader.ReadToEndAsync()
+                if (-not $detail.Wait(1000) -or $detail.Result -cne $message) { throw 'Lost admin pipe error' }
+            } finally { $reader.Dispose() }
+        } finally { $pipe.Dispose() }
+    }
+    Write-Output 'PASS admin pipe writer rights allow a complete 48 KiB UTF-8 error'
     if ($isAdmin) {
         # An administrator runs install-admin.ps1 in-process, so there is no UAC child to crash.
         Write-Output 'SKIP admin crash fallback (running as administrator, the UAC branch is not used)'
     } else {
+        # Exercise the error pipe and UTF-8 in a real, non-elevated child process.
+        & {
+            . (Join-Path $root 'setup-elevation.ps1')
+            function Start-Process($FilePath, $ArgumentList, $Verb, $WindowStyle, [switch]$Wait, [switch]$PassThru) {
+                if ($FilePath -ne "$PSHOME\pwsh.exe" -or $Verb -ne 'RunAs') { throw 'Unexpected UAC command' }
+                Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WindowStyle Hidden -Wait -PassThru
+            }
+            $reason = $null
+            try { Invoke-XqSetupAdmin -Command "throw '恢复失败 1603'" 6>$null }
+            catch { $reason = $_.Exception.Message }
+            if ($reason -cne '恢复失败 1603') { throw "Lost child error: $reason" }
+        }
+        $adminCopy = Join-Path $root 'install-admin.ps1'
+        $adminBytes = [IO.File]::ReadAllBytes($adminCopy)
+        $sim.ChangeAdmin = $true
+        try {
+            Test-XqInstall 'helper changed while awaiting UAC' @{ResetConfig=$true} 'Probe,StopTray,Tray' 'install-admin.ps1.*发生变化'
+        } finally {
+            $sim.ChangeAdmin = $false
+            [IO.File]::WriteAllBytes($adminCopy, $adminBytes)
+        }
+        Assert-XqPrivateSetupLocks
         $sim.CrashAdmin = $true
         Test-XqInstall 'admin crash fallback' @{ResetConfig=$true} 'Probe,StopTray,Tray' 'exit code 23.*\.bak'
         $sim.CrashAdmin = $false
     }
-    if (Get-ChildItem -LiteralPath $cache -Filter 'install-admin-*.err') { throw 'Elevated error file left behind' }
+    if (Get-ChildItem -LiteralPath $cache -Filter '*.err') { throw 'Elevated error file left behind' }
     Write-Output 'PASS refusal on bad config, reset, stopped and running service, failed reload with backup and tray recovery'
 } finally {
     foreach ($key in $old.Keys) { [Environment]::SetEnvironmentVariable($key, ($old[$key] ?? [NullString]::Value)) }
-    try { if ([IO.Directory]::Exists($root)) { Remove-Item -LiteralPath $root -Recurse -Force } }
-    finally {
-        if ($ownsTestLock) { $testLock.ReleaseMutex() }
-        if ($testLock) { $testLock.Dispose() }
-    }
+    if ([IO.Directory]::Exists($root)) { Remove-Item -LiteralPath $root -Recurse -Force }
 }

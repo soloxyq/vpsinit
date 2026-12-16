@@ -215,6 +215,7 @@ namespace XqWinTunTray
 
         public static string FindPwsh()
         {
+            if (File.Exists(ConfigHelper.ElevatedPwshPath)) return ConfigHelper.ElevatedPwshPath;
             string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
             foreach (string dir in pathEnv.Split(Path.PathSeparator))
             {
@@ -226,9 +227,7 @@ namespace XqWinTunTray
                 }
                 catch { }
             }
-            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            string fallback = Path.Combine(programFiles, @"PowerShell\7\pwsh.exe");
-            return File.Exists(fallback) ? fallback : null;
+            return null;
         }
 
         public static readonly string[] SupportedRegions = new[] { "US", "SG", "JP", "HK", "DE", "UK", "KR" };
@@ -257,14 +256,17 @@ namespace XqWinTunTray
                 throw new ArgumentException("Unsupported route name: " + routeName);
             // PowerShell 把 ' ‘ ’ ‚ ‛ 都当作单引号，每个都要加倍转义。
             string quoted = Regex.Replace(scriptPath, "['\u2018\u2019\u201A\u201B]", "$0$0");
-            string command = ". '" + quoted + "'; xq_wintun shell";
+            string command = "$script:XqTrayShellCompleted = $false; try { . '" + quoted + "'; xq_wintun shell";
             if (routeName != "") command += " -Route " + routeName;
             if (region != "") command += " -" + region;
+            // 启动前被脚本拒绝时保留具体报错；用户正常退出子会话时直接关窗。
+            command += " } catch { Write-Host $_.Exception.Message -ForegroundColor Red }" +
+                       " finally { if (!$script:XqTrayShellCompleted) { $null = Read-Host '未能打开代理终端，按回车关闭' } }";
             return "-NoLogo -NoProfile -Command \"" + command + "\"";
         }
 
-        // 旧版脚本会静默忽略 7 国地区参数或 -Route，只接受带匹配标记的脚本。
-        public const string TrayApiMarker = "# xq_wintun-tray-api: 3";
+        // 版本 4 增加子会话已正常返回的标记。
+        public const string TrayApiMarker = "# xq_wintun-tray-api: 4";
 
         public static bool IsControlScriptCompatible(string path)
         {
@@ -292,6 +294,57 @@ namespace XqWinTunTray
         }
     }
 
+    // MessageBox 会运行嵌套消息循环。退出确认期间暂存唯一在途操作的结果，取消退出时再交付。
+    internal sealed class TrayExitConfirmation
+    {
+        private bool _confirming;
+        private MethodInvoker _pending;
+
+        internal bool StoppingForExit { get; private set; }
+
+        internal bool TryBeginStop(Func<bool> prompt, Action stop)
+        {
+            if (StoppingForExit || !Confirm(prompt)) return false;
+            StoppingForExit = true;
+            stop();
+            return true;
+        }
+
+        internal void CancelStop()
+        {
+            StoppingForExit = false;
+        }
+
+        internal bool ConfirmDiscard(Func<bool> prompt, Func<bool> busyPrompt = null)
+        {
+            // 菜单展开后操作可能已结束，忙时退出提示本身已包含丢弃草稿的确认。
+            if (busyPrompt != null) return Confirm(busyPrompt);
+            return StoppingForExit || Confirm(prompt);
+        }
+
+        internal void Complete(MethodInvoker finish)
+        {
+            if (_confirming) _pending = finish;
+            else finish();
+        }
+
+        internal bool Confirm(Func<bool> prompt, bool exitOnYes = true)
+        {
+            if (_confirming) return false;
+            _confirming = true;
+            bool exit = false;
+            try { exit = prompt(); }
+            finally
+            {
+                _confirming = false;
+                MethodInvoker finish = _pending;
+                _pending = null;
+                if ((!exitOnYes || !exit) && finish != null) finish();
+            }
+            return exit;
+        }
+    }
+
     internal sealed class TrayApplicationContext : ApplicationContext
     {
         private readonly NotifyIcon _tray;
@@ -306,6 +359,7 @@ namespace XqWinTunTray
         private int _consecutiveStoppedPolls;
         private int _serviceOpDepth;
         private int _elevatedOpBusy;
+        private readonly TrayExitConfirmation _exitConfirmation = new TrayExitConfirmation();
         private long _expectedStopDeadlineTicks;
         private readonly System.Windows.Forms.Timer _pollTimer;
         private readonly ToolStripMenuItem _statusItem;
@@ -361,6 +415,9 @@ namespace XqWinTunTray
             _stopItem = new ToolStripMenuItem("关闭 xq_wintun (停止服务)", null, OnStopServiceAndExit);
             _stopItem.Padding = new Padding(4, 4, 4, 4);
             _menu.Items.Add(_stopItem);
+            var exitWhileBusy = new ToolStripMenuItem("仅退出托盘（管理员操作仍会继续）", null, OnExitWhileBusy);
+            exitWhileBusy.Padding = _stopItem.Padding;
+            _menu.Items.Add(exitWhileBusy);
 
             ApplyMenuTheme(_menu);
             _menu.Opening += delegate
@@ -370,6 +427,8 @@ namespace XqWinTunTray
                 _reloadItem.Text = svcUp ? "刷新重加载配置 (Restart Service)" : "重新启动服务 (Start Service)";
                 _stopItem.Text = svcUp ? "关闭 xq_wintun (停止服务)" : "退出托盘";
                 _reloadItem.Enabled = !opBusy;
+                exitWhileBusy.Visible = opBusy;
+                _stopItem.Visible = !opBusy;
                 _stopItem.Enabled = !opBusy;
                 _shellMenu.Enabled = !opBusy;
                 RebuildShellSubmenu();
@@ -419,23 +478,33 @@ namespace XqWinTunTray
             Interlocked.Exchange(ref _elevatedOpBusy, 0);
         }
 
-        internal void ReleaseAndEndServiceOperationFromWorker(bool clearExpectedStopOnRunning = true)
+        internal void PostElevatedCompletion(MethodInvoker finish)
         {
-            MethodInvoker cleanup = delegate
-            {
-                ReleaseElevatedOp();
-                if (!_disposing) EndServiceOperation(clearExpectedStopOnRunning);
-            };
+            if (_disposing) return;
             try
             {
-                if (!_disposing && _menu != null && !_menu.IsDisposed && _menu.IsHandleCreated)
+                _menu.BeginInvoke(new MethodInvoker(delegate
                 {
-                    _menu.BeginInvoke(cleanup);
-                    return;
-                }
+                    if (!_disposing) _exitConfirmation.Complete(finish);
+                }));
             }
-            catch { }
-            ReleaseElevatedOp();
+            catch (InvalidOperationException) { ReleaseElevatedOp(); }
+        }
+
+        internal void NotifyStillRunning()
+        {
+            if (_disposing) return;
+            try
+            {
+                _menu.BeginInvoke(new MethodInvoker(delegate
+                {
+                    if (_disposing || !IsElevatedOpBusy()) return;
+                    const string message = "管理员操作已超过 60 秒，仍在等待完成。可从托盘菜单选择仅退出托盘。";
+                    if (_configForm != null && !_configForm.IsDisposed) _configForm.ShowWaitStatus(message);
+                    _tray.ShowBalloonTip(5000, "xq_wintun", message, ToolTipIcon.Info);
+                }));
+            }
+            catch (InvalidOperationException) { }
         }
 
         internal void MarkExpectedStop()
@@ -518,7 +587,7 @@ namespace XqWinTunTray
 
         private void OnRemoteStopNotice()
         {
-            if (_disposing) return;
+            if (_disposing || IsElevatedOpBusy()) return;
             _unexpectedStopLatched = false;
             _consecutiveStoppedPolls = 0;
             if (!Program.IsServiceRunning(includeStarting: true) && (_configForm == null || _configForm.IsDisposed))
@@ -659,7 +728,7 @@ namespace XqWinTunTray
 
         private void ShowConfigDialog()
         {
-            if (_disposing) return;
+            if (_disposing || _exitConfirmation.StoppingForExit) return;
             if (_configForm != null && !_configForm.IsDisposed)
             {
                 if (_configForm.WindowState == FormWindowState.Minimized)
@@ -789,7 +858,7 @@ namespace XqWinTunTray
                     bool reloaded = false;
                     try
                     {
-                        reloaded = ConfigHelper.RestartServiceElevated(out reloadErr);
+                        reloaded = ConfigHelper.RestartServiceElevated(NotifyStillRunning, out reloadErr);
                     }
                     catch (Exception ex)
                     {
@@ -822,14 +891,7 @@ namespace XqWinTunTray
                         }
                         ContinueOpenShell(capRegion, capRoute, capLauncher, freshEp);
                     };
-                    try
-                    {
-                        if (!_disposing && _menu != null && !_menu.IsDisposed && _menu.IsHandleCreated)
-                            _menu.BeginInvoke(finish);
-                        else
-                            ReleaseAndEndServiceOperationFromWorker();
-                    }
-                    catch { ReleaseAndEndServiceOperationFromWorker(); }
+                    PostElevatedCompletion(finish);
                 });
                 return;
             }
@@ -924,7 +986,7 @@ namespace XqWinTunTray
             }
             if (!Program.IsControlScriptCompatible(script))
             {
-                MessageBox.Show("控制脚本与托盘版本不匹配（旧版脚本不支持 7 国地区参数或 -Route）: " + script + "\n请重新运行 install.ps1，或从仓库复制最新的 xq_wintun.ps1 后重试。", "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("控制脚本与托盘版本不匹配: " + script + "\n请重新运行 install.ps1，或从仓库复制最新的 xq_wintun.ps1 后重试。", "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -966,8 +1028,8 @@ namespace XqWinTunTray
                 try
                 {
                     ok = wasUp
-                        ? ConfigHelper.RestartServiceElevated(out err)
-                        : ConfigHelper.StartServiceElevated(out err);
+                        ? ConfigHelper.RestartServiceElevated(NotifyStillRunning, out err)
+                        : ConfigHelper.StartServiceElevated(NotifyStillRunning, out err);
                 }
                 catch (Exception ex)
                 {
@@ -1003,14 +1065,7 @@ namespace XqWinTunTray
                         MessageBox.Show((wasUp ? "刷新重载" : "启动") + "服务失败:\n" + err, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     }
                 };
-                try
-                {
-                    if (!_disposing && _menu != null && !_menu.IsDisposed && _menu.IsHandleCreated)
-                        _menu.BeginInvoke(finish);
-                    else
-                        ReleaseAndEndServiceOperationFromWorker();
-                }
-                catch { ReleaseAndEndServiceOperationFromWorker(); }
+                PostElevatedCompletion(finish);
             });
         }
 
@@ -1033,6 +1088,16 @@ namespace XqWinTunTray
             }
         }
 
+        private void OnExitWhileBusy(object sender, EventArgs e)
+        {
+            ExitCleanly(delegate
+            {
+                return MessageBox.Show("退出将丢弃未保存的草稿，已发起的管理员操作仍可能继续。确认退出托盘？",
+                    "xq_wintun", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2)
+                    == DialogResult.Yes;
+            });
+        }
+
         private void OnStopServiceAndExit(object sender, EventArgs e)
         {
             if (_disposing || !TryAcquireElevatedOp()) return;
@@ -1042,6 +1107,21 @@ namespace XqWinTunTray
                 ExitCleanly();
                 return;
             }
+            if (!_exitConfirmation.TryBeginStop(ConfirmDraftDiscard, StopServiceAndExit))
+                ReleaseElevatedOp();
+        }
+
+        private void StopServiceAndExit()
+        {
+            // 确认草稿期间，终端可能已通过 xq_wintun off 停服。
+            if (!Program.IsServiceRunning(includeStarting: true))
+            {
+                ReleaseElevatedOp();
+                ExitCleanly();
+                return;
+            }
+            // 确认后到停服完成前禁止新增草稿，取消授权或停服失败时恢复编辑。
+            if (_configForm != null && !_configForm.IsDisposed) _configForm.Enabled = false;
             MarkExpectedStop();
             _reloadItem.Enabled = false;
             _stopItem.Enabled = false;
@@ -1053,7 +1133,7 @@ namespace XqWinTunTray
                 bool stopped = false;
                 try
                 {
-                    stopped = ConfigHelper.StopServiceElevated(out err);
+                    stopped = ConfigHelper.StopServiceElevated(NotifyStillRunning, out err);
                 }
                 catch (Exception ex)
                 {
@@ -1071,19 +1151,15 @@ namespace XqWinTunTray
                     {
                         ExitCleanly();
                     }
-                    else if (!string.IsNullOrEmpty(err))
+                    else
                     {
-                        MessageBox.Show("停止服务失败:\n" + err, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        _exitConfirmation.CancelStop();
+                        if (_configForm != null && !_configForm.IsDisposed) _configForm.Enabled = true;
+                        if (!string.IsNullOrEmpty(err))
+                            MessageBox.Show("停止服务失败:\n" + err, "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     }
                 };
-                try
-                {
-                    if (!_disposing && _menu != null && !_menu.IsDisposed && _menu.IsHandleCreated)
-                        _menu.BeginInvoke(finish);
-                    else
-                        ReleaseAndEndServiceOperationFromWorker(clearExpectedStopOnRunning: !stopped);
-                }
-                catch { ReleaseAndEndServiceOperationFromWorker(clearExpectedStopOnRunning: !stopped); }
+                PostElevatedCompletion(finish);
             });
         }
 
@@ -1104,9 +1180,23 @@ namespace XqWinTunTray
             }
         }
 
-        private void ExitCleanly()
+        internal bool ConfirmFormDiscard(Func<bool> prompt)
         {
+            return _exitConfirmation.Confirm(prompt, exitOnYes: false);
+        }
+
+        private bool ConfirmDraftDiscard()
+        {
+            return _configForm == null || _configForm.IsDisposed || _configForm.PromptDiscard("退出托盘");
+        }
+
+        private void ExitCleanly(Func<bool> busyPrompt = null)
+        {
+            if (_disposing) return;
+            if (!_exitConfirmation.ConfirmDiscard(ConfirmDraftDiscard, busyPrompt)) return;
             _disposing = true;
+            if (_configForm != null) _configForm.Dispose();
+            _configForm = null;
             // 立即释放命名唤醒事件句柄，防止退出排空期间外部 xq_wintun ui 误以为已唤醒成功而丢失开窗请求
             CloseIpcEvents();
             if (_pollTimer != null) _pollTimer.Stop();
@@ -3566,6 +3656,12 @@ namespace XqWinTunTray
 
         private bool ConfirmDiscard(string action)
         {
+            if (_ctx == null) return PromptDiscard(action);
+            return _ctx.ConfirmFormDiscard(delegate { return PromptDiscard(action); });
+        }
+
+        internal bool PromptDiscard(string action)
+        {
             if (!HasUnsavedChanges(_jsonEditor.Text, _savedText, EndpointEdited)) return true;
             return MessageBox.Show(this, action + "将丢弃未保存的修改，是否继续？", "xq_wintun",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
@@ -3577,13 +3673,18 @@ namespace XqWinTunTray
             {
                 if (_elevatedBusy || (_ctx != null && _ctx.IsElevatedOpBusy()))
                 {
-                    _footerStatus.Text = "正在等待管理员操作完成，请稍候...";
                     e.Cancel = true;
+                    ShowWaitStatus("管理员操作尚未完成，请稍后关闭窗口。可从托盘菜单选择仅退出托盘。");
                     return;
                 }
                 if (!ConfirmDiscard("关闭窗口"))
                     e.Cancel = true;
             }
+        }
+
+        internal void ShowWaitStatus(string message)
+        {
+            _footerStatus.Text = message;
         }
 
         public void UpdateServiceStatusBanner(bool running, string endpoint, bool configStale = false)
@@ -3628,11 +3729,20 @@ namespace XqWinTunTray
             if (!IsDisposed) SetElevatedButtonsEnabled(true);
         }
 
-        private void EndFormElevatedOpFromWorker(bool clearExpectedStopOnRunning = true)
+        private void NotifyStillRunning()
         {
-            _elevatedBusy = false;
-            if (_ctx != null) _ctx.ReleaseAndEndServiceOperationFromWorker(clearExpectedStopOnRunning);
-            else ConfigHelper.InvalidateServiceCache();
+            if (_ctx != null) _ctx.NotifyStillRunning();
+        }
+
+        private void PostElevatedCompletion(MethodInvoker finish)
+        {
+            if (_ctx != null)
+            {
+                _ctx.PostElevatedCompletion(finish);
+                return;
+            }
+            try { BeginInvoke(finish); }
+            catch (InvalidOperationException) { _elevatedBusy = false; }
         }
 
         private void SetElevatedButtonsEnabled(bool enabled)
@@ -3664,8 +3774,8 @@ namespace XqWinTunTray
                 try
                 {
                     ok = stopping
-                        ? ConfigHelper.StopServiceElevated(out err)
-                        : ConfigHelper.StartServiceElevated(out err);
+                        ? ConfigHelper.StopServiceElevated(NotifyStillRunning, out err)
+                        : ConfigHelper.StartServiceElevated(NotifyStillRunning, out err);
                 }
                 catch (Exception ex)
                 {
@@ -3691,12 +3801,7 @@ namespace XqWinTunTray
                         _footerStatus.Text = "已取消 UAC 授权，未做更改";
                     }
                 };
-                try
-                {
-                    if (!IsDisposed && IsHandleCreated) BeginInvoke(finish);
-                    else EndFormElevatedOpFromWorker(clearExpectedStopOnRunning: !(stopping && ok));
-                }
-                catch { EndFormElevatedOpFromWorker(clearExpectedStopOnRunning: !(stopping && ok)); }
+                PostElevatedCompletion(finish);
             });
         }
 
@@ -4058,7 +4163,7 @@ namespace XqWinTunTray
                 bool ok = false;
                 try
                 {
-                    ok = ConfigHelper.RestartServiceElevated(out err);
+                    ok = ConfigHelper.RestartServiceElevated(NotifyStillRunning, out err);
                 }
                 catch (Exception ex)
                 {
@@ -4086,12 +4191,7 @@ namespace XqWinTunTray
                         _footerStatus.Text = "已取消 UAC 授权，未做更改";
                     }
                 };
-                try
-                {
-                    if (!IsDisposed && IsHandleCreated) BeginInvoke(finish);
-                    else EndFormElevatedOpFromWorker();
-                }
-                catch { EndFormElevatedOpFromWorker(); }
+                PostElevatedCompletion(finish);
             });
         }
 
@@ -4619,7 +4719,7 @@ namespace XqWinTunTray
                 bool ok = false;
                 try
                 {
-                    ok = ConfigHelper.SaveAndSyncRoutesElevated(merged, diskHash, out saveErr);
+                    ok = ConfigHelper.SaveAndSyncRoutesElevated(merged, diskHash, NotifyStillRunning, out saveErr);
                 }
                 catch (Exception ex)
                 {
@@ -4655,12 +4755,7 @@ namespace XqWinTunTray
                     UpdateServiceStatusBanner(svcUp, ConfigHelper.ExtractPrimaryEndpoint(_jsonEditor.Text), svcUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
                     RefreshRoutesAsync(false);
                 };
-                try
-                {
-                    if (!IsDisposed && IsHandleCreated) BeginInvoke(finish);
-                    else EndFormElevatedOpFromWorker();
-                }
-                catch { EndFormElevatedOpFromWorker(); }
+                PostElevatedCompletion(finish);
             });
         }
 
@@ -4719,7 +4814,7 @@ namespace XqWinTunTray
                 bool applied = false;
                 try
                 {
-                    applied = ConfigHelper.SaveAndReloadElevated(jsonToSave, expectedOrigHash, out applyErr);
+                    applied = ConfigHelper.SaveAndReloadElevated(jsonToSave, expectedOrigHash, NotifyStillRunning, out applyErr);
                 }
                 catch (Exception ex)
                 {
@@ -4732,8 +4827,8 @@ namespace XqWinTunTray
                     if (applied)
                     {
                         _savedText = jsonToSave;
-                        try { _loadedDiskHash = ConfigHelper.ComputeFileSha256Hex(Program.ConfigPath); }
-                        catch { _loadedDiskHash = "UNKNOWN"; }
+                        // 回调到达前磁盘可能已再次变化，只认本次实际提交的内容。
+                        _loadedDiskHash = ConfigHelper.ComputeSha256Hex(Encoding.UTF8.GetBytes(jsonToSave));
                         bool nowUp = Program.IsServiceRunning();
                         UpdateServiceStatusBanner(nowUp, validEp, nowUp && ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath));
                         _footerStatus.Text = "已保存并成功重载 (" + DateTime.Now.ToString("HH:mm:ss") + ")";
@@ -4756,12 +4851,7 @@ namespace XqWinTunTray
                         _footerStatus.Text = "已取消 UAC 授权，未做更改";
                     }
                 };
-                try
-                {
-                    if (!IsDisposed && IsHandleCreated) BeginInvoke(finish);
-                    else EndFormElevatedOpFromWorker();
-                }
-                catch { EndFormElevatedOpFromWorker(); }
+                PostElevatedCompletion(finish);
             });
         }
     }
@@ -5915,7 +6005,7 @@ namespace XqWinTunTray
             ArrayList excludes = root.ContainsKey("excludes") && root["excludes"] is ArrayList
                 ? (ArrayList)root["excludes"]
                 : new ArrayList();
-            string[] reqExcludes = new[] { "karingService.exe", "karing.exe", "verge-mihomo.exe", "mihomo.exe", "clash-verge.exe", "xray.exe", "v2rayN.exe" };
+            string[] reqExcludes = new[] { "karingService.exe", "karing.exe", "verge-mihomo.exe", "verge-mihomo-alpha.exe", "mihomo.exe", "clash-verge.exe", "xray.exe", "v2rayN.exe" };
             foreach (string ex in reqExcludes) EditEntry(excludes, ex, true);
             root["excludes"] = excludes;
 
@@ -6918,47 +7008,45 @@ namespace XqWinTunTray
             return true;
         }
 
-        public static bool StartServiceElevated(out string error)
+        internal static string BuildStartServiceScript(bool restart)
         {
-            string script = @"
+            return @"
 $ErrorActionPreference = 'Stop'
-Start-Service -Name 'ProxiFyreService'
-$svc = Get-Service -Name 'ProxiFyreService'
-$svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
-Start-Sleep -Milliseconds 400
-$svc.Refresh()
-if ($svc.Status -ne 'Running') {
-    throw ('ProxiFyreService 未能保持 Running 状态 (当前: ' + $svc.Status + ')，请检查配置。')
-}
+try {
+    " + (restart ? "Restart-Service -Name 'ProxiFyreService' -Force" : "Start-Service -Name 'ProxiFyreService'") + @"
+    $svc = Get-Service -Name 'ProxiFyreService'
+    $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
+    Start-Sleep -Milliseconds 400
+    $svc.Refresh()
+    if ($svc.Status -ne 'Running') { exit 20 }
+} catch { exit " + (restart ? "22" : "21") + @" }
+exit 0
 ";
-            return RunElevatedPowerShell(script, out error);
         }
 
-        public static bool RestartServiceElevated(out string error)
-        {
-            string script = @"
+        internal const string StopServiceScript = @"
 $ErrorActionPreference = 'Stop'
-Restart-Service -Name 'ProxiFyreService' -Force
-$svc = Get-Service -Name 'ProxiFyreService'
-$svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
-Start-Sleep -Milliseconds 400
-$svc.Refresh()
-if ($svc.Status -ne 'Running') {
-    throw ('ProxiFyreService 未能保持 Running 状态 (当前: ' + $svc.Status + ')，请检查配置。')
-}
+try {
+    Stop-Service -Name 'ProxiFyreService' -Force
+    $svc = Get-Service -Name 'ProxiFyreService'
+    $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(10))
+} catch { exit 23 }
+exit 0
 ";
-            return RunElevatedPowerShell(script, out error);
+
+        public static bool StartServiceElevated(Action onSlow, out string error)
+        {
+            return RunElevatedPowerShell(BuildStartServiceScript(false), onSlow, out error);
         }
 
-        public static bool StopServiceElevated(out string error)
+        public static bool RestartServiceElevated(Action onSlow, out string error)
         {
-            string script = @"
-$ErrorActionPreference = 'Stop'
-Stop-Service -Name 'ProxiFyreService' -Force
-$svc = Get-Service -Name 'ProxiFyreService'
-$svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(10))
-";
-            return RunElevatedPowerShell(script, out error);
+            return RunElevatedPowerShell(BuildStartServiceScript(true), onSlow, out error);
+        }
+
+        public static bool StopServiceElevated(Action onSlow, out string error)
+        {
+            return RunElevatedPowerShell(StopServiceScript, onSlow, out error);
         }
 
         public static string ComputeSha256Hex(byte[] data)
@@ -6992,192 +7080,116 @@ $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(10))
             return Regex.Replace(value ?? string.Empty, "['\u2018\u2019\u201A\u201B]", "$0$0");
         }
 
-        private static string GetWinPowerShellPath()
+        internal static string BuildElevatedConfigWriteScript(
+            string stagedPath, string destPath, string expectedOrigHash, string expectedStagedHash, bool restartOnlyIfRunning)
         {
-            return Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-        }
-
-        public static string BuildSaveAndReloadScript(
-            string stagedPath,
-            string destPath,
-            string errFile,
-            string expectedOrigHash,
-            string expectedStagedHash)
-        {
-            return BuildElevatedConfigWriteScript(stagedPath, destPath, errFile, expectedOrigHash, expectedStagedHash, restartOnlyIfRunning: false);
-        }
-
-        public static string BuildSyncRoutesScript(
-            string stagedPath,
-            string destPath,
-            string errFile,
-            string expectedOrigHash,
-            string expectedStagedHash)
-        {
-            return BuildElevatedConfigWriteScript(stagedPath, destPath, errFile, expectedOrigHash, expectedStagedHash, restartOnlyIfRunning: true);
-        }
-
-        private static string BuildElevatedConfigWriteScript(
-            string stagedPath,
-            string destPath,
-            string errFile,
-            string expectedOrigHash,
-            string expectedStagedHash,
-            bool restartOnlyIfRunning)
-        {
-            string restartBlock = restartOnlyIfRunning
-                ? @"
-    $svc = Get-Service -Name 'ProxiFyreService' -ErrorAction SilentlyContinue
-    if ($svc -and $svc.Status -eq 'Running') {
-        Restart-Service -Name 'ProxiFyreService' -Force -ErrorAction Stop
-        $svc.Refresh()
-        $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
-        Start-Sleep -Milliseconds 400
-        $svc.Refresh()
-        if ($svc.Status -ne 'Running') {
-            throw ('ProxiFyreService 重载后未能保持 Running 状态 (当前: ' + $svc.Status + ')，请检查配置。')
-        }
-    }"
-                : @"
-    Restart-Service -Name 'ProxiFyreService' -Force -ErrorAction Stop
-    $svc = Get-Service -Name 'ProxiFyreService' -ErrorAction Stop
-    $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(10))
-    Start-Sleep -Milliseconds 400
-    $svc.Refresh()
-    if ($svc.Status -ne 'Running') {
-        throw ('ProxiFyreService 未能保持 Running 状态 (当前: ' + $svc.Status + ')，请检查配置字段。')
-    }";
-
             return string.Format(@"
 $ErrorActionPreference = 'Stop'
 $StagedPath = '{0}'
 $DestPath = '{1}'
-$ErrFile = '{2}'
-$ExpectedOrigHash = '{3}'
-$ExpectedStagedHash = '{4}'
-function Get-Sha256Hex([byte[]]$data) {{
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {{
-        return [BitConverter]::ToString($sha.ComputeHash($data)).Replace('-', '')
-    }} finally {{
-        $sha.Dispose()
-    }}
-}}
-try {{
-    $bytes = [System.IO.File]::ReadAllBytes($StagedPath)
-    $actualStaged = Get-Sha256Hex $bytes
-    if ($actualStaged -ine $ExpectedStagedHash) {{
-        throw '临时配置载荷 SHA-256 校验失败（文件可能在提权前被篡改），已拒绝写入。'
-    }}
-    $actualOrig = if (Test-Path -LiteralPath $DestPath -PathType Leaf) {{
-        Get-Sha256Hex ([System.IO.File]::ReadAllBytes($DestPath))
-    }} else {{
-        'MISSING'
-    }}
-    if ($actualOrig -ine $ExpectedOrigHash) {{
-        throw '磁盘 app-config.json 在保存前已被其他程序修改，已阻止覆盖；请先点击“重新读取”后再试。'
-    }}
-    if (Test-Path -LiteralPath $DestPath -PathType Leaf) {{
-        Copy-Item -LiteralPath $DestPath -Destination ($DestPath + '.bak') -Force -ErrorAction Stop
-    }}
-    [System.IO.File]::WriteAllBytes($DestPath, $bytes)
-{5}
-    exit 0
-}} catch {{
-    try {{ [System.IO.File]::WriteAllText($ErrFile, $_.Exception.Message, [System.Text.UTF8Encoding]::new($false)) }} catch {{ }}
-    exit 1
-}}
-",
-                EscapePsSingleQuoted(stagedPath),
-                EscapePsSingleQuoted(destPath),
-                EscapePsSingleQuoted(errFile),
-                EscapePsSingleQuoted(expectedOrigHash),
-                EscapePsSingleQuoted(expectedStagedHash),
-                restartBlock);
+$ExpectedOrigHash = '{2}'
+$ExpectedStagedHash = '{3}'
+$SyncOnly = {4}
+", EscapePsSingleQuoted(stagedPath), EscapePsSingleQuoted(destPath),
+                EscapePsSingleQuoted(expectedOrigHash), EscapePsSingleQuoted(expectedStagedHash),
+                restartOnlyIfRunning ? "$true" : "$false") + @"
+function Get-Sha256Hex([byte[]]$data) {
+    [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($data)).Replace('-', '')
+}
+function Restart-AndCheck {
+    Restart-Service -Name 'ProxiFyreService' -Force -ErrorAction Stop
+    $svc.Refresh()
+    $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
+    Start-Sleep -Milliseconds 400
+    $svc.Refresh()
+    if ($svc.Status -ne 'Running') { throw 'ProxiFyreService' }
+}
+$bytes = [IO.File]::ReadAllBytes($StagedPath)
+if ((Get-Sha256Hex $bytes) -ine $ExpectedStagedHash) { exit 10 }
+
+# 与 xq_wintun route sync-pf 共用互斥锁，覆盖原文件校验、写入、重启和可能的回滚。
+$mutex = $null
+$locked = $false
+$temp = $DestPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+try {
+    try { $mutex = [Threading.Mutex]::new($false, 'Global\XqWinTunConfig_v1') }
+    catch [UnauthorizedAccessException], [Threading.WaitHandleCannotBeOpenedException] { exit 11 }
+    try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
+    if (!$locked) { exit 11 }
+    $existed = [IO.File]::Exists($DestPath)
+    $actualOrig = 'MISSING'
+    if ($existed) {
+        $original = [IO.File]::ReadAllBytes($DestPath)
+        $actualOrig = Get-Sha256Hex $original
+    }
+    if ($actualOrig -ine $ExpectedOrigHash) { exit 12 }
+    $svc = Get-Service -Name 'ProxiFyreService' -ErrorAction Stop
+    $wasRunning = $svc.Status -eq 'Running'
+    if (!$wasRunning -and $svc.Status -ne 'Stopped') { exit 13 }
+
+    # 已有历史备份时，等重载成功后再替换它。回滚失败则保留 .rollback 供恢复。
+    $backup = $DestPath + '.bak'
+    $deferBackup = $existed -and [IO.File]::Exists($backup)
+    $previous = if ($deferBackup) { $temp + '.rollback' } else { $backup }
+    [IO.File]::WriteAllBytes($temp, $bytes)
+    if ($existed) {
+        [IO.File]::Replace($temp, $DestPath, $previous)
+    } else {
+        [IO.File]::Move($temp, $DestPath)
+    }
+    try {
+        if (!$SyncOnly -or $wasRunning) { Restart-AndCheck }
+        if ($deferBackup) { [IO.File]::Replace($previous, $backup, [NullString]::Value) }
+    } catch {
+        try {
+            if ((Get-Sha256Hex ([IO.File]::ReadAllBytes($DestPath))) -ine $ExpectedStagedHash) { exit 14 }
+            if ($deferBackup) {
+                [IO.File]::Replace($previous, $DestPath, [NullString]::Value)
+            } elseif ($existed) {
+                [IO.File]::WriteAllBytes($temp, $original)
+                [IO.File]::Replace($temp, $DestPath, [NullString]::Value)
+            } else {
+                [IO.File]::Delete($DestPath)
+            }
+        } catch { exit 15 }
+        if ($wasRunning) {
+            try { Restart-AndCheck } catch { exit 16 }
+        }
+        exit 17
+    }
+} catch { exit 18 }
+finally {
+    try { [IO.File]::Delete($temp) } catch { }
+    if ($locked) { $mutex.ReleaseMutex() }
+    if ($mutex) { $mutex.Dispose() }
+}
+exit 0
+";
         }
 
-        public static bool SaveAndSyncRoutesElevated(string newJsonContent, out string error)
+        public static bool SaveAndSyncRoutesElevated(string newJsonContent, string expectedOrigHash, Action onSlow, out string error)
         {
-            return SaveAndSyncRoutesElevated(newJsonContent, ComputeFileSha256Hex(Program.ConfigPath), out error);
+            return RunConfigWriteElevated(newJsonContent, expectedOrigHash, onSlow, restartOnlyIfRunning: true, error: out error);
         }
 
-        public static bool SaveAndSyncRoutesElevated(string newJsonContent, string expectedOrigHash, out string error)
+        public static bool SaveAndReloadElevated(string newJsonContent, string expectedOrigHash, Action onSlow, out string error)
         {
-            return RunConfigWriteElevated(newJsonContent, expectedOrigHash, restartOnlyIfRunning: true, error: out error);
+            return RunConfigWriteElevated(newJsonContent, expectedOrigHash, onSlow, restartOnlyIfRunning: false, error: out error);
         }
 
-        public static bool SaveAndReloadElevated(string newJsonContent, out string error)
+        private static bool RunConfigWriteElevated(string newJsonContent, string expectedOrigHash, Action onSlow, bool restartOnlyIfRunning, out string error)
         {
-            return SaveAndReloadElevated(newJsonContent, ComputeFileSha256Hex(Program.ConfigPath), out error);
-        }
-
-        public static bool SaveAndReloadElevated(string newJsonContent, string expectedOrigHash, out string error)
-        {
-            return RunConfigWriteElevated(newJsonContent, expectedOrigHash, restartOnlyIfRunning: false, error: out error);
-        }
-
-        private static bool RunConfigWriteElevated(string newJsonContent, string expectedOrigHash, bool restartOnlyIfRunning, out string error)
-        {
-            error = null;
-            string token = Guid.NewGuid().ToString("N");
             string stagedPath = null;
-            string errLogPath = null;
             try
             {
                 string tempDir = Path.Combine(Path.GetTempPath(), "xq-wintun-ui");
                 Directory.CreateDirectory(tempDir);
-                stagedPath = Path.Combine(tempDir, "app-config." + token + ".json");
-                errLogPath = Path.Combine(tempDir, "apply-error." + token + ".txt");
-
-                byte[] payloadBytes = new UTF8Encoding(false).GetBytes(newJsonContent ?? string.Empty);
-                string stagedHash = ComputeSha256Hex(payloadBytes);
+                stagedPath = Path.Combine(tempDir, "app-config." + Guid.NewGuid().ToString("N") + ".json");
+                byte[] payloadBytes = Encoding.UTF8.GetBytes(newJsonContent);
                 File.WriteAllBytes(stagedPath, payloadBytes);
-
-                // 提权脚本经 UTF-16LE Base64 -EncodedCommand 直接传递（零 .ps1 写进 %TEMP%），
-                // 并锚定 staged JSON 与磁盘原文件双 SHA-256 哈希，杜绝提权等待期篡改与并发覆盖。
-                string scriptBody = BuildElevatedConfigWriteScript(
-                    stagedPath,
-                    Program.ConfigPath,
-                    errLogPath,
-                    expectedOrigHash ?? "MISSING",
-                    stagedHash,
-                    restartOnlyIfRunning);
-                string encoded = EncodePowerShellCommand(scriptBody);
-
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = GetWinPowerShellPath();
-                psi.Verb = "runas";
-                psi.WindowStyle = ProcessWindowStyle.Hidden;
-                psi.UseShellExecute = true;
-                psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded;
-
-                using (Process p = Process.Start(psi))
-                {
-                    if (p == null)
-                    {
-                        error = "未能启动提权进程。";
-                        return false;
-                    }
-                    p.WaitForExit();
-                    if (p.ExitCode != 0)
-                    {
-                        error = File.Exists(errLogPath)
-                            ? File.ReadAllText(errLogPath, Encoding.UTF8)
-                            : ("提权操作返回退出码 " + p.ExitCode);
-                        return false;
-                    }
-                }
-                return true;
-            }
-            catch (System.ComponentModel.Win32Exception wex)
-            {
-                if (wex.NativeErrorCode == 1223) // ERROR_CANCELLED (user cancelled UAC)
-                {
-                    error = null;
-                    return false;
-                }
-                error = wex.Message;
-                return false;
+                string script = BuildElevatedConfigWriteScript(stagedPath, Program.ConfigPath, expectedOrigHash,
+                    ComputeSha256Hex(payloadBytes), restartOnlyIfRunning);
+                return RunElevatedPowerShell(script, onSlow, out error);
             }
             catch (Exception ex)
             {
@@ -7186,60 +7198,78 @@ try {{
             }
             finally
             {
-                try { if (stagedPath != null && File.Exists(stagedPath)) File.Delete(stagedPath); } catch { }
-                try { if (errLogPath != null && File.Exists(errLogPath)) File.Delete(errLogPath); } catch { }
+                try { if (stagedPath != null) File.Delete(stagedPath); } catch { }
             }
         }
 
-        private static bool RunElevatedPowerShell(string commandBody, out string error)
+        // 通过退出码回传错误，提权进程无需向用户临时目录写入日志。
+        internal static string ElevatedError(int code)
         {
-            error = null;
-            string token = Guid.NewGuid().ToString("N");
-            string errFile = null;
+            switch (code)
+            {
+                case 10: return "临时配置载荷 SHA-256 校验失败，已拒绝写入。";
+                case 11: return "配置锁已被占用或无法打开，请稍后重试。";
+                case 12: return "磁盘 app-config.json 已被其他程序修改，已阻止覆盖，请先重新读取。";
+                case 13: return "服务正在切换状态，未写入配置，请稍后重试。";
+                case 14: return "保存失败，磁盘配置已再次变化，已停止回滚。请检查配置、服务及 .rollback 或 .bak 备份。";
+                case 15: return "保存失败且配置回滚失败，请检查 app-config.json 及 .rollback 或 .bak 备份。";
+                case 16: return "配置已回滚，但服务恢复失败。请检查服务状态和事件日志。";
+                case 17: return "服务重载或备份更新失败，配置已回滚。请检查配置和备份文件后重试。";
+                case 18: return "读取服务状态、备份或写入配置失败，请检查权限和文件占用。";
+                case 20: return "ProxiFyreService 启动后随即停止，请检查配置和事件日志。";
+                case 21: return "ProxiFyreService 未能按时启动，请检查服务状态和事件日志。";
+                case 22: return "ProxiFyreService 未能按时重启，请检查配置和事件日志。";
+                case 23: return "ProxiFyreService 未能按时停止，请检查服务状态和事件日志。";
+                default: return "提权操作失败（退出码 " + code + "），请检查服务状态和事件日志。";
+            }
+        }
+
+        internal static bool WaitForElevatedProcess(Process process, int notifyAfterMs, Action onSlow, out string error)
+        {
+            if (!process.WaitForExit(notifyAfterMs))
+            {
+                // 提醒不等于完成，进程退出前仍需保留暂存文件、操作锁及停服监测状态。
+                try { onSlow(); }
+                catch (Exception) { }
+                process.WaitForExit();
+            }
+            error = process.ExitCode == 0 ? null : ElevatedError(process.ExitCode);
+            return error == null;
+        }
+
+        internal static readonly string ElevatedPwshPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"PowerShell\7\pwsh.exe");
+
+        private static bool RunElevatedPowerShell(string commandBody, Action onSlow, out string error)
+        {
+            if (!File.Exists(ElevatedPwshPath))
+            {
+                error = "托盘管理员操作仅支持标准安装目录下的 PowerShell 7，未找到 " + ElevatedPwshPath;
+                return false;
+            }
             try
             {
-                string tempDir = Path.Combine(Path.GetTempPath(), "xq-wintun-ui");
-                Directory.CreateDirectory(tempDir);
-                errFile = Path.Combine(tempDir, "svc-err." + token + ".txt");
-
-                string wrapped = string.Format(
-                    "try {{\r\n{0}\r\nexit 0\r\n}} catch {{\r\ntry {{ [System.IO.File]::WriteAllText('{1}', $_.Exception.Message, [System.Text.UTF8Encoding]::new($false)) }} catch {{ }}\r\nexit 1\r\n}}",
-                    commandBody,
-                    EscapePsSingleQuoted(errFile));
-                string encoded = EncodePowerShellCommand(wrapped);
-
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = GetWinPowerShellPath();
+                psi.FileName = ElevatedPwshPath;
                 psi.Verb = "runas";
                 psi.WindowStyle = ProcessWindowStyle.Hidden;
                 psi.UseShellExecute = true;
-                psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded;
+                psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + EncodePowerShellCommand(commandBody);
                 using (Process p = Process.Start(psi))
                 {
                     if (p == null) { error = "无法启动提权进程"; return false; }
-                    p.WaitForExit();
-                    if (p.ExitCode != 0)
-                    {
-                        error = File.Exists(errFile) ? File.ReadAllText(errFile, Encoding.UTF8) : ("退出码 " + p.ExitCode);
-                        return false;
-                    }
+                    return WaitForElevatedProcess(p, 60000, onSlow, out error);
                 }
-                return true;
             }
             catch (System.ComponentModel.Win32Exception wex)
             {
-                if (wex.NativeErrorCode == 1223) { error = null; return false; }
-                error = wex.Message;
+                error = wex.NativeErrorCode == 1223 ? null : wex.Message;
                 return false;
             }
             catch (Exception ex)
             {
                 error = ex.Message;
                 return false;
-            }
-            finally
-            {
-                try { if (errFile != null && File.Exists(errFile)) File.Delete(errFile); } catch { }
             }
         }
     }
@@ -7366,6 +7396,12 @@ try {{
                     if (ctrl.ContainsKey("secret") && ctrl["secret"] is string) res.Secret = (string)ctrl["secret"];
                 }
 
+                if (ctrl != null && root.Count == 1 + (root.ContainsKey("version") ? 1 : 0) + (root.ContainsKey("defaultRoute") ? 1 : 0))
+                {
+                    res.Routes.AddRange(GetDefaultRoutesConfig().Routes);
+                    cfg = res;
+                    return true;
+                }
                 object routesRaw = root.ContainsKey("routes") ? root["routes"] : null;
                 object[] arr = routesRaw as object[];
                 if (arr == null || arr.Length == 0)

@@ -8,8 +8,7 @@ param(
     [Parameter(Mandatory)][string]$OriginalHash,
     [int]$ResetConfig,
     [int]$StopProxifier,
-    [int]$StartService,
-    [string]$ErrorFile
+    [int]$StartService
 )
 $ErrorActionPreference = 'Stop'
 # 固定版本 MSI 清单（在提权上下文内二次校验并复制到管理员独占目录后才交给 msiexec，防止 UAC 等待期 %TEMP% 篡改）
@@ -59,6 +58,8 @@ function Copy-VerifiedMsiToStaging {
 # 操作 MSI、配置和服务，各自的恢复逻辑也会互相干扰。拿不到锁就在任何改动之前停下。锁名须与 install.ps1 的预检一致；
 # 持有它的进程一退出，锁就随之消失。
 $installLock = $null
+$configLock = $null
+$ownsConfigLock = $false
 $msiStageDir = $null
 try {
     $busyMessage = '另一个提权安装仍在运行，本次未改动 ProxiFyre 的配置和服务。请等它结束后再重新运行安装。'
@@ -73,6 +74,13 @@ try {
         $installLock = $null
         throw $busyMessage
     }
+
+    # MSI 和重置操作都可能改写配置，与托盘及 route sync-pf 共用写入锁。
+    $configBusy = '配置锁已被占用或无法打开，本次未改动 ProxiFyre 的配置和服务。请稍后重试。'
+    try { $configLock = [Threading.Mutex]::new($false, 'Global\XqWinTunConfig_v1') }
+    catch [UnauthorizedAccessException], [Threading.WaitHandleCannotBeOpenedException] { throw $configBusy }
+    try { $ownsConfigLock = $configLock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsConfigLock = $true }
+    if (-not $ownsConfigLock) { throw $configBusy }
 
     $installDir = Join-Path $env:ProgramFiles 'ProxiFyre'
     $destCfg = Join-Path $installDir 'app-config.json'
@@ -172,7 +180,7 @@ try {
                     supportedAddressFamilies = @("IPv4")
                 }
             )
-            excludes  = @("karingService.exe", "karing.exe", "verge-mihomo.exe", "mihomo.exe", "clash-verge.exe", "xray.exe", "v2rayN.exe")
+            excludes  = @("karingService.exe", "karing.exe", "verge-mihomo.exe", "verge-mihomo-alpha.exe", "mihomo.exe", "clash-verge.exe", "xray.exe", "v2rayN.exe")
         }
         if (-not $firstInstall) {
             Copy-Item -LiteralPath $destCfg -Destination "$destCfg.bak" -Force
@@ -193,14 +201,15 @@ try {
         if (-not $firstInstall -and $ResetConfig) { $message += "原配置备份位于 $destCfg.bak。" }
         throw $message
     }
-} catch {
-    if ($ErrorFile) { [IO.File]::WriteAllText($ErrorFile, $_.Exception.Message) }
-    throw
 } finally {
     if ($msiStageDir -and (Test-Path -LiteralPath $msiStageDir)) {
         Remove-Item -LiteralPath $msiStageDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     # Ctrl+C 会跳过 catch，但仍执行这里。释放失败（理应不会）时不掩盖原错误；关闭句柄或进程退出后，下一个安装照样拿得到锁。
+    if ($configLock) {
+        if ($ownsConfigLock) { try { $configLock.ReleaseMutex() } catch { } }
+        $configLock.Dispose()
+    }
     if ($installLock) {
         try { $installLock.ReleaseMutex() } catch { }
         $installLock.Dispose()

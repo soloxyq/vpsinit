@@ -146,6 +146,16 @@ function Test-XqConfigCase([string]$Label, [bool]$Expected, [scriptblock]$Change
 using System.IO;
 class Args {
     static int Main(string[] args) {
+        if (args.Length > 0 && args[0] == "-q") {
+            if (System.Environment.GetEnvironmentVariable("NO_PROXY") != null ||
+                System.Environment.GetEnvironmentVariable("HTTP_PROXY") != null) return 43;
+            string options = string.Join("|", args, 0, args.Length - 1);
+            bool upstream = options == "-q|-4|-sS|--max-time|6|--noproxy||--proxy|socks5h://127.0.0.1:3066";
+            if (!upstream && options != "-q|-4|-sS|--max-time|6|--noproxy|*") return 44;
+            bool current = System.Environment.GetEnvironmentVariable("XQ_WINTUN_ROOT_PID") == "test-session";
+            System.Console.WriteLine(current && !upstream ? "198.51.100.7" : "203.0.113.42");
+            return 0;
+        }
         if (args.Length > 0 && args[0] == "--check-noenv") {
             foreach (string name in new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "TZ" })
                 if (System.Environment.GetEnvironmentVariable(name) != null) return 42;
@@ -185,6 +195,92 @@ class Args {
             param($Path, $ChildPath)
             if ($ChildPath -eq 'xq-wintun\xq-tun-run.exe') { return $testLauncher }
             Microsoft.PowerShell.Management\Join-Path -Path $Path -ChildPath $ChildPath
+        }
+
+        # Exercise native argv, environment restoration and launcher inheritance without contacting an IP service.
+        & {
+            function Resolve-XqWinTunApplication($Name) {
+                $expected = Join-Path $env:SystemRoot 'System32\curl.exe'
+                if (-not [IO.File]::Exists($expected)) { $expected = 'curl.exe' }
+                if ($Name -ne $expected) { throw "Unexpected probe program: $Name" }
+                $echoExe
+            }
+            $savedRoot = $env:XQ_WINTUN_ROOT_PID
+            $PSNativeCommandArgumentPassing = 'Legacy'
+            try {
+                $env:XQ_WINTUN_ROOT_PID = 'test-session'
+                $env:NO_PROXY = '*'
+                $newTree = Test-XqEndToEndProtection -LauncherPath $exe -ProxyHost 127.0.0.1 -ProxyPort 3066
+                $oldTree = Test-XqEndToEndProtection -ProxyHost 127.0.0.1 -ProxyPort 3066
+                if (!$newTree.Passed -or $newTree.Summary -notmatch '新启动壳' -or $oldTree.Passed -or
+                    $oldTree.Summary -notmatch '当前会话新子进程.*198\.51\.\*\.\*.*203\.0\.\*\.\*' -or
+                    $env:NO_PROXY -cne '*' -or $env:XQ_WINTUN_ROOT_PID -cne 'test-session') {
+                    throw "Wrong probe argv, environment or parent: new=$($newTree.Summary) old=$($oldTree.Summary)"
+                }
+            } finally {
+                $env:XQ_WINTUN_ROOT_PID = $savedRoot
+                $env:NO_PROXY = $null
+            }
+            Assert-XqParentEnv
+            Write-Output 'PASS native verification distinguishes current and new trees with NO_PROXY=*'
+        }
+
+        & {
+            $testLauncher = 'Invoke-XqTestProgram'
+            function Invoke-XqTestProgram { $args[1] }
+            if ((xq_wintun run args.exe) -ine $echoExe) { throw 'Bare exe was not resolved to the PATH application' }
+            $literalDir = Join-Path $bin '[Dev] Test'
+            $null = [IO.Directory]::CreateDirectory($literalDir)
+            $literalExe = Join-Path $literalDir 'demo.exe'
+            [IO.File]::Copy($echoExe, $literalExe)
+            $dottedExe = Join-Path $bin 'app.v1.exe'
+            [IO.File]::Copy($echoExe, $dottedExe)
+            Push-Location -LiteralPath $bin
+            try {
+                if ((xq_wintun run $literalExe) -ine $literalExe -or
+                    (xq_wintun run './[Dev] Test/demo') -ine $literalExe) { throw 'Literal or extensionless path failed' }
+                if ((Resolve-XqWinTunApplication '.\app.v1') -ine $dottedExe) { throw 'Dotted application name failed' }
+                $fs = Get-PSProvider FileSystem
+                $savedHome = $fs.Home
+                Push-Location Env:\
+                try {
+                    $fs.Home = $literalDir
+                    if ((Resolve-XqWinTunApplication '.\[Dev] Test\demo.exe') -ine $literalExe) { throw 'Relative file from Env: failed' }
+                    if ((Resolve-XqWinTunApplication '~\demo') -ine $literalExe) { throw 'Home path from Env: failed' }
+                    if ((Resolve-XqWinTunApplication $literalExe.Substring(2)) -ine $literalExe) { throw 'Rooted path from Env: failed' }
+                    foreach ($missingPath in "Env:$literalExe", 'XqMissingDrive:\app.exe', 'foo:bar') {
+                        $message = ''
+                        try { Resolve-XqWinTunApplication $missingPath } catch { $message = $_.Exception.Message }
+                        if (!$message.StartsWith("找不到可执行程序 '$missingPath'")) { throw "Unexpected path error for $missingPath ($message)" }
+                    }
+                } finally {
+                    $fs.Home = $savedHome
+                    Pop-Location
+                }
+            } finally { Pop-Location }
+            $message = ''
+            try { Resolve-XqWinTunApplication '' } catch { $message = $_.Exception.Message }
+            if ($message -notmatch '程序名不能为空') { throw "Empty program name: $message" }
+            Write-Output 'PASS literal brackets, extensionless paths and non-filesystem current location'
+            function Start-Process {
+                [CmdletBinding()]
+                param($FilePath, $ArgumentList, $WindowStyle, [switch]$PassThru)
+                if ($PSBoundParameters['ErrorAction'] -ne 'Stop' -or $ArgumentList -cne ('-- "' + $echoExe + '"')) {
+                    throw "Invalid background launcher arguments: $ArgumentList"
+                }
+                throw 'test-launch-failure'
+            }
+            $startFail = xq_wintun start args.exe 6>&1 | Out-String
+            if ($startFail -notmatch '\[X\].*test-launch-failure' -or $startFail -match '\[OK\]') {
+                throw "Background launcher failure was not reported: $startFail"
+            }
+            foreach ($mode in 'run','start') {
+                $missing = xq_wintun $mode (Join-Path $bin 'missing.exe') 6>&1 | Out-String
+                if ($missing -notmatch '\[X\].*找不到可执行程序' -or $missing -match '\[OK\]') {
+                    throw "Missing program was passed to launcher for $mode ($missing)"
+                }
+            }
+            Write-Output 'PASS run/start resolve exe paths and report missing targets and launcher failures'
         }
 
         # Verify on/off strictly control the background service without entering or exiting shells.
@@ -246,6 +342,27 @@ class Args {
             try {
                 $env:XQ_WINTUN_ACTIVE = $null
                 $env:XQ_WINTUN_REGION = $null
+                & {
+                    $testLauncher = 'Invoke-XqTestExit'
+                    function Invoke-XqTestExit { $global:LASTEXITCODE = $testExitCode }
+                    foreach ($testExitCode in 17, 126, 127) {
+                        $log = xq_wintun shell -NoEnv 6>&1 | Out-String
+                        if ($script:XqTrayShellCompleted -ne ($testExitCode -eq 17) -or
+                            ($testExitCode -ne 17 -and ($log -notmatch "\[X\].*$testExitCode.*pwsh\.exe.*子会话" -or $log -match '子会话已结束'))) {
+                            throw "Unexpected shell completion for exit code $testExitCode ($log)"
+                        }
+                        Assert-XqParentEnv
+                    }
+                    function Invoke-XqMissingLauncher {}
+                    $testLauncher = 'Invoke-XqMissingLauncher'
+                    $global:LASTEXITCODE = 5
+                    $log = xq_wintun shell -NoEnv 6>&1 | Out-String
+                    if ($script:XqTrayShellCompleted -or $log -notmatch '\[X\].*126.*pwsh\.exe' -or $log -match '子会话已结束') {
+                        throw "Missing launcher reused a stale exit code ($log)"
+                    }
+                    Assert-XqParentEnv
+                    Write-Output 'PASS shell launcher errors keep the tray terminal open'
+                }
                 # A fresh plain shell inherits environment variables, not the caller's thread culture.
                 $plainCulture = & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -Command '(Get-Culture).Name + "|" + (Get-UICulture).Name'
                 $plain = xq_wintun shell 6>$null
@@ -322,7 +439,8 @@ class Args {
                 $log = xq_wintun @command 6>&1 | Out-String
                 Assert-XqParentEnv
                 if ($mode -eq 'run' -and $LASTEXITCODE -ne 17) { throw "Exit code $LASTEXITCODE for $target. $log" }
-                if ($mode -eq 'start' -and $log -match 'RootPID=([0-9]+)') {
+                if ($mode -eq 'start') {
+                    if ($log -match '\[OK\]' -or $log -notmatch 'RootPID=([0-9]+)') { throw "Wrong launcher status: $log" }
                     $process = Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue
                     if ($process -and !$process.WaitForExit(10000)) { throw 'Timed out waiting for test launcher' }
                 }
@@ -900,6 +1018,23 @@ class Probe {
         throw 'Send-XqTrayStopNotice leaked an open event handle'
     }
 
+    & {
+        function Start-Process {
+            [CmdletBinding()]
+            param($FilePath, $ArgumentList, $Verb, $WindowStyle, [switch]$Wait, [switch]$PassThru)
+            Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WindowStyle Hidden -Wait -PassThru
+        }
+        foreach ($case in @(
+            @{ Cmd = "Write-Output 'extra'; return 17"; Code = 17 }
+            @{ Cmd = "Write-Output 'extra'; return 0"; Code = 0 }
+            @{ Cmd = "throw 'failure'"; Code = 1 }
+            @{ Cmd = "Write-Output 'extra'"; Code = 1 }
+        )) {
+            $result = Invoke-XqWinTunAdmin -Command $case.Cmd
+            if ($result -isnot [int] -or $result -ne $case.Code) { throw "Invalid control exit code: $result ($($case.Cmd))" }
+        }
+        Write-Output 'PASS admin command returns one exit code despite extra output or errors'
+    }
     # xq_wintun off signals stop notice before stopping a running service, AND still signals notice when already Stopped
     # so a tray latched after an unexpected crash dismisses cleanly when the user runs xq_wintun off.
     & {
@@ -909,11 +1044,28 @@ class Probe {
         $svcState | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value { param($t, $to) }
         function Get-Service { $svcState }
         function Send-XqTrayStopNotice { $stopCalls.Add('Notice'); $true }
-        function Invoke-XqServiceControl { param($Operation) $stopCalls.Add($Operation); if ($Operation -eq 'Stop') { $svcState.Status = 'Stopped' } }
+        function Stop-Service { $stopCalls.Add('Stop'); $svcState.Status = 'Stopped' }
+        function Invoke-XqWinTunAdmin {
+            param($Command)
+            if ($stopCalls.Count) { throw 'StopNotice should only fire after UAC confirmation' }
+            & ([scriptblock]::Create($Command))
+        }
+        & {
+            function Invoke-XqWinTunAdmin { throw 'UAC cancelled' }
+            $null = xq_wintun off 6>&1
+            if ($stopCalls.Count -or $svcState.Status -ne 'Running') { throw 'Cancelled UAC signalled tray or stopped service' }
+        }
         $null = xq_wintun off 6>&1
         if (($stopCalls -join ',') -cne 'Notice,Stop') { throw "Expected Notice,Stop when stopping running service, got $($stopCalls -join ',')" }
         $null = xq_wintun off 6>&1
         if (($stopCalls -join ',') -cne 'Notice,Stop,Notice') { throw "Already-stopped service must still send StopNotice to dismiss a latched tray, got $($stopCalls -join ',')" }
+        & {
+            $stopCalls.Clear()
+            $svcState.Status = 'Running'
+            function Invoke-XqWinTunAdmin { Stop-Service; return 2 }
+            $null = xq_wintun off 6>&1
+            if (($stopCalls -join ',') -cne 'Stop,Notice') { throw 'Missing caller notification after cross-account stop' }
+        }
     }
 
     # Real Session 0 service creation time lookup via CIM (when CIM is accessible outside sandbox)
@@ -986,8 +1138,9 @@ class Probe {
         }
         function Test-XqSocks5Upstream { [pscustomobject]@{ Socks5Tcp = $true; UdpAssociate = $true; RelayEndpoint = '127.0.0.1:3066' } }
 
-        $staleStatus = xq_wintun status 6>&1 | Out-String
-        if ($staleStatus -notmatch '规则配置\s*:\s*WARN.*需重启服务重载') {
+        function Test-XqEndToEndProtection { throw 'Stale configuration must not trigger a probe' }
+        $staleStatus = xq_wintun status -Verify 6>&1 | Out-String
+        if ($staleStatus -notmatch '规则配置\s*:\s*WARN.*需重启服务重载' -or $staleStatus -notmatch 'SKIP.*尚未重载') {
             throw "status failed to flag stale config: $staleStatus"
         }
         $staleOn = xq_wintun on 6>&1 | Out-String
@@ -1164,8 +1317,9 @@ class Probe {
         if (($mergedObj.proxies[0].appNames -join ',') -notmatch 'ms-teams\.exe' -or $mergedObj.proxies[1].id -ne 'user-custom-rule') {
             throw 'Slot merge lost primary custom apps or non-managed rule'
         }
-        if ($mergedObj.excludes -notcontains 'verge-mihomo.exe' -or $mergedObj.excludes -notcontains 'karing.exe') {
-            throw 'Slot merge did not add verge-mihomo.exe while keeping existing excludes'
+        if ($mergedObj.excludes -notcontains 'verge-mihomo.exe' -or $mergedObj.excludes -notcontains 'verge-mihomo-alpha.exe' -or
+            $mergedObj.excludes -notcontains 'karing.exe') {
+            throw 'Slot merge did not add both Verge cores while keeping existing excludes'
         }
         # Idempotent re-merge must produce identical rule count
         $merged2 = Merge-XqProxiFyreRouteSlots -ConfigJson $merged -RoutesConfig $rcfg -BaseLauncherPath $baseExe
@@ -1183,7 +1337,7 @@ class Probe {
             throw "Unexpected resolution for -Port 16880: $($tPort | ConvertTo-Json -Compress)"
         }
         $tPrimaryPort = Resolve-XqRouteTarget -RoutePort 3066 -RoutesConfig $rcfg -ProxiFyreConfig $pfRes -BaseLauncherPath $baseExe
-        if ($tPrimaryPort.LauncherPath -ne $baseExe) {
+        if ($tPrimaryPort.LauncherPath -ne $baseExe -or $tPrimaryPort.Name -or $tPrimaryPort.Mode -ne 'default') {
             throw 'Primary port 3066 should fall back to main launcher when no dedicated slot exists'
         }
         $unsyncedFailed = $false
@@ -1490,6 +1644,7 @@ class Probe {
                 $entered.Port = $ProxyPort
                 $entered.Region = $Region
                 $entered.RouteName = $RouteName
+                $script:XqTrayShellCompleted = $true
             }
             $savedLocalApp = $env:LOCALAPPDATA
             $savedActive   = $env:XQ_WINTUN_ACTIVE
@@ -1497,6 +1652,37 @@ class Probe {
             try {
                 $env:LOCALAPPDATA = $fakeLocal
                 $env:XQ_WINTUN_ACTIVE = $null
+                # Avoid contacting a real controller even if Clash Verge is running during these tests.
+                function Invoke-XqMihomoApi { $null }
+                & {
+                    function Resolve-XqMihomoController { 'stub' }
+                    function Invoke-XqMihomoApi { param($Path) [pscustomobject]@{ now = 'REJECT' } }
+                    function Get-NetTCPConnection { [pscustomobject]@{ LocalAddress = '127.0.0.1'; OwningProcess = 456 } }
+                    function Get-Process { [pscustomobject]@{ ProcessName = $listenerName } }
+                    $script:XqTrayShellCompleted = $false
+                    foreach ($verb in 'shell','run','start') {
+                        $cmdArgs = @($verb, '-Route', 'claude-us')
+                        if ($verb -ne 'shell') { $cmdArgs += 'pwsh.exe' }
+                        $out = xq_wintun @cmdArgs 6>&1 | Out-String
+                        if ($out -notmatch '\[X\].*REJECT' -or $entered.Count) { throw "Expected $verb to refuse REJECT: $out" }
+                        $cmdArgs = @($verb)
+                        if ($verb -ne 'shell') { $cmdArgs += 'pwsh.exe' }
+                        foreach ($listenerName in 'verge-mihomo','verge-mihomo-alpha') {
+                            $out = xq_wintun @cmdArgs 6>&1 | Out-String
+                            if ($out -notmatch '\[X\].*默认总代理.*REJECT' -or $entered.Count -or $script:XqTrayShellCompleted) {
+                                throw "Main $verb should reject the unselected default group for $listenerName ($out)"
+                            }
+                        }
+                    }
+                    $listenerName = 'KaringService'
+                    $out = xq_wintun shell -Port 3066 6>&1 | Out-String
+                    if ($entered.Port -ne 3066 -or $entered.RouteName -or !$script:XqTrayShellCompleted) {
+                        throw "Karing should ignore unrelated Mihomo group: $out"
+                    }
+                    $entered.Clear()
+                    $probedPorts.Clear()
+                    Write-Output 'PASS reject unselected Mihomo routes in shell/run/start'
+                }
                 # Direct call using test route alias 'claude-us' (port 17001, default region SG)
                 $shellOut1 = xq_wintun shell -Route claude-us 6>&1 | Out-String
                 if ($probedPorts.Count -ne 1 -or $probedPorts[0] -ne 17001 -or $entered.Port -ne 17001 -or $entered.Region -cne 'SG' -or $entered.RouteName -cne 'claude-us') {
@@ -1572,6 +1758,24 @@ class Probe {
                     if ($probedPorts.Count -ne 1 -or $probedPorts[0] -ne 17001 -or $invokedLaunchers.Count -ne 1 -or $invokedLaunchers[0] -ine $fakeSlot17001) {
                         throw "Nested plain run in slot session drifted from 17001: ports=$($probedPorts -join ',') launchers=$($invokedLaunchers -join ',')"
                     }
+                    foreach ($mode in 'run','start') {
+                        $switchOut = xq_wintun $mode -Port 3066 cmd.exe /c echo 6>&1 | Out-String
+                        if ($switchOut -notmatch '\[X\].*嵌套' -or $invokedLaunchers.Count -ne 1) {
+                            throw "Nested $mode -Port 3066 should reject switching to the base launcher: $switchOut"
+                        }
+                    }
+                    & {
+                        function Resolve-XqMihomoController { 'stub' }
+                        function Invoke-XqMihomoApi { [pscustomobject]@{ now = 'REJECT' } }
+                        $env:XQ_WINTUN_ROUTE = 'old-alias'
+                        foreach ($mode in 'run','start') {
+                            $out = xq_wintun $mode cmd.exe /c echo 6>&1 | Out-String
+                            if ($out -notmatch '\[X\].*美国出口.*REJECT' -or $invokedLaunchers.Count -ne 1) {
+                                throw "Inherited $mode should validate the current group by port: $out"
+                            }
+                        }
+                        $env:XQ_WINTUN_ROUTE = 'claude-us'
+                    }
                     # If slot launcher is missing while inside slot session, fail closed instead of silently switching to 3066
                     [IO.File]::Delete($fakeSlot17001)
                     try {
@@ -1617,23 +1821,57 @@ class Probe {
                     }
                     # Verify status -Verify end-to-end check (both PASS in slot session and FAIL on mismatch)
                     $e2eCalls = [System.Collections.Generic.List[string]]::new()
-                    function Get-XqPublicIpv4ViaProxy { param($ProxyHost, $ProxyPort) $e2eCalls.Add("proxy:$ProxyPort"); '203.0.113.42' }
-                    function Get-XqPublicIpv4ViaLauncher { param($LauncherPath) $e2eCalls.Add("launcher:$(Split-Path -Leaf $LauncherPath)"); '203.0.113.42' }
+                    $testSessionIp = '203.0.113.42'
+                    function Get-XqProbeIpv4 {
+                        param($CurlPath, $ProxyUrl, $LauncherPath, $TimeoutSec)
+                        if (![IO.Path]::IsPathFullyQualified($CurlPath)) { throw "Unresolved curl path: $CurlPath" }
+                        if ($ProxyUrl) { $e2eCalls.Add($ProxyUrl); return '203.0.113.42' }
+                        if ($LauncherPath) { throw 'Verify started a second launcher inside the slot' }
+                        $e2eCalls.Add('session')
+                        $testSessionIp
+                    }
                     $verifyPassOut = xq_wintun status -Verify 6>&1 | Out-String
-                    if ($verifyPassOut -notmatch '端到端保护自检\s*:\s*PASS.*203\.0\.\*\.\*' -or
-                        ($e2eCalls -join ',') -ne 'proxy:17001,launcher:xq-tun-run-17001.exe') {
+                    if ($verifyPassOut -notmatch '端到端保护自检\s*:\s*PASS.*当前会话新子进程.*203\.0\.\*\.\*' -or
+                        ($e2eCalls -join ',') -ne 'socks5h://127.0.0.1:17001,session') {
                         throw "status -Verify PASS failed in slot session: calls=$($e2eCalls -join ',') out=$verifyPassOut"
                     }
-                    function Get-XqPublicIpv4ViaLauncher { param($LauncherPath) '198.51.100.7' }
+                    $testSessionIp = '198.51.100.7'
                     $verifyFailOut = xq_wintun status -Verify 6>&1 | Out-String
                     if ($verifyFailOut -notmatch '端到端保护自检\s*:\s*FAIL.*198\.51\.\*\.\*.*203\.0\.\*\.\*') {
                         throw "status -Verify did not flag IP mismatch (ETW/rule failure): $verifyFailOut"
                     }
+                    # A main session records the port from launch, even after reloading another main port.
+                    $env:XQ_WINTUN_ROUTE = $null
+                    $env:XQ_WINTUN_PORT = '7897'
+                    $testSessionIp = '203.0.113.42'
+                    $e2eCalls.Clear()
+                    $probedPorts.Clear()
+                    $invokedLaunchers.Clear()
+                    $oldMain = xq_wintun shell 6>&1 | Out-String
+                    $null = xq_wintun run cmd.exe /c echo 6>&1
+                    $oldVerify = xq_wintun status -Verify 6>&1 | Out-String
+                    if ($oldMain -notmatch '\[OK\]' -or ($probedPorts -join ',') -ne '3066,3066,3066' -or
+                        ($invokedLaunchers -join ',') -ine $fakeBaseExe -or ($e2eCalls -join ',') -ne 'socks5h://127.0.0.1:3066,session') {
+                        throw "Main session tried to resolve old port as a slot: $oldMain $oldVerify"
+                    }
+                    Write-Output 'PASS inherited route group checks and old main port after service reload'
                 } finally {
                     $env:XQ_WINTUN_ROUTE = $savedRouteEnv
                     $env:XQ_WINTUN_PORT  = $savedPortEnv
                 }
 
+                $minimalFile = Join-Path $routeTmp 'controller-only.json'
+                [IO.File]::WriteAllText($minimalFile, '{"controller":{"httpUrl":"http://127.0.0.1:9097"}}')
+                $minimal = Get-XqRoutesConfig -RoutesPath $minimalFile
+                if ($minimal.controller.httpUrl -ne 'http://127.0.0.1:9097' -or $minimal.routes.Count -ne (Get-XqDefaultRoutesConfig).routes.Count) {
+                    throw 'controller-only routes.json should keep its controller and use default slots'
+                }
+                $minimal.defaultRoute = 'us'
+                Save-XqRoutesConfig -RoutesConfig $minimal -RoutesPath $minimalFile -DefaultOnly
+                if ((Get-XqRoutesConfig -RoutesPath $minimalFile).defaultRoute -cne 'us' -or
+                    (Get-Content -LiteralPath $minimalFile -Raw | ConvertFrom-Json).PSObject.Properties['routes']) {
+                    throw 'Saving the default route expanded the controller-only configuration or lost the route'
+                }
                 # Structural validation in Get-XqRoutesConfig: invalid/corrupt routes.json must throw, never silently reset to default
                 foreach ($badDoc in @('[1,2]', '{"version":1}', '{"version":1,"routes":[]}', '{"version":1,"routes":[{"name":"us","port":17001},{"name":"US","port":17002}]}', '{"version":1,"routes":[{"name":"us","port":17001},{"name":"sg","port":17001}]}', '{"version":1,"routes":[{"name":"bad;name","port":17001}]}')) {
                     $badRoutesFile = Join-Path $routeTmp ("bad-routes-" + [guid]::NewGuid().ToString('N') + '.json')
@@ -1683,6 +1921,38 @@ class Probe {
                         catch { $threwOrig = $_.Exception.Message -match '已被其他程序修改' }
                         if (-not $threwOrig) { throw 'Sync-XqProxiFyreRoutes did not block concurrent edit to app-config.json' }
                     }
+                    # Execute the same admin payload locally against a fake service, including after a failed recovery.
+                    $before = [IO.File]::ReadAllText($syncCfg)
+                    [IO.File]::WriteAllText("$syncCfg.bak", 'prior backup')
+                    $state = @{ Attempts = 0; Failures = 2 }
+                    function Invoke-XqWinTunAdmin { param($Command) & ([scriptblock]::Create($Command)) }
+                    function Get-Service {
+                        $service = [pscustomobject]@{ Status = 'Running' }
+                        $service | Add-Member -MemberType ScriptMethod -Name Refresh -Value {}
+                        $service | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value {}
+                        $service
+                    }
+                    function Restart-Service {
+                        $state.Attempts++
+                        if ($state.Attempts -le $state.Failures) { throw 'simulated service failure' }
+                    }
+                    foreach ($failures in 2, 1, 0) {
+                        $state.Attempts = 0
+                        $state.Failures = $failures
+                        $err = ''
+                        try { Sync-XqProxiFyreRoutes -ConfigPath $syncCfg -BaseLauncherPath $fakeBaseExe -RoutesPath $routesFile 6>$null }
+                        catch { $err = $_.Exception.Message }
+                        if ($failures -eq 2 -and $err -notmatch '服务恢复失败' -or
+                            $failures -eq 1 -and $err -notmatch '已恢复原配置和原服务状态' -or
+                            $failures -eq 0 -and $err) { throw "Unexpected sync-pf result after $failures failures: $err" }
+                        $expectedBackup = if ($failures) { 'prior backup' } else { $before }
+                        if ([IO.File]::ReadAllText("$syncCfg.bak") -cne $expectedBackup -or
+                            [IO.Directory]::GetFiles($syncDir, '*.rollback').Length -ne 0 -or
+                            ([IO.File]::ReadAllText($syncCfg) -ceq $before) -ne ($failures -gt 0)) {
+                            throw "Wrong sync-pf backup or rollback after $failures failures"
+                        }
+                    }
+                    Write-Output 'PASS sync-pf rollback, failed recovery, retry and backup preservation'
                 }
 
                 # Verify status -Verify Tab completion

@@ -1,7 +1,7 @@
 # Clash Verge Rev / Mihomo 多路可调端口路由模板（与 WIN_PROXIFYRE 配套）
 # 用法：
 # 1. 在 Clash Verge Rev「订阅/配置」中新建本地配置（Local），粘贴本文件并将 <YOUR_SUBSCRIPTION_URL> 替换为你的 Base64 或 Clash 订阅 URL；
-# 2. 若订阅域名需要直连拉取，把下方 rules 首行的 <YOUR_SUBSCRIPTION_HOST> 替换为订阅域名（或直接删掉该行）；
+# 2. 把下方 rules 中的 <YOUR_SUBSCRIPTION_HOST> 替换为订阅域名（或直接删掉该行）；
 # 3. 过渡期（与 Karing 并行时）仅开放 17001..17007（7 个国家出口分组）与默认 7897（带分流规则）；准备停用 Karing 全面切换时，取消下方 compat-* 注释即可无缝接管 3066 / 4066（全局代理，不分流）。
 
 mode: rule
@@ -47,8 +47,11 @@ proxy-providers:
         - '(select(.type == "vless" and .["reality-opts"] != null) | .["reality-opts"]["support-x25519mlkem768"]) = true'
 
 proxy-groups:
+  # 默认总代理与各国家组都以 REJECT 兜底。首次导入后请为要使用的组选择节点。
   - name: "默认总代理"
     type: select
+    proxies:
+      - "REJECT"
     use:
       - my-sub
 
@@ -166,6 +169,8 @@ rules:
   # 禁止非本机回环来源经规则端口 (7897) 访问本机只监听回环或未指定地址的服务（如 Syncthing、本地开发端口等）；
   # 外层已限定非回环源，去掉 no-resolve 不会影响本机流量，且可封堵解析到 127.0.0.1/::1 的 DNS 重绑定绕过。
   - AND,((NOT,((SRC-IP-CIDR,127.0.0.0/8))),(NOT,((SRC-IP-CIDR,::1/128))),(OR,((IP-CIDR,127.0.0.0/8),(IP-CIDR,0.0.0.0/8),(IP-CIDR6,::1/128),(IP-CIDR6,::/128),(IP-CIDR6,::ffff:127.0.0.0/104),(DOMAIN,localhost),(DOMAIN-SUFFIX,localhost)))),REJECT
+  # 非回环来源也不能借 7897 转到其他私网或链路本地地址。本机回环来源仍按下面的规则分流。
+  - AND,((NOT,((SRC-IP-CIDR,127.0.0.0/8))),(NOT,((SRC-IP-CIDR,::1/128))),(OR,((IP-CIDR,10.0.0.0/8),(IP-CIDR,172.16.0.0/12),(IP-CIDR,192.168.0.0/16),(IP-CIDR,169.254.0.0/16),(IP-CIDR6,fc00::/7),(IP-CIDR6,fe80::/10),(IP-CIDR6,::ffff:10.0.0.0/104),(IP-CIDR6,::ffff:172.16.0.0/108),(IP-CIDR6,::ffff:192.168.0.0/112),(IP-CIDR6,::ffff:169.254.0.0/112)))),REJECT
   # 订阅域名直连，防止冷启动或切换策略时更新订阅自锁（请替换为实际订阅域名或删除）
   - DOMAIN,<YOUR_SUBSCRIPTION_HOST>,DIRECT
   - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve

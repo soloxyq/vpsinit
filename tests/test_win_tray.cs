@@ -97,6 +97,60 @@ internal static class TrayTests
 
     private static void CheckForm()
     {
+        var exit = new TrayExitConfirmation();
+        int finished = 0;
+        bool shouldExit = exit.Confirm(delegate
+        {
+            exit.Complete(delegate { finished++; });
+            Check(finished == 0, "A result was shown over the exit confirmation");
+            return false;
+        });
+        Check(!shouldExit && finished == 1, "Cancelling exit lost or repeated the deferred result");
+        shouldExit = exit.Confirm(delegate
+        {
+            exit.Complete(delegate { finished++; });
+            return true;
+        });
+        Check(shouldExit && finished == 1, "Confirmed exit invoked the discarded form callback");
+        exit.Complete(delegate { finished++; });
+        Check(finished == 2, "A later completion was lost or an old result was replayed");
+
+        int prompts = 0, stops = 0;
+        bool discard = false;
+        Func<bool> prompt = delegate
+        {
+            prompts++;
+            Check(!exit.ConfirmDiscard(delegate { throw new Exception("Nested discard prompt"); }),
+                  "A nested exit was allowed during discard confirmation");
+            return discard;
+        };
+        Action stop = delegate { stops++; };
+        Check(!exit.TryBeginStop(prompt, stop) && prompts == 1 && stops == 0 && !exit.StoppingForExit,
+              "Declining discard started a service stop or locked the draft");
+        discard = true;
+        Check(exit.TryBeginStop(prompt, stop) && prompts == 2 && stops == 1 && exit.StoppingForExit,
+              "Confirmed discard did not start exactly one stop");
+        Check(exit.ConfirmDiscard(prompt) && prompts == 2, "Exit asked twice about the same draft");
+        exit.CancelStop();
+        discard = false;
+        Check(!exit.ConfirmDiscard(prompt) && prompts == 3,
+              "Cancelled elevation left a stale discard confirmation");
+        int busyPrompts = 0;
+        Func<bool> busyPrompt = delegate { busyPrompts++; return true; };
+        Check(exit.ConfirmDiscard(prompt, busyPrompt) && busyPrompts == 1 && prompts == 3,
+              "A busy menu click after cancellation asked twice about the draft");
+        Check(exit.Confirm(delegate
+        {
+            Check(!exit.TryBeginStop(prompt, stop) && !exit.ConfirmDiscard(prompt) &&
+                  !exit.ConfirmDiscard(prompt, busyPrompt), "Tray exit reentered a form discard prompt");
+            exit.Complete(delegate { finished++; });
+            Check(finished == 2, "Completion interrupted a form discard prompt");
+            return true;
+        }, exitOnYes: false), "Form discard was not confirmed");
+        Check(finished == 3 && prompts == 3 && stops == 1 && busyPrompts == 1,
+              "Form discard lost a completion or allowed a nested tray action");
+        Check(!exit.ConfirmDiscard(prompt) && prompts == 4, "Form discard blocked a later exit prompt");
+
         string host;
         int port;
         foreach (string input in new[] { "99999", "abc", "", "0", " 80", "1", "3066", "65535" })
@@ -302,7 +356,10 @@ internal static class TrayTests
         try
         {
             string stub = Path.Combine(dir, "xq_wintun.ps1");
-            File.WriteAllText(stub, "function xq_wintun { 'ARGS|' + ($args -join ' ') + '|' + $env:XQ_WINTUN_ACTIVE + '|' + $env:XQ_WINTUN_REGION + '|' + $env:XQ_WINTUN_ROUTE + '|' + $env:XQ_WINTUN_PORT + '|' + $env:TZ }");
+            File.WriteAllText(stub,
+                "function Read-Host { Write-Host 'WAIT' }; " +
+                "function xq_wintun { if ($args -contains 'blocked') { Write-Host 'REJECT'; return }; " +
+                "$script:XqTrayShellCompleted = $true; 'ARGS|' + ($args -join ' ') + '|' + $env:XQ_WINTUN_ACTIVE + '|' + $env:XQ_WINTUN_REGION + '|' + $env:XQ_WINTUN_ROUTE + '|' + $env:XQ_WINTUN_PORT + '|' + $env:TZ }");
             Check(!Program.IsControlScriptCompatible(stub), "Script without the tray marker accepted");
             // From a regional session: session markers, route and region variables must not leak.
             Check(RunShell(pwsh, stub, "US", "", true) == "ARGS|shell -US|||||", "US launch from a regional session");
@@ -310,6 +367,8 @@ internal static class TrayTests
             Check(RunShell(pwsh, stub, "JP", "", true) == "ARGS|shell -JP|||||", "JP launch from a regional session");
             Check(RunShell(pwsh, stub, "UK", "", true) == "ARGS|shell -UK|||||", "UK launch from a regional session");
             Check(RunShell(pwsh, stub, "", "us", true) == "ARGS|shell -Route us|||||", "Route launch from a regional session");
+            Check(RunShell(pwsh, stub, "", "blocked", true).Replace("\r", "") == "REJECT\nWAIT",
+                  "Rejected route should keep the error visible until acknowledgement");
             bool badRegionRejected = false;
             try { Program.BuildShellArguments(stub, "XX", ""); } catch (ArgumentException) { badRegionRejected = true; }
             Check(badRegionRejected, "Unsupported region XX should be rejected");
@@ -381,11 +440,20 @@ internal static class TrayTests
             Check(loaded.Routes[0].Name == "my-us" && loaded.Routes[0].Region == "DE" && loaded.Routes[2].Region == "JP" && loaded.DefaultRoute == "my-us",
                   "routes.json round-trip failed");
 
+            File.WriteAllText(routesPath, "{\"controller\":{\"httpUrl\":\"http://127.0.0.1:9097\"},\"defaultRoute\":\"us\"}", Encoding.UTF8);
+            string controllerError;
+            RoutesConfig controllerOnly;
+            Check(MihomoApiClient.TryLoadRoutesConfig(routesPath, out controllerOnly, out controllerError) &&
+                  controllerOnly.HttpUrl == "http://127.0.0.1:9097" && controllerOnly.DefaultRoute == "us" && controllerOnly.Routes.Count == defCfg.Routes.Count,
+                  "controller-only routes.json should keep its controller and use default slots");
+
             // TryLoadRoutesConfig strict structural validation (never silently swallow corrupt/invalid structure)
             string[] badRouteDocs = new[] {
                 "{ broken json",
                 "[1, 2, 3]",
                 "{\"version\":1}",
+                "{\"controller\":{},\"routes\":[]}",
+                "{\"controller\":{},\"route\":[]}",
                 "{\"version\":1,\"routes\":[]}",
                 "{\"version\":1,\"routes\":[{\"name\":\"us\",\"port\":17001},{\"name\":\"US\",\"port\":17002}]}",
                 "{\"version\":1,\"routes\":[{\"name\":\"us\",\"port\":17001},{\"name\":\"sg\",\"port\":17001}]}",
@@ -402,7 +470,7 @@ internal static class TrayTests
                       "TryLoadRoutesConfig must reject malformed/invalid routes.json case " + bi);
             }
 
-            // Elevated script hash-pinning & .bak verification executed under real Windows PowerShell 5.1 (-EncodedCommand)
+            // Run the generated PowerShell 7 payload without UAC, using fake service commands.
             CheckElevatedHashPinnedWriteScript(tmpDir);
 
             // Slot merge & launcher sync
@@ -423,6 +491,9 @@ internal static class TrayTests
             bool changed;
             Check(ConfigHelper.TryMergeRouteSlots(baseJson, loaded, baseExe, out merged, out changed, out mergeErr) && changed,
                   "TryMergeRouteSlots failed: " + mergeErr);
+            var mergedRoot = serializer.Deserialize<Dictionary<string, object>>(merged);
+            Check(((System.Collections.IList)mergedRoot["excludes"]).Contains("verge-mihomo-alpha.exe"),
+                  "Slot sync did not add the Clash Verge Alpha exclusion");
             string mergedAgain;
             bool changedAgain;
             Check(ConfigHelper.TryMergeRouteSlots(merged, loaded, baseExe, out mergedAgain, out changedAgain, out mergeErr) && !changedAgain,
@@ -728,59 +799,130 @@ internal static class TrayTests
         Directory.CreateDirectory(quotedDir);
         string destPath = Path.Combine(quotedDir, "app-config.json");
         string stagedPath = Path.Combine(quotedDir, "staged.json");
-        string errPath = Path.Combine(quotedDir, "elev.err");
-        byte[] origBytes = new UTF8Encoding(false).GetBytes("{\"orig\":1}");
-        byte[] newBytes = new UTF8Encoding(false).GetBytes("{\"updated\":2}");
+        byte[] origBytes = Encoding.UTF8.GetBytes("{\"orig\":1}");
+        byte[] newBytes = Encoding.UTF8.GetBytes("{\"updated\":2}");
         File.WriteAllBytes(destPath, origBytes);
-        File.WriteAllBytes(stagedPath, newBytes);
         string origHash = ConfigHelper.ComputeSha256Hex(origBytes);
         string newHash = ConfigHelper.ComputeSha256Hex(newBytes);
 
-        // 1. Tampered staged payload must be rejected before writing dest or creating .bak
-        File.WriteAllBytes(stagedPath, new UTF8Encoding(false).GetBytes("{\"tampered\":9}"));
-        string tamperScript = ConfigHelper.BuildSyncRoutesScript(stagedPath, destPath, errPath, origHash, newHash);
-        int code1 = RunWinPsEncoded(tamperScript);
-        Check(code1 != 0 && File.Exists(errPath) && File.ReadAllText(errPath, Encoding.UTF8).IndexOf("SHA-256", StringComparison.Ordinal) >= 0,
-              "Tampered staged JSON was not rejected by elevated script");
-        Check(File.ReadAllText(destPath, Encoding.UTF8) == "{\"orig\":1}" && !File.Exists(destPath + ".bak"),
+        string testMutex = @"Local\XqWinTunConfigTest_" + Guid.NewGuid().ToString("N");
+        string save = ConfigHelper.BuildElevatedConfigWriteScript(stagedPath, destPath, origHash, newHash, false);
+        string sync = ConfigHelper.BuildElevatedConfigWriteScript(stagedPath, destPath, origHash, newHash, true);
+        const string sharedMutex = @"Global\XqWinTunConfig_v1";
+        Check(save.Contains(sharedMutex) && sync.Contains(sharedMutex), "Missing shared write lock");
+        save = save.Replace(sharedMutex, testMutex);
+        sync = sync.Replace(sharedMutex, testMutex);
+        const string mock = @"
+function Get-Service {
+    $o = [pscustomobject]@{ Status = 'Running' }
+    $o | Add-Member ScriptMethod WaitForStatus {}
+    $o | Add-Member ScriptMethod Refresh {}
+    $o
+}
+function Restart-Service {}
+function Start-Sleep {}
+";
+        File.WriteAllText(stagedPath, "tampered");
+        Check(RunPwshEncoded(mock + sync) == 10 && ConfigHelper.ElevatedError(10).Contains("SHA-256"),
+              "Tampered staged JSON was not rejected");
+        Check(ConfigHelper.ComputeFileSha256Hex(destPath) == origHash && !File.Exists(destPath + ".bak"),
               "Tampered staged JSON modified dest or bak");
 
-        // 2. Concurrent disk modification must be rejected without overwriting dest
         File.WriteAllBytes(stagedPath, newBytes);
-        File.WriteAllText(destPath, "{\"concurrent\":3}", new UTF8Encoding(false));
-        if (File.Exists(errPath)) File.Delete(errPath);
-        string conflictScript = ConfigHelper.BuildSaveAndReloadScript(stagedPath, destPath, errPath, origHash, newHash);
-        int code2 = RunWinPsEncoded(conflictScript);
-        Check(code2 != 0 && File.Exists(errPath) && File.ReadAllText(errPath, Encoding.UTF8).IndexOf("已被其他程序修改", StringComparison.Ordinal) >= 0,
-              "Concurrent disk edit was not blocked by elevated script");
-        Check(File.ReadAllText(destPath, Encoding.UTF8) == "{\"concurrent\":3}",
-              "Concurrent disk edit was overwritten");
+        using (var mutex = new Mutex(true, testMutex))
+        {
+            try { Check(RunPwshEncoded(mock + save) == 11, "Write lock conflict was ignored"); }
+            finally { mutex.ReleaseMutex(); }
+        }
+        File.WriteAllText(destPath, "concurrent");
+        Check(RunPwshEncoded(mock + save) == 12 && File.ReadAllText(destPath) == "concurrent" &&
+              !File.Exists(destPath + ".bak"), "Concurrent disk edit was overwritten");
 
-        // 3. Matching hashes succeed (with stubbed service cmdlets), create .bak and write exact staged bytes
+        // A failed save must restore the exact bytes, retry with the original hash, and preserve the backup.
         File.WriteAllBytes(destPath, origBytes);
-        if (File.Exists(errPath)) File.Delete(errPath);
-        string okBody = "function Restart-Service {}\r\nfunction Get-Service { $o = New-Object PSObject -Property @{ Status = 'Running' }; $o | Add-Member ScriptMethod WaitForStatus {}; $o | Add-Member ScriptMethod Refresh {}; $o }\r\n" +
-            ConfigHelper.BuildSaveAndReloadScript(stagedPath, destPath, errPath, origHash, newHash);
-        int code3 = RunWinPsEncoded(okBody);
-        Check(code3 == 0, "Matching-hash elevated write script failed: " + (File.Exists(errPath) ? File.ReadAllText(errPath, Encoding.UTF8) : ("exit " + code3)));
-        Check(File.ReadAllText(destPath, Encoding.UTF8) == "{\"updated\":2}", "Matching-hash elevated write did not update dest");
-        Check(File.Exists(destPath + ".bak") && File.ReadAllText(destPath + ".bak", Encoding.UTF8) == "{\"orig\":1}",
-              "SaveAndReload elevated script did not create .bak backup");
+        File.WriteAllText(destPath + ".bak", "prior backup");
+        string failOnce = mock + "function Restart-Service { if (++$script:attempt -eq 1) { throw 'first' } }\r\n";
+        Check(RunPwshEncoded(failOnce + save) == 17 && ConfigHelper.ComputeFileSha256Hex(destPath) == origHash &&
+              File.ReadAllText(destPath + ".bak") == "prior backup",
+              "Failed reload did not restore the original configuration");
+        Check(RunPwshEncoded(mock + "function Restart-Service { throw 'always' }\r\n" + sync) == 16 &&
+              ConfigHelper.ComputeFileSha256Hex(destPath) == origHash &&
+              File.ReadAllText(destPath + ".bak") == "prior backup",
+              "Failed recovery lost the last good backup or incorrectly reported success");
+        Check(RunPwshEncoded(mock + save) == 0 && ConfigHelper.ComputeFileSha256Hex(destPath) == newHash &&
+              ConfigHelper.ComputeFileSha256Hex(destPath + ".bak") == origHash, "Retry failed after rollback");
+        Check(Directory.GetFiles(quotedDir, "*.rollback").Length == 0, "Rollback file leaked after retry");
+
+        File.WriteAllBytes(destPath, origBytes);
+        string edited = mock + "function Restart-Service { [IO.File]::WriteAllText($DestPath, 'external'); throw 'changed' }\r\n";
+        Check(RunPwshEncoded(edited + save) == 14 && File.ReadAllText(destPath) == "external",
+              "Rollback overwrote an unrelated edit");
+        string[] previous = Directory.GetFiles(quotedDir, "*.rollback");
+        Check(previous.Length == 1 && ConfigHelper.ComputeFileSha256Hex(previous[0]) == origHash,
+              "Interrupted rollback lost the original file");
+        File.Delete(destPath);
+        string create = ConfigHelper.BuildElevatedConfigWriteScript(stagedPath, destPath, "MISSING", newHash, false)
+            .Replace(sharedMutex, testMutex);
+        Check(RunPwshEncoded(failOnce + create) == 17 && !File.Exists(destPath),
+              "Failed first save left behind an invalid configuration");
+        File.WriteAllBytes(destPath, origBytes);
+        string stopped = mock.Replace("Status = 'Running'", "Status = 'Stopped'") +
+            "function Restart-Service { throw 'must not start' }\r\n";
+        Check(RunPwshEncoded(stopped + sync) == 0 && ConfigHelper.ComputeFileSha256Hex(destPath) == newHash,
+              "Sync attempted to start a stopped service");
+        Check(Directory.GetFiles(quotedDir, "*.tmp").Length == 0, "Leaked an atomic write temporary file");
+        Check(RunPwshEncoded("exit 0", true) == 0,
+              "A delay notification interrupted the pending background operation");
+        string failed = mock + @"
+function Start-Service { throw 'start' }
+function Restart-Service { throw 'restart' }
+function Stop-Service { throw 'stop' }
+";
+        Check(RunPwshEncoded(failed + ConfigHelper.BuildStartServiceScript(false)) == 21 &&
+              RunPwshEncoded(failed + ConfigHelper.BuildStartServiceScript(true)) == 22 &&
+              RunPwshEncoded(failed + ConfigHelper.StopServiceScript, true) == 23,
+              "Service control actions did not report their final failure codes");
+        string unstable = mock.Replace("Status = 'Running'", "Status = 'Stopped'") + "function Start-Service {}\r\n";
+        Check(RunPwshEncoded(unstable + ConfigHelper.BuildStartServiceScript(false)) == 20 &&
+              ConfigHelper.ElevatedError(20).Contains("随即停止"), "An unstable start lost its specific error");
     }
 
-    private static int RunWinPsEncoded(string script)
+    private static int RunPwshEncoded(string script, bool checkTimeout = false)
     {
+        // 私有事件保留先到的慢通知，避免依赖 pwsh 启动耗时和控制台输入编码。
+        string gateName = @"Local\XqWinTunSlowTest_" + Guid.NewGuid().ToString("N");
+        if (checkTimeout)
+            script = "try { $gate = [Threading.EventWaitHandle]::OpenExisting('" + gateName + "'); " +
+                "if (!$gate.WaitOne(15000)) { exit 99 } } catch { exit 99 } " +
+                "finally { if ($gate) { $gate.Dispose() } }\r\n" + script;
         string encoded = ConfigHelper.EncodePowerShellCommand(script);
-        var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded);
+        var psi = new ProcessStartInfo(ConfigHelper.ElevatedPwshPath, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded);
         psi.UseShellExecute = false;
         psi.CreateNoWindow = true;
+        using (var gate = checkTimeout ? new EventWaitHandle(false, EventResetMode.ManualReset, gateName) : null)
         using (Process p = Process.Start(psi))
         {
-            if (!p.WaitForExit(15000))
+            string error = null;
+            int notifications = 0;
+            Task<bool> wait = Task.Run(delegate
+            {
+                if (!checkTimeout) p.WaitForExit();
+                return ConfigHelper.WaitForElevatedProcess(p, 1, delegate
+                {
+                    notifications++;
+                    if (checkTimeout) gate.Set();
+                }, out error);
+            });
+            if (!wait.Wait(15000))
             {
                 try { p.Kill(); } catch { }
-                throw new Exception("powershell.exe -EncodedCommand timed out");
+                try { wait.Wait(2000); } catch (AggregateException) { }
+                throw new Exception("pwsh.exe -EncodedCommand timed out");
             }
+            bool ok = wait.Result;
+            Check(p.HasExited && notifications == (checkTimeout ? 1 : 0),
+                  "A delay notification released the operation early or was repeated");
+            Check(ok == (p.ExitCode == 0) && ok == (error == null), "Process result mismatch");
             return p.ExitCode;
         }
     }

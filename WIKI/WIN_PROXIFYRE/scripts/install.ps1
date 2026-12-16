@@ -74,6 +74,26 @@ $cscPath = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path -LiteralPath $cscPath)) { throw "未找到内置 C# 编译器: $cscPath" }
 Write-Host "  [PASS] 内置 C# 编译器: $cscPath"
 
+# 在普通窗口按 Ctrl+C 后，隐藏的提权安装仍在后台运行，并持有 install-admin.ps1 的安装锁，配置和服务可能正在变化。
+# 这里先查一次，免得白弹一次 UAC；真正把关的是 install-admin.ps1，判断也和它一致：锁有人持有才算在装，持有者没释放
+# 就退出（锁被遗弃）时照常安装。这里不建锁。提权进程建的锁，普通权限可能打不开，同样说明它还在。
+$installLock = $null
+$installRunning = $false
+try {
+    if ([Threading.Mutex]::TryOpenExisting('Global\XqWinTunInstall_v1', [ref]$installLock)) {
+        $lockFree = $false
+        try { $lockFree = $installLock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $lockFree = $true }
+        if ($lockFree) { $installLock.ReleaseMutex() } else { $installRunning = $true }
+    }
+} catch [UnauthorizedAccessException] {
+    $installRunning = $true
+} finally {
+    if ($installLock) { $installLock.Dispose() }
+}
+if ($installRunning) {
+    throw "另一个提权安装仍在运行（在普通窗口按 Ctrl+C 后，隐藏的提权窗口会继续把安装做完）。请等它结束后再重新运行安装。"
+}
+
 # 在下载和 MSI 安装前确定配置来源，避免把 MSI 随附的初始文件当成用户配置。
 $launcherDir = Join-Path $env:LOCALAPPDATA "xq-wintun"
 $launcherExe = Join-Path $launcherDir "xq-tun-run.exe"
@@ -129,7 +149,9 @@ if ($Check) {
 
 Write-Host "=== 2. 下载并校验固定版本 MSI 安装包 ===" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
-Remove-Item -Path (Join-Path $CacheDir 'install-admin-*.err') -Force -ErrorAction SilentlyContinue
+# 缓存目录名可能含方括号，不能把它拼进通配路径。
+Get-ChildItem -LiteralPath $CacheDir -Filter 'install-admin-*.err' -File -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
 $proxyUrl = "socks5://${ProxyHost}:${ProxyPort}"
 
 foreach ($pkg in @($WinpkMsi, $ProxiFyreMsi)) {
@@ -156,7 +178,8 @@ foreach ($pkg in @($WinpkMsi, $ProxiFyreMsi)) {
         Move-Item -LiteralPath $tmp -Destination $dest -Force
     }
     if ($pkg.Signed) {
-        $sig = Get-AuthenticodeSignature -FilePath $dest
+        # -FilePath 按通配符解析，目录名含方括号时找不到文件，什么也不返回，结果被误报为签名无效。
+        $sig = Get-AuthenticodeSignature -LiteralPath $dest
         if ($sig.Status -ne "Valid") {
             throw "$($pkg.Name) Authenticode 数字签名无效: $($sig.Status)"
         }

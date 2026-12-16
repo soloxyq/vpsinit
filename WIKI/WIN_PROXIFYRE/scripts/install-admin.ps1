@@ -12,7 +12,24 @@ param(
     [string]$ErrorFile
 )
 $ErrorActionPreference = 'Stop'
+# 同一时间只允许一个提权安装。在普通窗口按 Ctrl+C 后，隐藏的提权进程仍会做完 MSI 和服务操作；这时再装，两次安装会同时
+# 操作 MSI、配置和服务，各自的恢复逻辑也会互相干扰。拿不到锁就在任何改动之前停下。锁名须与 install.ps1 的预检一致；
+# 持有它的进程一退出，锁就随之消失。
+$installLock = $null
 try {
+    $busyMessage = '另一个提权安装仍在运行，本次未改动 ProxiFyre 的配置和服务。请等它结束后再重新运行安装。'
+    # 别的令牌（例如另一个用户）建的锁，本进程可能打不开，同样说明那个安装还在。
+    try { $installLock = [Threading.Mutex]::new($false, 'Global\XqWinTunInstall_v1') }
+    catch [UnauthorizedAccessException] { throw $busyMessage }
+    $ownsLock = $false
+    # 上一个持有者没释放就退出时，锁转归本进程，照常安装。
+    try { $ownsLock = $installLock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsLock = $true }
+    if (-not $ownsLock) {
+        $installLock.Dispose()
+        $installLock = $null
+        throw $busyMessage
+    }
+
     $installDir = Join-Path $env:ProgramFiles 'ProxiFyre'
     $destCfg = Join-Path $installDir 'app-config.json'
     $currentHash = if (Test-Path -LiteralPath $destCfg) { (Get-FileHash -LiteralPath $destCfg).Hash } else { 'Missing' }
@@ -130,4 +147,10 @@ try {
 } catch {
     if ($ErrorFile) { [IO.File]::WriteAllText($ErrorFile, $_.Exception.Message) }
     throw
+} finally {
+    # Ctrl+C 会跳过 catch，但仍执行这里。释放失败（理应不会）时不掩盖原错误；关闭句柄或进程退出后，下一个安装照样拿得到锁。
+    if ($installLock) {
+        try { $installLock.ReleaseMutex() } catch { }
+        $installLock.Dispose()
+    }
 }

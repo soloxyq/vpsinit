@@ -74,7 +74,11 @@ function Get-FileHash($LiteralPath, $Algorithm) {
     if ($LiteralPath -match '\.msi(\.part)?$') { return @{Hash=$pkg.Sha256} }
     Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath
 }
-function Get-AuthenticodeSignature { @{Status='Valid'} }
+function Get-AuthenticodeSignature([string]$FilePath, [string]$LiteralPath) {
+    # Like the real cmdlet, -FilePath takes wildcards: a path they do not match gives no result and no error.
+    $path = if ($LiteralPath) { $LiteralPath } else { @(Resolve-Path -Path $FilePath -ErrorAction SilentlyContinue)[0].ProviderPath }
+    if ($path -and [IO.File]::Exists($path)) { @{Status='Valid'} }
+}
 function Get-ItemProperty { @{Release=533509} }
 function Get-Item($LiteralPath) {
     if ($LiteralPath -eq (Join-Path $pfDir 'ProxiFyre.exe')) { return @{VersionInfo=@{FileVersion='2.10.0'}} }
@@ -94,8 +98,119 @@ function Test-XqInstall($label, $params, $expected, $errorPattern) {
         throw "$label events=$($events -join ',') error=$failure"
     }
 }
+# Run the elevated helper directly, as the UAC branch does, and check what it reports through its error file.
+function Invoke-XqAdmin($label, $params, $expected, $errorPattern) {
+    $events.Clear()
+    $failure = $null
+    $errorFile = Join-Path $root 'admin.err'
+    [IO.File]::Delete($errorFile)
+    $splat = @{
+        WinpkPath = Join-Path $cache 'Windows.Packet.Filter.3.6.2.1.x64.msi'
+        PfPath = Join-Path $cache 'ProxiFyre-2.10.0-win-x64.msi'
+        LauncherPath = $exe
+        Endpoint = "$($sim.Host):$($sim.Port)"
+        OriginalHash = (Get-FileHash -LiteralPath $config).Hash
+        ErrorFile = $errorFile
+    }
+    foreach ($key in $params.Keys) { $splat[$key] = $params[$key] }
+    try { & (Join-Path $root 'install-admin.ps1') @splat }
+    catch { $failure = $_.Exception.Message }
+    $reported = if ([IO.File]::Exists($errorFile)) { [IO.File]::ReadAllText($errorFile) }
+    if (($events -join ',') -ne $expected -or ($errorPattern -and $failure -notmatch $errorPattern) -or
+        ($failure -and -not $errorPattern) -or $reported -ne $failure) {
+        throw "$label events=$($events -join ',') error=$failure reported=$reported"
+    }
+}
+# The install lock that install-admin.ps1 holds while it runs, and install.ps1 looks for first.
+$lockName = 'Global\XqWinTunInstall_v1'
+function Test-XqLockOpen {
+    $lock = $null
+    try { $open = [Threading.Mutex]::TryOpenExisting($lockName, [ref]$lock) }
+    catch [UnauthorizedAccessException] { return $true }
+    if ($lock) { $lock.Dispose() }
+    $open
+}
+# Another process takes the lock, as a hidden elevated helper does while it runs on after Ctrl+C in a normal window.
+# -Restricted gives it a lock that this user cannot open, as one made by an elevated process may be.
+function Start-XqLockHolder([switch]$Restricted) {
+    $id = [guid]::NewGuid().ToString('N')
+    $holder = @{Ready = Join-Path $root "lock-$id.ready"; Quit = Join-Path $root "lock-$id.quit"}
+    $start = [Diagnostics.ProcessStartInfo]::new("$PSHOME\pwsh.exe")
+    foreach ($arg in '-NoProfile', '-NonInteractive', '-File', $holderScript, '-Name', $lockName, '-Ready', $holder.Ready, '-Quit', $holder.Quit) {
+        $start.ArgumentList.Add($arg)
+    }
+    if ($Restricted) { $start.ArgumentList.Add('-Restricted') }
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $holder.Process = [Diagnostics.Process]::Start($start)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (-not [IO.File]::Exists($holder.Ready) -and -not $holder.Process.HasExited -and $clock.ElapsedMilliseconds -lt 20000) {
+        Start-Sleep -Milliseconds 20
+    }
+    if (-not [IO.File]::Exists($holder.Ready)) {
+        $holder.Process.Kill()
+        $null = $holder.Process.WaitForExit(5000)
+        throw 'Install lock holder did not start'
+    }
+    $holder
+}
+function Stop-XqLockHolder($holder) {
+    [IO.File]::WriteAllText($holder.Quit, '')
+    if (-not $holder.Process.WaitForExit(20000)) {
+        $holder.Process.Kill()
+        $null = $holder.Process.WaitForExit(5000)
+        throw 'Install lock holder did not exit'
+    }
+}
+# A helper ended without releasing the lock while another process had it open, so the lock is abandoned. Run $install
+# then: it must take the lock over, carry on with the stopped service, and release the lock when it ends.
+function Test-XqAbandonedLock([scriptblock]$install) {
+    $holder = Start-XqLockHolder
+    $keep = $null
+    try {
+        if (-not [Threading.Mutex]::TryOpenExisting($lockName, [ref]$keep)) { throw 'Install lock not found' }
+        Stop-XqLockHolder $holder
+        $sim.Service = 'Stopped'
+        & $install
+        # The install ran on this thread, so only another thread can tell whether it let the lock go.
+        $check = [powershell]::Create().AddScript({
+            param($Name)
+            $lock = [Threading.Mutex]::OpenExisting($Name)
+            try {
+                $taken = $lock.WaitOne(0)
+                if ($taken) { $lock.ReleaseMutex() }
+                $taken
+            } finally { $lock.Dispose() }
+        }).AddArgument($lockName)
+        try { $released = $check.Invoke() } finally { $check.Dispose() }
+        if (-not $released[0]) { throw 'Install lock still held after the install ended' }
+    } finally {
+        # Kill() does nothing to a process that has already ended.
+        $holder.Process.Kill()
+        $null = $holder.Process.WaitForExit(5000)
+        if ($keep) { $keep.Dispose() }
+    }
+}
+# Every run of this test takes the machine-wide install lock, so runs must not overlap: a second run waits here for
+# the first to end. It polls, so that Ctrl+C works while it waits. An elevated run's lock may not open from here, and
+# is waited for the same way.
+$testLock = $null
+$ownsTestLock = $false
+$clock = [Diagnostics.Stopwatch]::StartNew()
 try {
+    while (-not $ownsTestLock) {
+        try {
+            $testLock ??= [Threading.Mutex]::new($false, 'Global\XqWinTunInstallTest_v1')
+            $ownsTestLock = $testLock.WaitOne(0)
+        } catch [Threading.AbandonedMutexException] { $ownsTestLock = $true } catch [UnauthorizedAccessException] { }
+        if (-not $ownsTestLock) {
+            if ($clock.Elapsed.TotalMinutes -ge 5) { throw 'Another run of this test has not ended after 5 minutes' }
+            Start-Sleep -Milliseconds 200
+        }
+    }
     $null = [IO.Directory]::CreateDirectory($root)
+    # A real install that is running holds the install lock too, and would make the cases below fail.
+    if (Test-XqLockOpen) { throw "$lockName is held: an install is running. Run the tests after it ends." }
     $env:ProgramFiles = Join-Path $root 'Program Files'
     $env:LOCALAPPDATA = Join-Path $root 'Local'
     $env:XQ_WINTUN_ACTIVE = $null
@@ -262,6 +377,61 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Go); $i++) { Start-Sleep -
     if ([IO.File]::GetLastWriteTimeUtc($config) -ne $before -or [IO.File]::ReadAllText("$config.bak") -ne 'prior backup') {
         throw 'Updating only scripts modified config or backup'
     }
+
+    # A cache folder whose name holds brackets: its paths must be taken literally, not as wildcards. The packages are
+    # downloaded into it afresh, so the signature check runs there too.
+    $bracketCache = Join-Path $root 'packages [1]'
+    $null = [IO.Directory]::CreateDirectory($bracketCache)
+    [IO.File]::WriteAllText((Join-Path $bracketCache 'install-admin-stale.err'), 'left after Ctrl+C')
+    Test-XqInstall 'bracketed cache' @{CacheDir=$bracketCache} 'Probe,StopTray,Tray,Status'
+    if (Test-Path -LiteralPath (Join-Path $bracketCache 'install-admin-stale.err')) { throw 'Stale err file not cleaned from a bracketed cache' }
+
+    # While another install holds the lock, install.ps1 stops before its upstream probe, downloads and the tray, and
+    # the helper stops before it changes anything. With the service stopped and -StartService, a helper that went on
+    # would start it.
+    $holderScript = Join-Path $root 'lock-holder.ps1'
+    [IO.File]::WriteAllText($holderScript, @'
+param($Name, $Ready, $Quit, [switch]$Restricted)
+if ($Restricted) {
+    # Only SYSTEM may open it.
+    $rules = [Security.AccessControl.MutexSecurity]::new()
+    $system = [Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+    $rules.AddAccessRule([Security.AccessControl.MutexAccessRule]::new($system, 'FullControl', 'Allow'))
+    $created = $false
+    $lock = [Threading.MutexAcl]::Create($false, $Name, [ref]$created, $rules)
+} else {
+    $lock = [Threading.Mutex]::new($false, $Name)
+}
+$null = $lock.WaitOne()
+[IO.File]::WriteAllText($Ready, '')
+for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Quit); $i++) { Start-Sleep -Milliseconds 20 }
+# Ends without releasing the lock, like a helper that is killed. If another process still has it open, it is abandoned.
+'@)
+    $settings = [IO.File]::ReadAllText($config)
+    $sim.Service = 'Stopped'
+    $holder = Start-XqLockHolder
+    try {
+        Test-XqInstall 'install running, preflight' @{Check=$true} '' '另一个提权安装'
+        Test-XqInstall 'install running' @{StartService=$true} '' '另一个提权安装'
+        Invoke-XqAdmin 'helper while install running' @{StartService=1} '' '另一个提权安装'
+    } finally { Stop-XqLockHolder $holder }
+    $holder = Start-XqLockHolder -Restricted
+    try {
+        Test-XqInstall 'elevated install running' @{StartService=$true} '' '另一个提权安装'
+        Invoke-XqAdmin 'helper while elevated install running' @{StartService=1} '' '另一个提权安装'
+    } finally { Stop-XqLockHolder $holder }
+    # The holder has ended and nobody else had the lock open, so it is gone.
+    Invoke-XqAdmin 'helper after install ended' @{StartService=1} 'Start'
+    # An abandoned lock, met first by install.ps1 and then by the helper alone: both take it over.
+    Test-XqAbandonedLock { Test-XqInstall 'abandoned lock' @{StartService=$true} 'Probe,StopTray,Start,Tray,Status' }
+    Test-XqAbandonedLock { Invoke-XqAdmin 'abandoned lock, helper' @{StartService=1} 'Start' }
+    if (Test-XqLockOpen) { throw 'Install lock left open after the helper ended' }
+    $sim.Service = 'Running'
+    if ([IO.File]::ReadAllText($config) -cne $settings -or [IO.File]::ReadAllText("$config.bak") -ne 'prior backup') {
+        throw 'A refused install changed config or backup'
+    }
+    Write-Output 'PASS bracketed cache folder, refusal while another elevated install runs, abandoned install lock'
+
     $sim.SaveDuringInstall = $true
     Test-XqInstall 'concurrent save, keep config' @{} 'Probe,StopTray,Tray' '预检后'
     $sim.Host = '127.0.0.1'
@@ -302,5 +472,9 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Go); $i++) { Start-Sleep -
     Write-Output 'PASS refusal on bad config, reset, stopped and running service, failed reload with backup and tray recovery'
 } finally {
     foreach ($key in $old.Keys) { [Environment]::SetEnvironmentVariable($key, ($old[$key] ?? [NullString]::Value)) }
-    Remove-Item -LiteralPath $root -Recurse -Force
+    try { if ([IO.Directory]::Exists($root)) { Remove-Item -LiteralPath $root -Recurse -Force } }
+    finally {
+        if ($ownsTestLock) { $testLock.ReleaseMutex() }
+        if ($testLock) { $testLock.Dispose() }
+    }
 }

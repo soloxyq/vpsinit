@@ -1,6 +1,8 @@
 # agy skill：让 Claude Code 把长任务交给 Gemini
 
-记录日期：2026-12-14。这是一个 Claude Code 的用户级 skill。Claude 遇到审查代码、跨多个文件调研、第二意见这类长任务、耗 token 多的独立任务时，调用 Google 的 Antigravity CLI（`agy`，默认模型 Gemini 4 Neon XHigh）去做，再自己核对它的结论。默认只读运行；需要 agy 改代码时，只在一次性目录或单独的 git worktree 里改，不动当前工作区。
+记录日期：2026-12-14，2026-12-16 更新。这是一个 Claude Code 的用户级 skill。Claude 遇到审查代码、跨多个文件调研、第二意见这类长任务、耗 token 多的独立任务时，调用 Google 的 Antigravity CLI（`agy`，默认模型 Gemini 4 Neon XHigh）去做，再自己核对它的结论。审查和调研以只读方式运行。用户已允许 agy 写文件：改代码的任务交给它时直接放开写权限，但只在一次性目录或单独的 git worktree 里改，不动当前工作区，改完由 Claude 把 diff 给用户看。
+
+封装脚本让 agy 以 stream-json 格式边做边输出事件，逐条存进运行目录的 `events.jsonl`：长任务在后台跑时能看到进度；agy 没给出最终回答就停下时，报告里给出它已经写出的部分。
 
 `agy/` 里的 skill 正文写给 Claude 看，用英文；这份说明写给人看。
 
@@ -35,7 +37,7 @@ pwsh -NoProfile -File .\devai\agy-skill\install.ps1 -Test
 1. 把 `agy\` 装到 `~\.claude\skills\agy`。装好后两边逐个文件一致，目标里多出的文件不保留；已是最新时什么都不改。
 2. 目标已有其他版本时，旧版整个移到 `~\.claude\skill-backups\agy-<时间>-<随机>`。备份不放在 `skills` 目录下，免得 Claude Code 把它当成第二个 agy skill。新版先复制到备份目录里核对，无误才换上去，换上后再核对一次；中途出错或被 Ctrl+C 打断时，撤掉放了一半的新版，把旧版放回原处，放不回时脚本会说出它在哪。
 3. 检查能否找到 agy、是否已登录、账号能否用默认模型。缺什么只提示，不中断。
-4. 带 `-Test` 时，对装好的封装脚本跑回归测试，63 项都要 PASS；有不通过的，脚本以退出码 1 结束。
+4. 带 `-Test` 时，对装好的封装脚本跑回归测试，71 项都要 PASS；有不通过的，脚本以退出码 1 结束。
 
 装好后新开的 Claude Code 会话即可使用，已打开的会话通常也会自动读到新版本。`-Destination` 可以换安装目录，但不能为空或只有空格，也不能是盘符或共享的根目录。目标是空目录时直接换掉，不留备份。旧版里有文件正被占用（例如有终端停在这个目录里）时，安装报错退出，旧版留在原处，关掉占用后重跑即可。以下情况脚本不处理，报错退出：`~\.claude\skills\agy` 是指向别处的链接；目标目录里有内容却没有 `SKILL.md`（多半是 `-Destination` 写错了，脚本不把这样的目录移走）。
 
@@ -59,7 +61,7 @@ pwsh -NoProfile -File .\devai\agy-skill\install.ps1 -Test
   & "$HOME\.claude\skills\agy\scripts\Invoke-Agy.ps1" -Prompt '只回答一个数字：1+1 等于几？' -Model gemini-4-neon-high
   ```
 
-  报告第一行是 `agy run: status=SUCCESS exit=0 ...` 即可。
+  报告第一行是 `agy run: status=SUCCESS exit=0 ...` 即可。报告 `saved:` 行指向的运行目录里，`events.jsonl` 是 agy 逐步输出的事件。
 
 ## 更新和卸载
 

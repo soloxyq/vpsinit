@@ -20,7 +20,12 @@
     ignores it). The rules do not cover what a terminal command writes in Auto mode, so check those folders
     afterwards. An empty entry is an error, so a variable that came out empty cannot drop the protection unnoticed.
 
-    Each run keeps prompt.md, result.json (agy's raw JSON), response.md and stderr.txt in its output folder.
+    agy reports its work as it goes (--output-format stream-json): each step, each tool call and each piece of the
+    answer, then its result. Each run's output folder holds prompt.md; events.jsonl (that stream) and stderr.txt, both
+    written as they arrive, so a run still going can be followed and one that never finishes leaves them; and at the
+    end result.json (agy's result, when it gave one) and response.md (the answer). When agy gives no final answer
+    (it was killed, ended abnormally or finished without one), the answer is the text it streamed, and the report
+    says so.
     Without -OutDir that folder is under %TEMP%\agy-runs, where folders over a week old are deleted at the next run.
     An error, Ctrl+C or a stopped pipeline ends any agy process still running. A run whose output a process agy
     started keeps open is collected 5 seconds after agy exits.
@@ -77,7 +82,8 @@ param(
     [string]$OutDir,
 
     # Print agy's JSON result instead of the report: one line, or one "<label><TAB><json>" line per brief. When
-    # agy printed no result, or was not found, an object with exit_code, stdout and stderr stands in for it.
+    # agy gave no result, or was not found, an object stands in for it: exit_code, stdout (what agy printed apart
+    # from its events), stderr and, when agy streamed part of an answer, partial_response.
     [switch]$Json
 )
 
@@ -87,6 +93,7 @@ $utf8 = [Text.UTF8Encoding]::new($false)
 if ([Console]::IsOutputRedirected -and [Console]::OutputEncoding.CodePage -ne 65001) {
     [Console]::OutputEncoding = $utf8
 }
+$jsonOptions = [Text.Json.JsonDocumentOptions]@{ MaxDepth = 1024 }
 
 function Get-Field($Object, [string]$Name) {
     if ($Object -is [Collections.IDictionary]) { if ($Object.Contains($Name)) { $Object[$Name] } }
@@ -101,11 +108,104 @@ function ConvertFrom-JsonObject([string]$Text) {
     if ($value -is [Collections.IDictionary]) { $value }
 }
 
-# agy's result: a JSON object with agy's status and conversation_id (both present even when agy fails at the start).
-# An object some other process printed is not one.
-function ConvertFrom-AgyResult([string]$Text) {
-    $value = ConvertFrom-JsonObject $Text
-    if ($null -ne $value -and $value.Contains('status') -and $value.Contains('conversation_id')) { $value }
+# One JSON object read with System.Text.Json, which keeps every value as written (ConvertFrom-Json turns text that
+# looks like a date into a date); nothing for anything else. The caller disposes it.
+function Open-JsonObject([string]$Text) {
+    if (-not $Text.Trim()) { return }
+    try { $doc = [Text.Json.JsonDocument]::Parse($Text, $jsonOptions) } catch { return }
+    if ($doc.RootElement.ValueKind -eq [Text.Json.JsonValueKind]::Object) { return $doc }
+    $doc.Dispose()
+}
+
+# A property of a JSON object read that way; nothing when the value is not an object or has no such property.
+function Get-JsonProperty($Element, [string]$Name) {
+    if ($null -eq $Element -or $Element.ValueKind -ne [Text.Json.JsonValueKind]::Object) { return }
+    $value = [Text.Json.JsonElement]::new()
+    if ($Element.TryGetProperty($Name, [ref]$value)) { $value }
+}
+
+# A string property's text; nothing when it is missing or not a string.
+function Get-JsonString($Element, [string]$Name) {
+    $value = Get-JsonProperty $Element $Name
+    if ($null -ne $value -and $value.ValueKind -eq [Text.Json.JsonValueKind]::String) { $value.GetString() }
+}
+
+# One of agy's events: "event" names its kind, and the object of that name holds it. A log line of another process
+# that merely has an "event" key is not one.
+function Test-AgyEvent($Element) {
+    $kind = Get-JsonString $Element 'event'
+    $kind -cin 'init', 'step_update', 'result' -and (Get-JsonProperty $Element $kind).ValueKind -eq [Text.Json.JsonValueKind]::Object
+}
+
+# What agy printed with --output-format stream-json: one JSON event per line. "init" comes first, then a
+# "step_update" for each step (a tool call, or a piece of the answer in "text_delta"), and last "result", whose object
+# is what --output-format json prints alone: agy's status and conversation_id (both strings, present even when agy
+# fails at the start), the response, usage and so on. A run that fails before it starts prints only the result, or
+# nothing. A process agy started can write to the same output (see $pipeGraceMs), so a line that is none of agy's
+# events is kept apart, and because text it wrote without a line end can stand in front of an event, each place on
+# such a line where an object starts is tried. The result is the last result event whose object has agy's status and
+# conversation_id: agy's own comes last.
+function Read-AgyStream([string]$Text) {
+    $resultText = $null
+    $pieces = [ordered]@{}
+    $failed = [ordered]@{}
+    $other = [Collections.Generic.List[string]]::new()
+    foreach ($line in $Text -split '\r?\n') {
+        if (-not $line.Trim()) { continue }
+        $at = 0
+        $doc = Open-JsonObject $line
+        if ($null -ne $doc -and -not (Test-AgyEvent $doc.RootElement)) { $doc.Dispose(); $doc = $null }
+        if ($null -eq $doc) {
+            foreach ($start in [regex]::Matches($line, '\{\s*"')) {
+                if ($start.Index -eq 0) { continue }
+                $doc = Open-JsonObject $line.Substring($start.Index)
+                if ($null -ne $doc -and (Test-AgyEvent $doc.RootElement)) { $at = $start.Index; break }
+                if ($null -ne $doc) { $doc.Dispose(); $doc = $null }
+            }
+        }
+        if ($null -eq $doc) { $other.Add($line); continue }
+        try {
+            if ($at) { $other.Add($line.Substring(0, $at)) }
+            $root = $doc.RootElement
+            $kind = Get-JsonString $root 'event'
+            if ($kind -ceq 'result') {
+                $result = Get-JsonProperty $root 'result'
+                if ($null -ne (Get-JsonString $result 'status') -and $null -ne (Get-JsonString $result 'conversation_id')) {
+                    $resultText = $result.GetRawText()
+                }
+            } elseif ($kind -ceq 'step_update') {
+                $step = Get-JsonProperty $root 'step_update'
+                $type = Get-JsonString $step 'step_type'
+                if ($type -ceq 'agent_response') {
+                    $delta = Get-JsonString $step 'text_delta'
+                    if ($null -ne $delta) {
+                        $index = Get-JsonProperty $step 'step_index'
+                        $key = if ($null -ne $index) { $index.GetRawText() } else { '' }
+                        if (-not $pieces.Contains($key)) { $pieces[$key] = [Text.StringBuilder]::new() }
+                        $null = $pieces[$key].Append($delta)
+                    }
+                } elseif ($type -ceq 'tool' -and (Get-JsonString $step 'state') -ceq 'ERROR') {
+                    # A failed tool call. One a deny rule refused says so in its error message ("Permission denied for
+                    # write_file(...). Matches user-configured deny rule."); others are often harmless, such as reading a
+                    # file that does not exist.
+                    $info = Get-JsonProperty $step 'tool_info'
+                    $name = Get-JsonString $step 'tool_name'
+                    if (-not $name) { $name = Get-JsonString $info 'name' }
+                    if (-not $name) { $name = 'tool' }
+                    $message = Get-JsonString (Get-JsonProperty $info 'error') 'message'
+                    $label = if ($message -match 'deny rule') { "$name (denied)" } else { $name }
+                    $failed[$label] = 1 + [int]$failed[$label]
+                }
+            }
+        } finally { $doc.Dispose() }
+    }
+    [pscustomobject]@{
+        ResultText = $resultText
+        # Each step's pieces joined, the steps apart by a blank line.
+        Streamed = @($pieces.Values | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ }) -join "`n`n"
+        ToolErrors = @($failed.Keys | ForEach-Object { if ($failed[$_] -gt 1) { "$_ x$($failed[$_])" } else { $_ } })
+        Other = ($other -join "`n").Trim()
+    }
 }
 
 function Find-Agy {
@@ -223,7 +323,7 @@ foreach ($folder in $protected) {
 if ($deny.Count) { $settings.permissions = [ordered]@{ deny = $deny.ToArray() } }
 
 $argv = [Collections.Generic.List[string]]::new()
-$argv.AddRange([string[]]@('--model', $Model, '--output-format', 'json', '--disable-slash-commands',
+$argv.AddRange([string[]]@('--model', $Model, '--output-format', 'stream-json', '--disable-slash-commands',
     '--print-timeout', "$($TimeoutMinutes)m"))
 if ($settings.Count) { $argv.AddRange([string[]]@('--settings', ($settings | ConvertTo-Json -Compress -Depth 5))) }
 if ($modeArgs) { $argv.AddRange([string[]]$modeArgs) }
@@ -256,6 +356,12 @@ foreach ($run in $runs) {
     $null = New-Item -ItemType Directory -Force -Path $folder
     $run | Add-Member -NotePropertyName OutDir -NotePropertyValue (Resolve-Path -LiteralPath $folder).ProviderPath
     [IO.File]::WriteAllText((Join-Path $run.OutDir 'prompt.md'), $run.Text, $utf8)
+    # A folder used before can hold an earlier run's answer and result. This run may leave neither (it gives no result,
+    # or is stopped), and the earlier ones must not pass for its own.
+    foreach ($name in 'result.json', 'response.md') {
+        $stale = Join-Path $run.OutDir $name
+        if (Test-Path -LiteralPath $stale -PathType Leaf) { Remove-Item -LiteralPath $stale -Force }
+    }
 }
 
 # --- Start every run, then collect them --------------------------------------------------------------------
@@ -263,60 +369,67 @@ foreach ($run in $runs) {
 # agy started can inherit a pipe and keep it open long after; waiting for that end would hold the run up as long.
 # Everything agy printed has arrived by the time it exits, so a short wait after the exit is enough.
 $pipeGraceMs = 5000
-function New-PipeReader([IO.StreamReader]$Reader) {
-    $pipe = [pscustomobject]@{ Reader = $Reader; Buffer = [char[]]::new(65536); Text = [Text.StringBuilder]::new(); Pending = $null; Ended = $false }
+# Files written while agy runs, closed at the end whatever happens.
+$liveFiles = [Collections.Generic.List[IDisposable]]::new()
+# A file other processes can read while this script writes to it (Get-Content can; [IO.File]::ReadAllText, which
+# asks that nobody write, cannot). Each piece goes to disk as it is written.
+function New-LiveFile([string]$Path) {
+    $writer = [IO.StreamWriter]::new([IO.FileStream]::new($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read), $utf8)
+    $writer.AutoFlush = $true
+    $liveFiles.Add($writer)
+    $writer
+}
+function New-PipeReader([IO.StreamReader]$Reader, [IO.StreamWriter]$File) {
+    $pipe = [pscustomobject]@{ Reader = $Reader; Buffer = [char[]]::new(65536); Text = [Text.StringBuilder]::new(); Pending = $null; Ended = $false; File = $File }
     $pipe.Pending = $Reader.ReadAsync($pipe.Buffer, 0, $pipe.Buffer.Length)
     $pipe
 }
 # Takes in what has arrived, without waiting, and at most 16 pieces at a time: output that keeps coming must not hold
-# up the other runs, the hard limit or Ctrl+C. A failed read ends the stream like its end does.
+# up the other runs, the hard limit or Ctrl+C. A failed read ends the stream like its end does. Each piece is also
+# saved at once, so a long run can be followed and a run that never finishes leaves what it printed.
 function Receive-Pipe($Pipe) {
     for ($pieces = 0; $pieces -lt 16 -and -not $Pipe.Ended -and $Pipe.Pending.IsCompleted; $pieces++) {
         $count = 0
         try { $count = $Pipe.Pending.GetAwaiter().GetResult() } catch { }
         if ($count -le 0) { $Pipe.Ended = $true; break }
         $null = $Pipe.Text.Append($Pipe.Buffer, 0, $count)
+        if ($null -ne $Pipe.File) { $Pipe.File.Write($Pipe.Buffer, 0, $count) }
         $Pipe.Pending = $Pipe.Reader.ReadAsync($Pipe.Buffer, 0, $Pipe.Buffer.Length)
     }
 }
+function Close-PipeFile($Pipe) {
+    if ($null -ne $Pipe.File) { $file = $Pipe.File; $Pipe.File = $null; $file.Dispose() }
+}
 
-# Collects a run that has ended: what it printed is kept in its folder, and the answer picked out.
+# Collects a run that has ended: what it printed is in its folder, and the answer picked out.
 function Complete-Run($Run) {
     Receive-Pipe $Run.Out
     Receive-Pipe $Run.Err
+    Close-PipeFile $Run.Out
+    Close-PipeFile $Run.Err
     $stdout = $Run.Out.Text.ToString()
     $stderr = $Run.Err.Text.ToString()
-    # agy prints its result as one line of JSON. A process agy started can write to the same output (see $pipeGraceMs),
-    # so when the whole text is not agy's result, it is looked for among the rest: the last one, on the lines that
-    # mention both of its keys. Text that process wrote without a line end can stand in front of it, so each place on
-    # the line where an object starts is tried, up to the end of the line, whatever key comes first.
-    $resultText = $stdout
-    $result = ConvertFrom-AgyResult $stdout
-    if ($null -eq $result) {
-        foreach ($line in $stdout -split '\r?\n') {
-            if (-not ($line.Contains('"status"') -and $line.Contains('"conversation_id"'))) { continue }
-            foreach ($start in [regex]::Matches($line, '\{\s*"')) {
-                $text = $line.Substring($start.Index)
-                $found = ConvertFrom-AgyResult $text
-                if ($null -ne $found) { $result = $found; $resultText = $text; break }
-            }
-        }
-    }
-    $answer = Get-Field $result 'response'
-    if ($null -ne (Get-Field $result 'structured_output')) {
-        # agy's own text of the object. Converting the PowerShell object back would change values: a time with an
-        # offset turns into local time, and long decimals are rounded.
+    $stream = Read-AgyStream $stdout
+    $resultText = $stream.ResultText
+    $result = ConvertFrom-JsonObject $resultText
+    if ($null -eq $result) { $resultText = $null }
+    $answer = ''
+    if ($null -ne $resultText) {
+        # Taken from agy's own text: turned into PowerShell objects and back, a time with an offset would become local
+        # time, a long decimal would be rounded, and an answer that is only a date would no longer read as agy wrote it.
+        $doc = [Text.Json.JsonDocument]::Parse($resultText, $jsonOptions)
         try {
-            $doc = [Text.Json.JsonDocument]::Parse($resultText, [Text.Json.JsonDocumentOptions]@{ MaxDepth = 1024 })
-            try { $answer = $doc.RootElement.GetProperty('structured_output').GetRawText() } finally { $doc.Dispose() }
-        } catch {
-            $answer = Get-Field $result 'structured_output' | ConvertTo-Json -Depth 100
-        }
+            $structured = Get-JsonProperty $doc.RootElement 'structured_output'
+            $response = Get-JsonProperty $doc.RootElement 'response'
+            if ($null -ne $structured -and $structured.ValueKind -ne [Text.Json.JsonValueKind]::Null) { $answer = $structured.GetRawText() }
+            elseif ($null -ne $response -and $response.ValueKind -eq [Text.Json.JsonValueKind]::String) { $answer = $response.GetString() }
+            elseif ($null -ne $response -and $response.ValueKind -ne [Text.Json.JsonValueKind]::Null) { $answer = $response.GetRawText() }
+        } finally { $doc.Dispose() }
     }
-    # No result (agy refused its arguments, crashed or was killed) leaves no answer, which is an empty one.
-    $answer = if ($null -eq $answer) { '' } else { [string]$answer }
-    [IO.File]::WriteAllText((Join-Path $Run.OutDir 'result.json'), $stdout, $utf8)
-    [IO.File]::WriteAllText((Join-Path $Run.OutDir 'stderr.txt'), $stderr, $utf8)
+    # No final answer (agy was killed, ended abnormally or finished without one): what it streamed is the next best.
+    $partial = -not $answer.Trim() -and [bool]$stream.Streamed
+    if ($partial) { $answer = $stream.Streamed }
+    if ($null -ne $resultText) { [IO.File]::WriteAllText((Join-Path $Run.OutDir 'result.json'), $resultText, $utf8) }
     [IO.File]::WriteAllText((Join-Path $Run.OutDir 'response.md'), $answer, $utf8)
     # Killed only when the kill ended it (exit code -1): agy can exit on its own a moment before, with its result.
     $Run.Killed = $Run.Killed -and $Run.Process.ExitCode -eq -1
@@ -325,16 +438,21 @@ function Complete-Run($Run) {
         Seconds = [math]::Round($Run.Clock.Elapsed.TotalSeconds)
         Held = -not ($Run.Out.Ended -and $Run.Err.Ended)
         ResultText = $resultText
-        RawStdout = $stdout
-        RawStderr = $stderr
         Result = $result
+        OtherStdout = $stream.Other
+        RawStderr = $stderr
         Answer = $answer
+        Partial = $partial
+        ToolErrors = $stream.ToolErrors
     }
 }
 
 $clock = [Diagnostics.Stopwatch]::StartNew()
 try {
     foreach ($run in $runs) {
+        # The files first: one that cannot be created stops the script before this run's agy starts.
+        $eventsFile = New-LiveFile (Join-Path $run.OutDir 'events.jsonl')
+        $stderrFile = New-LiveFile (Join-Path $run.OutDir 'stderr.txt')
         $psi = [Diagnostics.ProcessStartInfo]::new($agy)
         foreach ($arg in $argv) { $psi.ArgumentList.Add($arg) }
         $psi.WorkingDirectory = $work
@@ -350,8 +468,8 @@ try {
         $run | Add-Member -NotePropertyMembers @{
             Clock = [Diagnostics.Stopwatch]::StartNew()
             Exited = $run.Process.WaitForExitAsync()
-            Out = New-PipeReader $run.Process.StandardOutput
-            Err = New-PipeReader $run.Process.StandardError
+            Out = New-PipeReader $run.Process.StandardOutput $eventsFile
+            Err = New-PipeReader $run.Process.StandardError $stderrFile
             # The prompt goes in the background. Written here, a brief larger than the pipe buffer (about 4 KB) would
             # hold the script until agy read it, delaying the next run's start, Ctrl+C and the hard limit.
             StdinWrite = $run.Process.StandardInput.BaseStream.WriteAsync($bytes, 0, $bytes.Length)
@@ -416,6 +534,9 @@ try {
         foreach ($stream in 'StandardInput', 'StandardOutput', 'StandardError') { try { $run.Process.$stream.Dispose() } catch { } }
         $run.Process.Dispose()
     }
+    # What a stopped run had printed stays in its files, up to the last piece taken in before the stop: each piece
+    # went to disk as it came.
+    foreach ($file in $liveFiles) { try { $file.Dispose() } catch { } }
 }
 
 # --- Reports -----------------------------------------------------------------------------------------------
@@ -439,6 +560,8 @@ function Format-Report($Run) {
         $names = $denied | ForEach-Object { '{0} ({1})' -f (Get-Field $_ 'action'), (Get-Field $_ 'display_name') }
         $lines.Add("denied: $($names -join ', ')")
     }
+    # Tool calls that failed, from agy's events; "(denied)" marks those a deny rule refused.
+    if ($Run.ToolErrors) { $lines.Add("tool errors: $($Run.ToolErrors -join ', ')") }
     $lines.Add("saved: $($Run.OutDir)")
     # Notices worth seeing: agy's error lines, timeouts and permission messages. Without a result, stderr is the only
     # explanation, so its first lines show whatever they say. The full text is in stderr.txt.
@@ -450,16 +573,19 @@ function Format-Report($Run) {
     if ($Run.Held) {
         $lines.Add("note: agy's output stayed open after it exited (a process it started holds it); collected $([math]::Round($pipeGraceMs / 1000)) s later.")
     }
+    if ($Run.Partial) { $lines.Add('note: agy gave no final answer; the answer below is the text it streamed before it stopped.') }
     if ($Run.Killed) {
-        $lines.Add("hint: agy did not exit within $($TimeoutMinutes + 3) minutes and was killed" +
-            $(if ($null -eq $result) { '; nothing usable came back.' } else { ', after it had printed the result below.' }))
+        $lines.Add("hint: agy did not exit within $($TimeoutMinutes + 3) minutes and was killed" + $(
+            if ($null -ne $result) { ', after it had printed the result below.' }
+            elseif ($Run.Partial) { '; the answer below is only what it had streamed.' }
+            else { '; nothing usable came back.' }))
     } elseif ($Run.ExitCode -eq 3 -and $Run.RawStderr -match 'RESOURCE_EXHAUSTED|quota') {
         $lines.Add('hint: this looks like an exhausted quota. Check with: agy usage')
     } elseif ($null -eq $result) {
         $why = if ($Run.ExitCode -ne 0) { ': it rejected its arguments or ended abnormally' } else { '' }
         $where = if ($notices) { 'See stderr above or in stderr.txt.' } else { 'Its stderr was empty too.' }
         $lines.Add("hint: agy printed no result$why. $where")
-    } elseif ($Run.ExitCode -eq 0 -and -not $Run.Answer.Trim()) {
+    } elseif ($Run.ExitCode -eq 0 -and ($Run.Partial -or -not $Run.Answer.Trim())) {
         $lines.Add('hint: agy finished without an answer, usually after an action it was not allowed to take. Rephrase the brief so it does not need that action, or choose another -Access.')
     }
     $lines.Add('----- answer -----')
@@ -474,11 +600,13 @@ foreach ($run in $runs) {
 }
 if ($Json) {
     foreach ($run in $runs) {
-        # agy prints its result as one line of JSON. Without one (agy refused the arguments, or was killed), say what
-        # came back, still as one line of JSON, so a parser never meets plain text.
-        $raw = if ($null -ne $run.Result) { $run.ResultText.Trim() -replace '\r?\n', ' ' } else {
-            [ordered]@{ exit_code = $run.ExitCode; stdout = $run.RawStdout.Trim(); stderr = $run.RawStderr.Trim() } |
-                ConvertTo-Json -Compress
+        # agy's result as agy wrote it, on one line. Without one (agy refused its arguments, ended abnormally or was
+        # killed), say what came back, still as one line of JSON, so a parser never meets plain text. agy's events stay
+        # out of it: a long run streams many, and they are all in events.jsonl.
+        $raw = if ($null -ne $run.ResultText) { $run.ResultText.Trim() -replace '\r?\n', ' ' } else {
+            $standIn = [ordered]@{ exit_code = $run.ExitCode; stdout = $run.OtherStdout; stderr = $run.RawStderr.Trim() }
+            if ($run.Partial) { $standIn.partial_response = $run.Answer }
+            $standIn | ConvertTo-Json -Compress
         }
         if ($runs.Count -eq 1) { Write-Output $raw } else { Write-Output "$($run.Label)`t$raw" }
     }

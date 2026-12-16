@@ -1,6 +1,6 @@
 ---
 name: agy
-description: Delegate a self-contained task to Google's Antigravity CLI (agy) running Gemini 4 Neon at XHigh reasoning, as an independent second agent. Use it for long or token-heavy side tasks you would otherwise hand to a Claude subagent or workflow agent - reviewing a diff or a set of files for bugs, a second opinion on a design, root cause or plan, read-only investigation across many files, research, checking docs against code - and when several independent reviews should run in parallel. Also use it whenever the user mentions agy, Antigravity, Gemini or 谷歌, or asks for 交叉审查, 第二意见 or 让 Gemini 看看. Runs read-only by default; edits only in a disposable folder or a separate git worktree. Not for work that needs unwritten context from this conversation, for secrets, or for changing the user's working tree directly.
+description: Delegate a self-contained task to Google's Antigravity CLI (agy) running Gemini 4 Neon at XHigh reasoning, as an independent second agent. Use it for long or token-heavy side tasks you would otherwise hand to a Claude subagent or workflow agent - reviewing a diff or a set of files for bugs, a second opinion on a design, root cause or plan, read-only investigation across many files, research, checking docs against code - and when several independent reviews should run in parallel. Also use it whenever the user mentions agy, Antigravity, Gemini or 谷歌, or asks for 交叉审查, 第二意见 or 让 Gemini 看看. Reviews and research run read-only; agy may also write code, which the user allows, in a separate git worktree or a disposable folder. Not for work that needs unwritten context from this conversation, for secrets, or for changing the user's working tree directly.
 ---
 
 # agy: hand work to Gemini 4 Neon (XHigh)
@@ -52,11 +52,17 @@ saved: C:\Users\...\AppData\Local\Temp\agy-runs\20261214-160501-3fa2c1
 ...
 ```
 
-Extra lines appear only when relevant: `finished_reason`, `error`, `denied` (actions agy was refused), `stderr`
-notices, a `note` when a process agy started kept its output open after agy exited (the run is then collected 5
-seconds later), and a `hint` on what to do next. The saved folder holds `prompt.md`, `result.json` (agy's raw
-JSON), `response.md` and `stderr.txt`. Folders in `%TEMP%\agy-runs` older than a week are deleted at the next run,
-so copy anything worth keeping elsewhere.
+Extra lines appear only when relevant: `finished_reason`, `error`, `denied` (actions refused because they needed
+an approval nobody can give headless), `tool errors` (tool calls that failed, often harmlessly, such as reading a
+file that does not exist; `(denied)` marks those a deny rule refused, such as a write or a command under
+`ReadOnly`), `stderr` notices, a `note` when a process agy started kept its output open after agy exited (the run
+is then collected 5 seconds later) or when agy gave no final answer and the answer shown is the text it had
+streamed, and a `hint` on what to do next.
+
+agy reports its work as it goes, and the script saves it in the run's folder as it arrives: `events.jsonl` (one
+JSON event per line: each step, tool call and piece of the answer, then agy's result) and `stderr.txt`. At the end
+come `result.json` (agy's result, when it gave one) and `response.md` (the answer); `prompt.md` holds the brief.
+Folders in `%TEMP%\agy-runs` older than a week are deleted at the next run, so copy anything worth keeping elsewhere.
 
 | Parameter | Use |
 |---|---|
@@ -71,7 +77,7 @@ so copy anything worth keeping elsewhere.
 | `-TimeoutMinutes` | 1 to 240, default 20. agy then stops and returns what it has, with exit code 3; if it is still running 3 minutes later, it is killed (exit code 124). |
 | `-Model` | Default `gemini-4-neon-xhigh`; `gemini-4-neon-high` is quicker. `agy models` lists the rest. |
 | `-OutDir` | Where to save the run, instead of a new folder under `%TEMP%\agy-runs`. The script never deletes it. |
-| `-Json` | Print agy's JSON result instead of the report: one line, or one `<label><TAB><json>` line per brief. When agy printed no result or could not be found, `{"exit_code":…,"stdout":…,"stderr":…}` stands in for it. |
+| `-Json` | Print agy's JSON result instead of the report: one line, or one `<label><TAB><json>` line per brief. When agy gave no result or could not be found, `{"exit_code":…,"stdout":…,"stderr":…}` stands in for it, plus `partial_response` when agy had streamed part of an answer; its `stdout` leaves out agy's events, which are in `events.jsonl`. |
 
 Exit codes: 0 finished, 1 startup error (bad schema, unknown model), 2 bad arguments, 3 model or API failure or
 timeout, 124 killed at the hard limit, 127 agy not found; with several briefs, the code furthest from 0, so a crash
@@ -96,11 +102,14 @@ the script always sets the level explicitly:
   testing, a sandboxed command could not read a file under `AppData\Roaming`. Per agy's changelog, the sandbox needs
   Windows 11 24H2 or later; without it, every command needs approval, which ends a headless turn.
 
-Use `Edit` and `Auto` only when the user asked for agy to change code or agreed to it, and only in a disposable
-folder or a separate git worktree outside the user's checkout, with the checkout passed to `-ProtectDir`. A worktree
-starts from the last commit. When the task depends on the user's uncommitted changes, carry them over first;
-otherwise agy works on stale code (in testing, its new comment described the committed version of a function, not
-the one being edited):
+The user allows agy to write files. When the task you hand agy is a code change (a fix, a refactor, tests, a
+prototype), use `Edit`, or `Auto` when it must run tests or builds, without asking first. Reviews, research and
+second opinions stay `ReadOnly`: a reviewer that fixes what it finds changes code nobody has checked, and you want
+its findings to verify instead. Either way agy writes only in a disposable folder or a separate git worktree
+outside the user's checkout, with the checkout passed to `-ProtectDir`: you and the user keep working in the
+checkout, and agy's edits mixed into it could not be told apart from yours. A worktree starts from the last
+commit. When the task depends on the user's uncommitted changes, carry them over first; otherwise agy works on
+stale code (in testing, its new comment described the committed version of a function, not the one being edited):
 
 ```powershell
 git -C 'D:\repo' worktree add --detach "$env:TEMP\agy-wt\task" HEAD
@@ -201,6 +210,19 @@ each took 7, 9 and 12 minutes. Start any review with `run_in_background` and wai
 instead of polling; meanwhile do work that does not depend on the answer. `-TimeoutMinutes` puts an upper bound
 on a run. A foreground call that outlives the tool's timeout is not stopped: it moves to the background and goes on.
 
+When the user asks how a long run is going, read its `events.jsonl`, which grows as agy works (do not poll it
+otherwise). Pass `-OutDir` when you start a run you may want to look into; without it, the run's folder is the
+newest one under `%TEMP%\agy-runs`. The tools agy called last, for example:
+
+```powershell
+Get-Content "$dir\events.jsonl" | ForEach-Object { try { ($_ | ConvertFrom-Json).step_update } catch { } } |
+    Where-Object step_type -eq 'tool' | Select-Object -Last 5 step_index, state, tool_name
+```
+
+The `try` skips lines that are not JSON: the last line can be half written, and a process agy started can write
+there too; without it, the first such line stops the whole pipeline. Read the file with `Get-Content`:
+`[IO.File]::ReadAllText` fails while the script still has it open.
+
 To end a run you no longer need, stop its task. That ends the shell together with every process it started, agy
 included. An error in the script, Ctrl+C or a stopped pipeline also ends any agy process the script started, so
 none is left using quota or, under `Edit` or `Auto`, changing files.
@@ -215,13 +237,16 @@ none is left using quota or, under `Edit` or `Auto`, changing files.
 - Tell the user what agy found, what you confirmed, what you rejected and why. Do not paste its whole output
   unless they ask for it.
 - For follow-up questions, `-Conversation <id>` keeps agy's context, which is cheaper than a new brief.
-- When the status is not SUCCESS or the answer is empty, read the report's `error`, `finished_reason`, `denied`
-  and `hint` lines, adjust the brief or access level, and retry once.
+- When the status is not SUCCESS or the answer is empty, read the report's `error`, `finished_reason`, `denied`,
+  `tool errors` and `hint` lines, adjust the brief or access level, and retry once.
+- A `note` that agy gave no final answer means the answer shown is only what it had streamed when it stopped: treat
+  it as unfinished, and say so if you pass any of it on.
 
 ## Troubleshooting
 
-Quota: `agy usage`. Sign-in: `agy login --status`. Models: `agy models`. For permission rules, JSON fields, how
-each mode behaves headless and timings measured when this skill was written, read `references/agy-cli.md`.
+Quota: `agy usage`. Sign-in: `agy login --status`. Models: `agy models`. For permission rules, agy's events and
+result fields, how each mode behaves headless, timings measured when this skill was written, and why the script
+uses print mode rather than `agy acp`, read `references/agy-cli.md`.
 
 ## Privacy
 

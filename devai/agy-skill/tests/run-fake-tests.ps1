@@ -1,6 +1,6 @@
 ﻿#requires -Version 7.2
-# Regression checks for Invoke-Agy.ps1 against a fake agy (built from fake-agy.cs, which reports the exact arguments it
-# got), so no Gemini quota is used:
+# Regression checks for Invoke-Agy.ps1 against a fake agy (built from fake-agy.cs, which prints agy's stream-json events
+# and reports the exact arguments it got), so no Gemini quota is used:
 #   pwsh -NoProfile -File .\run-fake-tests.ps1 [-Script <path to Invoke-Agy.ps1>] [-Slow]
 # Without -Script it tests the copy in ..\agy. -Slow adds the hard-limit check, which takes about 4 minutes.
 # Everything it builds and writes goes to a new folder under %TEMP%, removed at the end. Needs csc.exe from
@@ -127,7 +127,7 @@ try {
     # The default access is ReadOnly: no mode flag, the Default agent mode and every write and command denied.
     $readOnly = $s -and $s.agentMode -ceq '' -and (@($s.permissions.deny) -join '|') -eq 'write_file(*)|edit_file(*)|command(*)' -and
         (Get-ArgCount $a '--mode') -eq 0 -and (Get-ArgCount $a '--sandbox') -eq 0
-    $ok = (Get-ArgValue $a '--model') -ceq 'gemini-4-neon-xhigh' -and (Get-ArgValue $a '--output-format') -ceq 'json' -and
+    $ok = (Get-ArgValue $a '--model') -ceq 'gemini-4-neon-xhigh' -and (Get-ArgValue $a '--output-format') -ceq 'stream-json' -and
         (Get-ArgCount $a '--disable-slash-commands') -eq 1 -and (Get-ArgValue $a '--print-timeout') -ceq '20m' -and $r.cwd -eq $work -and
         (Get-ArgCount $a '--add-dir') -eq 0 -and (Get-ArgCount $a '--json-schema') -eq 0 -and (Get-ArgCount $a '--conversation') -eq 0 -and $readOnly
     Test-Case 'default arguments' $ok "argv=$($a -join ' '); cwd=$($r.cwd)"
@@ -240,7 +240,20 @@ try {
     # A finished run's report has the conversation and token lines, and none of those kept for trouble.
     $head = ($report -split '----- answer -----', 2)[0]
     Test-Case 'report lines on success' ($head -match '(?m)^conversation: fake-conv  \(follow up with -Conversation fake-conv\)\r?$' -and
-        $head -match '(?m)^tokens: input=11 output=22 thinking=33\r?$' -and $head -notmatch '(?m)^(note|hint|denied|finished_reason|error|stderr):') ($head -replace '\r?\n', ' / ')
+        $head -match '(?m)^tokens: input=11 output=22 thinking=33\r?$' -and $head -notmatch '(?m)^(note|hint|denied|tool errors|finished_reason|error|stderr):') ($head -replace '\r?\n', ' / ')
+    # The run's folder: events.jsonl holds agy's whole stream (init, steps, result), result.json agy's result alone.
+    $o = New-OutDir
+    $null = & $Script 'q' -WorkDir $work -OutDir $o
+    $events = @("$(Get-Text "$o\events.jsonl")" -split '\r?\n' | Where-Object { $_ } | ForEach-Object { try { ($_ | ConvertFrom-Json).event } catch { 'not JSON' } })
+    $saved = $null; try { $saved = Get-Text "$o\result.json" | ConvertFrom-Json } catch { }
+    Test-Case 'events.jsonl and result.json' (($events -join ',') -ceq 'init,step_update,step_update,step_update,result' -and $saved.status -eq 'SUCCESS' -and
+        $saved.conversation_id -eq 'fake-conv' -and -not $saved.PSObject.Properties['event']) "events=$($events -join ','); result.json status=$($saved.status)"
+    # An earlier run's answer and result in a reused folder do not pass for those of a run that gave none.
+    # Nor does the earlier run's stream stay in events.jsonl: this run printed nothing on stdout.
+    Set-Content -LiteralPath "$o\response.md" 'an earlier answer'
+    $null = & $Script 'q' -WorkDir $work -OutDir $o -Model usage-error
+    Test-Case 'no result.json without a result' (-not (Test-Path -LiteralPath "$o\result.json") -and "$(Get-Text "$o\response.md")" -eq '' -and
+        (Test-Path -LiteralPath "$o\events.jsonl") -and "$(Get-Text "$o\events.jsonl")" -eq '' -and "$(Get-Text "$o\stderr.txt")" -match 'flags provided') "files: $((Get-ChildItem -LiteralPath $o -Name) -join ', '); events.jsonl: $((Get-Item -LiteralPath "$o\events.jsonl").Length) bytes"
 
     # With a schema, the answer is agy's structured_output exactly as agy wrote it (a time offset and a long decimal
     # would change if converted back from PowerShell objects).
@@ -266,7 +279,13 @@ try {
         # Nothing at all with exit code 0: no result, not a refused action.
         'silent exit 0' = @{ Prompt = 'SILENT q'; Params = @{}; Exit = 0; Status = 'none'; Text = @('hint: agy printed no result. Its stderr was empty too.') }
         'quota'         = @{ Prompt = 'QUOTA q'; Params = @{}; Exit = 3; Status = 'ERROR'; Text = @("`nfinished_reason: error", "`nerror: quota exhausted", "`nstderr: AGY_ERROR: ", "`nhint: this looks like an exhausted quota") }
-        'refused action' = @{ Prompt = 'DENIED q'; Params = @{}; Exit = 0; Status = 'SUCCESS'; Text = @("`ndenied: write_file (Write File)", "`nhint: agy finished without an answer") }
+        'refused action' = @{ Prompt = 'DENIED q'; Params = @{}; Exit = 0; Status = 'SUCCESS'; Text = @("`ndenied: write_file (Write File)", "`ntool errors: write_file (denied)", "`nhint: agy finished without an answer") }
+        # No result after part of an answer: the answer is the text streamed, each step's pieces joined and the steps
+        # apart, without the other process's line between them.
+        'cut off mid-answer' = @{ Prompt = 'CUTOFF q'; Params = @{}; Exit = -1073741819; Status = 'none'; Text = @("`nnote: agy gave no final answer", "`nhint: agy printed no result: it rejected its arguments or ended abnormally", "----- answer -----`npartial one, partial two`n`nsecond step") }
+        # A result without an answer after agy said something first: that text, with the tool calls that failed on the
+        # way, "(denied)" only on those a deny rule refused (one that failed otherwise says "Permission denied" too).
+        'no final answer' = @{ Prompt = 'NOANSWER q'; Params = @{}; Exit = 0; Status = 'SUCCESS'; Text = @("`ntool errors: write_file (denied) x2, run_command (denied), read_file, list_dir`n", "`nnote: agy gave no final answer", "`nhint: agy finished without an answer", "----- answer -----`nI will write the file first.") }
     }
     foreach ($name in $failures.Keys) {
         $c = $failures[$name]; $params = $c.Params
@@ -294,7 +313,21 @@ try {
     # So is an object that is not agy's result: the stand-in carries it rather than passing it off as agy's.
     $j = @(& $Script 'LOGONLY q' -WorkDir $work -OutDir (New-OutDir) -Json); $code = $LASTEXITCODE
     $parsed = $null; try { $parsed = $j[0] | ConvertFrom-Json } catch { }
-    Test-Case 'json with an object that is not a result' ($j.Count -eq 1 -and $parsed.exit_code -eq 1 -and $parsed.stdout -match 'listening' -and $code -eq 1) "exit=$code json=$($j -join ' ')"
+    # Its lines have an "event" key, one of them even "result", but neither is one of agy's events.
+    Test-Case 'json with an object that is not a result' ($j.Count -eq 1 -and $parsed.exit_code -eq 1 -and $code -eq 1 -and
+        $parsed.stdout -ceq "{`"event`":`"listening`",`"msg`":`"fake: listening on port 8080`"}`n{`"event`":`"result`",`"msg`":`"fake: no result object`"}") "exit=$code json=$($j -join ' ')"
+    # Without a result, the stand-in carries the text agy streamed, and in stdout only what was not one of agy's events.
+    $j = @(& $Script 'CUTOFF q' -WorkDir $work -OutDir (New-OutDir) -Json); $code = $LASTEXITCODE
+    $parsed = $null; try { $parsed = $j[0] | ConvertFrom-Json } catch { }
+    Test-Case 'json stand-in carries the streamed text' ($j.Count -eq 1 -and $code -eq -1073741819 -and $parsed.exit_code -eq -1073741819 -and
+        $parsed.partial_response -ceq "partial one, partial two`n`nsecond step" -and $parsed.stdout -ceq '{"level":"info","msg":"fake: a log line between the events"}') "exit=$code json=$($j -join ' ')"
+    # An answer that is only a date stays the text agy wrote, in the report, response.md and -Json alike.
+    $o = New-OutDir
+    $report = (& $Script 'DATEONLY q' -WorkDir $work -OutDir $o) -join "`n"
+    $answer = ($report -split '----- answer -----\r?\n', 2)[1]
+    $j = @(& $Script 'DATEONLY q' -WorkDir $work -OutDir (New-OutDir) -Json)
+    Test-Case 'answer that is only a date' ($answer -ceq '2026-12-14T00:00:00+05:00' -and (Get-Text "$o\response.md") -ceq $answer -and
+        $j.Count -eq 1 -and $j[0].Contains('"response":"2026-12-14T00:00:00+05:00"')) "answer=$answer"
     # Among other stderr lines, the report shows the notices only, the first four of them.
     $report = (& $Script 'NOISY q' -WorkDir $work -OutDir (New-OutDir)) -join "`n"
     Test-Case 'stderr notices picked out' ($report -match '(?m)^stderr: warning: w1 \| warning: w2 \| warning: w3 \| warning: w4\r?$') "$(@($report -split '\r?\n') -match '^stderr:')"
@@ -380,19 +413,21 @@ try {
 
     # A process agy started can inherit agy's output and outlive it (SPAWNTALK leaves one holding stdout for 10
     # minutes). The run is collected a few seconds after agy exits all the same, with what agy printed. What else
-    # comes out on stdout is kept in result.json but does not hide the result: here a JSON line before agy's line, an
-    # earlier line with both of a result's keys (agy's own, the last, must win), text with no line end that agy's
-    # line then follows on the same line (agy's line starting with another key), and after agy has exited two JSON
-    # lines from that process that name both keys but hold only one each, a conversation_id or a status.
+    # comes out on stdout is kept in events.jsonl but does not hide the result: here a JSON line before agy's result,
+    # an earlier result event (agy's own, the last, must win), text with no line end that agy's result line then
+    # follows on the same line (that line starting with another key), and after agy has exited lines from that process
+    # that each name a result: a result event without a result object, a result object outside an event, and result
+    # events whose object lacks a conversation_id, or has a null status or a number for a conversation_id.
     $o = New-OutDir
     $wait = [Diagnostics.Stopwatch]::StartNew()
     $report = (& $Script 'SPAWNTALK q' -WorkDir $work -OutDir $o) -join "`n"; $code = $LASTEXITCODE
     $seconds = [math]::Round($wait.Elapsed.TotalSeconds, 1)
     Stop-Fakes
-    $saved = "$(Get-Text "$o\result.json")"
+    $saved = "$(Get-Text "$o\events.jsonl")"
+    $result = $null; try { $result = Get-Text "$o\result.json" | ConvertFrom-Json } catch { }
     Test-Case 'output held open by a leftover process' ($code -eq 0 -and $report -match '^agy run: status=SUCCESS exit=0 ' -and $report -match '(?m)^note: agy''s output stayed open' -and
-        $report -match 'PROMPT: SPAWNTALK q' -and $saved.Contains('a line before the result') -and $saved.Contains('an earlier line with both keys') -and
-        $saved.Contains('text with no line end') -and $saved.Contains('lines after agy exited') -and $seconds -lt 20) "exit=$code after $seconds s; result.json: $((@($saved -split '\r?\n' | Where-Object { $_ }) | ForEach-Object { $_.Substring(0, [math]::Min(40, $_.Length)) }) -join ' | ')"
+        $report -match 'PROMPT: SPAWNTALK q' -and $result.conversation_id -eq 'fake-conv' -and $saved.Contains('a line before the result') -and $saved.Contains('an earlier result') -and
+        $saved.Contains('text with no line end') -and $saved.Contains('lines after agy exited') -and $seconds -lt 20) "exit=$code after $seconds s; events.jsonl: $((@($saved -split '\r?\n' | Where-Object { $_ }) | ForEach-Object { $_.Substring(0, [math]::Min(40, $_.Length)) }) -join ' | ')"
     $j = @(& $Script 'SPAWNTALK q' -WorkDir $work -OutDir (New-OutDir) -Json); $code = $LASTEXITCODE
     Stop-Fakes
     $parsed = $null; try { $parsed = $j[0] | ConvertFrom-Json } catch { }
@@ -435,6 +470,47 @@ try {
         }
     }
 
+    # events.jsonl and stderr.txt are written as agy prints and can be read while it runs, so a long run can be
+    # followed; stopping the pipeline then still ends agy, and what it printed stays.
+    Stop-Fakes
+    $o = New-OutDir
+    # The folder holds an earlier run's answer and result, which must not pass for this run's: it is stopped before it
+    # would write its own.
+    $null = New-Item -ItemType Directory -Force $o
+    Set-Content -LiteralPath "$o\response.md" 'an earlier answer'
+    Set-Content -LiteralPath "$o\result.json" '{"status":"SUCCESS","conversation_id":"earlier"}'
+    $ps = [PowerShell]::Create()
+    try {
+        $null = $ps.AddCommand($Script).AddParameter('Prompt', 'NOTICE SLEEP q').AddParameter('WorkDir', $work).AddParameter('OutDir', $o)
+        $null = $ps.BeginInvoke()
+        $wait = [Diagnostics.Stopwatch]::StartNew(); $seen = ''; $errSeen = ''
+        while ($wait.ElapsedMilliseconds -lt 10000) {
+            $seen = "$(Get-Content -LiteralPath "$o\events.jsonl" -Raw -ErrorAction SilentlyContinue)"
+            $errSeen = "$(Get-Content -LiteralPath "$o\stderr.txt" -Raw -ErrorAction SilentlyContinue)"
+            if ($seen.Contains('streamed before the wait') -and $errSeen.Contains('fake notice')) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        $running = @(Get-Process -Name $fakeName -ErrorAction SilentlyContinue).Count -eq 1
+        $stopped = $ps.BeginStop($null, $null).AsyncWaitHandle.WaitOne(5000)
+        $left = Wait-NoFake
+        $after = "$(Get-Text "$o\events.jsonl")"
+        $earlier = @('response.md', 'result.json' | Where-Object { Test-Path -LiteralPath "$o\$_" })
+        Test-Case 'events written while agy runs' ($running -and $seen.Contains('"event":"init"') -and $seen.Contains('streamed before the wait') -and
+            $errSeen.Contains('fake notice') -and $stopped -and $left -eq 0 -and $after.Contains('streamed before the wait') -and -not $earlier) "running=$running seen=$($seen.Length) chars stderr=$($errSeen.Trim()) stopped=$stopped left=$left earlier files left: $($earlier -join ', ')"
+    } finally {
+        Stop-Fakes
+        $ps.Dispose()
+    }
+    # A file for the stream that cannot be created stops the script before agy starts. A run started first would be
+    # killed before it could leave a mark, so agy's file is held open without sharing instead: starting it fails with
+    # an error of its own, and the error must be the one about events.jsonl.
+    $o = New-OutDir; $null = New-Item -ItemType Directory -Force "$o\events.jsonl"
+    $message = ''
+    $lock = [IO.File]::Open($env:AGY_EXE, 'Open', 'Read', 'None')
+    try { $null = & $Script 'q' -WorkDir $work -OutDir $o } catch { $message = $_.Exception.Message }
+    finally { $lock.Dispose() }
+    Test-Case 'unwritable events file stops before agy starts' ($message -match 'events\.jsonl') "error: $message"
+
     # Without -OutDir, run folders in %TEMP%\agy-runs from more than a week ago go, an eight-day-old one included;
     # everything else stays, six-day-old and hour-old runs included.
     $tmp = Join-Path $t 'tmp'
@@ -471,13 +547,14 @@ try {
 
     if ($Slow) {
         # An agy that outlives -TimeoutMinutes 1 and the 3 minutes' grace is killed with the process it started: exit
-        # code 124, about 4 minutes in.
+        # code 124, about 4 minutes in. What it had streamed is the answer, and says so.
         $wait = [Diagnostics.Stopwatch]::StartNew()
         try { $report = (& $Script 'SPAWN HANG q' -WorkDir $work -OutDir (New-OutDir) -TimeoutMinutes 1) -join "`n"; $code = $LASTEXITCODE }
         catch { $report = "threw: $($_.Exception.Message)"; $code = $null }
         $seconds = [int]$wait.Elapsed.TotalSeconds
         $left = Wait-NoFake
-        Test-Case 'hard limit kills agy' ($code -eq 124 -and $report -match '^agy run: status=none exit=124 ' -and $report -match 'was killed' -and $seconds -ge 235 -and $seconds -le 300 -and $left -eq 0) "exit=$code after $seconds s, left=$left"
+        Test-Case 'hard limit kills agy' ($code -eq 124 -and $report -match '^agy run: status=none exit=124 ' -and $report -match 'was killed; the answer below is only what it had streamed' -and
+            $report -match '----- answer -----\r?\nstreamed before the wait' -and $seconds -ge 235 -and $seconds -le 300 -and $left -eq 0) "exit=$code after $seconds s, left=$left"
     }
 
     $results

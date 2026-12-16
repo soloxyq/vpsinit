@@ -1203,14 +1203,14 @@ class Probe {
                         $parts = (($headText -split "`r`n")[0]) -split ' '
                         $meth = $parts[0]; $path = $parts[1]
                         $usGrpEnc = [Uri]::EscapeDataString('美国出口')
-                        $autoEnc  = [Uri]::EscapeDataString('自动选优')
+                        $defEnc   = [Uri]::EscapeDataString('默认总代理')
                         if ($headText -notmatch ("(?i)Authorization:\s*Bearer\s+" + [regex]::Escape($ExpectedSecret))) {
                             $resp = "HTTP/1.1 401 Unauthorized`r`nConnection: close`r`n`r`n{`"message`":`"unauthorized`"}"
                         } elseif ($meth -eq 'GET' -and $path -eq '/proxies') {
-                            $json = '{"proxies":{"美国出口":{"name":"美国出口","type":"Selector","now":"' + $State.Selected + '","all":["自动选优","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]},"自动选优":{"name":"自动选优","type":"URLTest","now":"dmit","history":[{"delay":46}]},"JP-VLESS+Reality":{"name":"JP-VLESS+Reality","type":"Vless","history":[{"delay":55}]}}}'
+                            $json = '{"proxies":{"美国出口":{"name":"美国出口","type":"Selector","now":"' + $State.Selected + '","all":["默认总代理","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]},"默认总代理":{"name":"默认总代理","type":"Selector","now":"dmit","history":[{"delay":46}]},"JP-VLESS+Reality":{"name":"JP-VLESS+Reality","type":"Vless","history":[{"delay":55}]}}}'
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n$json"
                         } elseif ($meth -eq 'GET' -and $path -eq "/proxies/$usGrpEnc") {
-                            $json = '{"name":"美国出口","type":"Selector","now":"' + $State.Selected + '","all":["自动选优","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]}'
+                            $json = '{"name":"美国出口","type":"Selector","now":"' + $State.Selected + '","all":["默认总代理","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]}'
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n$json"
                         } elseif ($meth -eq 'PUT' -and $path -eq "/proxies/$usGrpEnc") {
                             $State.LastPutBody = $bodyText
@@ -1219,7 +1219,7 @@ class Probe {
                             $resp = "HTTP/1.1 204 No Content`r`nConnection: close`r`n`r`n"
                         } elseif ($meth -eq 'GET' -and $path -like "/group/$usGrpEnc/delay*") {
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"dmit`":145,`"JP-VLESS+Reality`":52}"
-                        } elseif ($meth -eq 'GET' -and $path -like "/proxies/$autoEnc/delay*") {
+                        } elseif ($meth -eq 'GET' -and $path -like "/proxies/$defEnc/delay*") {
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"delay`":46}"
                         } elseif ($meth -eq 'GET' -and $path -like '/providers/proxies/my-sub/dmit/healthcheck*') {
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"delay`":160}"
@@ -1288,9 +1288,9 @@ class Probe {
             if ($pingProvOut -notmatch '\[OK\].*dmit.*160 ms') {
                 throw "route ping provider node failed: $pingProvOut"
             }
-            # 8. route ping 自动选优 (3 calls -> top-level group still uses /proxies/{urlenc}/delay -> total 17 calls)
-            $pingTopOut = xq_wintun route ping 自动选优 6>&1 | Out-String
-            if ($pingTopOut -notmatch '\[OK\].*自动选优.*46 ms') {
+            # 8. route ping 默认总代理 (3 calls -> top-level group still uses /proxies/{urlenc}/delay -> total 17 calls)
+            $pingTopOut = xq_wintun route ping 默认总代理 6>&1 | Out-String
+            if ($pingTopOut -notmatch '\[OK\].*默认总代理.*46 ms') {
                 throw "route ping top-level proxy failed: $pingTopOut"
             }
             # 9. route alias (pure local, no API call)
@@ -1370,7 +1370,7 @@ class Probe {
                             if ($headText -notmatch ("(?i)Authorization:\s*Bearer\s+" + [regex]::Escape($ExpectedSecret))) {
                                 $resp = "HTTP/1.0 401 Unauthorized`r`nConnection: close`r`n`r`n{`"message`":`"unauthorized`"}"
                             } elseif ($meth -eq 'GET' -and $path -eq "/proxies/$usGrpEnc") {
-                                $resp = "HTTP/1.0 200 OK`r`nConnection: close`r`n`r`n{`"name`":`"美国出口`",`"now`":`"自动选优`",`"all`":[`"自动选优`",`"dmit`",`"JP-VLESS+Reality`"]}"
+                                $resp = "HTTP/1.0 200 OK`r`nConnection: close`r`n`r`n{`"name`":`"美国出口`",`"now`":`"dmit`",`"all`":[`"dmit`",`"JP-VLESS+Reality`"]}"
                             } elseif ($meth -eq 'PUT' -and $path -eq "/proxies/$usGrpEnc") {
                                 $State.Selected = [string](ConvertFrom-Json -InputObject $bodyText).name
                                 $resp = "HTTP/1.0 204 No Content`r`nConnection: close`r`n`r`n"

@@ -444,7 +444,7 @@ internal static class TrayTests
                                 if (head.IndexOf("Authorization: Bearer http-sec", StringComparison.Ordinal) < 0)
                                     resp = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n{\"message\":\"unauthorized\"}";
                                 else if (meth == "GET" && path == "/proxies")
-                                    resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"proxies\":{\"美国出口\":{\"name\":\"美国出口\",\"type\":\"Selector\",\"now\":\"" + httpSelected + "\",\"all\":[\"自动选优\",\"JP-VLESS+Reality\",\"中文节点\"]},\"JP-VLESS+Reality\":{\"name\":\"JP-VLESS+Reality\",\"type\":\"Vless\",\"history\":[{\"delay\":48}]}}}";
+                                    resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"proxies\":{\"美国出口\":{\"name\":\"美国出口\",\"type\":\"Selector\",\"now\":\"" + httpSelected + "\",\"all\":[\"v2rayN-16880\",\"JP-VLESS+Reality\",\"中文节点\"]},\"JP-VLESS+Reality\":{\"name\":\"JP-VLESS+Reality\",\"type\":\"Vless\",\"history\":[{\"delay\":48}]}}}";
                                 else if (meth == "PUT" && path == "/proxies/" + usGrpEnc)
                                 {
                                     var d = serializer.Deserialize<Dictionary<string, object>>(body);
@@ -566,7 +566,7 @@ internal static class TrayTests
                                     if (head.IndexOf("Authorization: Bearer cs-sec", StringComparison.Ordinal) < 0)
                                         resp = "HTTP/1.0 401 Unauthorized\r\nConnection: close\r\n\r\n{\"message\":\"unauthorized\"}";
                                     else if (meth == "GET" && path == "/proxies")
-                                        resp = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{\"proxies\":{\"美国出口\":{\"name\":\"美国出口\",\"type\":\"Selector\",\"now\":\"" + selectedNode + "\",\"all\":[\"自动选优\",\"JP-VLESS+Reality\",\"中文节点\"]},\"JP-VLESS+Reality\":{\"name\":\"JP-VLESS+Reality\",\"type\":\"Vless\",\"history\":[{\"delay\":48}]}}}";
+                                        resp = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{\"proxies\":{\"美国出口\":{\"name\":\"美国出口\",\"type\":\"Selector\",\"now\":\"" + selectedNode + "\",\"all\":[\"v2rayN-16880\",\"JP-VLESS+Reality\",\"中文节点\"]},\"JP-VLESS+Reality\":{\"name\":\"JP-VLESS+Reality\",\"type\":\"Vless\",\"history\":[{\"delay\":48}]}}}";
                                     else if (meth == "PUT" && path == "/proxies/" + usGrpEnc)
                                     {
                                         var d = serializer.Deserialize<Dictionary<string, object>>(body);

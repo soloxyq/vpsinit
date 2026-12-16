@@ -33,7 +33,7 @@ xq_wintun shell / run  ──▶ xq-tun-run.exe (默认) 或 routes\xq-tun-run-<
 | [scripts/xq-tun-tray.cs](scripts/xq-tun-tray.cs) | 右下角状态托盘与现代化配置窗口（跟随 Win11 系统深浅色与高 DPI），提供「概览与上游」「代理程序」「排除列表」「高级 JSON」「多路路由」五页导航（`Ctrl+1~5`），支持公网出口 IP 与国家探测、进程/文件/文件夹选择与拖放、经 Clash Verge Named Pipe / HTTP API 免 UAC 热切换槽位节点与测速、托盘右键多路快捷入口、配置待重载检测、窗口内启停重载服务及服务意外停摆留驻告警 |
 | [scripts/install.ps1](scripts/install.ps1) | `-Check` 只读预检（占用检查同时覆盖 `routes\xq-tun-run-*.exe`）。正式运行下载并核对两份固定版本 MSI 的字节长度、SHA-256 及 WinpkFilter 签名，编译启动壳与托盘并同步刷新已有槽位启动壳副本，部署 `xq_wintun.ps1`，调用 [install-admin.ps1](scripts/install-admin.ps1) 完成提权安装。重装默认保留配置 |
 | [scripts/xq_wintun.ps1](scripts/xq_wintun.ps1) | 日常控制函数 `xq_wintun`（PowerShell 7.3+，内置动态 `Tab` 参数自动补全），支持 `on` / `off`（仅开关 `ProxiFyreService` 与托盘，不强关常驻 Clash Verge）、`status`（含配置未重载检测与多路路由摘要）、`ui`、`route [list\|nodes\|set\|ping\|alias\|refresh\|sync-pf]`、`shell [-Route <别名> \| -Port <端口>] [-US/-SG/-NoRegion] [-NoEnv]`、`run`、`start` |
-| [mihomo/mihomo-profile.template.yaml](mihomo/mihomo-profile.template.yaml) | Clash Verge Rev（Mihomo Meta 内核）多端口路由脱敏配置模板：内置 `proxy-providers` 订阅拉取（`proxy: DIRECT` 防冷启动自锁与 `support-x25519mlkem768` 后量子兼容）、中文策略组（`默认总代理`/`美国出口`..`韩国出口`）及 `127.0.0.1:17001..17007` 混合监听端口，并预留停用 Karing 后接管 `3066/4066/16789/16791` 的注释配置段 |
+| [mihomo/mihomo-profile.template.yaml](mihomo/mihomo-profile.template.yaml) | Clash Verge Rev（Mihomo Meta 内核）多端口路由脱敏配置模板：内置 `proxy-providers` 订阅拉取（`proxy: DIRECT` 防冷启动自锁与 `support-x25519mlkem768` 后量子兼容）、中文策略组（`默认总代理`/`美国出口`..`韩国出口`）及 `127.0.0.1:17001..17007` 混合监听端口，并预留停用 Karing 后接管 `3066/4066`（全局代理，不分流）的注释配置段 |
 | [scripts/verify.ps1](scripts/verify.ps1) | 6 项真机对照验收脚本：强制校验单行合法 IPv4 响应防异常假阳性；只读对比普通进程与 `-NoEnv` 代理会话的裸 TCP 出口、裸 UDP STUN 出口、公网 IPv6 连通与阻断（宿主机本身无可用公网 IPv6 时标 `UNVERIFIED`）、对默认网关的 `bypassLan` 探测结果（网关既不回 HTTP 也不拒绝关闭端口时标 `UNVERIFIED`）及三级子进程树继承；公网 IP 自动脱敏显示 |
 | [scripts/uninstall.ps1](scripts/uninstall.ps1) | 一键卸载与回退：停止服务、托盘及槽位启动壳、卸载 `ProxiFyre` MSI（自动移除服务与 2 条入站防火墙规则）、清理本地启动壳与托盘编译产物，**默认保留 `C:\Program Files\ProxiFyre` 下的配置、备份、日志与 `%LOCALAPPDATA%\xq-wintun\routes.json`**（加 `-PurgeConfig` 才一并清除）；加 `-RemoveDriver` 一并卸载 `Windows Packet Filter`，加 `-RestoreProxifier` 恢复启动 `ProxifierDrv` |
 
@@ -191,8 +191,8 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
    ```
    > 地区优先级：命令行显式 `-US` / `-SG` > `-NoRegion` > `routes.json` 中槽位默认地区 > 无地区。已在 `[TUN]` 窗口内时，禁止嵌套切换不同 `-Route`/`-Port`（请先 `exit` 返回普通窗口）。
 4. **后续从 Karing 平滑全面切换到 Clash Verge（二阶段）**：
-   - 在本机仍由 Karing 接管 `3066`（本机全局）与 `4066`（局域网/WSL 全局）期间，保持模板中 `3066/4066/16789/16791` 监听处于注释状态，二者可完全无冲突并行运行。
-   - 准备正式停用 Karing 时：先关闭 Karing 主程序并停止 `karingService`，再取消本机 Clash Verge Profile 末尾 `3066/4066/16789/16791` 监听注释并重载；若需局域网设备或 WSL 通过 `4066` 访问，在 Windows Defender 防火墙为 `verge-mihomo.exe` 添加一条仅限专用网络（Private）的 TCP/UDP 4066 入站放行规则即可，**`xq_wintun` 与 `ProxiFyre` 配置无需任何修改**。
+   - 在本机仍由 Karing 接管 `3066`（本机全局）与 `4066`（局域网/WSL 全局）期间，保持模板中 `3066/4066` 监听处于注释状态，二者可完全无冲突并行运行（Clash Verge 默认主端口 `7897` 提供规则分流）。
+   - 准备正式停用 Karing 时：先关闭 Karing 主程序并停止 `karingService`，再取消本机 Clash Verge Profile 末尾 `3066/4066` 监听注释并重载；若需局域网设备或 WSL 通过 `4066` 访问，在 Windows Defender 防火墙为 `verge-mihomo.exe` 添加一条仅限专用网络（Private）的 TCP/UDP 4066 入站放行规则即可，**`xq_wintun` 与 `ProxiFyre` 配置无需任何修改**。
 
 ### 让 VS Code 或其他 IDE 整个进入 `xq_wintun`
 

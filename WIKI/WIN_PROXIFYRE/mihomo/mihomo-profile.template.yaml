@@ -2,7 +2,7 @@
 # 用法：
 # 1. 在 Clash Verge Rev「订阅/配置」中新建本地配置（Local），粘贴本文件并将 <YOUR_SUBSCRIPTION_URL> 替换为你的 Base64 或 Clash 订阅 URL；
 # 2. 若订阅域名需要直连拉取，把下方 rules 首行的 <YOUR_SUBSCRIPTION_HOST> 替换为订阅域名（或直接删掉该行）；
-# 3. 过渡期（与 Karing 并行时）仅开放 17001..17007（7 个国家出口分组）；准备停用 Karing 全面切换时，取消下方 compat-* 注释即可无缝接管 3066 / 4066 / 16789 / 16791。
+# 3. 过渡期（与 Karing 并行时）仅开放 17001..17007（7 个国家出口分组）与默认 7897（带分流规则）；准备停用 Karing 全面切换时，取消下方 compat-* 注释即可无缝接管 3066 / 4066（全局代理，不分流）。
 
 mode: rule
 log-level: info
@@ -139,7 +139,7 @@ listeners:
     udp: true
     proxy: 韩国出口
 
-  # 预留：待停用 Karing 并由 Clash Verge 全面接管时可取消以下注释并重载配置
+  # 预留：待停用 Karing 并由 Clash Verge 全面接管时可取消以下注释并重载配置（3066 本机全局、4066 局域网/WSL 全局，均不分流直走默认总代理；带分流规则直接用默认主端口 7897）
   # - name: compat-proxy-local
   #   type: mixed
   #   port: 3066
@@ -152,16 +152,6 @@ listeners:
   #   listen: 0.0.0.0
   #   udp: true
   #   proxy: 默认总代理
-  # - name: compat-rule-local
-  #   type: mixed
-  #   port: 16789
-  #   listen: 127.0.0.1
-  #   udp: true
-  # - name: compat-rule-lan
-  #   type: mixed
-  #   port: 16791
-  #   listen: 0.0.0.0
-  #   udp: true
 
 rules:
   # 订阅域名直连，防止冷启动或切换策略时更新订阅自锁（请替换为实际订阅域名或删除）

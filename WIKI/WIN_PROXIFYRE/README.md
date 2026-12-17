@@ -210,7 +210,7 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
    > 地区优先级：命令行显式 `-US` / `-SG` / `-JP` / `-HK` / `-DE` / `-UK` / `-KR` > `-NoRegion` > `routes.json` 中槽位默认地区 > 无地区。在自定义槽位 `[TUN:<route>]` 会话内执行不带 `-Route`/`-Port` 的 `xq_wintun run`/`start`/`shell` 会自动沿用当前槽位启动壳与端口（槽位规则或启动壳缺失时直接报错拒绝回落主出口）；为保持环境变量、提示符与进程树一致，不支持在会话内嵌套显式切换不同的 `-Route`/`-Port`（请先 `exit` 返回普通窗口）。
 4. **全面由 Clash Verge Rev 接管全局与分流（推荐默认方案）**：
    - Clash Verge Rev 默认主端口 `7897` 负责**带规则分流**（指定服务优先走 `default`，其余按国内直连、海外代理分流），取消模板末尾 `3066`（仅本机 `127.0.0.1` 全局，不分流）与 `4066`（局域网/WSL `0.0.0.0` 全局，不分流）注释后即可一套内核覆盖全部端口，这两个端口与 `17001` 同走 `美国出口`。若尚在从 Karing 过渡期并行运行，可先保持 `3066/4066` 注释待停用 Karing 后再取消并重载。
-   - `7897` 的分流规则在订阅和内网例外之后、`GEOSITE,CN` 与 `GEOIP,CN` 之前匹配 Claude / Anthropic、相关第三方服务、`GEOSITE,category-ntp` 以及 IP 段和 ASN。关键词 `datadog`、`sentry`、`sift` 会匹配其他应用访问的同名域名片段。IP 段和 ASN 使用 `no-resolve`。已有配置若沿用 `默认总代理`，合并规则时请将目标组名换成该名称。
+   - `7897` 的分流规则在订阅和内网例外之后、`GEOSITE,CN` 与 `GEOIP,CN` 之前匹配 Claude / Anthropic、相关第三方服务、`GEOSITE,category-ntp` 以及 IP 段和 ASN。关键词 `datadog`、`sentry`、`sift` 会匹配其他应用访问的同名域名片段。IP 段和 ASN 使用 `no-resolve`。已有配置若沿用 `默认总代理`，合并规则时请将目标组名换成该名称。已启用 `3066`、`4066` 的旧配置，还要把这两个监听的 `proxy` 从原来的默认组改为 `美国出口`：`xq_wintun` 启动前按 us 槽位（`17001`）所绑定的策略组检查主出口，`route set us` 也只切换该组，两个端口留在旧组上时，检查和切换都对不上实际出口。
    - 建议在 Clash Verge Rev 界面开启「开机自启」（避免开机后未手动启动客户端导致 `[TUN]` 会话连不上游），并按你的实际局域网网段在模板中配置 `lan-allowed-ips` 与 Windows Defender 防火墙入站规则（仅限专用网络 Private）。
 
 ### 让 VS Code 或其他 IDE 整个进入 `xq_wintun`

@@ -11,6 +11,7 @@
 | [WIKI/DOCKER_TUN/](WIKI/DOCKER_TUN/README.md) | Docker Ubuntu 开发容器的 TUN 代理：公网 TCP/UDP 和 DNS 走 SOCKS5，局域网直连，保留原 SSH 入口和家目录挂载；新机用 `install.sh` 首次部署，本机已有 `:checked` 镜像且容器名空闲时用 `~/docwork.sh` 新建，现有容器启停用 `docker start`/`restart`，保留容器内软件和配置重建用 `rebuild.sh`（仅换脚本文件用 `upgrade.sh`） |
 | [WIKI/WIN_PROXY/](WIKI/WIN_PROXY/README.md) | Windows 11 PowerShell 7.3+ 窗口级代理与 npm 全局配置。通过 `xq_common.ps1` 单点管理代理环境变量、局部时区 `PST8PDT` 与语言还原，使用 `xq_codex_update` 检查或更新 Codex CLI 与 daemon；另附 `~/.npmrc` 独立全局 `prefix` 与 `npm 12+` 的 `allow-scripts` 白名单配置 |
 | [WIKI/WIN_PROXIFYRE/](WIKI/WIN_PROXIFYRE/README.md) | Windows 11 原生单会话透明代理（PowerShell 7.3+、ProxiFyre 和 ETW 进程树）。不经 WSL、不建虚拟网卡、不改系统路由，只把 `xq_wintun shell`/`run` 派生的子孙进程树（含不认环境变量的裸 TCP + 裸 UDP）透明转发到本机 Karing SOCKS5 并阻断匹配进程 IPv6 防泄漏，宿主微信与游戏保持直连；含一键安装/验收/回退脚本与本机 6 项实测记录 |
+| [tools/win-setup/](tools/win-setup/README.md) | Windows 11 x64 换机。在本机导出安装包（安装程序随包携带，个人配置加密），到另一台电脑双击安装，即可装好 Clash Verge、WIN TUN、托盘和 PowerShell 7，并恢复个人配置 |
 | [WIKI/TUN方案对比.md](WIKI/TUN方案对比.md) | 上面三套 Linux TUN 方案与两套 Windows 原生代理方案的对比：各适合什么场景、怎样防直连、互相学到了什么、还有哪些待办 |
 | [devai/agy-skill/](devai/agy-skill/README.md) | Claude Code 的 agy skill：把审查、调研、第二意见这类长任务交给 Google Antigravity CLI（Gemini 4 Neon XHigh），默认只读。换电脑时用其中的 `install.ps1` 安装，附不耗配额的回归测试 |
 | [devai/codex-update/](devai/codex-update/README.md) | Linux 版 Codex CLI 与 `app-server daemon` 更新命令 `xq_codex_update`（参考 `WIKI/WIN_PROXY`）：适配 Docker/WSL/VPS 透明 TUN（支持可选 `--proxy`），双源查版本、SHA-256 校验官方 `install.sh`、`flock` 锁保护并保留 `latest` 自动更新通道，附 17 项离线回归测试 |

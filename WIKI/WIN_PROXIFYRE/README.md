@@ -47,6 +47,8 @@ xq_wintun shell / run  ──▶ xq-tun-run.exe (默认) 或 routes\xq-tun-run-<
 
 ## 首次部署步骤
 
+要在另一台电脑上沿用本机的配置和托盘，请用[一键安装包](../../tools/win-setup/README.md)。
+
 请使用 Windows 11 x64、**PowerShell 7.3 或更高版本**、`.NET Framework >= 4.7.2`、Visual C++ 2015–2022 x64 运行库 `>= 14.44.35211.0`，并确认本机上游代理客户端（推荐 **Clash Verge Rev / Mihomo Meta**，亦兼容 Karing 或任意支持 SOCKS5 TCP + `UDP ASSOCIATE` 的代理）已监听 `127.0.0.1:3066`。以下命令均在仓库根目录执行。
 
 1. **只读预检**（不下载、不改系统）：

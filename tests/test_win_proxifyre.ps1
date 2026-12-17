@@ -2,14 +2,22 @@
 # Run with: pwsh.exe -NoProfile -NonInteractive -File tests/test_win_proxifyre.ps1
 $ErrorActionPreference = 'Stop'
 $scripts = Join-Path (Split-Path -Parent $PSScriptRoot) 'WIKI\WIN_PROXIFYRE\scripts'
-# Load the commands without installing a prompt in an existing regional session.
-$inheritedActive = $env:XQ_WINTUN_ACTIVE
-try {
-    $env:XQ_WINTUN_ACTIVE = $null
-    . (Join-Path $scripts 'xq_wintun.ps1')
-} finally {
-    $env:XQ_WINTUN_ACTIVE = $inheritedActive
+# Launch and status both discover controllers, including through routes.json.
+$suiteEnv = @{}
+foreach ($name in 'APPDATA','LOCALAPPDATA','ProgramFiles','XQ_WINTUN_ROUTES_FILE','XQ_WINTUN_MIHOMO_ENDPOINT','XQ_WINTUN_MIHOMO_SECRET','XQ_WINTUN_ACTIVE') {
+    $suiteEnv[$name] = [Environment]::GetEnvironmentVariable($name)
 }
+$suiteDir = [IO.Directory]::CreateTempSubdirectory('xq-offline-').FullName
+try {
+$env:APPDATA = $suiteDir
+$env:LOCALAPPDATA = Join-Path $suiteDir 'Local'
+$env:ProgramFiles = Join-Path $suiteDir 'Program Files'
+$env:XQ_WINTUN_ROUTES_FILE = Join-Path $suiteDir 'routes.json'
+$env:XQ_WINTUN_MIHOMO_ENDPOINT = $null
+$env:XQ_WINTUN_MIHOMO_SECRET = $null
+# Load the commands without installing a prompt in an existing regional session.
+$env:XQ_WINTUN_ACTIVE = $null
+. (Join-Path $scripts 'xq_wintun.ps1')
 $launcher = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'xq-wintun\xq-tun-run.exe'
 $trayCases = [System.Collections.Generic.List[object]]::new()
 
@@ -281,6 +289,48 @@ class Args {
                 }
             }
             Write-Output 'PASS run/start resolve exe paths and report missing targets and launcher failures'
+        }
+
+        # A refusal must precede both launching a session and attempting to control the service.
+        & {
+            function Get-Service($Name) {
+                if ($Name -ne 'ProxiFyreService') { throw "Unexpected service: $Name" }
+                if ($refusal -ne 'Missing') { $svcState }
+            }
+            function Test-XqProxiFyreConfig {
+                [pscustomobject]@{ Valid = $refusal -ne 'Invalid'; Reason = 'bad config'; Host = '127.0.0.1'; Port = 3066 }
+            }
+            function Test-XqSocks5Upstream($ProxyHost, $ProxyPort) {
+                if ($ProxyHost -ne '127.0.0.1' -or $ProxyPort -ne 3066 -or $refusal -notin 'TCP','UDP ASSOCIATE') {
+                    throw "Unexpected probe of $($ProxyHost):$ProxyPort for $refusal"
+                }
+                # Fail each check independently so ignoring either one is observable.
+                [pscustomobject]@{ Socks5Tcp = $refusal -ne 'TCP'; UdpAssociate = $refusal -ne 'UDP ASSOCIATE'; Error = $refusal }
+            }
+            function Enter-XqWinTunSubShell { $serviceEvents.Add('Shell') }
+            function Invoke-XqWinTunProcess { $serviceEvents.Add('Program') }
+            foreach ($verb in 'on','shell','run','start') {
+                $cmdArgs = @($verb)
+                if ($verb -in 'run','start') { $cmdArgs += 'args.exe' }
+                foreach ($refusal in 'Missing','Stopped','StartPending','Invalid','TCP','UDP ASSOCIATE') {
+                    $svcState.Status = if ($verb -eq 'on') { 'Stopped' } else { 'Running' }
+                    if ($refusal -in 'Missing','Stopped','StartPending') {
+                        if ($verb -eq 'on') { continue }
+                        $svcState.Status = $refusal
+                        $expected = 'ProxiFyreService 当前未运行，拒绝启动'
+                    } elseif ($refusal -eq 'Invalid') {
+                        $expected = if ($verb -eq 'on') { '配置校验未通过，拒绝开启: bad config' } else { '配置校验失败，拒绝启动: bad config' }
+                    } else {
+                        $expected = if ($verb -eq 'on') { "上游 127.0.0.1:3066 不可用 ($refusal)，拒绝开启" } else { "上游 127.0.0.1:3066 握手失败 ($refusal)，拒绝启动" }
+                    }
+                    $serviceEvents.Clear()
+                    $log = xq_wintun @cmdArgs 6>&1 | Out-String
+                    if (-not $log.Contains("[X] $expected") -or $log.Contains('[OK]') -or $serviceEvents.Count) {
+                        throw "Expected $verb refusal for $refusal, events=$($serviceEvents -join ',') log=$log"
+                    }
+                }
+            }
+            Write-Output 'PASS launch and service gates for missing/inactive service, bad config, TCP and UDP ASSOCIATE failures'
         }
 
         # Verify on/off strictly control the background service without entering or exiting shells.
@@ -1261,6 +1311,16 @@ class Probe {
         if ((Get-XqCompletions 'xq_wintun on ').Count -ne 0) {
             throw 'Subcommand on should not offer extra flag completions'
         }
+
+        [IO.File]::WriteAllText($tmpRoutesForComp, '{"routes":[{"name":"lab-west","port":18201},{"name":"lab-east","port":18202}]}')
+        foreach ($position in 'route set','route alias','route ping','route default','shell -Route','run -Route','start -Route') {
+            $names = Get-XqCompletions "xq_wintun $position lab-"
+            if (($names -join ',') -cne 'lab-west,lab-east') { throw "Custom aliases after $position missing: $names" }
+        }
+        foreach ($verb in 'shell','run','start') {
+            $ports = Get-XqCompletions "xq_wintun $verb -Port 182"
+            if (($ports -join ',') -cne '18201,18202') { throw "Custom ports after $verb -Port missing: $ports" }
+        }
     } finally {
         $env:XQ_WINTUN_ROUTES_FILE = $savedRoutesEnv
         Remove-Item -LiteralPath $tmpRoutesForComp -Force -ErrorAction SilentlyContinue
@@ -1271,8 +1331,6 @@ class Probe {
     $routeTmp = Join-Path ([IO.Path]::GetTempPath()) ('xq-route-test-' + [guid]::NewGuid().ToString('N'))
     $null = [IO.Directory]::CreateDirectory($routeTmp)
     $savedRoutesFile = $env:XQ_WINTUN_ROUTES_FILE
-    $savedMihomoEp   = $env:XQ_WINTUN_MIHOMO_ENDPOINT
-    $savedMihomoSec  = $env:XQ_WINTUN_MIHOMO_SECRET
     try {
         $routesFile = Join-Path $routeTmp 'routes.json'
         $baseExe = Join-Path $routeTmp 'xq-tun-run.exe'
@@ -1941,6 +1999,12 @@ class Probe {
                     [IO.File]::WriteAllText($syncCfg, (ConvertTo-Json -InputObject $fakeBaseObj -Depth 6), [Text.UTF8Encoding]::new($false))
                     $capturedArgs = $null
                     $tamperMode = 'staged'
+                    $testLock = 'Local\XqWinTunConfigTest_' + [guid]::NewGuid().ToString('N')
+                    function Get-XqTestSyncCommand([string]$Command) {
+                        $sharedLock = 'Global\XqWinTunConfig_v1'
+                        if (-not $Command.Contains($sharedLock)) { throw 'Missing shared sync-pf lock' }
+                        $Command.Replace($sharedLock, $testLock)
+                    }
                     function Start-Process {
                         param($FilePath, $ArgumentList, $Verb, $WindowStyle, [switch]$Wait, [switch]$PassThru)
                         $capturedArgs = @($ArgumentList)
@@ -1957,8 +2021,10 @@ class Probe {
                                 [IO.File]::AppendAllText($syncCfg, ' ')
                             }
                         }
-                        # Run the decoded elevated block in a child pwsh to verify real hash rejection and curly-quote parsing
-                        $p = Microsoft.PowerShell.Management\Start-Process -FilePath "$PSHOME\pwsh.exe" -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $capturedArgs[$encIdx + 1]
+                        # A broken hash check must still never reach a real service in the child.
+                        $guard = "function Get-Service { throw 'unexpected service lookup' } function Restart-Service { throw 'unexpected restart' }" + [Environment]::NewLine
+                        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($guard + (Get-XqTestSyncCommand $decoded)))
+                        $p = Microsoft.PowerShell.Management\Start-Process -FilePath "$PSHOME\pwsh.exe" -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded
                         return $p
                     }
                     $isAdminNow = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -1972,12 +2038,14 @@ class Probe {
                         try { Sync-XqProxiFyreRoutes -ConfigPath $syncCfg -BaseLauncherPath $fakeBaseExe -RoutesPath $routesFile 6>$null }
                         catch { $threwOrig = $_.Exception.Message -match '已被其他程序修改' }
                         if (-not $threwOrig) { throw 'Sync-XqProxiFyreRoutes did not block concurrent edit to app-config.json' }
+                    } else {
+                        Write-Output 'SKIP sync-pf staged and original tamper checks (running as administrator bypasses the UAC child)'
                     }
                     # Execute the same admin payload locally against a fake service, including after a failed recovery.
                     $before = [IO.File]::ReadAllText($syncCfg)
                     [IO.File]::WriteAllText("$syncCfg.bak", 'prior backup')
                     $state = @{ Attempts = 0; Failures = 2 }
-                    function Invoke-XqWinTunAdmin { param($Command) & ([scriptblock]::Create($Command)) }
+                    function Invoke-XqWinTunAdmin { param($Command) & ([scriptblock]::Create((Get-XqTestSyncCommand $Command))) }
                     function Get-Service {
                         $service = [pscustomobject]@{ Status = 'Running' }
                         $service | Add-Member -MemberType ScriptMethod -Name Refresh -Value {}
@@ -2062,6 +2130,8 @@ class Probe {
                             if ((Test-Path -LiteralPath $unLauncher) -or -not (Test-Path -LiteralPath $unRoutes)) {
                                 throw 'uninstall.ps1 did not clean launcher or failed to preserve routes.json'
                             }
+                        } else {
+                            Write-Output 'SKIP uninstall elevation and local cleanup checks (running as administrator bypasses the fake UAC child)'
                         }
                     } finally {
                         $env:LOCALAPPDATA = $savedUnLocal
@@ -2154,9 +2224,13 @@ class Probe {
         }
     } finally {
         $env:XQ_WINTUN_ROUTES_FILE    = $savedRoutesFile
-        $env:XQ_WINTUN_MIHOMO_ENDPOINT = $savedMihomoEp
-        $env:XQ_WINTUN_MIHOMO_SECRET   = $savedMihomoSec
         Remove-Item -LiteralPath $routeTmp -Recurse -Force -ErrorAction SilentlyContinue
     }
     Write-Output 'PASS multi-route slot merge, target resolution, Mihomo Named Pipe IPC and shell -Route/-Port'
+}
+} finally {
+    foreach ($name in $suiteEnv.Keys) {
+        [Environment]::SetEnvironmentVariable($name, ($suiteEnv[$name] ?? [NullString]::Value))
+    }
+    Remove-Item -LiteralPath $suiteDir -Recurse -Force -ErrorAction SilentlyContinue
 }

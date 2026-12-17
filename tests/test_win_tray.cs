@@ -820,6 +820,8 @@ function Get-Service {
     $o
 }
 function Restart-Service {}
+function Start-Service { throw 'unexpected start' }
+function Stop-Service { throw 'unexpected stop' }
 function Start-Sleep {}
 ";
         File.WriteAllText(stagedPath, "tampered");
@@ -870,6 +872,62 @@ function Start-Sleep {}
             "function Restart-Service { throw 'must not start' }\r\n";
         Check(RunPwshEncoded(stopped + sync) == 0 && ConfigHelper.ComputeFileSha256Hex(destPath) == newHash,
               "Sync attempted to start a stopped service");
+
+        // Keep the live state separate from the service controller's cached Status.
+        File.WriteAllBytes(destPath, origBytes);
+        File.WriteAllText(destPath + ".bak", "prior backup");
+        string serviceLog = destPath + ".service";
+        string stoppedSave = mock + @"
+function Set-FakeStatus($status) {
+    $script:state = $status
+    [IO.File]::AppendAllText($DestPath + '.service', ',' + $status)
+}
+function Get-Service {
+    $script:state = 'Stopped'
+    [IO.File]::WriteAllText($DestPath + '.service', $state)
+    $o = [pscustomobject]@{ Status = $state }
+    $o | Add-Member ScriptMethod Refresh { $this.Status = $state }
+    $o | Add-Member ScriptMethod WaitForStatus {
+        param($expected, $timeout)
+        if ($timeout -ne [TimeSpan]::FromSeconds(15)) { throw 'unexpected service timeout' }
+        if ($expected -eq 'Stopped' -and $state -eq 'StopPending') { Set-FakeStatus 'Stopped' }
+        $this.Refresh()
+        if ($this.Status -ne $expected) { throw 'unexpected service status' }
+    }
+    $o
+}
+function Restart-Service($Name, [switch]$Force, $ErrorAction) {
+    if ($Name -ne 'ProxiFyreService' -or !$Force -or $ErrorAction -ne 'Stop') { throw 'unexpected restart' }
+    Set-FakeStatus 'Running'
+}
+function Stop-Service($Name, [switch]$Force, [switch]$NoWait, $ErrorAction) {
+    if ($Name -ne 'ProxiFyreService' -or !$Force -or !$NoWait -or $ErrorAction -ne 'Stop') { throw 'unexpected stop' }
+    Set-FakeStatus 'StopPending'
+}
+";
+        using (File.Open(destPath + ".bak", FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Check(RunPwshEncoded(stoppedSave + save) == 17 &&
+                  ConfigHelper.ComputeFileSha256Hex(destPath) == origHash &&
+                  File.ReadAllText(serviceLog) == "Stopped,Running,StopPending,Stopped",
+                  "Failed backup promotion did not restore the file and wait for the service to stop");
+        }
+        Check(File.ReadAllText(destPath + ".bak") == "prior backup", "Failed promotion lost the prior backup");
+        string dying = stoppedSave + "function Start-Sleep { Set-FakeStatus 'StopPending' }\r\n";
+        Check(RunPwshEncoded(dying + save) == 17 && ConfigHelper.ComputeFileSha256Hex(destPath) == origHash &&
+              File.ReadAllText(serviceLog) == "Stopped,Running,StopPending,Stopped",
+              "An unstable start did not roll back and finish stopping");
+        string failedStop = stoppedSave + @"
+function Restart-Service { Set-FakeStatus 'Running'; throw 'restart' }
+function Stop-Service { throw 'stop' }
+";
+        Check(RunPwshEncoded(failedStop + save) == 16 && ConfigHelper.ElevatedError(16).Contains("服务恢复失败") &&
+              ConfigHelper.ComputeFileSha256Hex(destPath) == origHash &&
+              File.ReadAllText(serviceLog) == "Stopped,Running" && File.ReadAllText(destPath + ".bak") == "prior backup",
+              "Failed stop after a partial start did not report service recovery failure");
+        Check(RunPwshEncoded(stoppedSave + save) == 0 && ConfigHelper.ComputeFileSha256Hex(destPath) == newHash &&
+              ConfigHelper.ComputeFileSha256Hex(destPath + ".bak") == origHash &&
+              File.ReadAllText(serviceLog) == "Stopped,Running", "Successful save did not leave the service running");
         Check(Directory.GetFiles(quotedDir, "*.tmp").Length == 0, "Leaked an atomic write temporary file");
         Check(RunPwshEncoded("exit 0", true) == 0,
               "A delay notification interrupted the pending background operation");

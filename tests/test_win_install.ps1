@@ -1,5 +1,5 @@
 ﻿#requires -Version 7.3
-# Run the two real install scripts with private install paths and simulated MSI, service and tray operations.
+# Run the real setup scripts with private install paths and simulated MSI, service and tray operations.
 $ErrorActionPreference = 'Stop'
 $scripts = Join-Path $PSScriptRoot '..\WIKI\WIN_PROXIFYRE\scripts'
 $root = Join-Path ([IO.Path]::GetTempPath()) ("xq install ' " + [guid]::NewGuid().ToString('N'))
@@ -137,8 +137,130 @@ function Test-XqUninstallBlocked($errorPattern) {
     $failure = $null
     try { & (Join-Path $root 'uninstall.ps1') 6>$null }
     catch { $failure = $_.Exception.Message }
-    if ($events.Count -or $failure -notmatch $errorPattern -or -not [IO.File]::Exists($exe)) {
+    if ($events.Count -or $failure -notmatch $errorPattern -or $failure -match '。。' -or -not [IO.File]::Exists($exe)) {
         throw "Uninstall should have stopped at $errorPattern, events=$($events -join ',') error=$failure"
+    }
+}
+
+function Test-XqUninstall($label, $scenario, $expected, $errorPattern) {
+    $events.Clear()
+    $env:ProgramFiles = Join-Path $root "$label\Program Files"
+    $env:LOCALAPPDATA = Join-Path $root "$label\Local"
+    $productDir = Join-Path $env:ProgramFiles 'ProxiFyre'
+    $localDir = Join-Path $env:LOCALAPPDATA 'xq-wintun'
+    $settingsFile = Join-Path $productDir 'app-config.json'
+    $localFile = Join-Path $localDir 'xq-tun-run.exe'
+    $null = [IO.Directory]::CreateDirectory($productDir)
+    $null = [IO.Directory]::CreateDirectory($localDir)
+    [IO.File]::WriteAllText($settingsFile, 'keep')
+    [IO.File]::WriteAllText($localFile, 'launcher')
+    if (-not ($scenario.Empty -or $scenario.ServiceOnly)) {
+        [IO.File]::WriteAllText((Join-Path $productDir 'ProxiFyre.exe'), 'installed')
+    }
+
+    $productCode = '{11111111-1111-1111-1111-111111111111}'
+    $driverCode = '{22222222-2222-2222-2222-222222222222}'
+    function Get-ItemProperty($Path, $ErrorAction) {
+        if ($args.Count -or $ErrorAction -ne 'SilentlyContinue' -or $Path.Count -ne 2 -or
+            $Path[0] -ne 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -or
+            $Path[1] -ne 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+            throw "Unexpected registry lookup $Path"
+        }
+        if ($scenario.Empty) { return }
+        if (-not $scenario.ServiceOnly) {
+            $key = if ($scenario.ExeOnly) { '{bad}' } else { $productCode }
+            @{DisplayName='ProxiFyre'; DisplayVersion='2.10.0'; PSChildName=$key}
+        }
+        if (-not $scenario.NoDriverKey) {
+            @{DisplayName='Windows Packet Filter'; DisplayVersion='3.6.2.1'; PSChildName=$driverCode}
+        }
+    }
+    function Get-Process($ErrorAction) {
+        if ($args.Count -or $ErrorAction -ne 'SilentlyContinue') { throw 'Unexpected Get-Process arguments' }
+        if ($scenario.Empty) { return }
+        foreach ($name in 'xq-tun-tray','xq-tun-run','xq-tun-run-17001','unrelated') {
+            $process = [pscustomobject]@{ProcessName=$name; Id=1; HasExited=$false}
+            $process | Add-Member -MemberType ScriptMethod -Name WaitForExit -PassThru -Value {
+                if ($args.Count -ne 1 -or $args[0] -ne 3000) { throw 'Unexpected WaitForExit arguments' }
+                $this.HasExited = -not $scenario.Timeout
+                $this.HasExited
+            }
+        }
+    }
+    function Stop-Process($InputObject, [switch]$Force, $ErrorAction) {
+        if ($args.Count -or -not $Force -or $ErrorAction -ne 'Stop' -or
+            $InputObject.ProcessName -notin 'xq-tun-tray','xq-tun-run','xq-tun-run-17001') {
+            throw "Unexpected Stop-Process $InputObject"
+        }
+        $events.Add($InputObject.ProcessName)
+    }
+    $service = [pscustomobject]@{Status='Running'}
+    $service | Add-Member -MemberType ScriptMethod -Name Refresh -Value {
+        if ($args.Count) { throw 'Unexpected Refresh arguments' }
+    }
+    $service | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value {
+        if ($args.Count -ne 2 -or $args[0] -ne 'Stopped' -or $args[1] -ne [TimeSpan]::FromSeconds(15) -or
+            $this.Status -ne 'StopPending') { throw 'Unexpected WaitForStatus' }
+        $this.Status = 'Stopped'
+        $events.Add('Wait')
+    }
+    $proxifier = @{Status='Stopped'}
+    function Get-Service($Name, $ErrorAction) {
+        if ($args.Count -or $Name -notin 'ProxiFyreService','NDISRD','ProxifierDrv' -or
+            ($ErrorAction -ne 'SilentlyContinue' -and ($Name -ne 'ProxifierDrv' -or $ErrorAction))) {
+            throw "Unexpected Get-Service $Name"
+        }
+        if ($scenario.Empty) { return }
+        switch ($Name) {
+            'ProxiFyreService' { if (-not $scenario.ExeOnly -and $events -notcontains 'Product') { $service } }
+            'NDISRD' { if ($events -notcontains 'Driver') { @{Status='Running'} } }
+            'ProxifierDrv' { $proxifier }
+        }
+    }
+    function Stop-Service($Name, [switch]$Force, $ErrorAction) {
+        if ($args.Count -or $Name -ne 'ProxiFyreService' -or -not $Force -or $ErrorAction -ne 'Stop') {
+            throw "Unexpected Stop-Service $Name"
+        }
+        $events.Add('Stop')
+        if ($scenario.FailStop) { throw 'Simulated stop failure' }
+        $service.Status = 'StopPending'
+    }
+    function Start-Service($Name, $ErrorAction) {
+        if ($args.Count -or $Name -ne 'ProxifierDrv' -or $ErrorAction -ne 'Stop') { throw "Unexpected Start-Service $Name" }
+        $events.Add('Restore')
+        $proxifier.Status = 'Running'
+    }
+    # Use the same in-process fakes for the decoded UAC payload and the administrator path.
+    $startSetup = ${function:Start-Process}
+    function Start-Process($FilePath, $ArgumentList, $Verb, $WindowStyle, [switch]$Wait, [switch]$PassThru) {
+        if ($args.Count -or -not $Wait -or -not $PassThru) { throw "Unexpected Start-Process flags for $FilePath" }
+        if ($FilePath -eq "$PSHOME\pwsh.exe" -and $Verb -eq 'RunAs' -and $WindowStyle -eq 'Hidden' -and
+            $ArgumentList.Count -eq 4 -and ($ArgumentList[0..2] -join ' ') -eq '-NoProfile -NonInteractive -EncodedCommand') {
+            return & $startSetup @PSBoundParameters
+        }
+        if ($FilePath -ne 'msiexec.exe' -or $Verb -or $WindowStyle) { throw "Unexpected process $FilePath" }
+        switch ($ArgumentList) {
+            "/x $productCode /qn /norestart" { $events.Add('Product'); return @{ExitCode=[int]$scenario.ProductExit} }
+            "/x $driverCode /qn /norestart" { $events.Add('Driver'); return @{ExitCode=[int]$scenario.DriverExit} }
+            default { throw "Unexpected MSI arguments $ArgumentList" }
+        }
+    }
+    function Remove-Item($LiteralPath, [switch]$Recurse, [switch]$Force, $ErrorAction) {
+        if ($args.Count -or -not $Recurse -or -not $Force -or $ErrorAction -ne 'Stop' -or
+            $LiteralPath -notin $productDir,$localDir) { throw "Unexpected Remove-Item $LiteralPath" }
+        if ($LiteralPath -eq $productDir) {
+            if ($scenario.FailPurge) { throw 'Simulated purge failure' }
+            $events.Add('Purge')
+        } else { $events.Add('Local') }
+        Microsoft.PowerShell.Management\Remove-Item -LiteralPath $LiteralPath -Recurse -Force -ErrorAction Stop
+    }
+    $failure = $null
+    try { & (Join-Path $root 'uninstall.ps1') -PurgeConfig -RemoveDriver -RestoreProxifier 6>$null }
+    catch { $failure = $_.Exception.Message }
+    if (($events -join ',') -ne $expected -or ($errorPattern -and $failure -notmatch $errorPattern) -or
+        ($failure -and -not $errorPattern) -or [IO.File]::Exists($settingsFile) -ne ($expected -notmatch 'Purge') -or
+        [IO.File]::Exists($localFile) -ne [bool]$errorPattern) {
+        throw "$label events=$($events -join ',') error=$failure"
     }
 }
 
@@ -599,6 +721,21 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Quit); $i++) { Start-Sleep
     }
     if (Get-ChildItem -LiteralPath $cache -Filter '*.err') { throw 'Elevated error file left behind' }
     Write-Output 'PASS refusal on bad config, reset, stopped and running service, failed reload with backup and tray recovery'
+
+    $stopping = 'xq-tun-tray,xq-tun-run,xq-tun-run-17001,Stop'
+    $removed = "$stopping,Wait,Product"
+    $skipOptions = '已跳过.*PurgeConfig.*Windows Packet Filter.*ProxifierDrv.*本地'
+    Test-XqUninstall 'full uninstall' @{ProductExit=3010; DriverExit=1605} "$removed,Purge,Driver,Restore,Local"
+    Test-XqUninstall 'process timeout' @{Timeout=$true} 'xq-tun-tray' "退出超时.*$skipOptions"
+    Test-XqUninstall 'failed stop' @{FailStop=$true} $stopping "停止 ProxiFyreService.*Simulated stop failure.*$skipOptions"
+    Test-XqUninstall 'failed product' @{ProductExit=1603} $removed "卸载 ProxiFyre.*1603.*$skipOptions"
+    Test-XqUninstall 'service without key' @{ServiceOnly=$true} "$stopping,Wait" "未找到有效的 MSI.*ProxiFyreService.*$skipOptions"
+    Test-XqUninstall 'exe with invalid key' @{ExeOnly=$true} 'xq-tun-tray,xq-tun-run,xq-tun-run-17001' "未找到有效的 MSI.*ProxiFyre.exe.*$skipOptions"
+    Test-XqUninstall 'already removed' @{Empty=$true} 'Purge,Local'
+    Test-XqUninstall 'failed purge' @{FailPurge=$true} $removed 'Simulated purge failure.*已跳过.*Windows Packet Filter.*ProxifierDrv'
+    Test-XqUninstall 'failed driver' @{DriverExit=1603} "$removed,Purge,Driver" 'Windows Packet Filter.*1603.*已跳过.*ProxifierDrv'
+    Test-XqUninstall 'driver without key' @{NoDriverKey=$true} "$removed,Purge" '未找到有效的 MSI.*NDISRD.*已跳过.*ProxifierDrv'
+    Write-Output 'PASS uninstall order, absent products, invalid MSI keys and skipped steps after process, service, MSI or purge failure'
 } finally {
     foreach ($key in $old.Keys) { [Environment]::SetEnvironmentVariable($key, ($old[$key] ?? [NullString]::Value)) }
     if ([IO.Directory]::Exists($root)) { Remove-Item -LiteralPath $root -Recurse -Force }

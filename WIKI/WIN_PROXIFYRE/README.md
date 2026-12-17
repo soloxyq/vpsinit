@@ -33,9 +33,9 @@ xq_wintun shell / run  ──▶ xq-tun-run.exe (默认) 或 routes\xq-tun-run-<
 | [scripts/xq-tun-tray.cs](scripts/xq-tun-tray.cs) | 右下角状态托盘与现代化配置窗口（跟随 Win11 系统深浅色与高 DPI），提供「概览与上游」「代理程序」「排除列表」「高级 JSON」「多路路由」五页导航（`Ctrl+1~5`），支持公网出口 IP 与国家探测、进程/文件/文件夹选择与拖放、经 Clash Verge Named Pipe / HTTP API 免 UAC 热切换槽位节点与测速、托盘右键多路快捷入口、配置待重载检测、窗口内启停重载服务及服务意外停摆留驻告警 |
 | [scripts/install.ps1](scripts/install.ps1) | `-Check` 只读预检（占用检查同时覆盖 `routes\xq-tun-run-*.exe`）。正式运行下载并核对两份固定版本 MSI 的字节长度、SHA-256 及 WinpkFilter 签名，先在临时暂存目录完成编译，再校验并执行 [install-admin.ps1](scripts/install-admin.ps1) 的内存快照（提权上下文内将 MSI 复制到 `$env:ProgramFiles` 管理员独占暂存目录并二次复验长度/SHA-256/数字签名后才交给 `msiexec`）；仅在提权安装成功后才原子提交替换启动壳、槽位副本、托盘与 `xq_wintun.ps1`，取消 UAC 或失败时不留半升级状态。重装默认保留配置 |
 | [scripts/xq_wintun.ps1](scripts/xq_wintun.ps1) | 日常控制函数 `xq_wintun`（PowerShell 7.3+，内置动态 `Tab` 参数自动补全），支持 `on` / `off`（仅开关 `ProxiFyreService` 与托盘，不强关常驻 Clash Verge）、`status [-Verify]`（含配置未重载检测、多路路由摘要与普通权限端到端公网出口比对自检）、`ui`、`route [list\|nodes\|set\|ping\|alias\|default\|refresh\|sync-pf]`（提权同步改用 `-EncodedCommand` 零 `.ps1` 落盘 `%TEMP%` 并锚定双 SHA-256 哈希）、`shell [-Route <别名> \| -Port <端口>] [-US/-SG/-JP/-HK/-DE/-UK/-KR/-NoRegion] [-NoEnv]`、`run`、`start` |
-| [mihomo/mihomo-profile.template.yaml](mihomo/mihomo-profile.template.yaml) | Clash Verge Rev（Mihomo Meta 内核）多端口路由脱敏配置模板：默认 `log-level: warning`、`lan-allowed-ips` 限缩可信网段、`rules` 前两条拦截非回环来源访问回环、私网及链路本地地址、内置 `proxy-providers` 订阅拉取（`proxy: DIRECT` 防冷启动自锁与 `support-x25519mlkem768` 后量子兼容）、策略组（规则分流用的 `default` 与 `美国出口`..`韩国出口`，所有组首位固定 `REJECT` 防静默回落直连）及 `0.0.0.0:17001..17007`（本机与局域网/WSL 均可访问）混合监听端口，并预留接管 `3066`（仅本机全局）/`4066`（局域网全局）的注释配置段，这两个端口与 `17001` 同走 `美国出口` |
+| [mihomo/mihomo-profile.template.yaml](mihomo/mihomo-profile.template.yaml) | Clash Verge Rev（Mihomo Meta 内核）多端口路由脱敏配置模板：默认 `log-level: warning`、`lan-allowed-ips` 仅限制 TCP 来源、`rules` 前两条拦截非回环来源访问回环、私网及链路本地地址、内置 `proxy-providers` 订阅拉取（`proxy: DIRECT` 防冷启动自锁与 `support-x25519mlkem768` 后量子兼容）、策略组（规则分流用的 `default` 与 `美国出口`..`韩国出口`，所有组首位固定 `REJECT` 防静默回落直连）及 `0.0.0.0:17001..17007`（本机与局域网/WSL 均可访问）混合监听端口，并预留接管 `3066`（仅本机全局）/`4066`（局域网全局）的注释配置段，这两个端口与 `17001` 同走 `美国出口` |
 | [scripts/verify.ps1](scripts/verify.ps1) | 6 项真机对照验收脚本：强制拦截运行在主启动壳或任意槽位启动壳（`xq-tun-run-*.exe`）进程树内的误跑；过滤 WSL/Hyper-V 虚拟网卡选物理默认网关；强制校验单行合法 IPv4 响应防异常假阳性；只读对比普通进程与 `-NoEnv` 代理会话的裸 TCP、裸 UDP STUN、公网 IPv6 阻断、`bypassLan` 及三级子进程树继承；公网 IP 自动脱敏显示 |
-| [scripts/uninstall.ps1](scripts/uninstall.ps1) | 一键卸载与回退：提权经 `-EncodedCommand` 零 `.ps1` 落盘 `%TEMP%`，关键步骤不再吞错（存在失败项时报错退出非 0，不误报成功）；停止服务、托盘及槽位启动壳、卸载 `ProxiFyre` MSI、清理本地编译产物，**默认保留 `$env:ProgramFiles\ProxiFyre` 下的配置、备份、日志与 `%LOCALAPPDATA%\xq-wintun\routes.json`**（加 `-PurgeConfig` 才一并清除）；加 `-RemoveDriver` 一并卸载 `Windows Packet Filter`，加 `-RestoreProxifier` 恢复启动 `ProxifierDrv` |
+| [scripts/uninstall.ps1](scripts/uninstall.ps1) | 通过 `-EncodedCommand` 提权，不在 `%TEMP%` 写入脚本。结束托盘和启动壳、停止服务、卸载 `ProxiFyre` MSI 并清理本地编译产物。**默认保留 `$env:ProgramFiles\ProxiFyre` 下的配置、备份、日志与 `%LOCALAPPDATA%\xq-wintun\routes.json`**（加 `-PurgeConfig` 才一并清除）。加 `-RemoveDriver` 一并卸载 `Windows Packet Filter`，加 `-RestoreProxifier` 恢复启动 `ProxifierDrv`。若找不到有效的 MSI 卸载项，但对应的服务或 `ProxiFyre.exe` 仍在，则视为卸载失败。提权阶段出错即停止，报告失败和跳过的步骤 |
 | [scripts/setup-elevation.ps1](scripts/setup-elevation.ps1) | 安装与卸载共用的提权辅助脚本，需与两者放在同一目录。通过一次性本机命名管道回传错误，管道允许调用者和本机管理员访问，托盘和 `route sync-pf` 使用退出码 |
 
 `install.ps1` 在 UAC 前记录 `install-admin.ps1` 的 SHA-256，获批后对读入的字节重新校验，通过后在内存中执行。校验只能发现两次读取之间的变化。安装前请确认仓库内容可信，限制自动化工具对安装源、`%LOCALAPPDATA%\xq-wintun` 和 PowerShell 配置的写权限。
@@ -163,7 +163,7 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
   2. **单规则编辑与槽位保护**。在「代理程序」或「排除列表」页可点「+ 程序文件」「+ 运行中进程」（弹窗支持 `Ctrl+F` 实时筛选）「+ 文件夹」，也可在顶部输入框回车手动添加，或**直接从资源管理器拖入 `.exe` / 文件夹**（文件夹自动规范为 `目录\**` 含子目录）。列表条目支持右键「复制路径」「在资源管理器中定位」「移除所选」。添加系统目录或可能匹配终端宿主的条目时会提示确认。「移除所选」会一并清除同一列表中仅大小写不同的重复项。启动壳必须保留。普通页保存默认主规则 `proxies[0]` 时会自动完整保留由多路路由管理的后续槽位 `proxies[1..N]`。
   3. **多路路由管理（`Ctrl+5`）**：自动经 Clash Verge Rev 本地 Named Pipe（无需手动开启 TCP 控制端口，亦支持 `routes.json` 指定标准 Clash HTTP API）连接 Mihomo 控制面，直观展示 8 个预留槽位（`us`/`sg`/`jp`/`hk`/`de`/`uk`/`kr` 对应 `美国出口`..`韩国出口` + `v2rayn`）的端口、中文分组、当前上游节点、延迟、默认地区与 ProxiFyre 同步状态。支持一键**刷新状态 / 刷新订阅 / 全部测速 / 同步槽位到 ProxiFyre**，选中任意槽位可在底部按关键词过滤节点并**免 UAC 立即热切换**、修改别名与默认地区，或直接打开该路由专属的透明代理终端。
   4. **校验与保存**。「高级 JSON」页提供「格式化 JSON」与内联式「仅校验 JSON」（直接在工具栏提示结果，不弹模态窗打断编辑），支持多条 `proxies[]` 规则逐条强校验与跨规则 `appNames` 冲突检测。`excludes` 可省略或使用空数组，提供时必须是非空白字符串组成的数组，字段名须小写。普通页地址或端口无效时会阻止保存。关闭窗口或重新读取磁盘前会检查未保存的编辑，包括仍在输入中的端口。
-  5. **保存与恢复**。托盘内部一次只执行一个提权操作，后台调用标准安装路径 `%ProgramFiles%\PowerShell\7\pwsh.exe`。命令行同步等待结果。托盘保存、安装、卸载和 `route sync-pf` 共用配置锁。托盘保存与 `route sync-pf` 在锁内分别校验待写内容与磁盘原文件的 SHA-256。若文件已被其他程序修改，请先重新读取。已有 `.bak` 时，原文件先暂存为 `.rollback`，操作成功后才更新 `.bak`。重载失败时尝试恢复原配置和服务并保留历史 `.bak`。若期间另有写入或回滚失败，请检查留存的恢复文件。原配置恢复后可以直接重试。保存别名前会重新读取 `routes.json`。
+  5. **保存与恢复**。托盘内部一次只执行一个提权操作，后台调用标准安装路径 `%ProgramFiles%\PowerShell\7\pwsh.exe`。命令行同步等待结果。托盘保存、安装、卸载和 `route sync-pf` 共用配置锁。托盘保存与 `route sync-pf` 在锁内分别校验待写内容与磁盘原文件的 SHA-256。若文件已被其他程序修改，请先重新读取。已有 `.bak` 时，原文件先暂存为 `.rollback`，操作成功后才更新 `.bak`。重载或更新备份失败时尝试恢复原配置并保留历史 `.bak`。若服务原先在运行，托盘保存与 `route sync-pf` 回滚后都会尝试让服务重载原配置。若托盘保存时启动了原先已停止的服务，回滚后会再次停服并等待停止完成。若期间另有写入、回滚或服务恢复失败，请先检查恢复文件和服务状态。原配置和服务状态都恢复后，可以直接重试。保存别名前会重新读取 `routes.json`。
 
      提权进程启动 60 秒后仍在执行时，托盘会提醒等待。进程结束前，配置窗口保持可见，按钮仍锁定。确认仅退出托盘后，后台任务可能继续，再次操作前请检查服务状态并重新读取配置。`xq_wintun off` 在 UAC 获批后通知托盘，若其他管理员账户无法发送事件，停服成功后由调用窗口补发。
   6. **右键托盘菜单**：「打开透明代理终端」子菜单除「默认」「US」「SG」外，还会动态列出全部已同步到 `ProxiFyre` 的多路路由入口（如 `us (:17001)`、`jp (:17003)`、`v2rayn (:16880)`），分别在新窗口执行对应的 `xq_wintun shell [-Route <别名>]` 命令。托盘用 `pwsh.exe` 加载 `%LOCALAPPDATA%\xq-wintun\xq_wintun.ps1`，找不到 PowerShell 7、找不到该脚本或脚本版本不匹配时会弹窗报错。新窗口不继承托盘进程可能带有的会话标记、地区和路由变量，子会话结束后窗口随之关闭。另有仅重启服务重载、唤起官方完整 `ProxiFyreUI.exe`（查看实时日志流等）及一键关闭 `xq_wintun`。
@@ -174,7 +174,7 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
 
 - **工作原理（预留槽位池 + 零 UAC 热切换）**：
   - 在 Clash Verge Rev 中导入[多路模板](mihomo/mihomo-profile.template.yaml)，替换订阅地址和域名。**首次使用先给要用的组选择节点：`7897` 用 `default`，主出口 `3066`、`4066` 和 `17001` 用 `美国出口`，其他槽位用各自的国家组**。八个手选组都以 `REJECT` 兜底。订阅为空或节点失效时，请重新选择节点。`7897` 上优先分流的 Claude / Anthropic、相关第三方服务、NTP、对应 IP 段和 ASN，以及末尾的 `MATCH`，都依赖 `default`。订阅与内网直连规则，以及未命中上述规则的国内直连规则仍生效。`3066` 和 `4066` 不分流，与 `17001` 同走 `美国出口`。
-  - 国家组对应 `17001..17007`，另有 `v2rayN` 本地混合端口 `127.0.0.1:16880`。局域网端口保持免认证，按实际可信网段配置 `lan-allowed-ips`。非回环来源经 `7897` 访问本机回环、私网和链路本地目标会被拒绝，这也适用于 WSL 客户端。本机回环来源继续按原有规则分流。
+  - 国家组对应 `17001..17007`，另有 `v2rayN` 本地混合端口 `127.0.0.1:16880`。本方案假定本机接入的网络（包括局域网和 WSL 网段）均可信。局域网端口保持免认证，按实际可信网段配置 `lan-allowed-ips`。该设置只限制 TCP 来源，不限制混合监听端口的 SOCKS5 UDP 中继。非回环来源经 `7897` 访问本机回环、私网和链路本地目标会被拒绝，这也适用于 WSL 客户端。本机回环来源继续按原有规则分流。
   - `7897` 的前两条规则需要解析域名，以拦截解析到受限地址的目标。若宿主 DNS 把公网域名错误指向回环或私网地址，来自 WSL 和局域网的请求也会被拒绝。已启用 `4066` 时，可为需要全代理的客户端选择该入口。访问内网服务请在客户端设置直连。
   - `routes.json` 只写 `controller` 时沿用默认槽位，也可附带 `defaultRoute`。`route default` 保留精简格式，修改别名会写出完整槽位。显式 `routes` 必须为非空数组。
   - `shell`、`run`、`start` 在确认所用策略组处于 `REJECT`、`REJECT-DROP` 或 `COMPATIBLE` 时拒绝启动。继承槽位按端口查询。主出口仅在 `127.0.0.1:3066` 或 `127.0.0.1:4066` 由 Mihomo 监听时检查 us 槽位（`17001`）所绑定的策略组（默认 `美国出口`），避免影响 Karing。无法确认归属或控制器不可用时，只能检查上游握手。
@@ -211,7 +211,7 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
 4. **全面由 Clash Verge Rev 接管全局与分流（推荐默认方案）**：
    - Clash Verge Rev 默认主端口 `7897` 负责**带规则分流**（指定服务优先走 `default`，其余按国内直连、海外代理分流），取消模板末尾 `3066`（仅本机 `127.0.0.1` 全局，不分流）与 `4066`（局域网/WSL `0.0.0.0` 全局，不分流）注释后即可一套内核覆盖全部端口，这两个端口与 `17001` 同走 `美国出口`。若尚在从 Karing 过渡期并行运行，可先保持 `3066/4066` 注释待停用 Karing 后再取消并重载。
    - `7897` 的分流规则在订阅和内网例外之后、`GEOSITE,CN` 与 `GEOIP,CN` 之前匹配 Claude / Anthropic、相关第三方服务、`GEOSITE,category-ntp` 以及 IP 段和 ASN。关键词 `datadog`、`sentry`、`sift` 会匹配其他应用访问的同名域名片段。IP 段和 ASN 使用 `no-resolve`。已有配置若沿用 `默认总代理`，合并规则时请将目标组名换成该名称。已启用 `3066`、`4066` 的旧配置，还要把这两个监听的 `proxy` 从原来的默认组改为 `美国出口`：`xq_wintun` 启动前按 us 槽位（`17001`）所绑定的策略组检查主出口，`route set us` 也只切换该组，两个端口留在旧组上时，检查和切换都对不上实际出口。
-   - 建议在 Clash Verge Rev 界面开启「开机自启」（避免开机后未手动启动客户端导致 `[TUN]` 会话连不上游），并按你的实际局域网网段在模板中配置 `lan-allowed-ips` 与 Windows Defender 防火墙入站规则（仅限专用网络 Private）。
+   - 建议在 Clash Verge Rev 界面开启「开机自启」（避免开机后未手动启动客户端导致 `[TUN]` 会话连不上游）。接入不可信网络时，请自行收窄监听地址或过滤这些端口的入站流量。
 
 ### 让 VS Code 或其他 IDE 整个进入 `xq_wintun`
 
@@ -228,7 +228,8 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
 一键卸载与回退：
 
 ```powershell
-# 卸载 ProxiFyre 与 WinpkFilter 驱动并恢复原有的 ProxifierDrv 服务（默认保留 app-config.json / .bak / logs；加 -PurgeConfig 可一并清除）
+# 卸载 ProxiFyre 与 WinpkFilter 驱动并恢复原有的 ProxifierDrv 服务，默认保留 app-config.json / .bak / logs，加 -PurgeConfig 可一并清除。
+# 停服或卸载 ProxiFyre 失败会跳过配置清理、驱动卸载和服务恢复。驱动卸载失败也会跳过恢复。
 pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\uninstall.ps1 -RemoveDriver -RestoreProxifier
 ```
 
@@ -248,9 +249,9 @@ pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\uninstall.ps1 -RemoveDriver -
 
 ## 离线回归测试
 
-在仓库根目录使用 PowerShell 7.3 或更高版本运行[离线测试](../../tests/test_win_proxifyre.ps1)。测试模拟服务，在临时目录编译启动壳与状态托盘，检查服务开关、配置未重载（Stale Config）警告与启动拦截、`off` 主动停服通知事件、PowerShell 动态 `Tab` 参数补全（含 `route` 子命令、动态槽位别名、词中光标、引号包裹与 `run` 文件路径回退）、地区与多路路由会话（`-Route`/`-Port`/`-NoRegion`、空白 fail-closed、禁止嵌套跨路由切换）、双端（PowerShell 与 C#）真实回环 HTTP 与 Named Pipe Mihomo API 替身（含 UTF-8 中文/含 `+` 节点名、YAML 标量解析与空 `secret:` 防跨行吞噬、强制绕过代理校验、`VoidTaskResult` 管道纯净性及 `.NET Framework 4.x` 静默管道 `CancelIoEx` 超时中断验证）、父窗口环境恢复以及批处理和原生命令的参数传递。[托盘行为测试](../../tests/test_win_tray.cs)与 PowerShell 共用 35 项配置样例（含多规则逐条强校验与跨规则 `appNames` 冲突检测），核对两端的校验结果，并检查端口、配置修复、多槽位幂等合并与启动壳同步、JSON 格式化、拖放路径规范化、出口国家解析、列表编辑、启动壳保护、Session 0 服务进程启动时间免提权查询（含 PID 复用自愈）与意外停服防抖留驻状态机等行为；还会用真实 `pwsh` 执行右键子菜单拼出的命令行（脚本路径含空格、直单引号和 `‘ ’ ‚ ‛` 等弯单引号），核对地区/路由参数、环境变量清理和 `# xq_wintun-tray-api: 4` 脚本版本标记。回归还覆盖 `NO_PROXY=*`、会话内外不同的探测路径、长时间等待期间的任务收尾和配置重载失败后的恢复与重试。
+在仓库根目录使用 PowerShell 7.3 或更高版本运行[离线测试](../../tests/test_win_proxifyre.ps1)。测试使用临时配置目录和独立的安装锁、配置锁，隔离本机 Clash Verge 配置与控制器环境变量。测试模拟服务，在临时目录编译启动壳与状态托盘。服务缺失或未运行时，检查 `shell` / `run` / `start` 是否拒绝启动。配置无效、上游 TCP 握手失败或 `UDP ASSOCIATE` 失败时，检查这三条命令和 `on` 是否都拒绝执行。还会检查服务开关、配置未重载（Stale Config）警告与启动拦截、`off` 主动停服通知事件、PowerShell 动态 `Tab` 参数补全（含 `route` 子命令、自定义槽位别名与端口、词中光标、引号包裹与 `run` 文件路径回退）、地区与多路路由会话（`-Route`/`-Port`/`-NoRegion`、空白 fail-closed、禁止嵌套跨路由切换）、双端（PowerShell 与 C#）真实回环 HTTP 与 Named Pipe Mihomo API 替身（含 UTF-8 中文/含 `+` 节点名、YAML 标量解析与空 `secret:` 防跨行吞噬、强制绕过代理校验、`VoidTaskResult` 管道纯净性及 `.NET Framework 4.x` 静默管道 `CancelIoEx` 超时中断验证）、父窗口环境恢复以及批处理和原生命令的参数传递。[托盘行为测试](../../tests/test_win_tray.cs)与 PowerShell 共用 35 项配置样例（含多规则逐条强校验与跨规则 `appNames` 冲突检测），核对两端的校验结果，并检查端口、配置修复、多槽位幂等合并与启动壳同步、JSON 格式化、拖放路径规范化、出口国家解析、列表编辑、启动壳保护、Session 0 服务进程启动时间免提权查询（含 PID 复用自愈）与意外停服防抖留驻状态机等行为；还会用真实 `pwsh` 执行右键子菜单拼出的命令行（脚本路径含空格、直单引号和 `‘ ’ ‚ ‛` 等弯单引号），核对地区/路由参数、环境变量清理和 `# xq_wintun-tray-api: 4` 脚本版本标记。回归还覆盖 `NO_PROXY=*`、会话内外不同的探测路径、长时间等待期间的任务收尾和配置重载或备份更新失败后的回滚、恢复原服务状态与重试。
 
-[安装回归](../../tests/test_win_install.ps1) 在临时目录执行安装脚本，用替身模拟下载、MSI、托盘和服务操作，检查配置保留、重置、备份、槽位启动壳占用拦截与升级自动刷新，MSI 失败或被 Ctrl+C 中断后的恢复，另一个提权安装仍在运行时的拦截与遗弃安装锁的接管，以及名称含方括号的缓存目录。[SOCKS5 回归](../../tests/test_win_socks.ps1) 在本机回环上测试分段响应、截断、超时、HTTP 混合端口判断以及 CONNECT 后的数据边界，不访问公网。
+[安装与卸载回归](../../tests/test_win_install.ps1) 在临时目录执行安装和卸载脚本，用替身模拟下载、MSI、托盘和服务操作，检查配置保留、重置、备份、槽位启动壳占用拦截与升级自动刷新，MSI 失败或被 Ctrl+C 中断后的恢复，另一个提权安装仍在运行时的拦截与遗弃安装锁的接管，以及名称含方括号的缓存目录。卸载测试还检查执行顺序、缺失或无效的 MSI 卸载项、重复卸载，以及失败后跳过后续步骤和保留本地文件。[SOCKS5 回归](../../tests/test_win_socks.ps1) 在本机回环上测试分段响应、截断、超时、HTTP 混合端口判断以及 CONNECT 后的数据边界，不访问公网。
 
 托盘启动部分模拟服务和进程，检查以下情况：
 - `ui` 在托盘已运行时直接唤醒，其他命令什么都不做；
@@ -281,7 +282,7 @@ pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\uninstall.ps1 -RemoveDriver -
 - 收到的参数与 `--open "a b"` 一致；
 - 不带测试设置的环境变量。
 
-当前登录会话里没有 `explorer.exe` 时，这一项会输出 `SKIP`。
+当前登录会话里没有 `explorer.exe` 时，这一项会输出 `SKIP`。管理员窗口会直接执行提权命令。依赖 UAC 子进程的两项 `route sync-pf` 篡改检查和卸载提权与本地清理检查会在此时输出 `SKIP` 并说明原因。
 
 ```powershell
 pwsh.exe -NoProfile -File .\tests\test_win_proxifyre.ps1
@@ -327,7 +328,8 @@ pwsh.exe -NoProfile -File .\tests\test_win_proxifyre.ps1
    - **DNS 污染双态对照**：`-NoEnv` 代理会话内直连不可达测试公网 IP `198.51.100.1:443` 并发送 `TLS SNI = icanhazip.com`，经本机 Karing `127.0.0.1:3066` 嗅探修正后实测返回 `HTTP/1.1 200 OK`；而目标为回环 `127.0.0.1:1` 时直接在本地拒绝（`SocketException`），包不送达 Karing。
 
 5. **多路可调端口路由与全盘安全加固真机验收（2026-12-16）**：
-   - **环境切换与安全加固**：已由 Clash Verge Rev `2.6.0`（Mihomo Meta `v1.19.35`）全面接管 `7897`（规则分流）、`3066`（仅本机全局）、`4066`（局域网/WSL 全局）及 `0.0.0.0:17001..17007`（7 个中文国家策略组，首位均为 `REJECT` 防回落直连），并配合 `v2rayN` 本地混合端口 `127.0.0.1:16880`。本机 `lan-allowed-ips` 限缩为回环 + 可信局域网/WSL 网段。模板使用 `log-level: warning`，Clash Verge 的「日志等级」可覆盖模板，复核时运行值为 `info`。在 `rules` 首条实测经局域网 IP 访问 `7897` 跳转至 `127.0.0.1` / `localhost` 均被 `REJECT` 拦截。
+   - **环境切换与安全加固**：已由 Clash Verge Rev `2.6.0`（Mihomo Meta `v1.19.35`）全面接管 `7897`（规则分流）、`3066`（仅本机全局）、`4066`（局域网/WSL 全局）及 `0.0.0.0:17001..17007`（7 个中文国家策略组，首位均为 `REJECT` 防回落直连），并配合 `v2rayN` 本地混合端口 `127.0.0.1:16880`。`lan-allowed-ips` 将 TCP 来源限制在回环和可信局域网/WSL 网段。模板使用 `log-level: warning`，Clash Verge 的「日志等级」可覆盖模板，复核时运行值为 `info`。在 `rules` 首条实测经局域网 IP 访问 `7897` 跳转至 `127.0.0.1` / `localhost` 均被 `REJECT` 拦截。
+   - **监听端口复测（2026-12-17）**：Mihomo `v1.19.35` 在主端口和槽位端口均拒绝白名单外的 TCP 连接。同一来源无需认证或先发起 `UDP ASSOCIATE`，直接发送到同端口的 SOCKS5 UDP DNS 查询仍能收到应答。
    - **槽位同步与原规则保护**：执行 `xq_wintun route sync-pf`（1 次 UAC，`-EncodedCommand` + 双 SHA-256 哈希锚定）将 8 个预留槽位合并写入 `app-config.json`（共 9 条规则），实测原 `proxies[0]` 仍完整保留 `127.0.0.1:3066`、主启动壳与用户自加的 `ms-teams.exe`，`excludes` 当时自动补齐 `verge-mihomo.exe`/`mihomo.exe`/`clash-verge.exe`（现版本同步时还会补齐 `verge-mihomo-alpha.exe`），`xq_wintun route list` 显示 8 / 8 槽位全部 `PF同步 = OK`。
    - **7 国全覆盖透明出口对照（`-NoEnv` 清空全部代理环境变量）**：经 `override-expr` 为全部 VLESS + REALITY 节点注入 `reality-opts.support-x25519mlkem768: true` 后，在线节点由 `10/17` 提升至 `15/17`；逐一通过 `xq_wintun run -Route <别名> -NoEnv curl.exe -4 -s https://api.country.is/` 实测全部 7 个国家端口均准确匹配对应国家出站（`us→US`、`sg→SG`、`jp→JP`、`hk→HK`、`de→DE`、`uk→GB`、`kr→KR`），且 `v2rayn` 走独立 16880 通道互不干扰。
    - **免 UAC 实时热切换、端到端自检与槽位嵌套实测**：`xq_wintun route ping all`、`route ping <节点|别名>` 及 `route ping v2rayn`（直测 `127.0.0.1:16880` 混合端口握手耗时 `2 ms`）均通过；`xq_wintun route set us <节点>` 耗时 `22 ms`（0 UAC，`ProxiFyreService` PID 全程未变）。普通权限 `xq_wintun status -Verify` 在普通窗口与 `[TUN:jp]` 槽位会话内均返回 `PASS`（公网 IP 自动脱敏），且在 `[TUN:jp]` 会话内执行不带 `-Route` 的 `xq_wintun run` 稳定保持 `JP` 出口不漂移回 `3066`。托盘配置窗口浅/深色第 0/4 页实景渲染无溢出。

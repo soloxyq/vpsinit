@@ -7152,9 +7152,18 @@ try {
                 [IO.File]::Delete($DestPath)
             }
         } catch { exit 15 }
-        if ($wasRunning) {
-            try { Restart-AndCheck } catch { exit 16 }
-        }
+        try {
+            if ($wasRunning) {
+                Restart-AndCheck
+            } elseif (!$SyncOnly) {
+                # 重载报错时服务可能已经启动，回滚后须恢复原来的停止状态。
+                $svc.Refresh()
+                if ($svc.Status -notin 'Stopped', 'StopPending') {
+                    Stop-Service -Name 'ProxiFyreService' -Force -NoWait -ErrorAction Stop
+                }
+                $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
+            }
+        } catch { exit 16 }
         exit 17
     }
 } catch { exit 18 }

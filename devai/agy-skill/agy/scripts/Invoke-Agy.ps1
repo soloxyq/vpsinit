@@ -26,6 +26,9 @@
     end result.json (agy's result, when it gave one) and response.md (the answer). When agy gives no final answer
     (it was killed, ended abnormally or finished without one), the answer is the text it streamed, and the report
     says so.
+    A successful turn with a final answer deletes its saved conversation after writing these files. To follow up,
+    use -KeepConversation on each turn except the last. -DeleteConversation takes one or more UUIDs on its own
+    and exits 0 if all were deleted, 3 otherwise.
     Without -OutDir that folder is under %TEMP%\agy-runs, where folders over a week old are deleted at the next run.
     An error, Ctrl+C or a stopped pipeline ends any agy process still running. A run whose output a process agy
     started keeps open is collected 5 seconds after agy exits.
@@ -53,37 +56,65 @@ param(
     [Parameter(ParameterSetName = 'File', Mandatory)]
     [string[]]$PromptFile,
 
+    [Parameter(ParameterSetName = 'Delete', Mandatory)]
+    [string[]]$DeleteConversation,
+
     # agy's workspace: the folder it starts in and treats as the project.
+    [Parameter(ParameterSetName = 'Text')]
+    [Parameter(ParameterSetName = 'File')]
     [string]$WorkDir = (Get-Location).ProviderPath,
 
+    [Parameter(ParameterSetName = 'Text')]
+    [Parameter(ParameterSetName = 'File')]
     [ValidateSet('ReadOnly', 'Edit', 'Auto')]
     [string]$Access = 'ReadOnly',
 
     # Extra folders to add to agy's workspace, for example one holding a diff you prepared.
+    [Parameter(ParameterSetName = 'Text')]
+    [Parameter(ParameterSetName = 'File')]
     [string[]]$AddDir = @(),
 
     # Existing folders agy's file tools must not write or edit (Edit and Auto), where an empty entry is an error.
     # ReadOnly denies all writes already and ignores this.
+    [Parameter(ParameterSetName = 'Text')]
+    [Parameter(ParameterSetName = 'File')]
     [string[]]$ProtectDir = @(),
 
+    [Parameter(ParameterSetName = 'Text')]
+    [Parameter(ParameterSetName = 'File')]
     [string]$Model = 'gemini-4-neon-xhigh',
 
     # A JSON schema, inline (starting with "{") or a file path. The root must be "type": "object".
+    [Parameter(ParameterSetName = 'Text')]
+    [Parameter(ParameterSetName = 'File')]
     [string]$Schema,
 
     # Continue an earlier run: the conversation id from its report. Only with a single prompt.
+    [Parameter(ParameterSetName = 'Text')]
+    [Parameter(ParameterSetName = 'File')]
     [string]$Conversation,
 
+    [Parameter(ParameterSetName = 'Text')]
+    [Parameter(ParameterSetName = 'File')]
+    [switch]$KeepConversation,
+
     # agy stops the turn and returns what it has after this long (exit 3). The hard kill comes 3 minutes later.
+    [Parameter(ParameterSetName = 'Text')]
+    [Parameter(ParameterSetName = 'File')]
     [ValidateRange(1, 240)]
     [int]$TimeoutMinutes = 20,
 
     # Output folder of a single run, or the parent of one subfolder per brief when there are several.
+    [Parameter(ParameterSetName = 'Text')]
+    [Parameter(ParameterSetName = 'File')]
     [string]$OutDir,
 
     # Print agy's JSON result instead of the report: one line, or one "<label><TAB><json>" line per brief. When
     # agy gave no result, or was not found, an object stands in for it: exit_code, stdout (what agy printed apart
-    # from its events), stderr and, when agy streamed part of an answer, partial_response.
+    # from its events), stderr and, when agy streamed part of an answer, partial_response. Both forms include
+    # conversation_deleted. The result.json file stays as agy wrote it.
+    [Parameter(ParameterSetName = 'Text')]
+    [Parameter(ParameterSetName = 'File')]
     [switch]$Json
 )
 
@@ -147,6 +178,7 @@ function Test-AgyEvent($Element) {
 # conversation_id: agy's own comes last.
 function Read-AgyStream([string]$Text) {
     $resultText = $null
+    $initId = $null
     $pieces = [ordered]@{}
     $failed = [ordered]@{}
     $other = [Collections.Generic.List[string]]::new()
@@ -168,7 +200,10 @@ function Read-AgyStream([string]$Text) {
             if ($at) { $other.Add($line.Substring(0, $at)) }
             $root = $doc.RootElement
             $kind = Get-JsonString $root 'event'
-            if ($kind -ceq 'result') {
+            if ($kind -ceq 'init' -and -not $initId) {
+                # A killed run may have got no further than this.
+                $initId = Get-JsonString $root 'conversation_id'
+            } elseif ($kind -ceq 'result') {
                 $result = Get-JsonProperty $root 'result'
                 if ($null -ne (Get-JsonString $result 'status') -and $null -ne (Get-JsonString $result 'conversation_id')) {
                     $resultText = $result.GetRawText()
@@ -201,6 +236,7 @@ function Read-AgyStream([string]$Text) {
     }
     [pscustomobject]@{
         ResultText = $resultText
+        InitId = $initId
         # Each step's pieces joined, the steps apart by a blank line.
         Streamed = @($pieces.Values | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ }) -join "`n`n"
         ToolErrors = @($failed.Keys | ForEach-Object { if ($failed[$_] -gt 1) { "$_ x$($failed[$_])" } else { $_ } })
@@ -214,6 +250,66 @@ function Find-Agy {
     if ($command) { return $command.Source }
     $default = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
     if (Test-Path -LiteralPath $default -PathType Leaf) { return $default }
+}
+
+# Check ids from agy too. A flag in place of an id could make clean select other conversations.
+$uuid = '\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
+
+function Remove-Transcript([string]$Data, [string]$Id) {
+    # clean leaves the transcript. Never scan for other folders without a database: a new run can have one too.
+    $brain = Join-Path $Data 'brain'
+    $path = Join-Path $brain $Id
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) { return }
+    $parent = Get-Item -LiteralPath $brain -Force
+    $folder = Get-Item -LiteralPath $path -Force
+    if ($folder.Parent.FullName -ne $parent.FullName -or
+        ($parent.Attributes -bor $folder.Attributes) -band [IO.FileAttributes]::ReparsePoint) {
+        return "left brain\$Id in place because it is not a direct folder under brain or involves a link."
+    }
+    Remove-Item -LiteralPath $folder.FullName -Recurse -Force
+}
+
+# One id per call so failures can be reported separately, including in delete-only mode.
+function Remove-Conversation([string]$Id) {
+    $outcome = @{ Deleted = $false; Note = $null }
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        if ($Id -notmatch $uuid) { throw 'agy did not give a conversation UUID.' }
+        if (-not $agy) { throw 'agy was not found.' }
+        $message = & $agy conversations clean --yes $Id 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "agy conversations clean exited $LASTEXITCODE. $($message -join ' ')" }
+        # Check the database even when there is no transcript folder.
+        $data = if ($env:AGY_DATA_DIR) { $env:AGY_DATA_DIR } else { Join-Path $HOME '.gemini\antigravity-cli' }
+        if (Test-Path -LiteralPath (Join-Path $data "conversations\$Id.db")) {
+            throw "agy conversations clean exited 0 but conversations\$Id.db still exists."
+        }
+        $outcome.Deleted = $true
+        $outcome.Note = Remove-Transcript $data $Id
+    } catch {
+        $why = ($_.Exception.Message -replace '\s+', ' ').Trim()
+        $outcome.Note = if ($outcome.Deleted) { "could not remove brain\$Id. $why" } else { $why }
+    }
+    $outcome
+}
+
+if ($PSCmdlet.ParameterSetName -eq 'Delete') {
+    # A PowerShell array or one comma-separated argument from pwsh -File. Check the whole list before the first call.
+    $ids = $DeleteConversation -split '\s*,\s*'
+    foreach ($id in $ids) {
+        if ($id -notmatch $uuid) { throw '-DeleteConversation requires a UUID for each conversation.' }
+    }
+    $agy = Find-Agy
+    $code = 0
+    foreach ($id in $ids) {
+        $outcome = Remove-Conversation $id
+        if ($outcome.Deleted) {
+            "$($id): deleted" + $(if ($outcome.Note) { " (note: $($outcome.Note))" })
+        } else {
+            "$($id): failed. $($outcome.Note)"
+            $code = 3
+        }
+    }
+    exit $code
 }
 
 # --- What to run -------------------------------------------------------------------------------------------
@@ -256,7 +352,7 @@ if (-not $agy) {
     $message = 'agy was not found on PATH or in %LOCALAPPDATA%\agy\bin. Set AGY_EXE to its full path.'
     if ($Json) {
         # Still JSON, one line per brief, as for a run that printed none.
-        $raw = [ordered]@{ exit_code = 127; stdout = ''; stderr = $message } | ConvertTo-Json -Compress
+        $raw = [ordered]@{ exit_code = 127; stdout = ''; stderr = $message; conversation_deleted = $false } | ConvertTo-Json -Compress
         foreach ($run in $runs) { if ($runs.Count -eq 1) { Write-Output $raw } else { Write-Output "$($run.Label)`t$raw" } }
     } else {
         # The same lines as any report, in one text as any report comes, so a caller reading status= and exit=, or a
@@ -439,6 +535,7 @@ function Complete-Run($Run) {
         Held = -not ($Run.Out.Ended -and $Run.Err.Ended)
         ResultText = $resultText
         Result = $result
+        InitId = $stream.InitId
         OtherStdout = $stream.Other
         RawStderr = $stderr
         Answer = $answer
@@ -539,14 +636,52 @@ try {
     foreach ($file in $liveFiles) { try { $file.Dispose() } catch { } }
 }
 
+# Finish cleanup after the files are saved and the processes released. A clean must not hold up another run's
+# output or its hard limit. Only the result can authorize deletion. The init id also lets us report a cut-off run.
+foreach ($run in $runs) {
+    $id = Get-Field $run.Result 'conversation_id'
+    $success = $run.ExitCode -eq 0 -and (Get-Field $run.Result 'status') -ceq 'SUCCESS' -and
+        -not $run.Partial -and $run.Answer.Trim()
+    $missing = $false
+    if ($Conversation -and $run.ExitCode -ne 0) {
+        # agy echoes the requested id in its ERROR result even when that conversation does not exist.
+        $message = 'conversation "' + $Conversation + '" not found'
+        $missing = (Get-Field $run.Result 'error') -eq $message -or
+            ($run.RawStderr -split '\r?\n') -contains "error: $message"
+    }
+    $cleanup = @{ Deleted = $false }
+    if ($success -and -not $KeepConversation) {
+        if (($run.InitId -and $run.InitId -ne $id) -or ($Conversation -and $Conversation -ne $id)) {
+            $cleanup.Note = 'The conversation ids do not agree.'
+        } else {
+            $cleanup = Remove-Conversation $id
+        }
+        if (-not $cleanup.Deleted) { $cleanup.Note = "conversation is still saved. $($cleanup.Note)" }
+    }
+    $run | Add-Member -NotePropertyMembers @{
+        ConversationId = if ($id) { $id } elseif ($run.InitId) { $run.InitId } else { $Conversation }
+        Missing = $missing
+        Cleanup = $cleanup
+        ShowDelete = -not $success -or $cleanup.Note
+    }
+}
+
 # --- Reports -----------------------------------------------------------------------------------------------
 function Format-Report($Run) {
     $result = $Run.Result
     $status = Get-Field $result 'status'
     $lines = [Collections.Generic.List[string]]::new()
     $lines.Add("agy run: status=$(if ($status) { $status } else { 'none' }) exit=$($Run.ExitCode) time=$($Run.Seconds)s access=$Access model=$Model")
-    $conversationId = Get-Field $result 'conversation_id'
-    if ($conversationId) { $lines.Add("conversation: $conversationId  (follow up with -Conversation $conversationId)") }
+    $conversationId = $Run.ConversationId
+    if ($Run.Missing) {
+        $lines.Add('hint: the conversation may have been deleted after its run. Successful runs delete theirs unless you use -KeepConversation. Start a new run with a full brief.')
+    } elseif ($Run.Cleanup.Deleted) {
+        $lines.Add('conversation: deleted')
+    } elseif ($conversationId -match $uuid) {
+        $lines.Add("conversation: $conversationId  (follow up with -Conversation $conversationId)")
+        if ($Run.ShowDelete) { $lines.Add("delete: -DeleteConversation $conversationId") }
+    }
+    if ($Run.Cleanup.Note) { $lines.Add("note: $($Run.Cleanup.Note)") }
     $usage = Get-Field $result 'usage'
     if ($usage) {
         $lines.Add("tokens: input=$(Get-Field $usage 'input_tokens') output=$(Get-Field $usage 'output_tokens') thinking=$(Get-Field $usage 'thinking_tokens')")
@@ -603,8 +738,12 @@ if ($Json) {
         # agy's result as agy wrote it, on one line. Without one (agy refused its arguments, ended abnormally or was
         # killed), say what came back, still as one line of JSON, so a parser never meets plain text. agy's events stay
         # out of it: a long run streams many, and they are all in events.jsonl.
-        $raw = if ($null -ne $run.ResultText) { $run.ResultText.Trim() -replace '\r?\n', ' ' } else {
-            $standIn = [ordered]@{ exit_code = $run.ExitCode; stdout = $run.OtherStdout; stderr = $run.RawStderr.Trim() }
+        $raw = if ($null -ne $run.ResultText) {
+            # Append to the nonempty result object without rounding decimals or converting dates.
+            $line = $run.ResultText.Trim() -replace '\r?\n', ' '
+            $line.Substring(0, $line.Length - 1) + ',"conversation_deleted":' + $run.Cleanup.Deleted.ToString().ToLowerInvariant() + '}'
+        } else {
+            $standIn = [ordered]@{ exit_code = $run.ExitCode; stdout = $run.OtherStdout; stderr = $run.RawStderr.Trim(); conversation_deleted = $false }
             if ($run.Partial) { $standIn.partial_response = $run.Answer }
             $standIn | ConvertTo-Json -Compress
         }

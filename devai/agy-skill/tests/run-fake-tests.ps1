@@ -20,10 +20,17 @@ $null = New-Item -ItemType Directory $t
 # A name of its own for this run's fake and the child processes it starts, so checks count and stop only those.
 $fakeName = "fake-agy-$id"
 $savedEnv = @{ AGY_EXE = $env:AGY_EXE; FAKE_AGY_READ_DELAY_MS = $env:FAKE_AGY_READ_DELAY_MS; FAKE_AGY_START_DIR = $env:FAKE_AGY_START_DIR
-    FAKE_AGY_AWAIT_STARTED = $env:FAKE_AGY_AWAIT_STARTED }
+    FAKE_AGY_AWAIT_STARTED = $env:FAKE_AGY_AWAIT_STARTED; AGY_DATA_DIR = $env:AGY_DATA_DIR
+    FAKE_AGY_CLEAN_LOG = $env:FAKE_AGY_CLEAN_LOG; FAKE_AGY_FAIL_CLEAN = $env:FAKE_AGY_FAIL_CLEAN }
 $fails = 1
 try {
     $env:AGY_EXE = Join-Path $t "$fakeName.exe"
+    $env:AGY_DATA_DIR = Join-Path $t 'agy data'
+    $env:FAKE_AGY_CLEAN_LOG = Join-Path $t 'clean.log'
+    $env:FAKE_AGY_FAIL_CLEAN = $null
+    $brain = Join-Path $env:AGY_DATA_DIR 'brain'
+    $db = Join-Path $env:AGY_DATA_DIR 'conversations'
+    $null = New-Item -ItemType Directory -Force $brain, $db
     # Set only by the checks that need them.
     $env:FAKE_AGY_READ_DELAY_MS = $env:FAKE_AGY_START_DIR = $env:FAKE_AGY_AWAIT_STARTED = $null
     $null = & $csc /nologo "/out:$env:AGY_EXE" (Join-Path $PSScriptRoot 'fake-agy.cs')
@@ -54,6 +61,12 @@ try {
     function Get-ArgCount($Argv, [string]$Name) { @($Argv | Where-Object { $_ -ceq $Name }).Count }
     # A saved file's text, or $null when the wrapper did not write it (a check then fails instead of stopping the run).
     function Get-Text([string]$Path) { if (Test-Path -LiteralPath $Path -PathType Leaf) { [IO.File]::ReadAllText($Path) } }
+    # Take just the clean calls since the last check.
+    function Read-CleanLog {
+        $calls = Get-Text $env:FAKE_AGY_CLEAN_LOG
+        [IO.File]::WriteAllText($env:FAKE_AGY_CLEAN_LOG, '')
+        if ($calls) { $calls.TrimEnd() -split '\r?\n' }
+    }
     # What --settings carried (agentMode, permissions), as a hashtable; nothing without --settings.
     function Get-Settings($Argv) { $s = Get-ArgValue $Argv '--settings'; if ($s) { $s | ConvertFrom-Json -AsHashtable } }
     # Waits up to five seconds for this run's fakes to end (a killed process tree takes a moment); returns how many are left.
@@ -97,21 +110,29 @@ try {
     # --- -Json ---
     $j = @(& $Script 'q' -WorkDir $work -OutDir (New-OutDir) -Json); $code = $LASTEXITCODE
     $parsed = $null; try { $parsed = $j[0] | ConvertFrom-Json } catch { }
-    Test-Case 'json single success' ($j.Count -eq 1 -and $parsed.status -eq 'SUCCESS' -and $code -eq 0) "lines=$($j.Count) exit=$code"
+    Test-Case 'json single success' ($j.Count -eq 1 -and $parsed.status -eq 'SUCCESS' -and $code -eq 0 -and
+        $parsed.conversation_deleted -is [bool] -and $parsed.conversation_deleted) "lines=$($j.Count) exit=$code"
 
     # agy refused its arguments and printed no JSON: one line of JSON stands in, with the exit code and stderr.
     $j = @(& $Script 'q' -WorkDir $work -OutDir (New-OutDir) -Json -Model usage-error); $code = $LASTEXITCODE
     $parsed = $null; try { $parsed = $j[0] | ConvertFrom-Json } catch { }
-    Test-Case 'json without a result' ($j.Count -eq 1 -and $parsed.exit_code -eq 2 -and $parsed.stderr -match 'flags provided' -and $code -eq 2) "lines=$($j.Count) exit=$code json=$($j[0])"
+    Test-Case 'json without a result' ($j.Count -eq 1 -and $parsed.exit_code -eq 2 -and $parsed.stderr -match 'flags provided' -and $code -eq 2 -and
+        $parsed.conversation_deleted -is [bool] -and -not $parsed.conversation_deleted) "lines=$($j.Count) exit=$code json=$($j[0])"
     # agy's own ERROR result (an unknown model) comes through as it is.
     $j = @(& $Script 'q' -WorkDir $work -OutDir (New-OutDir) -Json -Model unknown); $code = $LASTEXITCODE
     $parsed = $null; try { $parsed = $j[0] | ConvertFrom-Json } catch { }
     Test-Case 'json error result' ($j.Count -eq 1 -and $parsed.status -eq 'ERROR' -and $parsed.error -match 'invalid model' -and $code -eq 1) "lines=$($j.Count) exit=$code json=$($j[0])"
 
     # Several briefs: "label<TAB>json" per brief, in the order given.
+    $null = Read-CleanLog
     $j = @(& $Script -WorkDir $work -OutDir (New-OutDir) -Json -PromptFile "$briefs\review.md", "$briefs\review-2.md")
     $pairs = @($j | ForEach-Object { $parts = $_ -split "`t", 2; '{0}={1}' -f $parts[0], $(if ($parts.Count -eq 2) { try { ($parts[1] | ConvertFrom-Json).status } catch { 'bad json' } }) })
     Test-Case 'json batch' (($pairs -join ',') -eq 'review=SUCCESS,review-2=SUCCESS') ($pairs -join ',')
+    $batch = @($j | ForEach-Object { try { ($_ -split "`t", 2)[1] | ConvertFrom-Json } catch { } })
+    $calls = @(Read-CleanLog)
+    Test-Case 'batch cleans each conversation once' ($batch.Count -eq 2 -and $batch[0].conversation_id -ne $batch[1].conversation_id -and
+        $batch[0].conversation_deleted -and $batch[1].conversation_deleted -and $calls.Count -eq 2 -and
+        $calls -contains "conversations clean --yes $($batch[0].conversation_id)" -and $calls -contains "conversations clean --yes $($batch[1].conversation_id)") "$calls"
 
     # A crash in a batch: its negative exit code is the batch's, not hidden behind the other run's 0. The crash comes
     # first here and last in the report check below, so neither the first nor the last run's code passes for it.
@@ -119,6 +140,9 @@ try {
     $crash = $null; try { $crash = (@($j | Where-Object { $_ -like "crash`t*" })[0] -split "`t", 2)[1] | ConvertFrom-Json } catch { }
     $other = $null; try { $other = (@($j | Where-Object { $_ -like "review`t*" })[0] -split "`t", 2)[1] | ConvertFrom-Json } catch { }
     Test-Case 'json batch with a crash' ($code -eq -1073741819 -and $j.Count -eq 2 -and $crash.exit_code -eq -1073741819 -and $other.status -eq 'SUCCESS') "exit=$code lines=$($j.Count)"
+    $calls = @(Read-CleanLog)
+    Test-Case 'a crash does not prevent cleanup of the other brief' (-not $crash.conversation_deleted -and $other.conversation_deleted -and
+        $calls.Count -eq 1 -and $calls[0] -eq "conversations clean --yes $($other.conversation_id)") "$calls"
 
     # --- Arguments passed to agy ---
     $r = Invoke-Fake
@@ -153,6 +177,102 @@ try {
     Test-Case 'conversation id passed' ((Get-ArgValue $r.argv '--conversation') -ceq 'abc-123') ''
     $threw = $false; try { $null = & $Script -WorkDir $work -OutDir (New-OutDir) -Conversation 'abc-123' -PromptFile "$briefs\review.md", "$briefs\review-2.md" } catch { $threw = $_.Exception.Message -match 'single prompt' }
     Test-Case 'conversation with several briefs throws' $threw ''
+
+    # --- Conversation cleanup ---
+    # Keep a conversation for two more turns. The last one cleans only its own transcript, leaving another
+    # conversation's folder alone even though neither has a database.
+    $null = Read-CleanLog
+    $o = New-OutDir
+    $report = & $Script 'q' -WorkDir $work -OutDir $o -KeepConversation
+    $conv = (Get-Text "$o\result.json" | ConvertFrom-Json).conversation_id
+    $r = Invoke-Fake @{ Conversation = $conv; KeepConversation = $true }
+    Test-Case 'keep a conversation and its follow-up' ($report.Contains("conversation: $conv  (follow up with -Conversation $conv)") -and
+        $r.conversation_id -eq $conv -and $r.conversation_deleted -is [bool] -and -not $r.conversation_deleted -and -not (Read-CleanLog)) "conversation=$conv"
+    $other = [guid]::NewGuid().ToString()
+    $null = New-Item -ItemType Directory "$brain\$conv", "$brain\$other"
+    Set-Content -LiteralPath "$brain\$conv\transcript.txt" 'answer'
+    $r = Invoke-Fake @{ Conversation = $conv }
+    $calls = @(Read-CleanLog)
+    Test-Case 'last follow-up cleans just its own transcript' ($r.conversation_deleted -and $calls.Count -eq 1 -and
+        $calls[0] -ceq "conversations clean --yes $conv" -and -not (Test-Path -LiteralPath "$brain\$conv") -and
+        (Test-Path -LiteralPath "$brain\$other")) "$calls"
+
+    # A failed resume can still name the requested conversation in the result.
+    $report = & $Script 'MISSING' -Conversation $conv -WorkDir $work -OutDir (New-OutDir); $code = $LASTEXITCODE
+    Test-Case 'missing conversation needs a new brief' ($code -eq 1 -and $report -match '^agy run: status=ERROR exit=1 ' -and
+        $report.Contains("error: conversation `"$conv`" not found") -and $report -match '(?m)^hint: .*deleted' -and
+        $report -match '-KeepConversation' -and $report -match 'full brief' -and $report -notmatch '(?m)^(conversation|delete):|follow up with|-DeleteConversation' -and
+        -not (Read-CleanLog)) "exit=$code"
+
+    # Each case trips just one guard. The fake logs even calls that clean itself would reject.
+    $guards = [ordered]@{
+        'invalid UUID' = @{ Prompt = 'BADID'; Params = @{}; Reason = 'conversation UUID' }
+        'init id differs' = @{ Prompt = 'WRONGRESULT'; Params = @{}; Reason = 'ids do not agree' }
+        'requested id differs' = @{ Prompt = 'WRONGFOLLOWUP'; Params = @{ Conversation = $conv }; Reason = 'ids do not agree' }
+    }
+    foreach ($name in $guards.Keys) {
+        $case = $guards[$name]; $params = $case.Params
+        $report = & $Script $case.Prompt -WorkDir $work -OutDir (New-OutDir) @params; $code = $LASTEXITCODE
+        $calls = @(Read-CleanLog)
+        Test-Case "automatic clean skipped: $name" ($code -eq 0 -and $report -match '^agy run: status=SUCCESS exit=0 ' -and
+            -not $calls -and $report -match "(?m)^note: .*still saved.*$($case.Reason)") "exit=$code calls=$calls"
+    }
+
+    $linkId = [guid]::NewGuid().ToString()
+    $target = New-Item -ItemType Directory (Join-Path $t 'junction target')
+    $marker = Join-Path $target.FullName 'keep.txt'
+    Set-Content -LiteralPath $marker 'keep' -NoNewline
+    $link = New-Item -ItemType Junction -Path "$brain\$linkId" -Target $target.FullName
+    $report = & $Script 'q' -Conversation $linkId -WorkDir $work -OutDir (New-OutDir); $code = $LASTEXITCODE
+    $calls = @(Read-CleanLog)
+    $kept = Get-Item -LiteralPath $link.FullName -ErrorAction SilentlyContinue
+    Test-Case 'clean leaves a transcript junction and its target alone' ($code -eq 0 -and $calls.Count -eq 1 -and
+        $calls[0] -eq "conversations clean --yes $linkId" -and $report -match '(?m)^note: .*link' -and
+        $kept.LinkType -eq 'Junction' -and (Get-Text $marker) -ceq 'keep') "exit=$code link=$($kept.LinkType)"
+
+    # A clean error or a remaining database keeps both the conversation and its transcript.
+    $env:FAKE_AGY_FAIL_CLEAN = $other
+    $report = & $Script 'q' -Conversation $other -WorkDir $work -OutDir (New-OutDir); $code = $LASTEXITCODE
+    $r = Invoke-Fake @{ Conversation = $other }
+    $env:FAKE_AGY_FAIL_CLEAN = $null
+    Test-Case 'clean error leaves the run successful' ($code -eq 0 -and $report -match '^agy run: status=SUCCESS exit=0 ' -and
+        $report -match '(?m)^note: .*still saved.*fake clean failed' -and $report.Contains("follow up with -Conversation $other") -and
+        $r.conversation_deleted -is [bool] -and -not $r.conversation_deleted -and (Test-Path -LiteralPath "$brain\$other")) "exit=$code"
+    Set-Content -LiteralPath "$db\$other.db" 'still here'
+    $report = & $Script 'q' -Conversation $other -WorkDir $work -OutDir (New-OutDir); $code = $LASTEXITCODE
+    $r = Invoke-Fake @{ Conversation = $other }
+    Test-Case 'database still present protects the conversation and transcript' ($code -eq 0 -and $report -match '^agy run: status=SUCCESS exit=0 ' -and
+        $report.Contains("conversation: $other  (follow up with -Conversation $other)") -and $report.Contains("delete: -DeleteConversation $other") -and
+        $report -notmatch '(?m)^conversation: deleted' -and $report -match '(?m)^note: .*still saved.*clean exited 0.*\.db still exists' -and
+        $r.conversation_deleted -is [bool] -and -not $r.conversation_deleted -and (Test-Path -LiteralPath "$brain\$other")) "exit=$code"
+
+    # Delete-only checks the whole list before starting any process, even for a flag in a later entry.
+    $null = Read-CleanLog
+    $aId, $bId = [guid]::NewGuid().ToString(), [guid]::NewGuid().ToString()
+    $marks = Join-Path $t 'validation'; $null = New-Item -ItemType Directory $marks
+    $env:FAKE_AGY_START_DIR = $marks
+    try {
+        $threw = $false
+        try { $null = & $Script -DeleteConversation $aId, '--older-than' } catch { $threw = $_.Exception.Message -match 'UUID' }
+        Test-Case 'delete-only rejects an invalid id before any clean' ($threw -and -not (Read-CleanLog)) ''
+        $accepted = @(foreach ($case in @(@{ Prompt = 'q' }, @{ PromptFile = "$briefs\review.md" }, @{ Json = $true }, @{ KeepConversation = $true }, @{ WorkDir = $work })) {
+            try { $null = & $Script -DeleteConversation $aId @case; $case.Keys } catch { }
+        })
+        Test-Case 'delete-only refuses briefs and run options before starting agy' (-not $accepted -and -not (Get-ChildItem -LiteralPath $marks)) "accepted=$accepted"
+    } finally { $env:FAKE_AGY_START_DIR = $null }
+    $null = New-Item -ItemType Directory "$brain\$aId", "$brain\$bId"
+    $env:FAKE_AGY_FAIL_CLEAN = $aId
+    $lines = @(& $Script -DeleteConversation $aId, $bId); $code = $LASTEXITCODE
+    $env:FAKE_AGY_FAIL_CLEAN = $null
+    $calls = @(Read-CleanLog)
+    Test-Case 'delete-only continues after a failed clean' ($code -eq 3 -and $lines.Count -eq 2 -and
+        $lines[0] -match "^$($aId): failed.*fake clean failed" -and $lines[0] -notmatch 'still saved' -and $lines[1] -eq "$($bId): deleted" -and
+        ($calls -join ',') -ceq "conversations clean --yes $aId,conversations clean --yes $bId" -and
+        (Test-Path -LiteralPath "$brain\$aId") -and -not (Test-Path -LiteralPath "$brain\$bId")) "exit=$code lines=$lines"
+    $bId = [guid]::NewGuid().ToString()
+    $lines = @(& $Script -DeleteConversation "$aId,$bId"); $code = $LASTEXITCODE
+    Test-Case 'delete-only takes comma-separated ids' ($code -eq 0 -and ($lines -join ',') -eq "$($aId): deleted,$($bId): deleted" -and
+        -not (Test-Path -LiteralPath "$brain\$aId")) "exit=$code lines=$lines"
 
     # An empty or blank brief throws before agy starts, given inline or as a file. PowerShell itself refuses an empty
     # -Prompt, in the language of the system.
@@ -239,7 +359,7 @@ try {
     Test-Case 'response.md holds the answer' ("$answer".Trim() -and (Get-Text "$o\response.md") -ceq $answer) ''
     # A finished run's report has the conversation and token lines, and none of those kept for trouble.
     $head = ($report -split '----- answer -----', 2)[0]
-    Test-Case 'report lines on success' ($head -match '(?m)^conversation: fake-conv  \(follow up with -Conversation fake-conv\)\r?$' -and
+    Test-Case 'report lines on success' ($head -match '(?m)^conversation: deleted\r?$' -and $head -notmatch 'follow up|(?m)^delete:' -and
         $head -match '(?m)^tokens: input=11 output=22 thinking=33\r?$' -and $head -notmatch '(?m)^(note|hint|denied|tool errors|finished_reason|error|stderr):') ($head -replace '\r?\n', ' / ')
     # The run's folder: events.jsonl holds agy's whole stream (init, steps, result), result.json agy's result alone.
     $o = New-OutDir
@@ -247,7 +367,8 @@ try {
     $events = @("$(Get-Text "$o\events.jsonl")" -split '\r?\n' | Where-Object { $_ } | ForEach-Object { try { ($_ | ConvertFrom-Json).event } catch { 'not JSON' } })
     $saved = $null; try { $saved = Get-Text "$o\result.json" | ConvertFrom-Json } catch { }
     Test-Case 'events.jsonl and result.json' (($events -join ',') -ceq 'init,step_update,step_update,step_update,result' -and $saved.status -eq 'SUCCESS' -and
-        $saved.conversation_id -eq 'fake-conv' -and -not $saved.PSObject.Properties['event']) "events=$($events -join ','); result.json status=$($saved.status)"
+        ($saved.conversation_id -as [guid]) -and -not $saved.PSObject.Properties['conversation_deleted'] -and
+        -not $saved.PSObject.Properties['event']) "events=$($events -join ','); result.json status=$($saved.status)"
     # An earlier run's answer and result in a reused folder do not pass for those of a run that gave none.
     # Nor does the earlier run's stream stay in events.jsonl: this run printed nothing on stdout.
     Set-Content -LiteralPath "$o\response.md" 'an earlier answer'
@@ -279,6 +400,7 @@ try {
         # Nothing at all with exit code 0: no result, not a refused action.
         'silent exit 0' = @{ Prompt = 'SILENT q'; Params = @{}; Exit = 0; Status = 'none'; Text = @('hint: agy printed no result. Its stderr was empty too.') }
         'quota'         = @{ Prompt = 'QUOTA q'; Params = @{}; Exit = 3; Status = 'ERROR'; Text = @("`nfinished_reason: error", "`nerror: quota exhausted", "`nstderr: AGY_ERROR: ", "`nhint: this looks like an exhausted quota") }
+        'timeout'       = @{ Prompt = 'TIMEOUT q'; Params = @{}; Exit = 3; Status = 'ERROR'; Text = @('finished_reason: print_timeout', 'partial answer') }
         'refused action' = @{ Prompt = 'DENIED q'; Params = @{}; Exit = 0; Status = 'SUCCESS'; Text = @("`ndenied: write_file (Write File)", "`ntool errors: write_file (denied)", "`nhint: agy finished without an answer") }
         # No result after part of an answer: the answer is the text streamed, each step's pieces joined and the steps
         # apart, without the other process's line between them.
@@ -287,6 +409,7 @@ try {
         # way, "(denied)" only on those a deny rule refused (one that failed otherwise says "Permission denied" too).
         'no final answer' = @{ Prompt = 'NOANSWER q'; Params = @{}; Exit = 0; Status = 'SUCCESS'; Text = @("`ntool errors: write_file (denied) x2, run_command (denied), read_file, list_dir`n", "`nnote: agy gave no final answer", "`nhint: agy finished without an answer", "----- answer -----`nI will write the file first.") }
     }
+    $null = Read-CleanLog
     foreach ($name in $failures.Keys) {
         $c = $failures[$name]; $params = $c.Params
         try { $report = (& $Script $c.Prompt -WorkDir $work -OutDir (New-OutDir) @params) -join "`n"; $code = $LASTEXITCODE }
@@ -294,8 +417,15 @@ try {
         $report = $report -replace '\r\n', "`n"
         $missing = @($c.Text | Where-Object { -not $report.Contains($_) })
         $ok = $report -match "^agy run: status=$($c.Status) exit=$($c.Exit) " -and $missing.Count -eq 0 -and $report -match '(?m)^saved: ' -and $code -eq $c.Exit
+        # Even when the result never arrived, init named the conversation that can be continued or removed.
+        if ($name -in 'quota', 'timeout', 'refused action', 'cut off mid-answer', 'no final answer') {
+            $ok = $ok -and $report -match '(?m)^conversation: ([\da-f-]{36})  \(follow up with -Conversation \1\)$' -and
+                $report.Contains("delete: -DeleteConversation $($Matches[1])")
+        }
         Test-Case "report on $name" $ok "exit=$code; missing: $((@($missing) -replace '\n', '') -join ', '); $((($report -split '\n') | Select-Object -First 4) -join ' / ')"
     }
+    $calls = @(Read-CleanLog)
+    Test-Case 'failures and runs without a final answer never clean' (-not $calls) "$calls"
     $global:LASTEXITCODE = 0   # the code checked must be this call's, not the crash check's above
     try { $report = (& $Script -WorkDir $work -OutDir (New-OutDir) -PromptFile "$briefs\review.md", "$briefs\crash.md") -join "`n"; $code = $LASTEXITCODE }
     catch { $report = "threw: $($_.Exception.Message)"; $code = $null }
@@ -374,7 +504,8 @@ try {
     # One text, as any report: a caller that keeps it in a variable gets a string either way.
     Test-Case 'agy missing: report' ($code1 -eq 127 -and $r.Count -eq 1 -and $r[0] -match '^agy run: status=none exit=127 ' -and $r[0] -match '(?m)^hint: agy was not found') "exit=$code1 objects=$($r.Count) report=$($r -join ' / ')"
     $parsed = $null; try { $parsed = $j1[0] | ConvertFrom-Json } catch { }
-    Test-Case 'agy missing: json' ($code2 -eq 127 -and $j1.Count -eq 1 -and $parsed.exit_code -eq 127) "exit=$code2 json=$($j1 -join ' ')"
+    Test-Case 'agy missing: json' ($code2 -eq 127 -and $j1.Count -eq 1 -and $parsed.exit_code -eq 127 -and
+        $parsed.conversation_deleted -is [bool] -and -not $parsed.conversation_deleted) "exit=$code2 json=$($j1 -join ' ')"
     $missing = @($j2 | ForEach-Object { $parts = $_ -split "`t", 2; if ($parts.Count -eq 2 -and $(try { ($parts[1] | ConvertFrom-Json).exit_code } catch { 0 }) -eq 127) { $parts[0] } })
     Test-Case 'agy missing: json batch' ($code3 -eq 127 -and $j2.Count -eq 2 -and ($missing -join ',') -eq 'review,review-2') "exit=$code3 lines=$($j2 -join ' / ')"
     $text = ($rb -join "`n") -replace '\r\n', "`n"
@@ -426,7 +557,7 @@ try {
     $saved = "$(Get-Text "$o\events.jsonl")"
     $result = $null; try { $result = Get-Text "$o\result.json" | ConvertFrom-Json } catch { }
     Test-Case 'output held open by a leftover process' ($code -eq 0 -and $report -match '^agy run: status=SUCCESS exit=0 ' -and $report -match '(?m)^note: agy''s output stayed open' -and
-        $report -match 'PROMPT: SPAWNTALK q' -and $result.conversation_id -eq 'fake-conv' -and $saved.Contains('a line before the result') -and $saved.Contains('an earlier result') -and
+        $report -match 'PROMPT: SPAWNTALK q' -and ($result.conversation_id -as [guid]) -and $saved.Contains('a line before the result') -and $saved.Contains('an earlier result') -and
         $saved.Contains('text with no line end') -and $saved.Contains('lines after agy exited') -and $seconds -lt 20) "exit=$code after $seconds s; events.jsonl: $((@($saved -split '\r?\n' | Where-Object { $_ }) | ForEach-Object { $_.Substring(0, [math]::Min(40, $_.Length)) }) -join ' | ')"
     $j = @(& $Script 'SPAWNTALK q' -WorkDir $work -OutDir (New-OutDir) -Json); $code = $LASTEXITCODE
     Stop-Fakes
@@ -554,6 +685,7 @@ try {
         $seconds = [int]$wait.Elapsed.TotalSeconds
         $left = Wait-NoFake
         Test-Case 'hard limit kills agy' ($code -eq 124 -and $report -match '^agy run: status=none exit=124 ' -and $report -match 'was killed; the answer below is only what it had streamed' -and
+            $report -match '(?m)^delete: -DeleteConversation ' -and
             $report -match '----- answer -----\r?\nstreamed before the wait' -and $seconds -ge 235 -and $seconds -le 300 -and $left -eq 0) "exit=$code after $seconds s, left=$left"
     }
 
@@ -562,6 +694,9 @@ try {
     "--- $($results.Count - $fails) passed, $fails failed ($Script)"
 } finally {
     $env:AGY_EXE = $savedEnv.AGY_EXE
+    $env:AGY_DATA_DIR = $savedEnv.AGY_DATA_DIR
+    $env:FAKE_AGY_CLEAN_LOG = $savedEnv.FAKE_AGY_CLEAN_LOG
+    $env:FAKE_AGY_FAIL_CLEAN = $savedEnv.FAKE_AGY_FAIL_CLEAN
     $env:FAKE_AGY_READ_DELAY_MS = $savedEnv.FAKE_AGY_READ_DELAY_MS
     $env:FAKE_AGY_START_DIR = $savedEnv.FAKE_AGY_START_DIR
     $env:FAKE_AGY_AWAIT_STARTED = $savedEnv.FAKE_AGY_AWAIT_STARTED

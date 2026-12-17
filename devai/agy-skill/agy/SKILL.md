@@ -45,12 +45,23 @@ The script prints a short report, then agy's answer:
 
 ```
 agy run: status=SUCCESS exit=0 time=36s access=ReadOnly model=gemini-4-neon-xhigh
-conversation: 27e74a10-ea87-4aab-b111-f4516da3e4ce  (follow up with -Conversation 27e74a10-...)
+conversation: deleted
 tokens: input=10783 output=106 thinking=102
 saved: C:\Users\...\AppData\Local\Temp\agy-runs\20261214-160501-3fa2c1
 ----- answer -----
 ...
 ```
+
+If you may need a follow-up, **start with `-KeepConversation`**. The report then gives the id and how to use it:
+
+```
+conversation: 27e74a10-ea87-4aab-b111-f4516da3e4ce  (follow up with -Conversation 27e74a10-ea87-4aab-b111-f4516da3e4ce)
+```
+
+By default each successful run, follow-ups included, deletes its conversation after saving the run files.
+If a run fails, times out, is killed or gives no final answer, the script keeps the conversation and shows
+`delete: -DeleteConversation <id>` when it has an id. A cleanup failure adds a `note` and leaves the run's
+status and exit code alone. Each brief in a batch follows these rules separately.
 
 Extra lines appear only when relevant: `finished_reason`, `error`, `denied` (actions refused because they needed
 an approval nobody can give headless), `tool errors` (tool calls that failed, often harmlessly, such as reading a
@@ -73,11 +84,13 @@ Folders in `%TEMP%\agy-runs` older than a week are deleted at the next run, so c
 | `-AddDir` | Extra folders it should see, such as one holding a diff you prepared. |
 | `-ProtectDir` | Existing folders its file tools must not write, for `Edit` and `Auto`, where an empty entry is an error, so a variable that came out empty cannot drop the protection unnoticed. `ReadOnly` ignores it. |
 | `-Schema` | JSON schema, inline or a file, with `"type": "object"` at the root. The answer is then that JSON. |
-| `-Conversation` | Continue an earlier run with its context, using the id from its report. One brief only. |
+| `-Conversation` | Continue a saved conversation using the id from its report. One brief only. |
+| `-KeepConversation` | Keep the conversation after success. Include it on every round that may need another. |
+| `-DeleteConversation <id>[,<id>...]` | Delete saved conversations. Use alone, without a brief or run options. All ids must be UUIDs. One line per id, exit 0 if all were deleted, 3 if any deletion failed. |
 | `-TimeoutMinutes` | 1 to 240, default 20. agy then stops and returns what it has, with exit code 3; if it is still running 3 minutes later, it is killed (exit code 124). |
 | `-Model` | Default `gemini-4-neon-xhigh`; `gemini-4-neon-high` is quicker. `agy models` lists the rest. |
 | `-OutDir` | Where to save the run, instead of a new folder under `%TEMP%\agy-runs`. The script never deletes it. |
-| `-Json` | Print agy's JSON result instead of the report: one line, or one `<label><TAB><json>` line per brief. When agy gave no result or could not be found, `{"exit_code":…,"stdout":…,"stderr":…}` stands in for it, plus `partial_response` when agy had streamed part of an answer; its `stdout` leaves out agy's events, which are in `events.jsonl`. |
+| `-Json` | Print agy's result on one line, or one `<label><TAB><json>` line per brief. When agy gave no result or could not be found, `{"exit_code":…,"stdout":…,"stderr":…}` stands in for it, plus `partial_response` when agy had streamed part of an answer. Its `stdout` leaves out agy's events, which are in `events.jsonl`. The script adds a boolean `conversation_deleted` to either object and leaves `result.json` as agy wrote it. |
 
 Exit codes: 0 finished, 1 startup error (bad schema, unknown model), 2 bad arguments, 3 model or API failure or
 timeout, 124 killed at the hard limit, 127 agy not found; with several briefs, the code furthest from 0, so a crash
@@ -236,9 +249,14 @@ none is left using quota or, under `Edit` or `Auto`, changing files.
   missed and disproved one of its claims.
 - Tell the user what agy found, what you confirmed, what you rejected and why. Do not paste its whole output
   unless they ask for it.
-- For follow-up questions, `-Conversation <id>` keeps agy's context, which is cheaper than a new brief.
+- For follow-up questions, use `-Conversation <id>` to reuse agy's context. Omit `-KeepConversation` on the
+  last round. If you kept a conversation and no longer need it, run `& $agy -DeleteConversation <id>`.
+  A `hint` that the conversation is missing means it may have been deleted after the run. Start a new run
+  with a full brief.
 - When the status is not SUCCESS or the answer is empty, read the report's `error`, `finished_reason`, `denied`,
   `tool errors` and `hint` lines, adjust the brief or access level, and retry once.
+- If you give up on a failed run or retry with a new brief instead of following up, use the report's `delete:`
+  line to remove the conversation it kept. Otherwise failed runs pile up in the user's history.
 - A `note` that agy gave no final answer means the answer shown is only what it had streamed when it stopped: treat
   it as unfinished, and say so if you pass any of it on.
 

@@ -57,6 +57,27 @@ codex exec --json -o <run>\response.md --skip-git-repo-check -m gpt-6.3-astra
   context (same thread id, 5 s).
 - A prompt read from an empty stdin fails at once with "No prompt provided via stdin." before the config is checked.
 
+## Deleting sessions
+
+With `codex-cli` 0.178.0, `codex delete --force <UUID>` deletes the saved session and its sub-agent sessions
+without prompting, prints `Deleted session <id>.` and exits 0. Without `--force` it requires an interactive
+terminal. Sub-agents load the saved session during a run, so the script waits until the run succeeds and its
+files are saved before deleting it. `-KeepSession` leaves it available for `-Resume`. Both `summary.json` and
+the `-Json` line record `session_deleted`.
+
+After the wrapper deleted an ultra run's session, the main session file and both sub-agent session files
+were gone. A second `codex delete --force` for the same id exited 1 with `Error: failed to delete session`.
+
+Resuming a missing id failed in about 1 second without calling the model or starting a new session.
+The wrapper reported `status=FAILED exit=3`, with this line on stderr:
+
+```
+Error: thread/resume: thread/resume failed: no rollout found for thread id <id> (code -32600)
+```
+
+The script suggests starting again with a full brief. A sub-agent spawn can also report "no rollout found"
+(see `--ephemeral` above), so those words alone do not identify a missing session on resume.
+
 ## Reasoning effort
 
 - Codex's own values: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`; any other
@@ -81,7 +102,7 @@ One JSON object per line on stdout:
 
 | `type` | Fields used |
 |---|---|
-| `thread.started` | `thread_id`: the id for `-Resume` |
+| `thread.started` | `thread_id`: the id for `-Resume` if the session was kept |
 | `turn.started` | none |
 | `item.started`, `item.completed` | `item.id`, `item.type` and per-type fields |
 | `turn.completed` | `usage`: `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`, `reasoning_output_tokens` |

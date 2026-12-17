@@ -4,20 +4,53 @@ const fs = require('fs');
 const { spawn } = require('child_process');
 
 const args = process.argv.slice(2);
-const stdin = fs.readFileSync(0, 'utf8');
 const env = process.env;
-const mode = env.FAKE_CODEX_FAIL_IF && stdin.includes(env.FAKE_CODEX_FAIL_IF) ? 'fail' : env.FAKE_CODEX_MODE || 'ok';
+const first = '01aaaaaa-0000-7000-8000-000000000001';
+const second = '01aaaaaa-0000-7000-8000-000000000002';
+if (args[0] === 'delete') {
+  if (env.FAKE_CODEX_LOG) fs.appendFileSync(env.FAKE_CODEX_LOG + '.delete', args.join(' ') + '\n');
+  if (args[1] !== '--force' || args.length !== 3) process.exit(2);
+  if (env.FAKE_CODEX_MODE === 'deletefail' && args[2] === first) {
+    fs.writeSync(2, 'session busy\n');
+    process.exit(1);
+  }
+  if (env.FAKE_CODEX_MODE === 'checksaved') {
+    const run = JSON.parse(fs.readFileSync(env.FAKE_CODEX_LOG, 'utf8'));
+    const answer = run.args[run.args.indexOf('-o') + 1];
+    const summary = JSON.parse(fs.readFileSync(answer.replace(/response\.md$/, 'summary.json'), 'utf8'));
+    if (summary.thread_id !== args[2] || summary.answer !== fs.readFileSync(answer, 'utf8') ||
+        !fs.readFileSync(answer.replace(/response\.md$/, 'events.jsonl'), 'utf8').includes('turn.completed')) process.exit(1);
+  }
+  fs.writeSync(1, 'Deleted session ' + args[2] + '.\n');
+  process.exit(0);
+}
+const stdin = fs.readFileSync(0, 'utf8');
+const failBrief = env.FAKE_CODEX_FAIL_IF && stdin.includes(env.FAKE_CODEX_FAIL_IF);
+const mode = failBrief ? 'fail' : env.FAKE_CODEX_MODE || 'ok';
 if (env.FAKE_CODEX_LOG) fs.writeFileSync(env.FAKE_CODEX_LOG, JSON.stringify({ args, stdin, cwd: process.cwd() }));
 const emit = (event) => fs.writeSync(1, JSON.stringify(event) + '\n');
 const at = args.indexOf('-o');
 const answerFile = at >= 0 ? args[at + 1] : null;
 
-emit({ type: 'thread.started', thread_id: '01aaaaaa-0000-7000-8000-000000000001' });
+if ((mode === 'missing' || mode === 'newtail') && args[1] === 'resume') {
+  const tail = mode === 'missing' ? ' (code -32600)' : '. Check the session history.';
+  fs.writeSync(2, 'Error: thread/resume: thread/resume failed: no rollout found for thread id ' + args[2] + tail + '\n');
+  process.exit(1);
+}
+if (mode === 'startup') {
+  fs.writeSync(2, 'Error: could not load config\n');
+  process.exit(1);
+}
+emit({ type: 'thread.started', thread_id: args[1] === 'resume' ? args[2] : failBrief ? second : first });
 emit({ type: 'turn.started' });
 if (mode === 'hang') {
   const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { stdio: 'ignore' });
   if (env.FAKE_CODEX_PIDFILE) fs.writeFileSync(env.FAKE_CODEX_PIDFILE, String(child.pid));
   setTimeout(() => {}, 600000);
+} else if (mode === 'subagent') {
+  // Names the resumed session itself: only the missing "thread/resume" tells this line from a failed resume.
+  fs.writeSync(2, 'Error: failed to load model context for a sub-agent: no rollout found for thread id ' + args[2] + '\n');
+  process.exitCode = 1;
 } else if (mode === 'fail') {
   emit({ type: 'error', message: 'Reconnecting... 1/5' });
   emit({ type: 'turn.failed', error: { message: 'model overloaded' } });

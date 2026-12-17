@@ -18,6 +18,7 @@ $extra = Join-Path $root 'extra dir'
 $codexHome = Join-Path $root 'codex home'
 $repo = Join-Path $root 'repo'
 $log = Join-Path $root 'fake-log.json'
+$deleteLog = "$log.delete"
 $null = New-Item -ItemType Directory -Force -Path $work, $extra, $codexHome, $repo
 Set-Content -LiteralPath (Join-Path $codexHome 'config.toml') -Value @'
 model = "x"
@@ -50,18 +51,21 @@ function Get-After($List, [string]$Flag) {
 }
 function Invoke-Wrapper([string]$Mode, [hashtable]$Params) {
     $env:FAKE_CODEX_MODE = $Mode
-    Remove-Item -LiteralPath $log -ErrorAction Ignore
+    Remove-Item -LiteralPath $log, $deleteLog -ErrorAction Ignore
     $out = & $wrapper @Params 2>&1 | Out-String
     $code = $LASTEXITCODE
     $got = if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Raw -Encoding utf8 | ConvertFrom-Json }
-    [pscustomobject]@{ Out = $out; Code = $code; Log = $got }
+    $deletes = @(Get-Content -LiteralPath $deleteLog -ErrorAction Ignore)
+    [pscustomobject]@{ Out = $out; Code = $code; Log = $got; Deletes = $deletes }
 }
 
 try {
+    $first = '01aaaaaa-0000-7000-8000-000000000001'
+    $second = '01aaaaaa-0000-7000-8000-000000000002'
     $brief = Join-Path $root 'brief one.md'
     Set-Content -LiteralPath $brief -Value "Count things.`n中文说明" -Encoding utf8
 
-    $r = Invoke-Wrapper ok @{ PromptFile = $brief; WorkDir = $work; OutDir = (Join-Path $root 'o1') }
+    $r = Invoke-Wrapper checksaved @{ PromptFile = $brief; WorkDir = $work; OutDir = (Join-Path $root 'o1') }
     $a = @($r.Log.args)
     Test-That 'defaults: exit 0, SUCCESS' ($r.Code -eq 0 -and $r.Out -match 'status=SUCCESS') $r.Out
     Test-That 'defaults: gpt-6.3-astra at ultra' ((Get-After $a '-m') -eq 'gpt-6.3-astra' -and $a -contains 'model_reasoning_effort="ultra"')
@@ -69,12 +73,20 @@ try {
     Test-That 'defaults: read-only sandbox, -C keeps the space in the path' ((Get-After $a '--sandbox') -eq 'read-only' -and (Get-After $a '-C') -eq $work)
     Test-That 'defaults: MCP servers turned off by bare name only' ($a -contains 'mcp_servers.alpha.enabled=false' -and $a -contains 'mcp_servers.beta-x.enabled=false' -and -not ($a -match 'env\.enabled|two words'))
     Test-That 'defaults: a note names the MCP server left on' ($r.Out -match 'stayed on: two words')
-    Test-That 'defaults: session kept (no --ephemeral), --json and -o set' ($a -notcontains '--ephemeral' -and $a -contains '--json' -and (Get-After $a '-o') -eq (Join-Path $root 'o1\response.md') -and $a[-1] -eq '-')
+    Test-That 'defaults: no --ephemeral during the run, --json and -o set' ($a -notcontains '--ephemeral' -and $a -contains '--json' -and (Get-After $a '-o') -eq (Join-Path $root 'o1\response.md') -and $a[-1] -eq '-')
     Test-That 'defaults: brief and run conditions arrive on stdin intact' ($r.Log.stdin -match 'Count things' -and $r.Log.stdin -match '中文说明' -and $r.Log.stdin -match 'sandbox is read-only')
     Test-That 'defaults: Codex starts in -WorkDir' ($r.Log.cwd -eq $work)
-    Test-That 'defaults: thread, tokens and work lines' ($r.Out -match 'thread: 01aaaaaa' -and $r.Out -match 'tokens: input=1000 \(cached 600\) output=50 reasoning=20' -and $r.Out -match 'work: command_execution=2 \(1 failed\)')
+    Test-That 'defaults: session, tokens and work lines' ($r.Out -match 'session: deleted' -and $r.Out -match 'tokens: input=1000 \(cached 600\) output=50 reasoning=20' -and $r.Out -match 'work: command_execution=2 \(1 failed\)')
     Test-That 'defaults: answer printed, Chinese intact' ($r.Out -match '----- answer -----' -and $r.Out -match 'FAKE-ANSWER' -and $r.Out -match 'line two 中文')
     Test-That 'defaults: run folder holds prompt, events, answer, summary' ((@('prompt.md', 'events.jsonl', 'response.md', 'summary.json') | Where-Object { -not (Test-Path (Join-Path $root "o1\$_")) }).Count -eq 0)
+    $summary = Get-Content -LiteralPath (Join-Path $root 'o1\summary.json') -Raw | ConvertFrom-Json
+    Test-That 'defaults: delete only after saving files, record it and drop the follow-up' (($r.Deletes -join ',') -eq "delete --force $first" -and $summary.session_deleted -is [bool] -and $summary.session_deleted -and $r.Out -notmatch '-Resume|-DeleteSession') $r.Out
+
+    $r = Invoke-Wrapper ok @{ Prompt = 'x'; KeepSession = $true; OutDir = (Join-Path $root 'kept') }
+    Test-That 'keep: show the thread and how to resume' ($r.Code -eq 0 -and -not $r.Deletes -and $r.Out -match "thread: $first .*continue with -Resume $first")
+    $r = Invoke-Wrapper deletefail @{ Prompt = 'x'; OutDir = (Join-Path $root 'busy') }
+    $summary = Get-Content -LiteralPath (Join-Path $root 'busy\summary.json') -Raw | ConvertFrom-Json
+    Test-That 'delete failure: keep success and explain why the thread remains' ($r.Code -eq 0 -and $r.Out -match 'status=SUCCESS' -and $r.Out -match 'note: .*still saved.*session busy' -and $r.Out -match "-Resume $first" -and $summary.session_deleted -is [bool] -and -not $summary.session_deleted -and $summary.notes -match 'session busy') $r.Out
 
     $r = Invoke-Wrapper ok @{ Prompt = 'Edit it.'; WorkDir = $work; Access = 'Write'; AddDir = $extra; Network = $true; ProtectRepo = $repo; OutDir = (Join-Path $root 'o2') }
     $a = @($r.Log.args)
@@ -106,6 +118,7 @@ try {
 
     $r = Invoke-Wrapper fail @{ Prompt = 'x'; WorkDir = $work; OutDir = (Join-Path $root 'o4') }
     Test-That 'failure: exit 3, FAILED' ($r.Code -eq 3 -and $r.Out -match 'status=FAILED')
+    Test-That 'failure: keep the session, show how to resume and delete it' (-not $r.Deletes -and $r.Out -match "-Resume $first" -and $r.Out -match "delete: -DeleteSession $first")
     Test-That 'failure: error and stderr shown, URL masked' ($r.Out -match 'error: turn failed: model overloaded' -and $r.Out -match 'stderr: .*<url>' -and $r.Out -notmatch 'example\.invalid')
 
     $pidFile = Join-Path $root 'grandchild.pid'
@@ -117,6 +130,7 @@ try {
     Test-That 'timeout: exit 124 within 20 s' ($r.Code -eq 124 -and $r.Out -match 'status=TIMEOUT' -and $sw.Elapsed.TotalSeconds -lt 20) "$($sw.Elapsed.TotalSeconds)s"
     Test-That 'timeout: the whole process tree is gone' ($grandchild -gt 0 -and -not (Get-Process -Id $grandchild -ErrorAction Ignore))
     Test-That 'timeout: hint offers -Resume with the thread id' ($r.Out -match '-Resume 01aaaaaa')
+    Test-That 'timeout: the session survives the process tree kill' (-not $r.Deletes -and $r.Out -match "-DeleteSession $first")
 
     $schema = '{"type":"object","properties":{"verdict":{"type":"string"},"count":{"type":"integer"}},"required":["verdict","count"],"additionalProperties":false}'
     $r = Invoke-Wrapper schema @{ Prompt = 'x'; WorkDir = $work; Schema = $schema; OutDir = (Join-Path $root 'o6') }
@@ -124,9 +138,11 @@ try {
     Test-That 'schema: --output-schema passed, result.json written' ($r.Code -eq 0 -and (Get-After @($r.Log.args) '--output-schema') -eq (Join-Path $root 'o6\schema.json') -and $res.count -eq 2)
     $r = Invoke-Wrapper badjson @{ Prompt = 'x'; WorkDir = $work; Schema = $schema; OutDir = (Join-Path $root 'o7') }
     Test-That 'schema: an answer that is not JSON fails' ($r.Code -eq 3 -and $r.Out -match 'not valid JSON')
+    Test-That 'schema: validation failure keeps the session' (-not $r.Deletes -and $r.Out -match "-DeleteSession $first")
 
     $r = Invoke-Wrapper noanswer @{ Prompt = 'x'; WorkDir = $work; OutDir = (Join-Path $root 'o8') }
     Test-That 'no answer: exit 3 with a note' ($r.Code -eq 3 -and $r.Out -match 'no final answer')
+    Test-That 'no answer: keep the session' (-not $r.Deletes -and $r.Out -match "-DeleteSession $first")
     Set-Content -LiteralPath (Join-Path $root 'o8\response.md') -Value 'STALE'
     (Get-Item -LiteralPath (Join-Path $root 'o8\response.md')).IsReadOnly = $true
     $r = Invoke-Wrapper noanswer @{ Prompt = 'x'; WorkDir = $work; OutDir = (Join-Path $root 'o8') }
@@ -137,10 +153,27 @@ try {
     $r = Invoke-Wrapper noofile @{ Prompt = 'x'; WorkDir = $work; OutDir = (Join-Path $root 'o9') }
     Test-That 'answer taken from events when -o wrote nothing' ($r.Code -eq 0 -and $r.Out -match 'FAKE-ANSWER' -and $r.Out -match 'last message from events')
 
-    $r = Invoke-Wrapper ok @{ Prompt = 'more'; WorkDir = $work; Resume = '01aaaaaa-0000-7000-8000-000000000001'; OutDir = (Join-Path $root 'o10') }
+    $r = Invoke-Wrapper ok @{ Prompt = 'more'; WorkDir = $work; Resume = $second; OutDir = (Join-Path $root 'o10') }
     $a = @($r.Log.args)
-    Test-That 'resume: exec resume <id>, sandbox through -c' ($a[0] -eq 'exec' -and $a[1] -eq 'resume' -and $a[2] -eq '01aaaaaa-0000-7000-8000-000000000001' -and $a -contains 'sandbox_mode="read-only"')
+    Test-That 'resume: exec resume <id>, sandbox through -c' ($a[0] -eq 'exec' -and $a[1] -eq 'resume' -and $a[2] -eq $second -and $a -contains 'sandbox_mode="read-only"')
     Test-That 'resume: no options that resume rejects' ($a -cnotcontains '-C' -and $a -notcontains '--color' -and $a -notcontains '--sandbox' -and $r.Code -eq 0)
+    Test-That 'resume: delete on success' (($r.Deletes -join ',') -eq "delete --force $second" -and $r.Out -match 'session: deleted' -and $r.Out -notmatch '-Resume')
+    $r = Invoke-Wrapper ok @{ Prompt = 'more'; Resume = $second; KeepSession = $true; Json = $true; OutDir = (Join-Path $root 'resume-kept') }
+    $j = $r.Out | ConvertFrom-Json
+    Test-That 'resume: keep for another round' (-not $r.Deletes -and $j.thread_id -eq $second -and $j.session_deleted -is [bool] -and -not $j.session_deleted)
+    $r = Invoke-Wrapper missing @{ Prompt = 'more'; Resume = $first; OutDir = (Join-Path $root 'missing') }
+    Test-That 'resume: missing session needs a fresh brief, no resume or delete' ($r.Code -eq 3 -and $r.Out -match 'status=FAILED' -and $r.Out -match 'hint: .*deleted.*-KeepSession.*full brief' -and $r.Out -notmatch '-Resume|-DeleteSession|thread: ' -and -not $r.Deletes) $r.Out
+    $r = Invoke-Wrapper newtail @{ Prompt = 'more'; Resume = $first; OutDir = (Join-Path $root 'newtail') }
+    Test-That 'resume: missing session with a different error ending' ($r.Code -eq 3 -and $r.Out -match 'hint: .*deleted.*-KeepSession.*full brief' -and $r.Out -notmatch '-Resume|-DeleteSession|thread: ' -and -not $r.Deletes) $r.Out
+    $r = Invoke-Wrapper subagent @{ Prompt = 'more'; Resume = $first; OutDir = (Join-Path $root 'subagent') }
+    Test-That 'resume: missing sub-agent rollout keeps the main session' ($r.Code -eq 3 -and $r.Out -match "no rollout found for thread id $first" -and $r.Out -match "-Resume $first" -and $r.Out -match "-DeleteSession $first" -and $r.Out -notmatch 'full brief' -and -not $r.Deletes) $r.Out
+    $r = Invoke-Wrapper startup @{ Prompt = 'more'; Resume = $first; OutDir = (Join-Path $root 'startup') }
+    Test-That 'resume: other startup errors keep the requested session' ($r.Code -eq 3 -and $r.Out -match "-Resume $first" -and $r.Out -match "-DeleteSession $first" -and $r.Out -notmatch 'full brief' -and -not $r.Deletes) $r.Out
+
+    $r = Invoke-Wrapper ok @{ DeleteSession = "$first,$second" }
+    Test-That 'delete only: all ids, one line per id' ($r.Code -eq 0 -and -not $r.Log -and ($r.Deletes -join ',') -eq "delete --force $first,delete --force $second" -and $r.Out.Trim() -match "^$($first): deleted\r?\n$($second): deleted$") $r.Out
+    $r = Invoke-Wrapper deletefail @{ DeleteSession = $first, $second }
+    Test-That 'delete only: report failure and still try the next id' ($r.Code -eq 3 -and -not $r.Log -and $r.Deletes.Count -eq 2 -and $r.Out.Trim() -match "^$($first): failed.*session busy\r?\n$($second): deleted$") $r.Out
 
     $brief2 = Join-Path $root 'brief two.md'
     Set-Content -LiteralPath $brief2 -Value 'Second brief.'
@@ -149,6 +182,7 @@ try {
     $env:FAKE_CODEX_FAIL_IF = $null
     Test-That 'batch: a folder per brief and a batch line' ((Test-Path (Join-Path $root 'o11\brief one\response.md')) -and (Test-Path (Join-Path $root 'o11\brief two\events.jsonl')) -and $r.Out -match 'codex batch: brief one exit=0 .*brief two exit=3')
     Test-That 'batch: exit code is the worst one' ($r.Code -eq 3)
+    Test-That 'batch: delete only the successful thread' (($r.Deletes -join ',') -eq "delete --force $first" -and $r.Out -match 'session: deleted' -and $r.Out -match "-DeleteSession $second")
     $odd = Join-Path $root 'odd'
     $null = New-Item -ItemType Directory -Force -Path $odd
     $oddBriefs = (Join-Path $odd '...md'), (Join-Path $odd 'work.md'), (Join-Path $odd 'work..md')
@@ -160,6 +194,7 @@ try {
     $r = Invoke-Wrapper ok @{ Prompt = 'x'; WorkDir = $work; Json = $true; OutDir = (Join-Path $root 'o12') }
     $j = $r.Out | ConvertFrom-Json
     Test-That 'json: one object with status, thread and answer' ($r.Code -eq 0 -and $j.status -eq 'SUCCESS' -and $j.thread_id -like '01aaaaaa*' -and $j.answer -match 'FAKE-ANSWER')
+    Test-That 'json: deletion recorded as a boolean' ($j.session_deleted -is [bool] -and $j.session_deleted)
 
     $r = Invoke-Wrapper ok @{ Prompt = 'x'; WorkDir = $work; WithMcp = $true; OutDir = (Join-Path $root 'o13') }
     Test-That '-WithMcp: no MCP overrides' (-not (@($r.Log.args) -match '^mcp_servers\.'))
@@ -172,6 +207,10 @@ try {
     $empty = Join-Path $root 'empty.md'
     Set-Content -LiteralPath $empty -Value ''
     $bad = [ordered]@{
+        'invalid second -DeleteSession id'  = @{ DeleteSession = $first, '--all' }
+        'empty -DeleteSession'              = @{ DeleteSession = @() }
+        '-DeleteSession with a brief'       = @{ DeleteSession = $first; Prompt = 'x' }
+        '-DeleteSession with a run option'  = @{ DeleteSession = $first; KeepSession = $true }
         'both -Prompt and -PromptFile'      = @{ Prompt = 'x'; PromptFile = $brief; WorkDir = $work }
         '-AddDir without Write'             = @{ Prompt = 'x'; AddDir = $extra; WorkDir = $work }
         '-Network without Write'            = @{ Prompt = 'x'; Network = $true; WorkDir = $work }
@@ -188,10 +227,10 @@ try {
     }
     foreach ($case in $bad.Keys) {
         $params = $bad[$case]
-        Remove-Item -LiteralPath $log -ErrorAction Ignore
+        Remove-Item -LiteralPath $log, $deleteLog -ErrorAction Ignore
         $threw = $false
         try { $null = & $wrapper @params 2>&1 } catch { $threw = $true }
-        Test-That "bad arguments ($case) throw before Codex starts" ($threw -and -not (Test-Path -LiteralPath $log))
+        Test-That "bad arguments ($case) throw before Codex starts" ($threw -and -not (Test-Path -LiteralPath $log) -and -not (Test-Path -LiteralPath $deleteLog))
     }
     Test-That 'a refused -OutDir left nothing in the checkout' (-not (Test-Path -LiteralPath (Join-Path $repo 'out')))
 } finally {

@@ -7,6 +7,7 @@ using Microsoft.Win32.SafeHandles;
 // stream-json is refused, so a wrapper that stopped asking for the stream fails the checks. Words in the prompt and a
 // few --model values make it act out agy's other outcomes.
 class FakeAgy {
+    static string conversationId;
     [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int which);
     static string Esc(string s) {
         var b = new StringBuilder();
@@ -33,11 +34,11 @@ class FakeAgy {
     }
     // Lines of agy's stream, each ending with a newline as agy's do.
     static string Init(string model) {
-        return "{\"event\":\"init\",\"conversation_id\":\"fake-conv\",\"init\":{\"model\":\"" + Esc(model ?? "") + "\",\"cwd\":\"" +
+        return "{\"event\":\"init\",\"conversation_id\":\"" + conversationId + "\",\"init\":{\"model\":\"" + Esc(model ?? "") + "\",\"cwd\":\"" +
             Esc(Environment.CurrentDirectory) + "\"}}\n";
     }
     static string Step(int index, string state, string type, string more) {
-        return "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"fake-conv\",\"step_index\":" + index + ",\"state\":\"" + state +
+        return "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"" + conversationId + "\",\"step_index\":" + index + ",\"state\":\"" + state +
             "\",\"step_type\":\"" + type + "\"" + more + "}}\n";
     }
     static string Piece(int index, string state, string text) { return Step(index, state, "agent_response", ",\"text_delta\":\"" + Esc(text) + "\""); }
@@ -86,15 +87,36 @@ class FakeAgy {
             }
         }
         var utf8 = new UTF8Encoding(false);
+        var stdout = new StreamWriter(Console.OpenStandardOutput(), utf8); stdout.AutoFlush = true;
+        var stderr = new StreamWriter(Console.OpenStandardError(), utf8); stderr.AutoFlush = true;
+        // clean runs once per conversation, without reading a prompt. The tests supply any leftover files.
+        if (args.Length > 0 && args[0] == "conversations") {
+            File.AppendAllText(Environment.GetEnvironmentVariable("FAKE_AGY_CLEAN_LOG"), string.Join(" ", args) + "\n");
+            Guid id;
+            if (args.Length != 4 || args[1] != "clean" || args[2] != "--yes" || !Guid.TryParseExact(args[3], "D", out id)) return 2;
+            if (args[3] == Environment.GetEnvironmentVariable("FAKE_AGY_FAIL_CLEAN")) {
+                stderr.WriteLine("fake clean failed"); return 1;
+            }
+            stdout.WriteLine("Deleted 1 conversation(s), reclaimed 1 MB."); return 0;
+        }
         int delay;
         if (int.TryParse(Environment.GetEnvironmentVariable("FAKE_AGY_READ_DELAY_MS"), out delay)) Thread.Sleep(delay);
         // Taken before reading: reading to the end also waits for the wrapper to close stdin.
         long reading = Now();
         string input = new StreamReader(Console.OpenStandardInput(), utf8).ReadToEnd();
-        var stdout = new StreamWriter(Console.OpenStandardOutput(), utf8); stdout.AutoFlush = true;
-        var stderr = new StreamWriter(Console.OpenStandardError(), utf8); stderr.AutoFlush = true;
         string model = Arg(args, "--model"), schema = Arg(args, "--json-schema"), format = Arg(args, "--output-format");
         if (format != "stream-json") { stderr.WriteLine("fake agy: only --output-format stream-json is supported, got " + (format ?? "none")); return 2; }
+        string previous = Arg(args, "--conversation");
+        conversationId = Esc(previous ?? Guid.NewGuid().ToString());
+        // BADID and WRONGFOLLOWUP keep init and result in agreement. WRONGRESULT changes only the final id.
+        if (input.Contains("BADID")) conversationId = "--older-than";
+        if (input.Contains("WRONGFOLLOWUP")) conversationId = Guid.NewGuid().ToString();
+        if (previous != null && input.Contains("MISSING")) {
+            string error = "conversation \"" + previous + "\" not found";
+            stderr.WriteLine("error: " + error);
+            stdout.Write(Result("\"conversation_id\":\"" + conversationId + "\",\"status\":\"ERROR\",\"response\":\"\",\"error\":\"" + Esc(error) + "\",\"finished_reason\":\"error\""));
+            return 1;
+        }
 
         // agy's own failures. A bad flag or schema prints nothing on stdout; an unknown model prints only an ERROR result.
         if (model == "usage-error") { stderr.WriteLine("flags provided but not defined: -fake"); return 2; }
@@ -113,7 +135,7 @@ class FakeAgy {
         // that has an "event" key too).
         if (input.Contains("SCALAR")) { stdout.Write("12345"); stderr.WriteLine("something went wrong"); return 1; }
         if (input.Contains("SILENT")) return 0;
-        if (input.Contains("ARRAY")) { stdout.Write("[" + Result("\"status\":\"SUCCESS\",\"conversation_id\":\"fake-conv\",\"response\":\"x\"").TrimEnd('\n') + "]"); return 0; }
+        if (input.Contains("ARRAY")) { stdout.Write("[" + Result("\"status\":\"SUCCESS\",\"conversation_id\":\"" + conversationId + "\",\"response\":\"x\"").TrimEnd('\n') + "]"); return 0; }
         if (input.Contains("LOGONLY")) {
             stdout.Write("{\"event\":\"listening\",\"msg\":\"fake: listening on port 8080\"}\n{\"event\":\"result\",\"msg\":\"fake: no result object\"}\n");
             return 1;
@@ -121,7 +143,11 @@ class FakeAgy {
         // An exhausted quota as agy reports one: an AGY_ERROR line, an ERROR result and exit code 3.
         if (input.Contains("QUOTA")) {
             stderr.WriteLine("AGY_ERROR: {\"short_error\":\"quota exhausted\",\"status\":\"RESOURCE_EXHAUSTED\",\"retryable\":false,\"reason\":\"quota\"}");
-            stdout.Write(Init(model) + Result("\"status\":\"ERROR\",\"conversation_id\":\"fake-conv\",\"response\":\"\",\"error\":\"quota exhausted\",\"finished_reason\":\"error\""));
+            stdout.Write(Init(model) + Result("\"status\":\"ERROR\",\"conversation_id\":\"" + conversationId + "\",\"response\":\"\",\"error\":\"quota exhausted\",\"finished_reason\":\"error\""));
+            return 3;
+        }
+        if (input.Contains("TIMEOUT")) {
+            stdout.Write(Init(model) + Result("\"status\":\"ERROR\",\"conversation_id\":\"" + conversationId + "\",\"response\":\"partial answer\",\"finished_reason\":\"print_timeout\""));
             return 3;
         }
         // CUTOFF: part of an answer over two steps, with another process's log line in between, then an abnormal end
@@ -191,8 +217,9 @@ class FakeAgy {
         }
         string argv = string.Join(",", args.Select(a => "\"" + Esc(a) + "\""));
         string lead = "";
+        if (input.Contains("WRONGRESULT")) conversationId = Guid.NewGuid().ToString();
         if (input.Contains("SPAWNTALK")) { stdout.Write("fake: text with no line end, then "); lead = "\"seq\":9,"; }
-        stdout.Write("{" + lead + "\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"conversation_id\":\"fake-conv\",\"response\":\"" +
+        stdout.Write("{" + lead + "\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"conversation_id\":\"" + conversationId + "\",\"response\":\"" +
             Esc(response) + "\"" + extra + ",\"usage\":{\"input_tokens\":11,\"output_tokens\":22,\"thinking_tokens\":33},\"argv\":[" + argv +
             "],\"cwd\":\"" + Esc(Environment.CurrentDirectory) + "\",\"exe\":\"" + Esc(Assembly.GetEntryAssembly().Location) + "\",\"started\":" +
             started + ",\"reading\":" + reading + "}}\n");

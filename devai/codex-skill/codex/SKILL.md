@@ -40,12 +40,12 @@ the brief stays on disk. Give each brief a file of its own, in the session's scr
 fixed name such as `%TEMP%\codex-brief.md` is overwritten by the next task or by another session. A one-line
 question can go inline as the first argument instead.
 
-The script prints a short report, then Codex's answer. A real run, whose brief asked for two sub-agents to count the
-lines of two files:
+The script prints a short report, then Codex's answer. In this example the brief asked for two sub-agents
+to count the lines of two files.
 
 ```
 codex run: status=SUCCESS exit=0 time=21s access=ReadOnly model=gpt-6.3-astra effort=ultra
-thread: 01a00000-0000-7000-8000-000000000001  (continue with -Resume 01a00000-0000-7000-8000-000000000001)
+session: deleted
 tokens: input=78139 (cached 53845) output=240 reasoning=0
 work: collab_tool_call=4, sub_agent_activity=2
 protect: unchanged (D:\repo)
@@ -53,6 +53,17 @@ saved: C:\Users\...\AppData\Local\Temp\codex-runs\20261216-200612-3fa2c1
 ----- answer -----
 A=37 B=58 DELEGATED=yes
 ```
+
+If you may need a follow-up, **start with `-KeepSession`**. The report then gives the thread id and how to use it:
+
+```
+thread: 01a00000-0000-7000-8000-000000000001  (continue with -Resume 01a00000-0000-7000-8000-000000000001)
+```
+
+By default each successful run, follow-ups included, deletes its session after saving the run files.
+If a run fails, times out, is killed or gives no answer, the script keeps the session and shows
+`delete: -DeleteSession <id>` when it has an id. A cleanup failure adds a `note` and leaves the run's
+status and exit code alone. Each brief in a batch follows these rules separately.
 
 `work` counts what Codex did, apart from its messages and reasoning: `command_execution` (shell commands, with how
 many failed), `file_change`, `collab_tool_call` and `sub_agent_activity` (spawning and waiting for sub-agents),
@@ -79,13 +90,15 @@ week are deleted at the next run, so copy anything worth keeping elsewhere.
 | `-Network` | With `Write`: let sandboxed commands use the network, which is off by default. |
 | `-ProtectRepo` | The user's checkout. The script tells Codex never to write there and reports what changed in it during the run, as far as `HEAD` and `git status` show (files git ignores are not covered). With `Write` it refuses a `-WorkDir` or `-AddDir` that lies inside the checkout or contains it; a read-only run may work in the checkout itself. In either mode it refuses an `-OutDir` inside it. An empty value is an error, so a variable that came out empty cannot drop the check unnoticed. |
 | `-Schema` | JSON schema, inline or a file, with `"type": "object"` at the root. The answer is then that JSON, also saved as `result.json`. |
-| `-Resume` | Continue an earlier run's session with a follow-up brief, using the thread id from its report. One brief only. |
+| `-Resume` | Continue a saved session using the thread id from its report. One brief only. |
+| `-KeepSession` | Keep the session after success. Include it on every round that may need another. |
+| `-DeleteSession <id>[,<id>...]` | Delete saved sessions. Use alone, without a brief or run options. All ids must be UUIDs. One line per id, exit 0 if all were deleted, 3 if any deletion failed. |
 | `-TimeoutMinutes` | Hard limit, default 60. The script then kills Codex's process tree (exit 124); the session stays resumable. |
 | `-Effort` | Default `ultra`; also `max`, `xhigh`, `high`, `medium`, `low`. See the next section. |
 | `-Model` | Default `gpt-6.3-astra`. `codex debug models` prints the catalog. |
 | `-OutDir` | Where to save the run, instead of a new folder under `%TEMP%\codex-runs`. A relative path counts from the PowerShell location. Give each run a new folder: the script first deletes an earlier run's files there (`response.md`, `events.jsonl` and the rest). It never prunes the folder itself. |
 | `-WithMcp` | Keep the MCP servers of the user's Codex config for this run; normally they are turned off. |
-| `-Json` | Print the run's summary as one JSON line instead of the report. |
+| `-Json` | Print the run's summary as one JSON line instead of the report. Both this line and `summary.json` include a boolean `session_deleted`. |
 
 Exit codes: 0 success; 3 failed (Codex exited with an error, the turn failed, it gave no answer, or with `-Schema`
 the answer was not JSON); 124 stopped at `-TimeoutMinutes`; 127 Codex not found. With several briefs, the code
@@ -103,7 +116,7 @@ agent may spawn sub-agents without being asked. So ultra is xhigh plus delegatio
 - `high`: mechanical edits and quick checks; faster and cheaper.
 
 Sub-agents need the session saved: with `--ephemeral`, Codex's first spawn failed with "no rollout found". So the
-script never passes it, and every run appears in the user's Codex session history (`codex resume`).
+script never passes it. Only sessions that survive cleanup remain in the user's history (`codex resume`).
 
 ## Access levels and the sandbox
 
@@ -161,12 +174,13 @@ Set-Content "$task\base.txt" $base
 ```
 
 Variables do not carry over from one tool call to the next, so note the `task=` line and set `$task` again at the top
-of each later block. Write the brief to `$task\brief.md`, then run Codex in a tool call of its own, in the background:
+of each later block. Write the brief to `$task\brief.md`, then run Codex in a tool call of its own, in the background.
+Use `-KeepSession` on the first round when you may want Codex to address review comments, as here.
 
 ```powershell
 $task = '<the task= line>'
 & "$HOME\.claude\skills\codex\scripts\Invoke-Codex.ps1" -WorkDir "$task\wt" -Access Write -ProtectRepo 'D:\repo' `
-    -PromptFile "$task\brief.md" -OutDir "$task\run1" -TimeoutMinutes 90
+    -PromptFile "$task\brief.md" -OutDir "$task\run1" -TimeoutMinutes 90 -KeepSession
 ```
 
 Then collect what Codex did. A plain `git diff` leaves out the files it created, so stage everything and compare
@@ -188,8 +202,10 @@ work. Review:
   someone else who works there (the user, their own Codex session, Gemini). Find out which before going on.
 - Rerun the tests yourself in the worktree; do not take Codex's word that they passed.
 - For a second round, write your review notes as a brief and pass `-Resume <thread>` with the same `-WorkDir`,
-  `-Access Write` and `-ProtectRepo`, and a new `-OutDir` (`$task\run2`). Codex keeps its context, which is cheaper
-  than briefing a new run. Afterwards run the collect block again: the patch then covers both rounds.
+  `-Access Write` and `-ProtectRepo`, and a new `-OutDir` (`$task\run2`). Omit `-KeepSession` on the last round so
+  success deletes the session. Run the collect block again to get a patch covering both rounds.
+- If the task ends without another round, delete the session you kept with
+  `& "$HOME\.claude\skills\codex\scripts\Invoke-Codex.ps1" -DeleteSession <thread>`.
 
 Show the user the patch, and apply it to their checkout only when they say so:
 
@@ -263,7 +279,10 @@ changing files.
 - Tell the user what Codex found or changed, what you confirmed, what you rejected and why. Do not paste its whole
   output unless they ask for it.
 - When the status is not SUCCESS, read the `error`, `stderr`, `note` and `hint` lines, adjust the brief or the
-  options, and retry once. After a timeout, `-Resume` continues where the session stopped.
+  options, and retry once. After a timeout, `-Resume` continues where the session stopped. If the `hint` says
+  the session is missing, it may have been deleted after the run. Start a new run with a full brief.
+- If you give up on a failed run or retry with a new brief instead of resuming, use the report's `delete:`
+  line to remove the session it kept. Otherwise failed runs pile up in the user's history.
 
 ## Privacy
 

@@ -11,6 +11,7 @@ notes (large; search it).
 - Files and accounts
 - Models and effort
 - Print mode: passing the prompt
+- Deleting conversations
 - Output: events and result
 - Exit codes and errors
 - Agent modes in headless runs
@@ -50,9 +51,31 @@ models. The saved default on the test machine is "Gemini 4 Neon (XHigh)", but th
   `Invoke-Agy.ps1` does (UTF-8 in and out; Chinese and symbols such as `✓` survive).
 - An empty positional argument is rejected (`unexpected argument ""`, exit 2). An empty flag value is not:
   `--conversation ''` is accepted.
-- `--conversation <id>` continues a saved conversation (`num_turns` grows). An empty id silently starts a new one,
-  which is why `Invoke-Agy.ps1` refuses an empty `-Conversation`.
+- `--conversation <id>` continues a saved conversation with the same id (`num_turns` grows).
+  An empty id silently starts a new one, which is why `Invoke-Agy.ps1` refuses an empty `-Conversation`.
 - `--disable-slash-commands` stops a prompt that starts with `/` from being run as a command or skill.
+
+## Deleting conversations
+
+agy has no option to run without saving. On Windows, `agy conversations clean --yes <id> [<id>...]` deletes the
+named conversations and their subagents, prints `Deleted N conversation(s), reclaimed X MB.` and exits 0.
+`agy conversations clean --dry-run <id>...` changes nothing and prints
+`Matched N main conversation(s) and M subagent(s) to delete (X MB on disk):`. Other filters include
+`--older-than`, `--min-size` and `--keep-recent`. The script targets one UUID at a time.
+For an unknown id, both `--dry-run` and `--yes` exit 1 with `Error: conversation "<id>" not found`.
+
+Under `~\.gemini\antigravity-cli`, `clean` removes `conversations\<id>.db` but leaves the transcript in
+`brain\<id>` (about 1 MB per run). After a successful clean, the script removes only the named UUID's folder
+directly under `brain`, and only once its database is gone. If the database remains after exit 0, the script
+reports that the conversation is still saved. A new conversation can have a folder before its
+database appears, so never sweep for folders without databases. Subagent transcript folders (20 to 200 KB each)
+also remain. No source of their ids was found, so the script leaves those folders alone.
+The offline tests set `AGY_DATA_DIR` to a temporary folder for the wrapper's transcript cleanup.
+
+With a missing `--conversation <id>`, agy failed in about 2 seconds without calling the model or starting another
+conversation. The wrapper reported `status=ERROR exit=1`, `finished_reason: error` and
+`error: conversation "<id>" not found`. The same error appeared on stderr. Even if the result echoes the id,
+there is nothing to continue or delete. The script suggests starting again with a full brief.
 
 ## Output: events and result
 
@@ -77,7 +100,7 @@ The result object:
 
 | Field | Meaning |
 |---|---|
-| `conversation_id` | Pass to `--conversation` for a follow-up. |
+| `conversation_id` | Pass to `--conversation` for a follow-up if the conversation was kept. |
 | `status` | `SUCCESS` or `ERROR`. |
 | `response` | The text agy wrote in the turn (Markdown, with `file:///` links), every step's run together. With a schema, the JSON as a string, after any such text. |
 | `structured_output` | Present with `--json-schema`: the parsed object. `json_schema` echoes the schema. |
@@ -112,7 +135,8 @@ empty. How `Invoke-Agy.ps1` handles the output:
 - stdout and stderr go to `events.jsonl` and `stderr.txt` as they arrive, readable with `Get-Content` meanwhile.
   `result.json` gets agy's result object as agy wrote it, and `response.md` the answer. The answer and `-Json` are
   taken from agy's text rather than from PowerShell objects, which would turn an answer that is only a date into a
-  date in local time and round long decimals.
+  date in local time and round long decimals. The script adds `conversation_deleted` only to the printed
+  `-Json` object, including the stand-in below.
 - When the stream holds no result (no `result` event whose object has `status` and `conversation_id`, both
   strings), it reports `status=none` with the first stderr lines, and `-Json` prints the stand-in object.
 - When there is no final answer (no result, or one with an empty `response`), the answer is the `text_delta` pieces

@@ -4,8 +4,9 @@
     Runs the OpenAI Codex CLI (codex exec) headless on one or more briefs, then prints a short report and Codex's answer.
 .DESCRIPTION
     When and how to use it: SKILL.md one folder up. Defaults: model gpt-6.3-astra, reasoning effort ultra (xhigh plus
-    automatic sub-agents), read-only sandbox, the user's MCP servers off for the run, and the session kept so that
-    -Resume can continue it. Exit codes: 0 success; 3 Codex failed or gave no usable answer; 124 stopped at
+    automatic sub-agents), read-only sandbox and the user's MCP servers off for the run. Success deletes the session
+    unless -KeepSession is set for a later -Resume. Use -DeleteSession alone to remove saved sessions.
+    Exit codes: 0 success; 3 Codex failed, gave no usable answer or -DeleteSession failed; 124 stopped at
     -TimeoutMinutes; 127 Codex not found. With several briefs, the code furthest from 0. Bad arguments throw before
     Codex starts.
 #>
@@ -20,6 +21,8 @@ param(
     [string]$ProtectRepo,
     [string]$Schema,
     [string]$Resume,
+    [switch]$KeepSession,
+    [string[]]$DeleteSession,
     [ValidateRange(0.05, 480)][double]$TimeoutMinutes = 60,
     [string]$Model = 'gpt-6.3-astra',
     [ValidateSet('low', 'medium', 'high', 'xhigh', 'max', 'ultra')][string]$Effort = 'ultra',
@@ -33,6 +36,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $Utf8 = [Text.UTF8Encoding]::new($false)
 $ExitCodes = @{ SUCCESS = 0; FAILED = 3; TIMEOUT = 124; NOT_FOUND = 127 }
+$Uuid = '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z'
 $TaskKill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
 
 function ConvertTo-Win32Arg([string]$Value) {
@@ -83,6 +87,19 @@ function Hide-Sensitive([string]$Text) {
 function Limit-Text([string]$Text, [int]$Max = 300) {
     $flat = ($Text -replace '\s+', ' ').Trim()
     if ($flat.Length -gt $Max) { $flat.Substring(0, $Max) + ' ...' } else { $flat }
+}
+
+function Remove-CodexSession([string]$Id) {
+    # Only return a diagnostic on failure. Keep the CLI's own output out of the report and -Json.
+    if ($Id -notmatch $Uuid) { return 'Codex gave no valid thread id.' }
+    if (-not $launcher) { return 'Codex not found.' }
+    $deleteArgs = $launcher.Prefix + @('delete', '--force', $Id)
+    try {
+        $output = & $launcher.File @deleteArgs 2>&1
+        if ($LASTEXITCODE) { "codex delete exited $LASTEXITCODE. " + (Limit-Text (Hide-Sensitive ($output -join ' '))) }
+    } catch {
+        Limit-Text (Hide-Sensitive $_.Exception.Message)
+    }
 }
 
 function Get-SafeName([string]$Name) {
@@ -228,16 +245,30 @@ function Complete-Run($Run) {
     }
     if (-not $answer -and -not $Run.TimedOut) { $notes.Add('Codex gave no final answer.') }
     $stderr = @()
+    $missingSession = $false
     if (Test-Path -LiteralPath $Run.Stderr) {
         $stderr = @(Get-Content -LiteralPath $Run.Stderr -Encoding utf8 | Where-Object { $_.Trim() } |
-                ForEach-Object { Limit-Text (Hide-Sensitive $_) } | Select-Object -Unique)
+                ForEach-Object {
+                    # A sub-agent can also report a missing rollout. Check the operation and id on the same full line.
+                    if ($Resume -and $_ -match 'thread/resume' -and $_ -match "no rollout found for thread id $([regex]::Escape($Resume))\b") {
+                        $missingSession = $true
+                    }
+                    Limit-Text (Hide-Sensitive $_)
+                } | Select-Object -Unique)
     }
+    # A resume can fail before thread.started. Use the requested id for recovery only, never for automatic deletion.
+    if ($status -ne 'SUCCESS' -and -not $ev.ThreadId -and $Resume -match $Uuid) { $ev.ThreadId = $Resume }
     $hint = switch ($status) {
         'TIMEOUT' {
             if ($ev.ThreadId) { "Stopped after $TimeoutMinutes min. The session is saved: continue it with -Resume $($ev.ThreadId), or narrow the brief." }
             else { "Stopped after $TimeoutMinutes min before the session started; check stderr, then retry or raise -TimeoutMinutes." }
         }
-        'FAILED' { 'Read the error, stderr and note lines; events.jsonl in the saved folder has every step.' }
+        'FAILED' {
+            if ($missingSession) {
+                $ev.ThreadId = $null
+                'The session may have been deleted after its run. Successful runs delete theirs unless you pass -KeepSession. Start a new run with a full brief.'
+            } else { 'Read the error, stderr and note lines; events.jsonl in the saved folder has every step.' }
+        }
     }
     [pscustomobject][ordered]@{
         name            = $Run.Name
@@ -249,6 +280,7 @@ function Complete-Run($Run) {
         model           = $Model
         effort          = $Effort
         thread_id       = $ev.ThreadId
+        session_deleted = $false
         usage           = $ev.Usage
         work            = $ev.Work
         failed_commands = $ev.FailedCommands
@@ -264,6 +296,10 @@ function Complete-Run($Run) {
     }
 }
 
+function Save-Summary($S) {
+    [IO.File]::WriteAllText((Join-Path $S.out_dir 'summary.json'), ($S | ConvertTo-Json -Depth 10) + "`n", $Utf8)
+}
+
 function Format-Protect($P) {
     if (-not $P) { return }
     if (-not $P.changed) { return "protect: unchanged ($($P.repo))" }
@@ -276,7 +312,11 @@ function Format-Protect($P) {
 
 function Format-Report($S, [switch]$NoProtect) {
     ('codex run: status={0} exit={1} time={2}s access={3} model={4} effort={5}' -f $S.status, $S.exit_code, $S.seconds, $S.access, $S.model, $S.effort)
-    if ($S.thread_id) { "thread: $($S.thread_id)  (continue with -Resume $($S.thread_id))" }
+    if ($S.session_deleted) { 'session: deleted' }
+    elseif ($S.thread_id -match $Uuid) {
+        "thread: $($S.thread_id)  (continue with -Resume $($S.thread_id))"
+        if ($S.status -ne 'SUCCESS' -or -not $KeepSession) { "delete: -DeleteSession $($S.thread_id)" }
+    }
     if ($S.usage) {
         $u = $S.usage
         'tokens: input={0} (cached {1}) output={2} reasoning={3}' -f $u.input_tokens, $u.cached_input_tokens, $u.output_tokens, $u.reasoning_output_tokens
@@ -303,6 +343,24 @@ function Format-Report($S, [switch]$NoProtect) {
 }
 
 # ---- arguments: everything that can be wrong is checked before Codex starts
+if ($PSBoundParameters.ContainsKey('DeleteSession')) {
+    if ($PSBoundParameters.Count -ne 1) { throw 'Use -DeleteSession alone, without a brief or run options.' }
+    $ids = $DeleteSession -split '\s*,\s*'
+    if (-not $ids.Count) { throw '-DeleteSession needs at least one thread id.' }
+    foreach ($id in $ids) {
+        if ($id -notmatch $Uuid) { throw 'Every -DeleteSession id must be a UUID.' }
+    }
+    $launcher = Find-CodexLauncher
+    $code = 0
+    foreach ($id in $ids) {
+        $reason = Remove-CodexSession $id
+        if ($reason) {
+            "$($id): failed. $reason"
+            $code = $ExitCodes.FAILED
+        } else { "$($id): deleted" }
+    }
+    exit $code
+}
 if ($Prompt -and $PromptFile) { throw 'Give either -Prompt or -PromptFile, not both.' }
 if ($PSBoundParameters.ContainsKey('Prompt') -and -not $Prompt.Trim()) { throw '-Prompt is empty.' }
 if (-not $Prompt -and -not $PromptFile) { throw 'Give a brief: -PromptFile <file> (preferred) or an inline -Prompt.' }
@@ -354,7 +412,7 @@ if ($Schema) {
 
 $launcher = Find-CodexLauncher
 if (-not $launcher) {
-    if ($Json) { [ordered]@{ status = 'NOT_FOUND'; exit_code = 127 } | ConvertTo-Json -Compress }
+    if ($Json) { [ordered]@{ status = 'NOT_FOUND'; exit_code = 127; session_deleted = $false } | ConvertTo-Json -Compress }
     else {
         'codex run: status=NOT_FOUND exit=127'
         'hint: install it with `npm install -g @openai/codex`, or set CODEX_EXE to its codex.js or codex.exe.'
@@ -447,7 +505,14 @@ $summaries = @(foreach ($run in $runs) { Complete-Run $run })
 foreach ($s in $summaries) {
     $s.protect = $protect
     if ($mcpLeft) { $s.notes += "MCP servers whose names cannot be turned off from the command line stayed on: $($mcpLeft -join ', ')." }
-    [IO.File]::WriteAllText((Join-Path $s.out_dir 'summary.json'), ($s | ConvertTo-Json -Depth 10) + "`n", $Utf8)
+    # Save a complete run before deleting its session, then record how cleanup went.
+    Save-Summary $s
+    if ($s.status -eq 'SUCCESS' -and -not $KeepSession) {
+        $reason = Remove-CodexSession $s.thread_id
+        if ($reason) { $s.notes += "Session is still saved. $reason" }
+        else { $s.session_deleted = $true }
+        Save-Summary $s
+    }
 }
 $code = @($summaries.exit_code | Sort-Object { [Math]::Abs($_) } -Descending)[0]
 if ($Json) {

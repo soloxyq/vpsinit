@@ -1002,7 +1002,7 @@ function Invoke-XqMihomoApi {
     }
     $relPath = if ($Path.StartsWith('/')) { $Path } else { "/$Path" }
     $bodyJson = if ($null -ne $BodyObject) { ConvertTo-Json -InputObject $BodyObject -Depth 6 -Compress } else { $null }
-    $bodyBytes = if ($null -ne $bodyJson) { [Text.Encoding]::UTF8.GetBytes($bodyJson) } else { [byte[]]::new(0) }
+    $bodyBytes = [Text.Encoding]::UTF8.GetBytes([string]$bodyJson)
 
     if ($Controller.Transport -eq "Pipe") {
         $cts = [System.Threading.CancellationTokenSource]::new($TimeoutMs)
@@ -1539,6 +1539,8 @@ if ($env:XQ_WINTUN_ACTIVE -eq "1") {
         $global:XqWinTunOrigPromptSb = $promptCmd.ScriptBlock
         function global:prompt {
             $lastOk = $?
+            # 先保存 $?，再关闭继承的严格模式，允许首次运行外部命令前读取 LASTEXITCODE。
+            Set-StrictMode -Off
             $lastCode = $global:LASTEXITCODE
             $global:NVS_ORIGINAL_LASTEXECUTIONSTATUS = $lastOk
             $esc = [char]27
@@ -1898,6 +1900,8 @@ function Invoke-XqRouteSubcommand {
 }
 
 function xq_wintun {
+    # 仅在命令及其子作用域关闭严格模式，避免调用方的设置使策略组检查失效。
+    Set-StrictMode -Off
     # 原生 $args 解析，确保 xq_wintun run/start 后的子命令 -flag 不被 PowerShell 误拦截
     $Action = if ($args.Count -ge 1) { ([string]$args[0]).ToLowerInvariant() } else { "status" }
     if ($Action -notin @("status", "on", "off", "ui", "tray", "route", "shell", "run", "start")) {
@@ -2502,6 +2506,8 @@ function xq_wintun {
 
 Register-ArgumentCompleter -CommandName 'xq_wintun' -Native:$false -ScriptBlock {
     param([string]$wordToComplete = '', $commandAst, $cursorPosition)
+    # 补全由 PowerShell 单独调用，关闭继承的严格模式以容许路由字段缺省。
+    Set-StrictMode -Off
     $elements = @($commandAst.CommandElements)
     $tokens = @()
     for ($i = 1; $i -lt $elements.Count; $i++) {

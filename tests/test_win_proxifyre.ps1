@@ -1369,7 +1369,7 @@ class Probe {
         $httpPs = [powershell]::Create().AddScript({
             param($Listener, $ExpectedSecret, $State)
             try {
-                for ($n = 0; $n -lt 17; $n++) {
+                for ($n = 0; $n -lt 21; $n++) {
                     $cli = $Listener.AcceptTcpClient()
                     try {
                         $ns = $cli.GetStream()
@@ -1443,6 +1443,7 @@ class Probe {
         $httpAsync = $httpPs.BeginInvoke()
         $savedHttpProxy = $env:HTTP_PROXY
         $savedDefaultProxy = [System.Net.Http.HttpClient]::DefaultProxy
+        $savedActive = $env:XQ_WINTUN_ACTIVE
         try {
             $env:HTTP_PROXY = 'http://127.0.0.1:1'
             [System.Net.Http.HttpClient]::DefaultProxy = [System.Net.WebProxy]::new('http://127.0.0.1:1', $false)
@@ -1484,12 +1485,25 @@ class Probe {
             if ($pingProvOut -notmatch '\[OK\].*dmit.*160 ms') {
                 throw "route ping provider node failed: $pingProvOut"
             }
-            # 8. route ping default (3 calls -> top-level group still uses /proxies/{urlenc}/delay -> total 17 calls)
+            # 8. route ping default (3 calls -> top-level group still uses /proxies/{urlenc}/delay)
             $pingTopOut = xq_wintun route ping default 6>&1 | Out-String
             if ($pingTopOut -notmatch '\[OK\].*default.*46 ms') {
                 throw "route ping top-level proxy failed: $pingTopOut"
             }
-            # 9. route alias (pure local, no API call)
+            # 9. Bare route defaults to list even with no subcommand arguments (2 calls each -> total 21).
+            $env:XQ_WINTUN_ACTIVE = $null
+            $listDefaultOut = xq_wintun route 6>&1 | Out-String
+            & {
+                Set-StrictMode -Version Latest
+                . (Join-Path $scripts 'xq_wintun.ps1')
+                $strictListOut = xq_wintun route 6>&1 | Out-String
+                if ($listDefaultOut -notmatch '88ms' -or $strictListOut -cne $listDefaultOut) {
+                    throw "Strict mode changed xq_wintun route output: $strictListOut"
+                }
+                $strictError = try { $null.Missing; '' } catch { $_.FullyQualifiedErrorId }
+                if ($strictError -ne 'PropertyNotFoundStrict') { throw 'xq_wintun disabled strict mode in the caller' }
+            }
+            # 10. route alias (pure local, no API call)
             $aliasOut = xq_wintun route alias us claude-us -Region SG 6>&1 | Out-String
             $reloadedCfg = Get-XqRoutesConfig
             $renamed = @($reloadedCfg.routes | Where-Object { $_.port -eq 17001 }) | Select-Object -First 1
@@ -1498,6 +1512,7 @@ class Probe {
             }
             if ($httpState.Error) { throw "Mock HTTP server error: $($httpState.Error)" }
         } finally {
+            $env:XQ_WINTUN_ACTIVE = $savedActive
             $env:HTTP_PROXY = $savedHttpProxy
             [System.Net.Http.HttpClient]::DefaultProxy = $savedDefaultProxy
             try { $tcpSrv.Stop() } catch {}
@@ -1533,7 +1548,7 @@ class Probe {
             $pipeSrv = [powershell]::Create().AddScript({
                 param($PipeName, $ExpectedSecret, $State)
                 try {
-                    for ($n = 0; $n -lt 3; $n++) {
+                    for ($n = 0; $n -lt 5; $n++) {
                         $srv = [System.IO.Pipes.NamedPipeServerStream]::new($PipeName, [System.IO.Pipes.PipeDirection]::InOut, 1)
                         try {
                             $srv.WaitForConnection()
@@ -1595,6 +1610,16 @@ class Probe {
                 $pipePingOut = xq_wintun route ping all 6>&1 | Out-String
                 if ($pipePingOut -notmatch 'JP-VLESS\+Reality' -or $pipePingOut -notmatch '51' -or $pipePingOut -match '\[X\]') {
                     throw "PowerShell Named Pipe route ping all failed (VoidTaskResult leak?): $pipePingOut"
+                }
+                # Call the API directly so the command's strict mode setting cannot mask a bodyless GET failure.
+                $groupPath = '/proxies/' + [Uri]::EscapeDataString('美国出口')
+                $group = Invoke-XqMihomoApi -Method GET -Path $groupPath
+                & {
+                    Set-StrictMode -Version Latest
+                    $strictGroup = Invoke-XqMihomoApi -Method GET -Path $groupPath
+                    if ($group.now -cne 'dmit' -or (ConvertTo-Json $strictGroup -Compress) -cne (ConvertTo-Json $group -Compress)) {
+                        throw 'Strict mode changed the Named Pipe GET response'
+                    }
                 }
             } finally {
                 $null = $pipeAsync.AsyncWaitHandle.WaitOne(3000)
@@ -1683,8 +1708,17 @@ class Probe {
                         throw "Karing should ignore unrelated Mihomo group: $out"
                     }
                     $entered.Clear()
-                    $probedPorts.Clear()
                     $listenerName = 'mihomo'
+                    & {
+                        # -US defers reading routes.json to the optional lookup. A missing controller must not hide REJECT.
+                        function Get-Content { '{"routes":[{"name":"us","port":17001,"mode":"mihomo","group":"美国出口"}]}' }
+                        Set-StrictMode -Version Latest
+                        $out = xq_wintun shell -US 6>&1 | Out-String
+                        if ($out -notmatch '\[X\].*美国出口.*REJECT' -or $entered.Count -or $script:XqTrayShellCompleted) {
+                            throw "Strict mode bypassed the unselected group check in shell: $out"
+                        }
+                    }
+                    $probedPorts.Clear()
                     $mainTarget = [pscustomobject]@{ Mode = 'default'; Host = '127.0.0.1'; Port = 4066; Group = '' }
                     Set-StrictMode -Version Latest
                     $noSlotCfg = [pscustomobject]@{ routes = @() }

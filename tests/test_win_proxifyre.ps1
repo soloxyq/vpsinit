@@ -2148,6 +2148,7 @@ class Probe {
                 $tplPath = Join-Path $PSScriptRoot '..\WIKI\WIN_PROXIFYRE\mihomo\mihomo-profile.template.yaml'
                 $tplSection = ''
                 $tplGroups = @()
+                $tplFirstRule = $null
                 $tplMatch = @()
                 $tplListeners = @()
                 $tplListener = $null
@@ -2155,8 +2156,16 @@ class Probe {
                     if ($tplLine -match '^([\w-]+):') { $tplSection = $Matches[1]; continue }
                     if ($tplSection -ceq 'proxy-groups' -and $tplLine -cmatch '^  -\s+name:\s*(.+)$') {
                         $tplGroups += ConvertFrom-XqYamlScalar $Matches[1]
-                    } elseif ($tplSection -ceq 'rules' -and $tplLine -match '^\s+-\s+(.+)$') {
+                    } elseif ($tplSection -ceq 'rules' -and $tplLine -match '^\s+-\s(.*)$') {
+                        $tplFirstRule ??= $Matches[1]
                         $tplRule = ConvertFrom-XqYamlScalar $Matches[1]
+                        # Check each condition separately so a sibling's no-resolve cannot mask a missing flag.
+                        foreach ($tplCondition in $tplRule -split '[()]') {
+                            if ($tplCondition -match '^\s*(IP-CIDR6?|IP-ASN|GEOIP|IP-SUFFIX)\s*,' -and
+                                $tplCondition -cnotmatch ',\s*no-resolve\s*(,|$)') {
+                                throw "Missing no-resolve in profile condition: $tplCondition"
+                            }
+                        }
                         if ($tplRule -cmatch '^MATCH,\s*(.+)$') { $tplMatch += ConvertFrom-XqYamlScalar $Matches[1] }
                     } elseif ($tplSection -ceq 'listeners') {
                         # Only a commented list item can take its fields from comments.
@@ -2176,6 +2185,9 @@ class Probe {
                             $tplListener[$tplKey] = ConvertFrom-XqYamlScalar $Matches[2]
                         }
                     }
+                }
+                if ($tplFirstRule -cne 'AND,((NOT,((SRC-IP-CIDR,127.0.0.0/8))),(NOT,((SRC-IP-CIDR,::1/128))),(OR,((IP-CIDR,127.0.0.0/8,no-resolve),(IP-CIDR,0.0.0.0/8,no-resolve),(IP-CIDR6,::1/128,no-resolve),(IP-CIDR6,::/128,no-resolve),(IP-CIDR6,::ffff:127.0.0.0/104,no-resolve),(DOMAIN,localhost),(DOMAIN-SUFFIX,localhost)))),REJECT') {
+                    throw "Unexpected first profile rule: $tplFirstRule"
                 }
                 $tplBound = @{}
                 foreach ($tplListener in $tplListeners) {

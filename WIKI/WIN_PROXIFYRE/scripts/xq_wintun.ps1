@@ -1200,7 +1200,9 @@ function Get-XqRouteNode {
     try {
         if ($null -eq $RoutesConfig) { $RoutesConfig = Get-XqRoutesConfig }
         if ($primary) {
-            $group = '默认总代理'
+            # 3066 和 4066 与 us 槽位 (17001) 绑定同一个策略组。
+            $usRoute = $RoutesConfig.routes | Where-Object { $_.port -eq 17001 -and $_.mode -eq 'mihomo' } | Select-Object -First 1
+            $group = if ($usRoute -and $usRoute.group) { $usRoute.group } else { '美国出口' }
         } elseif ($Target.Mode -eq 'inherited') {
             # 别名和分组可在会话运行期间更改，以实际端口查询。
             $entry = $RoutesConfig.routes | Where-Object { $_.port -eq $Target.Port } | Select-Object -First 1

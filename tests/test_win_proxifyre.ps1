@@ -1399,14 +1399,14 @@ class Probe {
                         $parts = (($headText -split "`r`n")[0]) -split ' '
                         $meth = $parts[0]; $path = $parts[1]
                         $usGrpEnc = [Uri]::EscapeDataString('美国出口')
-                        $defEnc   = [Uri]::EscapeDataString('默认总代理')
+                        $defEnc   = [Uri]::EscapeDataString('default')
                         if ($headText -notmatch ("(?i)Authorization:\s*Bearer\s+" + [regex]::Escape($ExpectedSecret))) {
                             $resp = "HTTP/1.1 401 Unauthorized`r`nConnection: close`r`n`r`n{`"message`":`"unauthorized`"}"
                         } elseif ($meth -eq 'GET' -and $path -eq '/proxies') {
-                            $json = '{"proxies":{"美国出口":{"name":"美国出口","type":"Selector","now":"' + $State.Selected + '","all":["默认总代理","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]},"默认总代理":{"name":"默认总代理","type":"Selector","now":"dmit","history":[{"delay":46}]},"JP-VLESS+Reality":{"name":"JP-VLESS+Reality","type":"Vless","history":[{"delay":55}]}}}'
+                            $json = '{"proxies":{"美国出口":{"name":"美国出口","type":"Selector","now":"' + $State.Selected + '","all":["default","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]},"default":{"name":"default","type":"Selector","now":"dmit","history":[{"delay":46}]},"JP-VLESS+Reality":{"name":"JP-VLESS+Reality","type":"Vless","history":[{"delay":55}]}}}'
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n$json"
                         } elseif ($meth -eq 'GET' -and $path -eq "/proxies/$usGrpEnc") {
-                            $json = '{"name":"美国出口","type":"Selector","now":"' + $State.Selected + '","all":["默认总代理","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]}'
+                            $json = '{"name":"美国出口","type":"Selector","now":"' + $State.Selected + '","all":["default","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]}'
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n$json"
                         } elseif ($meth -eq 'PUT' -and $path -eq "/proxies/$usGrpEnc") {
                             $State.LastPutBody = $bodyText
@@ -1484,9 +1484,9 @@ class Probe {
             if ($pingProvOut -notmatch '\[OK\].*dmit.*160 ms') {
                 throw "route ping provider node failed: $pingProvOut"
             }
-            # 8. route ping 默认总代理 (3 calls -> top-level group still uses /proxies/{urlenc}/delay -> total 17 calls)
-            $pingTopOut = xq_wintun route ping 默认总代理 6>&1 | Out-String
-            if ($pingTopOut -notmatch '\[OK\].*默认总代理.*46 ms') {
+            # 8. route ping default (3 calls -> top-level group still uses /proxies/{urlenc}/delay -> total 17 calls)
+            $pingTopOut = xq_wintun route ping default 6>&1 | Out-String
+            if ($pingTopOut -notmatch '\[OK\].*default.*46 ms') {
                 throw "route ping top-level proxy failed: $pingTopOut"
             }
             # 9. route alias (pure local, no API call)
@@ -1656,7 +1656,10 @@ class Probe {
                 function Invoke-XqMihomoApi { $null }
                 & {
                     function Resolve-XqMihomoController { 'stub' }
-                    function Invoke-XqMihomoApi { param($Path) [pscustomobject]@{ now = 'REJECT' } }
+                    # The main exits 3066 and 4066 share the us slot's group. Only that group is unselected here,
+                    # so a lookup of any other group name would let the session start.
+                    $usGroupPath = '/proxies/' + [Uri]::EscapeDataString('美国出口')
+                    function Invoke-XqMihomoApi { param($Path) [pscustomobject]@{ now = if ($Path -ceq $usGroupPath) { 'REJECT' } else { 'dmit' } } }
                     function Get-NetTCPConnection { [pscustomobject]@{ LocalAddress = '127.0.0.1'; OwningProcess = 456 } }
                     function Get-Process { [pscustomobject]@{ ProcessName = $listenerName } }
                     $script:XqTrayShellCompleted = $false
@@ -1669,8 +1672,8 @@ class Probe {
                         if ($verb -ne 'shell') { $cmdArgs += 'pwsh.exe' }
                         foreach ($listenerName in 'verge-mihomo','verge-mihomo-alpha') {
                             $out = xq_wintun @cmdArgs 6>&1 | Out-String
-                            if ($out -notmatch '\[X\].*默认总代理.*REJECT' -or $entered.Count -or $script:XqTrayShellCompleted) {
-                                throw "Main $verb should reject the unselected default group for $listenerName ($out)"
+                            if ($out -notmatch '\[X\].*美国出口.*REJECT' -or $entered.Count -or $script:XqTrayShellCompleted) {
+                                throw "Main $verb should reject the unselected us group for $listenerName ($out)"
                             }
                         }
                     }
@@ -1681,6 +1684,21 @@ class Probe {
                     }
                     $entered.Clear()
                     $probedPorts.Clear()
+                    $listenerName = 'mihomo'
+                    $mainTarget = [pscustomobject]@{ Mode = 'default'; Host = '127.0.0.1'; Port = 4066; Group = '' }
+                    Set-StrictMode -Version Latest
+                    $noSlotCfg = [pscustomobject]@{ routes = @() }
+                    $fallbackErr = try { $null = Get-XqRouteNode -Target $mainTarget -RoutesConfig $noSlotCfg; '' } catch { $_.Exception.Message }
+                    if ($fallbackErr -notmatch '美国出口.*REJECT') { throw "Main exit should fall back to 美国出口 without slot 17001: '$fallbackErr'" }
+
+                    # The main exits follow the group configured for slot 17001, whatever it is named.
+                    $usGroupPath = '/proxies/my-us'
+                    $customCfg = [pscustomobject]@{ routes = @(
+                        [pscustomobject]@{ name = 'us'; port = 17002; mode = 'mihomo'; group = 'other' }
+                        [pscustomobject]@{ name = 'work'; port = 17001; mode = 'mihomo'; group = 'my-us' }
+                    ) }
+                    $customErr = try { $null = Get-XqRouteNode -Target $mainTarget -RoutesConfig $customCfg; '' } catch { $_.Exception.Message }
+                    if ($customErr -notmatch 'my-us.*REJECT') { throw "Main exit should check the group of slot 17001: '$customErr'" }
                     Write-Output 'PASS reject unselected Mihomo routes in shell/run/start'
                 }
                 # Direct call using test route alias 'claude-us' (port 17001, default region SG)
@@ -2019,6 +2037,57 @@ class Probe {
                 $verifySrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\WIKI\WIN_PROXIFYRE\scripts\verify.ps1'), [Text.UTF8Encoding]::new($false))
                 if ($verifySrc -notmatch 'xq-tun-run\(\?:-\\d\+\)\?\\\.exe' -or $verifySrc -notmatch 'Get-NetAdapter' -or $verifySrc -notmatch 'visitedPids') {
                     throw 'verify.ps1 must guard slot launchers, prevent PID loops, and filter virtual adapters for gateway'
+                }
+
+                # Profile template: the rule group is named default, every listener names a group that exists, and
+                # the reserved main exits 3066/4066 (commented out) use the same group as the us slot on 17001.
+                $tplPath = Join-Path $PSScriptRoot '..\WIKI\WIN_PROXIFYRE\mihomo\mihomo-profile.template.yaml'
+                $tplSection = ''
+                $tplGroups = @()
+                $tplMatch = @()
+                $tplListeners = @()
+                $tplListener = $null
+                foreach ($tplLine in [IO.File]::ReadAllLines($tplPath)) {
+                    if ($tplLine -match '^([\w-]+):') { $tplSection = $Matches[1]; continue }
+                    if ($tplSection -ceq 'proxy-groups' -and $tplLine -cmatch '^  -\s+name:\s*(.+)$') {
+                        $tplGroups += ConvertFrom-XqYamlScalar $Matches[1]
+                    } elseif ($tplSection -ceq 'rules' -and $tplLine -match '^\s+-\s+(.+)$') {
+                        $tplRule = ConvertFrom-XqYamlScalar $Matches[1]
+                        if ($tplRule -cmatch '^MATCH,\s*(.+)$') { $tplMatch += ConvertFrom-XqYamlScalar $Matches[1] }
+                    } elseif ($tplSection -ceq 'listeners') {
+                        # Only a commented list item can take its fields from comments.
+                        $tplComment = $tplLine -match '^\s*#'
+                        $tplEntry = $tplLine -replace '^\s*#?\s*', ''
+                        if ($tplEntry -match '^-\s+(.+)$') {
+                            $tplReserved = $tplComment
+                            $tplListener = @{}
+                            $tplListeners += $tplListener
+                            $tplEntry = $Matches[1]
+                        }
+                        if ($null -eq $tplListener -or ($tplComment -and !$tplReserved)) { continue }
+                        if ($tplEntry -cmatch '^(proxy|port|listen|type):\s*(.*)$') {
+                            $tplKey = $Matches[1]
+                            if ($tplReserved -and !$tplComment) { throw "Active field in commented listener: $tplEntry in $($tplListener | ConvertTo-Json -Compress)" }
+                            if ($tplListener.ContainsKey($tplKey)) { throw "Duplicate listener field: $tplEntry in $($tplListener | ConvertTo-Json -Compress)" }
+                            $tplListener[$tplKey] = ConvertFrom-XqYamlScalar $Matches[2]
+                        }
+                    }
+                }
+                $tplBound = @{}
+                foreach ($tplListener in $tplListeners) {
+                    if ($tplListener.port -notmatch '^\d+$' -or $tplBound.ContainsKey($tplListener.port) -or $tplListener.proxy -cnotin $tplGroups) {
+                        throw "Invalid or duplicate listener: $($tplListener | ConvertTo-Json -Compress) groups=$($tplGroups -join ',')"
+                    }
+                    $tplBound[$tplListener.port] = $tplListener
+                }
+                $tplLocal = $tplBound['3066']
+                $tplLan = $tplBound['4066']
+                $tplUs = $tplBound['17001'].proxy
+                if ($tplGroups -cnotcontains 'default' -or $tplMatch.Count -ne 1 -or $tplMatch[0] -cne 'default' -or
+                    $tplBound.Count -ne 9 -or $tplUs -cne '美国出口' -or
+                    $tplLocal.type -cne 'mixed' -or $tplLocal.listen -cne '127.0.0.1' -or $tplLocal.proxy -cne $tplUs -or
+                    $tplLan.type -cne 'mixed' -or $tplLan.listen -cne '0.0.0.0' -or $tplLan.proxy -cne $tplUs) {
+                    throw "Profile template mismatch: groups=$($tplGroups -join ',') match=$tplMatch listeners=$($tplListeners | ConvertTo-Json -Compress)"
                 }
 
                 # YAML scalar & controller normalization: empty secret newline must NOT swallow next line

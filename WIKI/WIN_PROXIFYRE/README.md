@@ -33,7 +33,7 @@ xq_wintun shell / run  ──▶ xq-tun-run.exe (默认) 或 routes\xq-tun-run-<
 | [scripts/xq-tun-tray.cs](scripts/xq-tun-tray.cs) | 右下角状态托盘与现代化配置窗口（跟随 Win11 系统深浅色与高 DPI），提供「概览与上游」「代理程序」「排除列表」「高级 JSON」「多路路由」五页导航（`Ctrl+1~5`），支持公网出口 IP 与国家探测、进程/文件/文件夹选择与拖放、经 Clash Verge Named Pipe / HTTP API 免 UAC 热切换槽位节点与测速、托盘右键多路快捷入口、配置待重载检测、窗口内启停重载服务及服务意外停摆留驻告警 |
 | [scripts/install.ps1](scripts/install.ps1) | `-Check` 只读预检（占用检查同时覆盖 `routes\xq-tun-run-*.exe`）。正式运行下载并核对两份固定版本 MSI 的字节长度、SHA-256 及 WinpkFilter 签名，先在临时暂存目录完成编译，再校验并执行 [install-admin.ps1](scripts/install-admin.ps1) 的内存快照（提权上下文内将 MSI 复制到 `$env:ProgramFiles` 管理员独占暂存目录并二次复验长度/SHA-256/数字签名后才交给 `msiexec`）；仅在提权安装成功后才原子提交替换启动壳、槽位副本、托盘与 `xq_wintun.ps1`，取消 UAC 或失败时不留半升级状态。重装默认保留配置 |
 | [scripts/xq_wintun.ps1](scripts/xq_wintun.ps1) | 日常控制函数 `xq_wintun`（PowerShell 7.3+，内置动态 `Tab` 参数自动补全），支持 `on` / `off`（仅开关 `ProxiFyreService` 与托盘，不强关常驻 Clash Verge）、`status [-Verify]`（含配置未重载检测、多路路由摘要与普通权限端到端公网出口比对自检）、`ui`、`route [list\|nodes\|set\|ping\|alias\|default\|refresh\|sync-pf]`（提权同步改用 `-EncodedCommand` 零 `.ps1` 落盘 `%TEMP%` 并锚定双 SHA-256 哈希）、`shell [-Route <别名> \| -Port <端口>] [-US/-SG/-JP/-HK/-DE/-UK/-KR/-NoRegion] [-NoEnv]`、`run`、`start` |
-| [mihomo/mihomo-profile.template.yaml](mihomo/mihomo-profile.template.yaml) | Clash Verge Rev（Mihomo Meta 内核）多端口路由脱敏配置模板：默认 `log-level: warning`、`lan-allowed-ips` 限缩可信网段、`rules` 前两条拦截非回环来源访问回环、私网及链路本地地址、内置 `proxy-providers` 订阅拉取（`proxy: DIRECT` 防冷启动自锁与 `support-x25519mlkem768` 后量子兼容）、中文策略组（`默认总代理`/`美国出口`..`韩国出口`，所有组首位固定 `REJECT` 防静默回落直连）及 `0.0.0.0:17001..17007`（本机与局域网/WSL 均可访问）混合监听端口，并预留接管 `3066`（仅本机全局）/`4066`（局域网全局）的注释配置段 |
+| [mihomo/mihomo-profile.template.yaml](mihomo/mihomo-profile.template.yaml) | Clash Verge Rev（Mihomo Meta 内核）多端口路由脱敏配置模板：默认 `log-level: warning`、`lan-allowed-ips` 限缩可信网段、`rules` 前两条拦截非回环来源访问回环、私网及链路本地地址、内置 `proxy-providers` 订阅拉取（`proxy: DIRECT` 防冷启动自锁与 `support-x25519mlkem768` 后量子兼容）、策略组（规则分流用的 `default` 与 `美国出口`..`韩国出口`，所有组首位固定 `REJECT` 防静默回落直连）及 `0.0.0.0:17001..17007`（本机与局域网/WSL 均可访问）混合监听端口，并预留接管 `3066`（仅本机全局）/`4066`（局域网全局）的注释配置段，这两个端口与 `17001` 同走 `美国出口` |
 | [scripts/verify.ps1](scripts/verify.ps1) | 6 项真机对照验收脚本：强制拦截运行在主启动壳或任意槽位启动壳（`xq-tun-run-*.exe`）进程树内的误跑；过滤 WSL/Hyper-V 虚拟网卡选物理默认网关；强制校验单行合法 IPv4 响应防异常假阳性；只读对比普通进程与 `-NoEnv` 代理会话的裸 TCP、裸 UDP STUN、公网 IPv6 阻断、`bypassLan` 及三级子进程树继承；公网 IP 自动脱敏显示 |
 | [scripts/uninstall.ps1](scripts/uninstall.ps1) | 一键卸载与回退：提权经 `-EncodedCommand` 零 `.ps1` 落盘 `%TEMP%`，关键步骤不再吞错（存在失败项时报错退出非 0，不误报成功）；停止服务、托盘及槽位启动壳、卸载 `ProxiFyre` MSI、清理本地编译产物，**默认保留 `$env:ProgramFiles\ProxiFyre` 下的配置、备份、日志与 `%LOCALAPPDATA%\xq-wintun\routes.json`**（加 `-PurgeConfig` 才一并清除）；加 `-RemoveDriver` 一并卸载 `Windows Packet Filter`，加 `-RestoreProxifier` 恢复启动 `ProxifierDrv` |
 | [scripts/setup-elevation.ps1](scripts/setup-elevation.ps1) | 安装与卸载共用的提权辅助脚本，需与两者放在同一目录。通过一次性本机命名管道回传错误，管道允许调用者和本机管理员访问，托盘和 `route sync-pf` 使用退出码 |
@@ -173,13 +173,14 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
 当需要**同时开启多个终端/工具窗口，各自走不同国家或节点出口**（且随时热切换节点而不重启 `ProxiFyreService`、不弹 UAC）时，可使用多路路由模块：
 
 - **工作原理（预留槽位池 + 零 UAC 热切换）**：
-  - 在 Clash Verge Rev 中导入[多路模板](mihomo/mihomo-profile.template.yaml)，替换订阅地址和域名。**首次使用先给 `默认总代理` 和需要的国家组选择节点**。八个手选组都以 `REJECT` 兜底。订阅为空或节点失效时，请重新选择节点。`3066`、`4066` 和 `7897` 的 `MATCH` 都依赖 `默认总代理`，显式 `DIRECT` 分流规则仍生效。
+  - 在 Clash Verge Rev 中导入[多路模板](mihomo/mihomo-profile.template.yaml)，替换订阅地址和域名。**首次使用先给要用的组选择节点：`7897` 用 `default`，主出口 `3066`、`4066` 和 `17001` 用 `美国出口`，其他槽位用各自的国家组**。八个手选组都以 `REJECT` 兜底。订阅为空或节点失效时，请重新选择节点。`7897` 上优先分流的 Claude / Anthropic、相关第三方服务、NTP、对应 IP 段和 ASN，以及末尾的 `MATCH`，都依赖 `default`。订阅与内网直连规则，以及未命中上述规则的国内直连规则仍生效。`3066` 和 `4066` 不分流，与 `17001` 同走 `美国出口`。
   - 国家组对应 `17001..17007`，另有 `v2rayN` 本地混合端口 `127.0.0.1:16880`。局域网端口保持免认证，按实际可信网段配置 `lan-allowed-ips`。非回环来源经 `7897` 访问本机回环、私网和链路本地目标会被拒绝，这也适用于 WSL 客户端。本机回环来源继续按原有规则分流。
   - `7897` 的前两条规则需要解析域名，以拦截解析到受限地址的目标。若宿主 DNS 把公网域名错误指向回环或私网地址，来自 WSL 和局域网的请求也会被拒绝。已启用 `4066` 时，可为需要全代理的客户端选择该入口。访问内网服务请在客户端设置直连。
   - `routes.json` 只写 `controller` 时沿用默认槽位，也可附带 `defaultRoute`。`route default` 保留精简格式，修改别名会写出完整槽位。显式 `routes` 必须为非空数组。
-  - `shell`、`run`、`start` 在确认所用策略组处于 `REJECT`、`REJECT-DROP` 或 `COMPATIBLE` 时拒绝启动。继承槽位按端口查询。主出口仅在 `127.0.0.1:3066` 或 `127.0.0.1:4066` 由 Mihomo 监听时检查 `默认总代理`，避免影响 Karing。无法确认归属或控制器不可用时，只能检查上游握手。
+  - `shell`、`run`、`start` 在确认所用策略组处于 `REJECT`、`REJECT-DROP` 或 `COMPATIBLE` 时拒绝启动。继承槽位按端口查询。主出口仅在 `127.0.0.1:3066` 或 `127.0.0.1:4066` 由 Mihomo 监听时检查 us 槽位（`17001`）所绑定的策略组（默认 `美国出口`），避免影响 Karing。无法确认归属或控制器不可用时，只能检查上游握手。
   - 执行一次 `xq_wintun route sync-pf`（仅此次需要 1 次 UAC）后，`ProxiFyre` 的 `app-config.json` 保留原 `proxies[0]`（默认 `127.0.0.1:3066` 及用户自加程序如 `ms-teams.exe`）不变，同时在其后一次性追加 8 条独立槽位规则，每条规则绑定各自的驻留启动壳副本 `%LOCALAPPDATA%\xq-wintun\routes\xq-tun-run-<port>.exe`，并在 `excludes` 中自动补齐 `verge-mihomo.exe`、`verge-mihomo-alpha.exe`、`mihomo.exe`、`clash-verge.exe` 防止环路。
-  - 路由别名、默认地区等元数据保存在普通用户可写的 `%LOCALAPPDATA%\xq-wintun\routes.json`。此后**切换槽位节点、并发测速、刷新订阅、改别名与默认地区全部经 Clash Verge 本地 Named Pipe（或标准 Clash HTTP API）毫秒级生效，零 UAC、零服务重启**；同一槽位内新建连接立刻切换至新出口。
+  - 节点源 `my-sub` 使用 `interval: 0`，已有可用缓存时仅手动刷新。首次使用或缺少可用缓存时，内核仍可能下载节点。订阅有变动时，在 Clash Verge 的「代理」页刷新「代理提供者」中的 `my-sub`，或执行 `xq_wintun route refresh` 刷新全部 HTTP 节点源。节点健康检查保留按需模式（`lazy: true`），间隔为 30 分钟（`1800` 秒）。
+  - 路由别名、默认地区等元数据保存在 `%LOCALAPPDATA%\xq-wintun\routes.json`。切换节点、测速和刷新订阅通过本机 Mihomo 控制接口完成，无需 UAC 或重启服务。切换节点后，同一槽位的新连接使用新出口。
   - **生命周期边界**：`xq_wintun on` / `off` 仅启停 `ProxiFyreService` 与状态托盘，不会强关常驻的 Clash Verge Rev 客户端。
 
 1. **导入多端口模板到 Clash Verge Rev**：
@@ -193,7 +194,7 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
    xq_wintun route list                    # 查看全部 8 个槽位、中文分组、当前节点、延迟与 PF 同步状态
    xq_wintun route nodes [关键词]          # 列出 Mihomo 可选上游节点（含协议类型与历史延迟）
    xq_wintun route ping all                # 并发测速全部节点并按延迟排序（也支持 route ping <节点|别名>）
-   xq_wintun route set us SG-VLESS         # 模糊/精确匹配节点名，免 UAC 秒切 us 槽位出口
+   xq_wintun route set us SG-VLESS         # 模糊/精确匹配节点名，免 UAC 秒切 us 槽位出口（已启用的 3066/4066 与 us 同组，出口随之切换）
    xq_wintun route alias kr kr-work -Region US   # 免 UAC 重命名槽位别名并设默认地区
    xq_wintun route default us              # 免 UAC 指定无参 xq_wintun shell 默认走 us 槽位及其默认地区（none 可恢复主出口 3066）
    xq_wintun route refresh                 # 刷新 Clash Verge HTTP 订阅源
@@ -208,7 +209,8 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
    ```
    > 地区优先级：命令行显式 `-US` / `-SG` / `-JP` / `-HK` / `-DE` / `-UK` / `-KR` > `-NoRegion` > `routes.json` 中槽位默认地区 > 无地区。在自定义槽位 `[TUN:<route>]` 会话内执行不带 `-Route`/`-Port` 的 `xq_wintun run`/`start`/`shell` 会自动沿用当前槽位启动壳与端口（槽位规则或启动壳缺失时直接报错拒绝回落主出口）；为保持环境变量、提示符与进程树一致，不支持在会话内嵌套显式切换不同的 `-Route`/`-Port`（请先 `exit` 返回普通窗口）。
 4. **全面由 Clash Verge Rev 接管全局与分流（推荐默认方案）**：
-   - Clash Verge Rev 默认主端口 `7897` 负责**带规则分流**（国内直连、海外走 `默认总代理`），取消模板末尾 `3066`（仅本机 `127.0.0.1` 全局，不分流）与 `4066`（局域网/WSL `0.0.0.0` 全局，不分流）注释后即可一套内核覆盖全部端口。若尚在从 Karing 过渡期并行运行，可先保持 `3066/4066` 注释待停用 Karing 后再取消并重载。
+   - Clash Verge Rev 默认主端口 `7897` 负责**带规则分流**（指定服务优先走 `default`，其余按国内直连、海外代理分流），取消模板末尾 `3066`（仅本机 `127.0.0.1` 全局，不分流）与 `4066`（局域网/WSL `0.0.0.0` 全局，不分流）注释后即可一套内核覆盖全部端口，这两个端口与 `17001` 同走 `美国出口`。若尚在从 Karing 过渡期并行运行，可先保持 `3066/4066` 注释待停用 Karing 后再取消并重载。
+   - `7897` 的分流规则在订阅和内网例外之后、`GEOSITE,CN` 与 `GEOIP,CN` 之前匹配 Claude / Anthropic、相关第三方服务、`GEOSITE,category-ntp` 以及 IP 段和 ASN。关键词 `datadog`、`sentry`、`sift` 会匹配其他应用访问的同名域名片段。IP 段和 ASN 使用 `no-resolve`。已有配置若沿用 `默认总代理`，合并规则时请将目标组名换成该名称。
    - 建议在 Clash Verge Rev 界面开启「开机自启」（避免开机后未手动启动客户端导致 `[TUN]` 会话连不上游），并按你的实际局域网网段在模板中配置 `lan-allowed-ips` 与 Windows Defender 防火墙入站规则（仅限专用网络 Private）。
 
 ### 让 VS Code 或其他 IDE 整个进入 `xq_wintun`

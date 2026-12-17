@@ -2,7 +2,7 @@
 # 用法：
 # 1. 在 Clash Verge Rev「订阅/配置」中新建本地配置（Local），粘贴本文件并将 <YOUR_SUBSCRIPTION_URL> 替换为你的 Base64 或 Clash 订阅 URL；
 # 2. 把下方 rules 中的 <YOUR_SUBSCRIPTION_HOST> 替换为订阅域名（或直接删掉该行）；
-# 3. 过渡期（与 Karing 并行时）仅开放 17001..17007（7 个国家出口分组）与默认 7897（带分流规则）；准备停用 Karing 全面切换时，取消下方 compat-* 注释即可无缝接管 3066 / 4066（全局代理，不分流）。
+# 3. 过渡期（与 Karing 并行时）仅开放 17001..17007（7 个国家出口分组）与默认 7897（带分流规则）；准备停用 Karing 全面切换时，取消下方 compat-* 注释即可无缝接管 3066 / 4066（全局代理，不分流，与 17001 同走美国出口）。
 
 mode: rule
 log-level: warning
@@ -33,12 +33,13 @@ proxy-providers:
     type: http
     url: "<YOUR_SUBSCRIPTION_URL>"
     path: ./providers/my-sub.yaml
-    interval: 3600
+    # 有可用缓存时只手动更新节点。下方 health-check 独立检查节点连通性。
+    interval: 0
     proxy: DIRECT
     health-check:
       enable: true
       url: https://www.gstatic.com/generate_204
-      interval: 300
+      interval: 1800
       lazy: true
     # 为所有 VLESS + REALITY 节点注入 support-x25519mlkem768: true（兼容新版 Xray-core 后量子握手要求；
     # 精准限定 type == "vless" 且存在 reality-opts，不影响 Hysteria2 / VLESS+WS 等非 REALITY 节点）。
@@ -47,8 +48,8 @@ proxy-providers:
         - '(select(.type == "vless" and .["reality-opts"] != null) | .["reality-opts"]["support-x25519mlkem768"]) = true'
 
 proxy-groups:
-  # 默认总代理与各国家组都以 REJECT 兜底。首次导入后请为要使用的组选择节点。
-  - name: "默认总代理"
+  # default 与各国家组都以 REJECT 兜底。首次导入后请为要使用的组选择节点。7897 的 MATCH 走 default。
+  - name: "default"
     type: select
     proxies:
       - "REJECT"
@@ -151,19 +152,19 @@ listeners:
     udp: true
     proxy: 韩国出口
 
-  # 预留：待停用 Karing 并由 Clash Verge 全面接管时可取消以下注释并重载配置（3066 本机全局、4066 局域网/WSL 全局，均不分流直走默认总代理；带分流规则直接用默认主端口 7897）
+  # 预留：待停用 Karing 并由 Clash Verge 全面接管时可取消以下注释并重载配置（3066 本机全局、4066 局域网/WSL 全局，均不分流，与 us 槽位 17001 同走美国出口；带分流规则直接用默认主端口 7897）
   # - name: compat-proxy-local
   #   type: mixed
   #   port: 3066
   #   listen: 127.0.0.1
   #   udp: true
-  #   proxy: 默认总代理
+  #   proxy: 美国出口
   # - name: compat-proxy-lan
   #   type: mixed
   #   port: 4066
   #   listen: 0.0.0.0
   #   udp: true
-  #   proxy: 默认总代理
+  #   proxy: 美国出口
 
 rules:
   # 禁止非本机回环来源经规则端口 (7897) 访问本机只监听回环或未指定地址的服务（如 Syncthing、本地开发端口等）；
@@ -177,6 +178,40 @@ rules:
   - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
   - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
   - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  # 7897 分流，Claude / Anthropic、第三方服务及 NTP 优先走 default。
+  # 核心域名
+  - DOMAIN-SUFFIX,anthropic.com,default
+  - DOMAIN-SUFFIX,claude.ai,default
+  - DOMAIN-SUFFIX,claude.com,default
+  - DOMAIN-SUFFIX,clau.de,default
+  - DOMAIN-SUFFIX,claudemcpclient.com,default
+  - DOMAIN-SUFFIX,claudemcpcontent.com,default
+  - DOMAIN-SUFFIX,claudeusercontent.com,default
+  # CDN 和静态资源
+  - DOMAIN,servd-anthropic-website.b-cdn.net,default
+  - DOMAIN,anthropic.com.cdn.cloudflare.net,default
+  # 认证与内容
+  - DOMAIN,anthropic.auth0.com,default
+  - DOMAIN,anthropic-com.ghost.io,default
+  # 监控和遥测
+  - DOMAIN-SUFFIX,sentry.io,default
+  - DOMAIN-SUFFIX,statsigapi.net,default
+  - DOMAIN,browser-intake-us5-datadoghq.com,default
+  - DOMAIN-KEYWORD,datadog,default
+  - DOMAIN-KEYWORD,sentry,default
+  - DOMAIN-KEYWORD,sift,default
+  # 客服和第三方组件
+  - DOMAIN-SUFFIX,intercom.io,default
+  - DOMAIN-SUFFIX,intercomcdn.com,default
+  - DOMAIN,cdn.usefathom.com,default
+  # 域名集
+  - GEOSITE,anthropic,default
+  - GEOSITE,category-ntp,default
+  # IP 段与 ASN 兜底
+  - IP-CIDR,160.79.104.0/21,default,no-resolve
+  - IP-CIDR6,2607:6bc0::/32,default,no-resolve
+  - IP-ASN,399358,default,no-resolve
+  # 国内直连，其余使用默认组。
   - GEOSITE,CN,DIRECT
   - GEOIP,CN,DIRECT,no-resolve
-  - MATCH,默认总代理
+  - MATCH,default

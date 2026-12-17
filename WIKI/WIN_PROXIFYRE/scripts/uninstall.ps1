@@ -1,8 +1,8 @@
 ﻿#requires -Version 7.3
 # ProxiFyre 单会话透明代理一键卸载与回退脚本
 # 用法:
-#   pwsh -File .\uninstall.ps1                                                # 卸载 ProxiFyre 与启动壳，默认保留 app-config.json / .bak / logs
-#   pwsh -File .\uninstall.ps1 -PurgeConfig                                   # 卸载并一并清除保留的配置文件、备份和日志
+#   pwsh -File .\uninstall.ps1                                                # 卸载 ProxiFyre 与启动壳，默认保留 app-config.json / .bak / logs / routes.json 和 ProxiFyreUI 个人设置（%LOCALAPPDATA%\ProxiFyreUI）
+#   pwsh -File .\uninstall.ps1 -PurgeConfig                                   # 卸载并清除上述配置文件、备份、日志和个人设置
 #   pwsh -File .\uninstall.ps1 -RemoveDriver -RestoreProxifier                # 连同 WinpkFilter 驱动一并卸载，并恢复启动 ProxifierDrv
 
 param(

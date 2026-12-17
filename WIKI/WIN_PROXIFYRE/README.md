@@ -31,16 +31,16 @@ xq_wintun shell / run  ──▶ xq-tun-run.exe (默认) 或 routes\xq-tun-run-<
 | --- | --- |
 | [scripts/xq-tun-run.cs](scripts/xq-tun-run.cs) | 驻留启动壳明文 C# 源码；安装时由 Windows 内置 `.NET Framework csc.exe` 编译到 `%LOCALAPPDATA%\xq-wintun\xq-tun-run.exe`，注入 `XQ_WINTUN_ACTIVE=1` 与 `XQ_WINTUN_ROOT_PID`。必须指定要启动的程序，不带参数时直接报错退出（退出码 `2`），不再自动打开默认 shell |
 | [scripts/xq-tun-tray.cs](scripts/xq-tun-tray.cs) | 右下角状态托盘与现代化配置窗口（跟随 Win11 系统深浅色与高 DPI），提供「概览与上游」「代理程序」「排除列表」「高级 JSON」「多路路由」五页导航（`Ctrl+1~5`），支持公网出口 IP 与国家探测、进程/文件/文件夹选择与拖放、经 Clash Verge Named Pipe / HTTP API 免 UAC 热切换槽位节点与测速、托盘右键多路快捷入口、配置待重载检测、窗口内启停重载服务及服务意外停摆留驻告警 |
-| [scripts/install.ps1](scripts/install.ps1) | `-Check` 只读预检（占用检查同时覆盖 `routes\xq-tun-run-*.exe`）。正式运行下载并核对两份固定版本 MSI 的字节长度、SHA-256 及 WinpkFilter 签名，先在临时暂存目录完成编译，再校验并执行 [install-admin.ps1](scripts/install-admin.ps1) 的内存快照（提权上下文内将 MSI 复制到 `$env:ProgramFiles` 管理员独占暂存目录并二次复验长度/SHA-256/数字签名后才交给 `msiexec`）；仅在提权安装成功后才原子提交替换启动壳、槽位副本、托盘与 `xq_wintun.ps1`，取消 UAC 或失败时不留半升级状态。重装默认保留配置 |
+| [scripts/install.ps1](scripts/install.ps1) | `-Check` 只读预检（占用检查同时覆盖 `routes\xq-tun-run-*.exe`）。正式运行下载并核对两份固定版本 MSI 的字节长度、SHA-256 及 WinpkFilter 签名，先在临时暂存目录完成编译，再校验并执行 [install-admin.ps1](scripts/install-admin.ps1) 的内存快照（提权上下文内将 MSI 复制到 `$env:ProgramFiles` 管理员独占暂存目录并二次复验长度/SHA-256/数字签名后才交给 `msiexec`）。提权安装成功后依次替换启动壳、槽位副本、托盘与 `xq_wintun.ps1`。替换出错即停止，已替换的文件不回滚，重跑即可完成更新。编译失败、取消 UAC 或提权安装失败时不替换这些文件，已完成的 MSI 安装不会撤销。重装默认保留配置 |
 | [scripts/xq_wintun.ps1](scripts/xq_wintun.ps1) | 日常控制函数 `xq_wintun`（PowerShell 7.3+，内置动态 `Tab` 参数自动补全），支持 `on` / `off`（仅开关 `ProxiFyreService` 与托盘，不强关常驻 Clash Verge）、`status [-Verify]`（含配置未重载检测、多路路由摘要与普通权限端到端公网出口比对自检）、`ui`、`route [list\|nodes\|set\|ping\|alias\|default\|refresh\|sync-pf]`（提权同步改用 `-EncodedCommand` 零 `.ps1` 落盘 `%TEMP%` 并锚定双 SHA-256 哈希）、`shell [-Route <别名> \| -Port <端口>] [-US/-SG/-JP/-HK/-DE/-UK/-KR/-NoRegion] [-NoEnv]`、`run`、`start` |
 | [mihomo/mihomo-profile.template.yaml](mihomo/mihomo-profile.template.yaml) | Clash Verge Rev（Mihomo Meta 内核）多端口路由脱敏配置模板：默认 `log-level: warning`、`lan-allowed-ips` 仅限制 TCP 来源、`rules` 首条拦截非回环来源直接访问回环地址、内置 `proxy-providers` 订阅拉取（`proxy: DIRECT` 防冷启动自锁与 `support-x25519mlkem768` 后量子兼容）、策略组（规则分流用的 `default` 与 `美国出口`..`韩国出口`，所有组首位固定 `REJECT` 防静默回落直连）及 `0.0.0.0:17001..17007`（本机与局域网/WSL 均可访问）混合监听端口，并预留接管 `3066`（仅本机全局）/`4066`（局域网全局）的注释配置段，这两个端口与 `17001` 同走 `美国出口` |
 | [scripts/verify.ps1](scripts/verify.ps1) | 6 项真机对照验收脚本：强制拦截运行在主启动壳或任意槽位启动壳（`xq-tun-run-*.exe`）进程树内的误跑；过滤 WSL/Hyper-V 虚拟网卡选物理默认网关；强制校验单行合法 IPv4 响应防异常假阳性；只读对比普通进程与 `-NoEnv` 代理会话的裸 TCP、裸 UDP STUN、公网 IPv6 阻断、`bypassLan` 及三级子进程树继承；公网 IP 自动脱敏显示 |
-| [scripts/uninstall.ps1](scripts/uninstall.ps1) | 通过 `-EncodedCommand` 提权，不在 `%TEMP%` 写入脚本。结束托盘和启动壳、停止服务、卸载 `ProxiFyre` MSI 并清理本地编译产物。**默认保留 `$env:ProgramFiles\ProxiFyre` 下的配置、备份、日志与 `%LOCALAPPDATA%\xq-wintun\routes.json`**（加 `-PurgeConfig` 才一并清除）。加 `-RemoveDriver` 一并卸载 `Windows Packet Filter`，加 `-RestoreProxifier` 恢复启动 `ProxifierDrv`。若找不到有效的 MSI 卸载项，但对应的服务或 `ProxiFyre.exe` 仍在，则视为卸载失败。提权阶段出错即停止，报告失败和跳过的步骤 |
+| [scripts/uninstall.ps1](scripts/uninstall.ps1) | 通过 `-EncodedCommand` 提权，不在 `%TEMP%` 写入脚本。结束托盘和启动壳、停止服务、卸载 `ProxiFyre` MSI 并清理本地编译产物。**默认保留 `$env:ProgramFiles\ProxiFyre` 下的配置、备份、日志、`%LOCALAPPDATA%\xq-wintun\routes.json` 与 `%LOCALAPPDATA%\ProxiFyreUI` 下的个人设置**（加 `-PurgeConfig` 才一并清除）。加 `-RemoveDriver` 一并卸载 `Windows Packet Filter`，加 `-RestoreProxifier` 恢复启动 `ProxifierDrv`。若找不到有效的 MSI 卸载项，但对应的服务或 `ProxiFyre.exe` 仍在，则视为卸载失败。提权阶段出错即停止，报告失败和跳过的步骤 |
 | [scripts/setup-elevation.ps1](scripts/setup-elevation.ps1) | 安装与卸载共用的提权辅助脚本，需与两者放在同一目录。通过一次性本机命名管道回传错误，管道允许调用者和本机管理员访问，托盘和 `route sync-pf` 使用退出码 |
 
 `install.ps1` 在 UAC 前记录 `install-admin.ps1` 的 SHA-256，获批后对读入的字节重新校验，通过后在内存中执行。校验只能发现两次读取之间的变化。安装前请确认仓库内容可信，限制自动化工具对安装源、`%LOCALAPPDATA%\xq-wintun` 和 PowerShell 配置的写权限。
 
-升级时需同步更新 `install.ps1` 和 `install-admin.ps1` 中的安装包长度与 SHA-256。
+升级时，在 `install.ps1` 中更新安装包文件名、下载地址、字节长度和 SHA-256，在 `install-admin.ps1` 中同步更新版本号、字节长度和 SHA-256。版本号须与新包中 `ndisrd.sys` 或 `ProxiFyre.exe` 的文件版本一致。重跑 `install.ps1` 时，已装组件的文件版本低于该版本号才会运行对应的 MSI。
 
 - `Windows.Packet.Filter.3.6.2.1.x64.msi`：`819200` 字节，SHA-256 `9c388c0b7f189f7fa98720bae2caecf7d64f30910838b80b438ecf8956b8502c`（校验有效 Authenticode 签名）
 - `ProxiFyre-2.10.0-win-x64.msi`：`1937408` 字节，SHA-256 `8e161a37c492cdaf6ccdacc41f7fe1f818a3e3037f65c39d1842a792cd6e7a31`
@@ -117,7 +117,7 @@ xq_wintun start "D:\...\Code.exe"       # 后台启动。仅确认启动壳已�
 `run` 和 `start` 先按 PowerShell 的应用程序搜索规则解析绝对路径。运行当前目录的程序请显式使用 `.\程序.exe`。
 运行 npm 命令时直接传命令名即可。对于 `.cmd` 和 `.bat`，`run`、`start` 都按独立参数传给批处理入口。在 PowerShell 中用单引号包住含特殊字符的参数，例如 `'https://example.com/?a=1&b=2'`。含内嵌双引号、换行或空字符的批处理参数会被拒绝，此时请直接调用目标 `.exe`。显式调用 `cmd.exe /c` 时，命令解释器仍按自己的语法解析命令。
 
-加载 `xq_wintun.ps1` 后自动注册 **PowerShell `Tab` 参数补全**：输入 `xq_wintun ` 按 `Tab` 可补全全部子命令（含 `route`）；`status` 后可补全 `-Verify`；`route` 后可补全 `list`/`nodes`/`set`/`ping`/`alias`/`default`/`refresh`/`sync-pf`、`routes.json` 中的动态别名与端口及 `-Region` 7 国地区；`shell` 后可补全 `-Route`、`-Port`、`-US`/`-SG`/`-JP`/`-HK`/`-DE`/`-UK`/`-KR`/`-NoRegion`（自动过滤互斥项）与 `-NoEnv`；`run` 和 `start` 在输入 `-` 前缀时补全 `-Route`、`-Port`、`-NoEnv` 与 `--`，在空词或路径前缀（如 `.\`）下保留 PowerShell 原生文件路径补全。
+加载 `xq_wintun.ps1` 后自动注册 **PowerShell `Tab` 参数补全**：输入 `xq_wintun ` 按 `Tab` 可补全全部子命令（含 `route`）；`status` 后可补全 `-Verify`；`route` 后可补全 `list`/`nodes`/`set`/`ping`/`alias`/`default`/`refresh`/`sync-pf`。`set`、`alias`、`ping` 和 `default` 后可补全 `routes.json` 中的别名，`ping` 还可补全 `all`，`default` 还可补全 `none`。`route alias <旧别名> <新别名>` 后可补全 `-Region` 及其取值（7 个地区和 `none`）。`route` 下可手动输入端口，只有 `shell`、`run` 和 `start` 的 `-Port` 后才补全端口。`shell` 后可补全 `-Route`、`-Port`、`-US`/`-SG`/`-JP`/`-HK`/`-DE`/`-UK`/`-KR`/`-NoRegion`（自动过滤互斥项）与 `-NoEnv`；`run` 和 `start` 在输入 `-` 前缀时补全 `-Route`、`-Port`、`-NoEnv` 与 `--`，在空词或路径前缀（如 `.\`）下保留 PowerShell 原生文件路径补全。
 
 手工或外部工具直接修改 `C:\Program Files\ProxiFyre\app-config.json` 而未重启 `ProxiFyreService` 时，控制脚本与托盘均会通过免提权比对配置文件修改时间与 Session 0 服务进程启动时间（500 ms 容差）识别出**配置待重载**状态：`xq_wintun status` 输出黄色 `[WARN]`，`xq_wintun shell` / `run` / `start` 拒绝启动新会话，托盘右键打开终端时则会弹窗支持一键重载服务后再打开终端。
 
@@ -129,7 +129,7 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
 
 ### 为 PowerShell 7 子窗口指定时区和语言（7 国预设）
 
-从普通 PowerShell 7 窗口执行 `xq_wintun shell -US` / `-SG` / `-JP` / `-HK` / `-DE` / `-UK` / `-KR`（服务尚未启动时先执行 `xq_wintun on`），或直接用 `xq_wintun shell -Route <国家别名>`（7 个默认国家槽位已自带对应默认地区，临时屏蔽可加 `-NoRegion`）。7 个地区参数两两互斥；已在 `[TUN]` 窗口时，先输入 `exit` 返回原窗口再切换。地区只决定时区和语言，出口 IP 所在国家由所选端口对应节点决定。
+从普通 PowerShell 7 窗口执行 `xq_wintun shell -US` / `-SG` / `-JP` / `-HK` / `-DE` / `-UK` / `-KR`（服务尚未启动时先执行 `xq_wintun on`），或直接用 `xq_wintun shell -Route <国家别名>`（7 个默认国家槽位已自带对应默认地区，临时屏蔽可加 `-NoRegion`）。7 个地区参数和 `-NoRegion` 最多只能选一个，混用会报错。已在 `[TUN]` 窗口时，先输入 `exit` 返回原窗口再切换。地区只决定时区和语言，出口 IP 所在国家由所选端口对应节点决定。
 
 | 参数 | 时区 (`TZ`) | PowerShell 语言与区域 | `LANG`、`LC_ALL`、`LC_CTYPE` | 提示符标签 |
 | --- | --- | --- | --- | --- |
@@ -145,13 +145,13 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
 
 子进程启动前会收到地区环境变量。首个交互式子窗口在加载 `$PROFILE` 后设置 `Culture` 和 `UICulture`。后续启动的 `pwsh` 只有在加载 `xq_wintun.ps1` 时才会按 `XQ_WINTUN_REGION` 应用相应的 PowerShell 语言设置。`pwsh -NoProfile` 仍会继承环境变量，线程语言可能使用系统默认值。需要同步时可在该进程内显式加载控制脚本。
 
-- `-US`（`PST8PDT`）与 `-UK`（`Europe/London`）实测在 Node.js 与 Windows 本机 Python 下均准确；`-JP`/`-HK`/`-DE`/`-KR` 及非新加坡系统上的 `-SG` 采用标准 IANA 写法，Node.js / Electron / Go 等现代运行时精准识别城市与夏令时，但 Windows 本机 Python 和 Git（UCRT）会误读带 `/` 的 IANA 名称。
+- `-US`（`PST8PDT`）在 Node.js、Windows 本机 Python 和 Git 下均准确。`-UK`（`Europe/London`）在 Node.js 下准确，但 Windows 本机 Python 和 Git 按美国日期切换夏令时，英美不同步的日子会快 1 小时，每年约 3 至 4 周：2026 年为 3 月 8–28 日和 10 月 25–31 日，2027 年为 3 月 14–27 日和 10 月 31 日至 11 月 6 日（以上按 2026、2027 年逐日实测）。`-JP`/`-HK`/`-DE`/`-KR` 及非新加坡系统上的 `-SG` 采用标准 IANA 写法，Node.js / Electron / Go 等现代运行时精准识别城市与夏令时，但 Windows 本机 Python 和 Git（UCRT）会误读带 `/` 的 IANA 名称。
 - `Get-Date` 和 `Get-TimeZone` 仍反映 Windows 系统时区。可用 `Get-Culture` 和 `Get-UICulture` 核对 PowerShell 区域，用 `node -p "Intl.DateTimeFormat().resolvedOptions().timeZone"` 核对子进程时区。部分程序自行决定界面和格式化语言，本机 Node.js 的默认 Intl 语言仍为 `zh-CN`。
 
 ### 右下角状态托盘与一体化配置窗口
 
 - **状态严格同步与意外停服守护**：`xq_wintun on` 时以当前普通用户启动托盘（无需额外 UAC），正常运行图标为青绿渐变 `XQ` 徽标（Windows 11 首次出现若收在任务栏右下角 `^` 溢出面板中，拖出一次即可常驻外显）；服务运行中但磁盘 `app-config.json` 尚未重载时，配置窗口左上角状态卡片变为琥珀色「配置待重载」。托盘严格区分**主动停服**与**意外停摆**：
-  - 执行 `xq_wintun off`（或在托盘右键菜单、配置窗口内点击停止服务）时，会通过会话内命名事件通知托盘在服务停下后安静退出（配置窗口正打开编辑时除外，此时切换为灰蓝琥珀 `XQ` 图标以避免未保存编辑丢失）。
+  - `xq_wintun off` 在 UAC 获批后、停服前通过当前登录会话的命名事件通知托盘。服务停止后托盘安静退出。若配置窗口开着，托盘改用灰蓝琥珀 `XQ` 图标，关窗后才退出。托盘右键菜单「关闭 xq_wintun (停止服务)」遇到未保存的编辑会先询问，停服成功后托盘退出，配置窗口随之关闭。在配置窗口点「停止服务」，停服后窗口和托盘都保留，托盘同样改用灰蓝琥珀图标，关窗后退出。后两种操作都不用命名事件，取消 UAC 或停服失败时均不关闭窗口或托盘。
   - 若 `ProxiFyreService` 非预期停止（如服务崩溃或被外部强杀）且当前登录会话仍有存活的 `[TUN]` 进程树（`xq-tun-run.exe`），托盘经 1 个轮询周期（2 秒，过滤外部命令行瞬态重启）后**自动锁定留驻**，切换为灰蓝琥珀 `XQ` 图标并弹出一次 Windows 原生告警气泡，同时将右键菜单切换为「重新启动服务」与「退出托盘」，直到服务重新运行、所有 `[TUN]` 会话全部退出或用户执行 `xq_wintun off` 才收起。
 - **托盘不随终端退出**。`xq_wintun on`、`ui`、`tray`、`shell`、`run`、`start` 和 `install.ps1` 用同一个函数启动托盘，由桌面 `explorer.exe` 创建进程，托盘不是当前终端的子进程。部分 IDE 集成终端、AI CLI 和自动化会话关闭时会结束自己 Job Object 中的全部进程，托盘不受影响。在 `[TUN]` 会话中执行时，托盘也不会进入透明代理进程树，不继承该窗口的临时环境变量。
   - **启动条件**：只认当前登录会话里的托盘进程。`ui` 以外的命令在已有托盘时不做任何事；`ProxiFyreService` 不在运行或启动中时，也不启动托盘，因为不带 `--open` 的托盘会立即退出。`ui` 不看服务状态，可在服务停止时打开配置窗口。
@@ -211,7 +211,7 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
    xq_wintun run -Route v2rayn -NoEnv curl.exe -s https://icanhazip.com
    xq_wintun start -Port 17002 "D:\...\Code.exe" --user-data-dir "$env:USERPROFILE\.vscode-sg"
    ```
-   > 地区优先级：命令行显式 `-US` / `-SG` / `-JP` / `-HK` / `-DE` / `-UK` / `-KR` > `-NoRegion` > `routes.json` 中槽位默认地区 > 无地区。在自定义槽位 `[TUN:<route>]` 会话内执行不带 `-Route`/`-Port` 的 `xq_wintun run`/`start`/`shell` 会自动沿用当前槽位启动壳与端口（槽位规则或启动壳缺失时直接报错拒绝回落主出口）；为保持环境变量、提示符与进程树一致，不支持在会话内嵌套显式切换不同的 `-Route`/`-Port`（请先 `exit` 返回普通窗口）。
+   > 命令行指定的地区或 `-NoRegion` 都优先于 `routes.json` 中的槽位默认地区，两者同时指定会报错。两者都未指定时沿用槽位默认地区，槽位未设则不指定地区。在自定义槽位 `[TUN:<route>]` 会话内执行不带 `-Route`/`-Port` 的 `xq_wintun run`/`start`/`shell` 会自动沿用当前槽位启动壳与端口（槽位规则或启动壳缺失时直接报错拒绝回落主出口）；为保持环境变量、提示符与进程树一致，不支持在会话内嵌套显式切换不同的 `-Route`/`-Port`（请先 `exit` 返回普通窗口）。
 4. **全面由 Clash Verge Rev 接管全局与分流（推荐默认方案）**：
    - Clash Verge Rev 默认主端口 `7897` 负责**带规则分流**（指定服务优先走 `default`，其余按国内直连、海外代理分流），取消模板末尾 `3066`（仅本机 `127.0.0.1` 全局，不分流）与 `4066`（局域网/WSL `0.0.0.0` 全局，不分流）注释后即可一套内核覆盖全部端口，这两个端口与 `17001` 同走 `美国出口`。若尚在从 Karing 过渡期并行运行，可先保持 `3066/4066` 注释待停用 Karing 后再取消并重载。
    - `7897` 的分流规则在订阅和内网例外之后、`GEOSITE,CN` 与 `GEOIP,CN` 之前匹配 Claude / Anthropic、相关第三方服务、`GEOSITE,category-ntp` 以及 IP 段和 ASN。关键词 `datadog`、`sentry`、`sift` 会匹配其他应用访问的同名域名片段。IP 段和 ASN 使用 `no-resolve`。已有配置若沿用 `默认总代理`，合并规则时请将目标组名换成该名称。已启用 `3066`、`4066` 的旧配置，还要把这两个监听的 `proxy` 从原来的默认组改为 `美国出口`：`xq_wintun` 启动前按 us 槽位（`17001`）所绑定的策略组检查主出口，`route set us` 也只切换该组，两个端口留在旧组上时，检查和切换都对不上实际出口。
@@ -232,7 +232,7 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
 一键卸载与回退：
 
 ```powershell
-# 卸载 ProxiFyre 与 WinpkFilter 驱动并恢复原有的 ProxifierDrv 服务，默认保留 app-config.json / .bak / logs，加 -PurgeConfig 可一并清除。
+# 卸载 ProxiFyre 与 WinpkFilter 驱动并恢复原有的 ProxifierDrv 服务，默认保留 app-config.json / .bak / logs / routes.json 和 ProxiFyreUI 个人设置（%LOCALAPPDATA%\ProxiFyreUI），加 -PurgeConfig 可一并清除。
 # 停服或卸载 ProxiFyre 失败会跳过配置清理、驱动卸载和服务恢复。驱动卸载失败也会跳过恢复。
 pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\uninstall.ps1 -RemoveDriver -RestoreProxifier
 ```
@@ -255,7 +255,7 @@ pwsh -NoProfile -File .\WIKI\WIN_PROXIFYRE\scripts\uninstall.ps1 -RemoveDriver -
 
 在仓库根目录使用 PowerShell 7.3 或更高版本运行[离线测试](../../tests/test_win_proxifyre.ps1)。测试使用临时配置目录和独立的安装锁、配置锁，隔离本机 Clash Verge 配置与控制器环境变量。测试模拟服务，在临时目录编译启动壳与状态托盘。服务缺失或未运行时，检查 `shell` / `run` / `start` 是否拒绝启动。配置无效、上游 TCP 握手失败或 `UDP ASSOCIATE` 失败时，检查这三条命令和 `on` 是否都拒绝执行。还会检查服务开关、配置未重载（Stale Config）警告与启动拦截、`off` 主动停服通知事件、PowerShell 动态 `Tab` 参数补全（含 `route` 子命令、自定义槽位别名与端口、词中光标、引号包裹与 `run` 文件路径回退）、地区与多路路由会话（`-Route`/`-Port`/`-NoRegion`、空白 fail-closed、禁止嵌套跨路由切换）、双端（PowerShell 与 C#）真实回环 HTTP 与 Named Pipe Mihomo API 替身（含 UTF-8 中文/含 `+` 节点名、YAML 标量解析与空 `secret:` 防跨行吞噬、强制绕过代理校验、`VoidTaskResult` 管道纯净性及 `.NET Framework 4.x` 静默管道 `CancelIoEx` 超时中断验证）、父窗口环境恢复以及批处理和原生命令的参数传递。[托盘行为测试](../../tests/test_win_tray.cs)与 PowerShell 共用 35 项配置样例（含多规则逐条强校验与跨规则 `appNames` 冲突检测），核对两端的校验结果，并检查端口、配置修复、多槽位幂等合并与启动壳同步、JSON 格式化、拖放路径规范化、出口国家解析、列表编辑、启动壳保护、Session 0 服务进程启动时间免提权查询（含 PID 复用自愈）与意外停服防抖留驻状态机等行为；还会用真实 `pwsh` 执行右键子菜单拼出的命令行（脚本路径含空格、直单引号和 `‘ ’ ‚ ‛` 等弯单引号），核对地区/路由参数、环境变量清理和 `# xq_wintun-tray-api: 4` 脚本版本标记。回归还覆盖 `NO_PROXY=*`、会话内外不同的探测路径、长时间等待期间的任务收尾和配置重载或备份更新失败后的回滚、恢复原服务状态与重试。
 
-[安装与卸载回归](../../tests/test_win_install.ps1) 在临时目录执行安装和卸载脚本，用替身模拟下载、MSI、托盘和服务操作，检查配置保留、重置、备份、槽位启动壳占用拦截与升级自动刷新，MSI 失败或被 Ctrl+C 中断后的恢复，另一个提权安装仍在运行时的拦截与遗弃安装锁的接管，以及名称含方括号的缓存目录。卸载测试还检查执行顺序、缺失或无效的 MSI 卸载项、重复卸载，以及失败后跳过后续步骤和保留本地文件。[SOCKS5 回归](../../tests/test_win_socks.ps1) 在本机回环上测试分段响应、截断、超时、HTTP 混合端口判断以及 CONNECT 后的数据边界，不访问公网。
+[安装与卸载回归](../../tests/test_win_install.ps1) 在临时目录执行安装和卸载脚本，用替身模拟下载、MSI、托盘和服务操作，检查驱动和 ProxiFyre 的升级版本阈值、配置保留、重置、备份、槽位启动壳占用拦截与升级自动刷新，MSI 失败或被 Ctrl+C 中断后的恢复，另一个提权安装仍在运行时的拦截与遗弃安装锁的接管，以及名称含方括号的缓存目录。卸载测试还检查执行顺序、缺失或无效的 MSI 卸载项、重复卸载，以及失败后跳过后续步骤和保留本地文件。[SOCKS5 回归](../../tests/test_win_socks.ps1) 在本机回环上测试分段响应、截断、超时、HTTP 混合端口判断以及 CONNECT 后的数据边界，不访问公网。
 
 托盘启动部分模拟服务和进程，检查以下情况：
 - `ui` 在托盘已运行时直接唤醒，其他命令什么都不做；

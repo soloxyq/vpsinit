@@ -197,8 +197,8 @@ $traySource    = Join-Path $PSScriptRoot "xq-tun-tray.cs"
 $sourceScript  = Join-Path $PSScriptRoot "xq_wintun.ps1"
 $controlScript = Join-Path $launcherDir "xq_wintun.ps1"
 
-# 先在暂存目录完成编译，待 UAC 提权安装全部成功后再原子替换线上文件；
-# 这样无论编译报错、取消 UAC 还是 MSI/重载失败，都不会留下半升级状态。
+# 先在暂存目录编译。编译失败、取消 UAC 或提权安装失败时不替换本地文件，已完成的 MSI 安装不回滚。
+# 提权安装成功后依次替换启动壳、槽位副本、托盘和控制脚本。中途失败即停止，已替换的文件不回滚，重跑即可补齐。
 $stageDir      = Join-Path $launcherDir (".stage-" + [guid]::NewGuid().ToString('N'))
 $stageLauncher = Join-Path $stageDir "xq-tun-run.exe"
 $stageTray     = Join-Path $stageDir "xq-tun-tray.exe"

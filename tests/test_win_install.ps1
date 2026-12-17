@@ -16,6 +16,7 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 
 function Get-Service($Name) {
     if ($Name -eq 'ProxiFyreService') { [pscustomobject]@{Status=$sim.Service} }
+    if ($Name -eq 'NDISRD' -and $sim.DriverVersion) { @{Status='Running'} }
 }
 function Start-Service($Name) {
     if ($Name -ne 'ProxiFyreService') { throw "Unexpected service $Name" }
@@ -65,6 +66,7 @@ function Start-Process($FilePath, $ArgumentList, $Verb, $WindowStyle, [switch]$W
         if ($sim.MsiStops) { $sim.Service = 'Stopped' }
         return [pscustomobject]@{ExitCode=$sim.MsiExit} | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { } -PassThru
     }
+    if ($sim.DriverVersion) { $events.Add('Driver') }
     [pscustomobject]@{ExitCode=0}
 }
 function Invoke-WebRequest($Uri, $OutFile, $Proxy) {
@@ -94,7 +96,8 @@ function Get-AuthenticodeSignature([string]$FilePath, [string]$LiteralPath) {
 }
 function Get-ItemProperty { @{Release=533509} }
 function Get-Item($LiteralPath) {
-    if ($LiteralPath -eq (Join-Path $pfDir 'ProxiFyre.exe')) { return @{VersionInfo=@{FileVersion='2.10.0'}} }
+    if ($LiteralPath -eq (Join-Path $pfDir 'ProxiFyre.exe')) { return @{VersionInfo=@{FileVersion=$sim.PfVersion}} }
+    if ($LiteralPath -eq $sim.DriverFile) { return @{VersionInfo=@{FileVersion=$sim.DriverVersion}} }
     if ($LiteralPath -like '*.dll') { return @{VersionInfo=@{FileVersion='14.44.35211.0'}} }
     Microsoft.PowerShell.Management\Get-Item -LiteralPath $LiteralPath
 }
@@ -545,6 +548,43 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Go); $i++) { Start-Sleep -
     }
 
     [IO.File]::WriteAllText((Join-Path $pfDir 'ProxiFyre.exe'), '')
+    # Read the pins from the downloaded names, independently of the helper's comparisons.
+    $driverPin = [regex]::Match((Get-ChildItem -LiteralPath $cache -Filter 'Windows.Packet.Filter.*.msi').Name, '\d+(\.\d+)+').Value
+    $pfPin = [regex]::Match((Get-ChildItem -LiteralPath $cache -Filter 'ProxiFyre-*.msi').Name, '\d+(\.\d+)+').Value
+    function Get-XqAdjacentVersion($pin, $step) {
+        $parts = [int[]]$pin.Split('.')
+        $i = $parts.Length - 1
+        # Borrow across trailing zeros in 16-bit file version components.
+        while ($step -lt 0 -and $parts[$i] -eq 0) { $parts[$i--] = 65535 }
+        $parts[$i] += $step
+        $parts -join '.'
+    }
+    $oldWinDir = $env:WINDIR
+    try {
+        $env:WINDIR = Join-Path $root 'Windows'
+        $sim.DriverFile = Join-Path $env:WINDIR 'System32\drivers\ndisrd.sys'
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($sim.DriverFile))
+        [IO.File]::WriteAllText($sim.DriverFile, '')
+        $sim.PfVersion = $pfPin
+        foreach ($simVersion in '3.6.1.0', (Get-XqAdjacentVersion $driverPin -1)) {
+            $sim.DriverVersion = $simVersion
+            Invoke-XqAdmin "WinpkFilter $simVersion below $driverPin" @{} 'Driver'
+        }
+        $sim.DriverVersion = $driverPin
+        Invoke-XqAdmin 'both versions pinned' @{} ''
+        $sim.PfVersion = Get-XqAdjacentVersion $pfPin -1
+        Invoke-XqAdmin "ProxiFyre $($sim.PfVersion) below $pfPin" @{} 'MSI,Restart'
+        $sim.DriverVersion = Get-XqAdjacentVersion $driverPin 1
+        $sim.PfVersion = Get-XqAdjacentVersion $pfPin 1
+        Invoke-XqAdmin 'both versions newer' @{} ''
+    } finally {
+        $env:WINDIR = $oldWinDir
+        $sim.Remove('DriverFile')
+        $sim.Remove('DriverVersion')
+        $sim.PfVersion = $pfPin
+    }
+    Write-Output 'PASS WinpkFilter and ProxiFyre MSI upgrades below the pinned versions, skips at or above'
+
     $before = [IO.File]::GetLastWriteTimeUtc($config)
     Test-XqInstall 'scripts only' @{} 'Probe,StopTray,Tray,Status'
     if ([IO.File]::GetLastWriteTimeUtc($config) -ne $before -or [IO.File]::ReadAllText("$config.bak") -ne 'prior backup') {
@@ -642,7 +682,7 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Quit); $i++) { Start-Sleep
         throw 'Install overwrote a concurrent save'
     }
     $sim.SaveDuringInstall = $false
-    Write-Output 'PASS scripts-only update, admin MSI re-verification, atomic post-UAC commit and changed config between preflight and elevation'
+    Write-Output 'PASS scripts-only update, admin MSI re-verification, local files kept when elevation fails and changed config between preflight and elevation'
 
     [IO.File]::WriteAllText($config, 'broken JSON')
     Test-XqInstall 'broken' @{} '' '-ResetConfig'

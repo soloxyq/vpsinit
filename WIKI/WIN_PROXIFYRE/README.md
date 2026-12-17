@@ -179,7 +179,11 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
   - `routes.json` 只写 `controller` 时沿用默认槽位，也可附带 `defaultRoute`。`route default` 保留精简格式，修改别名会写出完整槽位。显式 `routes` 必须为非空数组。
   - `shell`、`run`、`start` 在确认所用策略组处于 `REJECT`、`REJECT-DROP` 或 `COMPATIBLE` 时拒绝启动。继承槽位按端口查询。主出口仅在 `127.0.0.1:3066` 或 `127.0.0.1:4066` 由 Mihomo 监听时检查 us 槽位（`17001`）所绑定的策略组（默认 `美国出口`），避免影响 Karing。无法确认归属或控制器不可用时，只能检查上游握手。
   - 执行一次 `xq_wintun route sync-pf`（仅此次需要 1 次 UAC）后，`ProxiFyre` 的 `app-config.json` 保留原 `proxies[0]`（默认 `127.0.0.1:3066` 及用户自加程序如 `ms-teams.exe`）不变，同时在其后一次性追加 8 条独立槽位规则，每条规则绑定各自的驻留启动壳副本 `%LOCALAPPDATA%\xq-wintun\routes\xq-tun-run-<port>.exe`，并在 `excludes` 中自动补齐 `verge-mihomo.exe`、`verge-mihomo-alpha.exe`、`mihomo.exe`、`clash-verge.exe` 防止环路。
-  - 节点源 `my-sub` 使用 `interval: 0`，已有可用缓存时仅手动刷新。首次使用或缺少可用缓存时，内核仍可能下载节点。订阅有变动时，在 Clash Verge 的「代理」页刷新「代理提供者」中的 `my-sub`，或执行 `xq_wintun route refresh` 刷新全部 HTTP 节点源。节点健康检查保留按需模式（`lazy: true`），间隔为 30 分钟（`1800` 秒）。
+  - 节点源 `my-sub` 使用 `interval: 0`，已有可用缓存时仅手动刷新。首次使用或缺少可用缓存时，内核仍可能下载节点。有缓存时，在 Clash Verge 中点击「重新激活订阅」、重新选择配置或重启内核，内核都只从本地缓存读取节点，不会重新下载订阅。订阅源有变动（例如增删节点）时，执行下面的命令更新节点：
+    ```powershell
+    xq_wintun route refresh    # 重新下载全部 HTTP 节点源并更新节点列表
+    ```
+    也可以在 Clash Verge 的「代理」页刷新「代理提供者」中的 `my-sub`。节点健康检查保留按需模式（`lazy: true`），间隔为 30 分钟（`1800` 秒）。
   - 路由别名、默认地区等元数据保存在 `%LOCALAPPDATA%\xq-wintun\routes.json`。切换节点、测速和刷新订阅通过本机 Mihomo 控制接口完成，无需 UAC 或重启服务。切换节点后，同一槽位的新连接使用新出口。
   - **生命周期边界**：`xq_wintun on` / `off` 仅启停 `ProxiFyreService` 与状态托盘，不会强关常驻的 Clash Verge Rev 客户端。
 
@@ -197,7 +201,7 @@ Copy-Item -LiteralPath .\WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1 -Destination "
    xq_wintun route set us SG-VLESS         # 模糊/精确匹配节点名，免 UAC 秒切 us 槽位出口（已启用的 3066/4066 与 us 同组，出口随之切换）
    xq_wintun route alias kr kr-work -Region US   # 免 UAC 重命名槽位别名并设默认地区
    xq_wintun route default us              # 免 UAC 指定无参 xq_wintun shell 默认走 us 槽位及其默认地区（none 可恢复主出口 3066）
-   xq_wintun route refresh                 # 刷新 Clash Verge HTTP 订阅源
+   xq_wintun route refresh                 # 重新下载 HTTP 订阅节点源并更新节点（订阅增删节点后执行）
 
    # 并行开启不同出口的透明代理窗口或单次命令（-Route 与 -Port 互斥）
    xq_wintun shell -Route us               # 走 us 槽位（17001），并自动应用其默认地区 US -> 提示符 [TUN:us]

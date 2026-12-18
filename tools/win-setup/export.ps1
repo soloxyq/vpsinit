@@ -17,27 +17,80 @@ $tools = Split-Path -Parent $PSScriptRoot
 $scripts = Join-Path (Split-Path -Parent $tools) 'WIKI\WIN_PROXIFYRE\scripts'
 . (Join-Path $scripts 'xq_wintun.ps1')
 
-function Test-XqInstaller {
-    param([string]$Path, $Package)
-    return ([IO.File]::Exists($Path) -and (Get-Item -LiteralPath $Path).Length -eq $Package.Bytes -and
-        (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -eq $Package.Sha256)
+function Get-XqDownloadError($Exception, [string]$Item) {
+    $status = [int]$Exception.Response.StatusCode
+    if ($status -eq 404) { return "找不到$Item（HTTP 404）。" }
+    if ($status -in 403,429) { return "请求次数受限（HTTP $status），请稍后重试。" }
+    return "无法获取$Item，请检查网络和上游代理。"
+}
+
+function Save-XqInstaller {
+    param($Package, [string]$Url, [string]$Proxy)
+    $null = [IO.Directory]::CreateDirectory($CacheDir)
+    $path = Join-Path $CacheDir $Package.Name
+    $tmp = Join-Path $CacheDir ([guid]::NewGuid().ToString('N') + '-' + $Package.Name)
+    try {
+        try { Invoke-WebRequest -Uri $Url -OutFile $tmp -Proxy $Proxy -TimeoutSec 120 }
+        catch { throw (Get-XqDownloadError $_.Exception "安装程序 $($Package.Name)") }
+        if ((Get-Item -LiteralPath $tmp).Length -ne $Package.Bytes) { throw '下载的文件大小不符。' }
+        if ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash -ne $Package.Sha256) { throw '下载的文件 SHA-256 不符。' }
+        [IO.File]::Move($tmp, $path, $true)
+    } finally { [IO.File]::Delete($tmp) }
+    return $path
 }
 
 function Get-XqInstaller {
     param($Package, [string]$Proxy)
     foreach ($dir in $tools, $CacheDir) {
         $path = Join-Path $dir $Package.Name
-        if (Test-XqInstaller $path $Package) { return $path }
+        if ([IO.File]::Exists($path) -and (Get-Item -LiteralPath $path).Length -eq $Package.Bytes -and
+            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -eq $Package.Sha256) { return $path }
     }
-    if (-not $Package.Url) { throw '缺少指定版本的本地安装程序。' }
-    $null = [IO.Directory]::CreateDirectory($CacheDir)
-    $tmp = Join-Path $CacheDir ([guid]::NewGuid().ToString('N') + '-' + $Package.Name)
+    Save-XqInstaller $Package $Package.Url $Proxy
+}
+
+function Get-XqClashInstaller([string]$Version, [string]$Proxy) {
+    $name = "Clash.Verge_$($Version)_x64-setup.exe"
+    $package = [ordered]@{ name=$name; version=$Version }
+    Write-Host "正在查找 $name"
+    foreach ($dir in $tools, $CacheDir) {
+        $path = Join-Path $dir $name
+        if (-not [IO.File]::Exists($path)) { continue }
+        # 本地副本直接使用，记录本次打包的大小和摘要。
+        $package.bytes = (Get-Item -LiteralPath $path).Length
+        if (-not $package.bytes) {
+            if ($dir -eq $tools) { throw "$path 是空文件，请替换后重新导出。" }
+            continue
+        }
+        $package.sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        return @{ Path=$path; Package=$package }
+    }
+
+    $repo = 'clash-verge-rev/clash-verge-rev'
+    $releases = "https://github.com/$repo/releases"
+    $hint = "也可以从 GitHub 发布页 $releases/tag/v$Version 下载 $name，放到仓库的 tools 目录后重新导出。"
     try {
-        Invoke-WebRequest -Uri $Package.Url -OutFile $tmp -Proxy $Proxy -TimeoutSec 120
-        if (-not (Test-XqInstaller $tmp $Package)) { throw '下载校验失败。' }
-        [IO.File]::Move($tmp, $path, $true)
-    } finally { [IO.File]::Delete($tmp) }
-    return $path
+        $release = Invoke-RestMethod -Method Get -Uri "https://api.github.com/repos/$repo/releases/tags/v$Version" -Headers @{
+            Accept = 'application/vnd.github+json'
+        } -Proxy $Proxy -TimeoutSec 30
+    } catch {
+        $reason = Get-XqDownloadError $_.Exception "GitHub 发布版本 v$Version"
+        throw "$reason$hint"
+    }
+    $asset = $release.assets | Where-Object name -CEQ $name
+    if (-not $asset) { throw "GitHub 发布页找不到安装程序 $name。$hint" }
+    if ($asset.digest -isnot [string] -or $asset.digest -cnotmatch '^sha256:([0-9a-fA-F]{64})\z') {
+        throw "GitHub 未公布有效的 SHA-256 摘要。$hint"
+    }
+    $package.sha256 = $Matches[1].ToLowerInvariant()
+    if (($asset.size -isnot [long] -and $asset.size -isnot [int]) -or $asset.size -le 0) {
+        throw "GitHub 公布的文件大小无效。$hint"
+    }
+    $package.bytes = $asset.size
+    Write-Host "正在下载并校验 $name"
+    try { $path = Save-XqInstaller $package "$releases/download/v$Version/$name" $Proxy }
+    catch { throw "$($_.Exception.Message)$hint" }
+    return @{ Path=$path; Package=$package }
 }
 
 function Read-XqCache {
@@ -114,6 +167,12 @@ for ($dir = $parent; $dir; $dir = $dir.Parent) {
     }
 }
 
+$clash = Get-XqClashInstall
+if (-not $clash) { throw '未找到已安装的 Clash Verge，请先安装或修复后重新导出。' }
+if (-not (ConvertFrom-XqClashVersion $clash.Version)) {
+    $displayVersion = [string]$clash.Version -replace '[\p{Cc}\p{Cf}]',''
+    throw "Clash Verge 注册表中的版本号（DisplayVersion）无效：$displayVersion。请检查安装后重新导出。"
+}
 $dataDir = Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev'
 $required = @('verge.yaml', 'config.yaml', 'profiles.yaml')
 foreach ($name in $required) {
@@ -157,6 +216,8 @@ if ([IO.File]::Exists($deployed) -and
     Write-Warning '本机 xq_wintun.ps1 与仓库版本不同，安装包使用仓库版本。'
 }
 
+$proxy = "socks5://$($main.Host):$($main.Port)"
+$installer = Get-XqClashInstaller -Version $clash.Version -Proxy $proxy
 if (-not $Password) {
     $Password = Read-Host '设置安装包密码（至少 8 个字符）' -AsSecureString
     $confirm = Read-Host '再输入一次密码' -AsSecureString
@@ -180,10 +241,12 @@ $failure = '无法创建导出目录，请检查写入权限和剩余空间。'
 try {
     $null = [IO.Directory]::CreateDirectory($packages)
     $null = [IO.Directory]::CreateDirectory($winTun)
+    $failure = "复制 $($installer.Package.Name) 失败，请检查安装程序和剩余空间。"
+    [IO.File]::Copy($installer.Path, (Join-Path $packages $installer.Package.Name))
     foreach ($pkg in Get-XqPinnedPackages) {
         Write-Host "正在校验 $($pkg.Name)"
         $failure = "$($pkg.Name) 获取或校验失败，请检查 tools 目录、缓存和上游代理。"
-        $source = Get-XqInstaller -Package $pkg -Proxy "socks5://$($main.Host):$($main.Port)"
+        $source = Get-XqInstaller -Package $pkg -Proxy $proxy
         if ($pkg.Signed -and (Get-AuthenticodeSignature -LiteralPath $source).Status -ne 'Valid') {
             throw '数字签名无效。'
         }
@@ -210,7 +273,7 @@ try {
     }
 
     $failure = '安装包复核失败，请检查文件和磁盘后重新导出。'
-    $manifest = New-XqPackageManifest -AppRoot $app
+    $manifest = New-XqPackageManifest -AppRoot $app -Clash $installer.Package
     $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $app 'manifest.json') -Encoding UTF8
     $null = Read-XqPackageManifest -AppRoot $app
     $check = Unprotect-XqConfig -Bytes (Read-XqFileBytes $privatePath) -Password $Password

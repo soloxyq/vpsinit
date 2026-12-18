@@ -1,7 +1,6 @@
 #requires -Version 7.4
-# 导出和安装共用这份清单。Clash Verge 只从本地取。
+# Clash Verge 跟随导出电脑上的版本，其余安装程序固定版本。
 $script:XqPinnedPackages = @(
-    [ordered]@{ Name='Clash.Verge_2.6.0_x64-setup.exe'; Version='2.6.0'; Bytes=60556305L; Sha256='11c0acb973993910d49c85a6f8d3039372f4c88ddb64417005afc056656e93c0'; Signed=$false; Url=$null },
     [ordered]@{ Name='PowerShell-7.6.11-win-x64.msi'; Bytes=118083584L; Sha256='630c66f5d33cc658b30a3d1df597da9a02324a8704f4a912d20a99a09ab9db87'; Signed=$true; Url='https://github.com/PowerShell/PowerShell/releases/download/v7.6.11/PowerShell-7.6.11-win-x64.msi' },
     [ordered]@{ Name='VC_redist.x64.exe'; Bytes=18863152L; Sha256='7aca0477c32519e54d888102ecf02495c8c05f83d61858a73bf75958ddc29835'; Signed=$true; Url='https://download.visualstudio.microsoft.com/download/pr/c5d455ba-0384-409f-a5c4-c8faba4b0205/7ACA0477C32519E54D888102ECF02495C8C05F83D61858A73BF75958DDC29835/VC_redist.x64.exe' },
     [ordered]@{ Name='Windows.Packet.Filter.3.6.2.1.x64.msi'; Bytes=819200L; Sha256='9c388c0b7f189f7fa98720bae2caecf7d64f30910838b80b438ecf8956b8502c'; Signed=$true; Url='https://github.com/wiresock/ndisapi/releases/download/v3.6.2/Windows.Packet.Filter.3.6.2.1.x64.msi' },
@@ -14,6 +13,23 @@ $script:XqWinTunFiles = @(
 
 function Get-XqPinnedPackages {
     foreach ($pkg in $script:XqPinnedPackages) { [pscustomobject]$pkg }
+}
+
+function Get-XqClashInstall {
+    $entry = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Clash Verge' -ErrorAction SilentlyContinue
+    if (-not $entry.InstallLocation) { return }
+    $path = Join-Path $entry.InstallLocation.Trim('"') 'clash-verge.exe'
+    if (-not [IO.File]::Exists($path)) { return }
+    [pscustomobject]@{ Version=$entry.DisplayVersion; Path=$path }
+}
+
+function ConvertFrom-XqClashVersion($Version) {
+    if ($Version -isnot [string] -or
+        $Version -cnotmatch '^(?<number>[0-9]+\.[0-9]+\.[0-9]+)(?:-(?<pre>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\z') {
+        return
+    }
+    $number = $Matches.number -as [version]
+    if ($number) { [pscustomobject]@{ Number=$number; PreRelease=$Matches.pre } }
 }
 
 function Read-XqFileBytes {
@@ -133,7 +149,7 @@ function Convert-XqConfigForUser {
 }
 
 function New-XqPackageManifest {
-    param([string]$AppRoot)
+    param([string]$AppRoot, $Clash)
     $files = foreach ($file in Get-ChildItem -LiteralPath $AppRoot -Recurse -Force -File) {
         $path = [IO.Path]::GetRelativePath($AppRoot, $file.FullName).Replace('\','/')
         if ($path -eq 'manifest.json') { continue }
@@ -143,7 +159,7 @@ function New-XqPackageManifest {
             sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         }
     }
-    [ordered]@{ version=1; files=@($files) }
+    [ordered]@{ version=2; clash=$Clash; files=@($files) }
 }
 
 # 新写入的文件可能暂时被杀毒软件或索引服务占用。
@@ -167,9 +183,18 @@ function Read-XqPackageManifest {
     try {
         $manifest = Get-Content -LiteralPath (Join-Path $AppRoot 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     } catch { throw "无法读取 manifest.json。$hint 原因：$($_.Exception.Message)" }
-    if ($manifest.version -ne 1) { throw 'manifest.json 版本不符，请重新导出安装包。' }
+    if ($manifest.version -isnot [long] -or $manifest.version -ne 2) { throw 'manifest.json 版本不符，请重新导出安装包。' }
 
-    $expected = @('setup.ps1','setup-admin.ps1','package.ps1','xq-config.enc')
+    $clash = $manifest.clash
+    if ($clash -isnot [pscustomobject] -or -not (ConvertFrom-XqClashVersion $clash.version) -or
+        $clash.name -isnot [string] -or -not $clash.name.Equals("Clash.Verge_$($clash.version)_x64-setup.exe") -or
+        $clash.bytes -isnot [long] -or $clash.bytes -le 0 -or
+        $clash.sha256 -isnot [string] -or $clash.sha256 -cnotmatch '^[0-9a-fA-F]{64}\z') {
+        throw 'manifest.json 缺少有效的 Clash Verge 安装程序记录，请重新导出安装包。'
+    }
+    $clashPath = "packages/$($clash.name)"
+
+    $expected = @('setup.ps1','setup-admin.ps1','package.ps1','xq-config.enc',$clashPath)
     foreach ($name in $script:XqWinTunFiles) { $expected += "xq-wintun/$name" }
     foreach ($pkg in Get-XqPinnedPackages) { $expected += "packages/$($pkg.Name)" }
 
@@ -179,6 +204,11 @@ function Read-XqPackageManifest {
         if ($entry.path -notin $expected) { continue }
         if ($listed.ContainsKey($entry.path)) { throw "清单内重复列出 $($entry.path)，请重新导出安装包。" }
         $listed[$entry.path] = $entry
+    }
+    $entry = $listed[$clashPath]
+    if ($entry.path -cne $clashPath -or $entry.bytes -isnot [long] -or $entry.bytes -ne $clash.bytes -or
+        $entry.sha256 -isnot [string] -or $entry.sha256 -ne $clash.sha256) {
+        throw "清单中的 Clash Verge 记录与 $clashPath 不符。$hint"
     }
     foreach ($path in $expected) {
         $entry = $listed[$path]
@@ -196,5 +226,9 @@ function Read-XqPackageManifest {
         }
     }
     # 调用方保留已验证的摘要，等待用户输入和提权期间不再信任磁盘上的脚本。
-    return $listed
+    # 提权端以区分大小写的哈希表读取参数，只传递校验过的字段。
+    [pscustomobject]@{
+        Files = $listed
+        Clash = [pscustomobject]@{ Name=$clash.name; Version=$clash.version; Bytes=$clash.bytes; Sha256=$clash.sha256 }
+    }
 }

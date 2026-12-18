@@ -9,6 +9,9 @@ $scripts = Join-Path $work "源码\$baseScripts"
 $cache = Join-Path $work 'cache'
 $out = Join-Path $work '输出\一键安装包'
 $appDir = Join-Path $out 'app'
+$testVersion = '9.8.7-rc'
+$testInstaller = 'Clash.Verge_9.8.7-rc_x64-setup.exe'
+$testHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($testInstaller)))
 $pass = ConvertTo-SecureString 'test-中文-123456' -AsPlainText -Force
 $badPass = ConvertTo-SecureString 'wrong-test-pass' -AsPlainText -Force
 $sentinel = 'xq_secret_2A0F7711'
@@ -96,8 +99,58 @@ function Get-AuthenticodeSignature($LiteralPath) {
     if ([IO.Path]::GetFileName($LiteralPath) -eq $sim.InvalidSignature) { return @{Status='NotTrusted'} }
     @{Status='Valid'}
 }
+function Throw-TestHttpError([int]$Status) {
+    $response = [Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]$Status)
+    throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('模拟请求失败',$response)
+}
+function Invoke-RestMethod($Method, $Uri, $Headers, $Proxy, $TimeoutSec) {
+    $events.Add('查询')
+    if (-not $sim.GitHub -or $Method -ne 'GET' -or $Proxy -cne 'socks5://127.0.0.1:4097' -or
+        $Uri -cne "https://api.github.com/repos/clash-verge-rev/clash-verge-rev/releases/tags/v$testVersion" -or
+        $Headers.Count -ne 1 -or $Headers.Accept -cne 'application/vnd.github+json' -or $args.Count) {
+        throw '意外的 GitHub 请求'
+    }
+    if ($sim.GitHub -in 403,404,429) { Throw-TestHttpError $sim.GitHub }
+    if ($sim.GitHub -eq '断网') { throw '模拟网络失败' }
+    $asset = [pscustomobject]@{
+        name=$testInstaller; size=[long]$testInstaller.Length; digest="sha256:$testHash"
+        browser_download_url='https://example.invalid/不应使用'
+    }
+    switch ($sim.GitHub) {
+        '零大小' { $asset.size=0L }
+        '负大小' { $asset.size=-1L }
+        '小数大小' { $asset.size=1.5 }
+        '字符串大小' { $asset.size=[string]$asset.size }
+        '无大小' { $asset.PSObject.Properties.Remove('size') }
+        '无摘要' { $asset.PSObject.Properties.Remove('digest') }
+        '摘要格式' { $asset.digest='sha256:bad' }
+        '无文件' { $asset.name=$testInstaller.ToLowerInvariant() }
+    }
+    [pscustomobject]@{assets=@(
+        [pscustomobject]@{name="$testInstaller.sig"}
+        [pscustomobject]@{name=$testInstaller.Replace('_x64-','_x64_fixed_webview2-')}
+        $asset
+    )}
+}
 function Invoke-WebRequest($Uri, $OutFile, $Proxy, $TimeoutSec) {
     if ($sim.TryDownload) { $events.Add('意外下载'); throw '不应请求下载' }
+    if ($Uri -like '*github.com/*') {
+        $events.Add('下载Clash')
+        if (-not $sim.GitHub -or $Proxy -cne 'socks5://127.0.0.1:4097' -or $args.Count -or
+            $Uri -cne "https://github.com/clash-verge-rev/clash-verge-rev/releases/download/v$testVersion/$testInstaller" -or
+            [IO.Path]::GetDirectoryName($OutFile) -ne $cache -or [IO.Path]::GetFileName($OutFile) -eq $testInstaller) {
+            throw '意外的 GitHub 下载'
+        }
+        $content = switch ($sim.GitHub) {
+            '大小' { '短' }
+            '摘要' { $testInstaller.ToLowerInvariant() }
+            default { $testInstaller }
+        }
+        Write-Fixture $OutFile $content
+        if ($sim.DownloadStatus) { Throw-TestHttpError $sim.DownloadStatus }
+        if ($sim.GitHub -eq '中断') { throw '模拟下载中断' }
+        return
+    }
     if ($Proxy -ne 'socks5://127.0.0.1:4097' -or $Uri -notmatch '/VC_redist.x64.exe$') { throw '下载地址或上游错误' }
     $events.Add('下载')
     $content = if ($sim.BadHash) { 'XC_redist.x64.exe' } else { 'VC_redist.x64.exe' }
@@ -164,9 +217,9 @@ function Start-Process($FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThr
         }
         return @{ExitCode=$sim.VcCode}
     }
-    if ([IO.Path]::GetFileName($FilePath) -eq $clashPin.Name -and ($ArgumentList -join ' ') -eq '/S') {
+    if ([IO.Path]::GetFileName($FilePath) -ceq $testInstaller -and ($ArgumentList -join ' ') -eq '/S') {
         if ($sim.VergeCode -eq 2) {
-            $sim.Version=$clashPin.Version + '+autobuild'
+            $sim.Version = $sim.InstalledVersion ?? $testVersion
             Write-Fixture "$($sim.VergeDir)\clash-verge.exe" '测试程序'
         }
         return @{ExitCode=$sim.VergeCode}
@@ -285,8 +338,7 @@ try {
     Copy-Item -LiteralPath "$repo\$baseScripts" -Destination $scripts -Recurse
     . "$kit\package.ps1"
     $pins = @(Get-XqPinnedPackages)
-    $clashPin = $pins | Where-Object Name -Like 'Clash.Verge_*'
-    Assert-SetupTest ($pins.Count -eq 5) '安装程序数量错误'
+    Assert-SetupTest ($pins.Count -eq 4 -and -not ($pins.Name -like 'Clash.Verge_*')) '固定安装程序错误'
     # 只读取原安装脚本的常量表。
     $source = [IO.File]::ReadAllText("$scripts\install.ps1")
     foreach ($var in 'WinpkMsi','ProxiFyreMsi') {
@@ -316,8 +368,6 @@ try {
         $bytes = [Text.Encoding]::ASCII.GetBytes($pin.Name)
         $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
         $table = $table.Replace([string]$pin.Bytes,[string]$bytes.Length).Replace($pin.Sha256,$hash)
-        if ($pin.Name -like 'Clash*') { Write-Fixture "$kit\..\$($pin.Name)" $pin.Name }
-        elseif ($pin.Name -ne 'VC_redist.x64.exe') { Write-Fixture "$cache\$($pin.Name)" $pin.Name }
     }
     # 保留实际目录移动和重试逻辑，只模拟指定的一次提交失败。
     $table = $table.Replace('function Move-XqDirectoryWithRetry ', 'function Move-TestDirectory ')
@@ -452,9 +502,63 @@ function xq_wintun {
     Write-Fixture "$work\git\.git" 'gitdir: 模拟'
     $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $out))
     Invoke-ExportCopy "$work\git\失败" 'git'
+    Invoke-ExportCopy $out '未找到.*Clash Verge' $null
+    Assert-SetupTest (-not $events.Count) '未安装时仍提示密码或下载'
+    $sim.Version=$testVersion
+    Invoke-ExportCopy $out '未找到.*Clash Verge' $null
+    Assert-SetupTest (-not $events.Count) '缺少程序时仍提示密码或下载'
+    Write-Fixture "$($sim.VergeDir)\clash-verge.exe" '测试程序'
+    $badVersions = @('９.８.７','9999999999.0.0','9.8.7-.','9.8.7-..')
+    foreach ($simVersion in $badVersions + @('9.8','9.8.7+build','9.8.7-rc\bad',"9.8.7`n")) {
+        $sim.Version=$simVersion
+        Invoke-ExportCopy $out 'Clash Verge.*版本号.*无效' $null
+        Assert-SetupTest (-not $events.Count) '无效版本仍提示密码或下载'
+    }
+    $sim.Version="v9.`t8.`u{202e}7"
+    Invoke-ExportCopy $out 'DisplayVersion.*无效：v9\.8\.7。' $null
+    Assert-SetupTest (-not $events.Count) '版本号含控制字符时仍提示密码或下载'
+    $sim.Version=$testVersion
     Invoke-ExportCopy $out '控制|Mihomo|Clash Verge'
     $sim.Online=$true
     $sim.Node=$sentinel
+    $null = [IO.Directory]::CreateDirectory($cache)
+    foreach ($case in @(
+        @{Mode=404; Text='找不到.*发布版本.*404'}
+        @{Mode=403; Text='次数受限.*403'}
+        @{Mode=429; Text='次数受限.*429'}
+        @{Mode='无文件'; Text='找不到安装程序'}
+        @{Mode='无摘要'; Text='未公布.*SHA-256'}
+        @{Mode='摘要格式'; Text='未公布.*SHA-256'}
+        foreach ($mode in '零大小','负大小','小数大小','字符串大小','无大小') {
+            @{Mode=$mode; Text='文件大小无效'}
+        }
+        @{Mode='断网'; Text='网络'}
+        @{Mode='中断'; Text='网络'; Download=$true}
+        @{Mode='下载404'; Text='找不到安装程序.*404'; Download=$true; Status=404}
+        @{Mode='下载403'; Text='次数受限.*403'; Download=$true; Status=403}
+        @{Mode='下载429'; Text='次数受限.*429'; Download=$true; Status=429}
+        @{Mode='大小'; Text='大小不符'; Download=$true}
+        @{Mode='摘要'; Text='SHA-256 不符'; Download=$true}
+    )) {
+        $sim.GitHub=$case.Mode
+        $sim.DownloadStatus=$case.Status
+        Invoke-ExportCopy $out ($case.Text+'.*GitHub 发布页 .*?/tag/v9\.8\.7-rc 下载 '+[regex]::Escape($testInstaller)+'.*tools.*重新导出') $null
+        $calls = if ($case.Download) { '查询,下载Clash' } else { '查询' }
+        Assert-SetupTest (($events -join ',') -eq $calls -and -not (Get-ChildItem -LiteralPath $cache -Force)) "下载失败后提示密码或缓存有残留 $($case.Mode)"
+    }
+    Write-Host '[PASS] 密码前拦截未安装、无效版本、发布页和下载错误，显示手动下载提示并清理缓存'
+    foreach ($pin in $pins) {
+        if ($pin.Name -ne 'VC_redist.x64.exe') { Write-Fixture "$cache\$($pin.Name)" $pin.Name }
+    }
+    $sim.GitHub=$null
+    $sim.Version='9.8.7'
+    $stableName = 'Clash.Verge_9.8.7_x64-setup.exe'
+    $toolsInstaller = Join-Path (Split-Path -Parent $kit) $stableName
+    Write-Fixture "$cache\$stableName" '缓存文件'
+    Write-Fixture $toolsInstaller ''
+    Invoke-ExportCopy $out ([regex]::Escape($toolsInstaller)+'.*空文件') $null
+    Assert-SetupTest (-not $events.Count) 'tools 安装程序为空时仍提示密码或下载'
+    Write-Fixture $toolsInstaller '手动放入'
     $sim.DifferentPasswords=$true
     Invoke-ExportCopy $out '密码' $null
     Assert-SetupTest (($events -join ',') -eq '密码,密码') '未确认两次密码'
@@ -467,8 +571,37 @@ function xq_wintun {
     Invoke-ExportCopy $out 'SHA|校验|摘要'
     Assert-SetupTest (($events -join ',') -eq '下载') '未复验下载结果'
     $sim.BadHash=$false
+    Invoke-ExportCopy "$work\本地包"
+    Assert-SetupTest (($events -join ',') -eq '下载' -and
+        [IO.File]::ReadAllText("$work\本地包\app\packages\$stableName") -ceq '手动放入') '未优先使用 tools 下的同版本安装程序'
+    $sim.Version='9.8.7-rc-1'
+    $hyphenName='Clash.Verge_9.8.7-rc-1_x64-setup.exe'
+    Write-Fixture "$kit\..\$hyphenName" $hyphenName
+    Invoke-ExportCopy "$work\连字符包"
+    Assert-SetupTest (-not $events.Count -and [IO.File]::Exists("$work\连字符包\app\packages\$hyphenName")) '未打包带连字符的预发布版'
+    $sim.Version=$testVersion
+    $sim.GitHub='正常'
+    Invoke-ExportCopy "$work\下载包"
+    Assert-SetupTest (($events -join ',') -eq '查询,下载Clash' -and
+        (Get-FileHash -LiteralPath "$cache\$testInstaller").Hash -eq $testHash -and
+        (Get-FileHash -LiteralPath "$work\下载包\app\packages\$testInstaller").Hash -eq $testHash) '查询、下载或缓存有误'
+    Write-Fixture "$cache\$testInstaller" ''
+    Invoke-ExportCopy "$work\修复缓存包"
+    Assert-SetupTest (($events -join ',') -eq '查询,下载Clash' -and
+        (Get-FileHash -LiteralPath "$cache\$testInstaller").Hash -eq $testHash) '未重新下载并替换空缓存文件'
+    Write-Host '[PASS] 拦截 tools 空文件，修复空缓存，支持预发布标识符中的连字符'
+    $sim.GitHub=$null
     $open = [IO.File]::Open("$dataDir\cache.db",'Open','ReadWrite','ReadWrite, Delete')
     try { Invoke-ExportCopy "$out\" } finally { $open.Dispose() }
+    Assert-SetupTest (-not $events.Count -and (Get-FileHash -LiteralPath "$appDir\packages\$testInstaller").Hash -eq $testHash) '未从缓存直接打包'
+    $manifestPath = "$appDir\manifest.json"
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $record = $manifest.clash
+    $listed = $manifest.files | Where-Object path -CEQ "packages/$testInstaller"
+    Assert-SetupTest ($manifest.version -eq 2 -and $record.version -ceq $testVersion -and $record.name -ceq $testInstaller -and
+        $record.bytes -eq $testInstaller.Length -and $record.sha256 -eq $testHash -and
+        $listed.bytes -eq $record.bytes -and $listed.sha256 -eq $testHash) '预发布版清单不符'
+    Write-Host '[PASS] 本地文件优先、经指定上游查找并下载预发布版、复用缓存、核对清单'
     Write-Host '[PASS] 拒绝密码不同、密码过短和签名无效，支持目录末尾反斜杠'
     Write-Host '[PASS] 拒绝 Git 目录、控制器不可用、下载哈希不符，失败无残留'
     foreach ($f in Get-ChildItem -LiteralPath $out -Force -Recurse) {
@@ -531,8 +664,54 @@ function xq_wintun {
     Invoke-SetupCopy 1 @{Check=$true} 'xq-tun-run\.cs.*隔离'
     [IO.File]::WriteAllBytes($controlFile,$before)
 
-    $manifestPath = "$appDir\manifest.json"
     $manifestBytes = [IO.File]::ReadAllBytes($manifestPath)
+    $clashFile = "$appDir\packages\$testInstaller"
+    try {
+        foreach ($invalid in 1,'2') {
+            $changed = [Text.Encoding]::UTF8.GetString($manifestBytes) | ConvertFrom-Json
+            $changed.version = $invalid
+            Write-Fixture $manifestPath ($changed | ConvertTo-Json -Depth 5)
+            Invoke-SetupCopy 1 @{Password=$null} 'manifest\.json 版本不符'
+            Assert-SetupTest (-not $events.Count) "清单版本无效时仍提示密码 $invalid"
+        }
+        foreach ($invalid in $badVersions) {
+            $changed = [Text.Encoding]::UTF8.GetString($manifestBytes) | ConvertFrom-Json
+            $changed.clash.version = $invalid
+            $changed.clash.name = $testInstaller.Replace($testVersion,$invalid)
+            ($changed.files | Where-Object path -eq "packages/$testInstaller").path = "packages/$($changed.clash.name)"
+            Write-Fixture $manifestPath ($changed | ConvertTo-Json -Depth 5)
+            Invoke-SetupCopy 1 @{Password=$null} '缺少有效的 Clash Verge 安装程序记录'
+            Assert-SetupTest (-not $events.Count) "清单中有无效的 Clash Verge 版本时仍提示密码 $invalid"
+        }
+        foreach ($change in @(
+            { $changed.PSObject.Properties.Remove('clash') }
+            { $changed.clash = @($changed.clash) }
+            { $changed.clash.name = "../$testInstaller" }
+            { $changed.clash.version = '9.8.7' }
+            { $changed.clash.bytes = 0 }
+            { $changed.clash.bytes = 1.5 }
+            { $changed.clash.bytes = [string]$record.bytes }
+            { $changed.clash.bytes++ }
+            { $changed.clash.sha256 = 'z' * 64 }
+            { $changed.clash.sha256 = '0' * 64 }
+            { ($changed.files | Where-Object path -eq "packages/$testInstaller").path = "Packages/$testInstaller" }
+            { ($changed.files | Where-Object path -eq "packages/$testInstaller").bytes = [string]$record.bytes }
+            { $changed.files = @($changed.files | Where-Object path -ne "packages/$testInstaller") }
+        )) {
+            $changed = [Text.Encoding]::UTF8.GetString($manifestBytes) | ConvertFrom-Json
+            & $change
+            Write-Fixture $manifestPath ($changed | ConvertTo-Json -Depth 5)
+            Invoke-SetupCopy 1 @{Password=$null} 'Clash Verge'
+            Assert-SetupTest (-not $events.Count) "清单无效时仍提示密码 $change"
+        }
+    } finally { [IO.File]::WriteAllBytes($manifestPath,$manifestBytes) }
+    try {
+        Write-Fixture $clashFile $testInstaller.ToLowerInvariant()
+        Invoke-SetupCopy 1 @{Check=$true} 'Clash\.Verge_.*清单不符'
+        [IO.File]::Delete($clashFile)
+        Invoke-SetupCopy 1 @{Check=$true} '缺少 packages/Clash\.Verge_'
+    } finally { Write-Fixture $clashFile $testInstaller }
+    Write-Host '[PASS] 拒绝缺失或无效的 Clash Verge 记录、文件列表不符和安装程序损坏或丢失'
     $vcFile = "$appDir\packages\VC_redist.x64.exe"
     $vcBytes = [IO.File]::ReadAllBytes($vcFile)
     try {
@@ -596,8 +775,10 @@ function xq_wintun {
     $sim.WaitUdp=$true
     $started = [datetime]::UtcNow
     Invoke-SetupCopy 0
-    $expectedOrder="提权1,VC_redist.x64.exe,$($clashPin.Name),启动,选节点,提权2,托盘,验收"
+    $expectedOrder="提权1,VC_redist.x64.exe,$testInstaller,启动,选节点,提权2,托盘,验收"
     Assert-SetupTest (($events -join ',') -eq $expectedOrder) "安装顺序错误 $events"
+    Assert-SetupOutput '安装 Clash Verge 9\.8\.7-rc'
+    Assert-SetupOutput '(?m)^\s*Clash Verge\s+9\.8\.7-rc\s*$'
     Assert-SetupTest ($sim.Unblocked -and (Test-XqProxiFyreConfig).Valid -and $sim.Node -ceq $sentinel -and $sim.Probe4097 -and $sim.Probe18201) '校验、端口或节点恢复失败'
     Assert-SetupTest (-not [IO.Directory]::Exists($sim.Stage)) '安装程序未清理'
     foreach ($port in 18201,16880) {
@@ -620,27 +801,77 @@ function xq_wintun {
     Assert-SetupOutput '端到端保护自检\s*[:：]\s*PASS'
     Assert-SetupTest ($sim.Screen -notmatch '未能确认公网|联网后请') '把路径中的 skip 当成验证结果'
     Write-Host '[PASS] 跨用户安装、两次模拟提权、恢复内容、端口、节点、托盘和启动壳'
+    # 只加载版本比较函数，双向核对同一数字版本下的优先级。
+    $setupAst = [Management.Automation.Language.Parser]::ParseFile("$appDir\setup.ps1",[ref]$null,[ref]$null)
+    $compare = $setupAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-XqClashInstallNeeded'
+    },$false)
+    . ([scriptblock]::Create($compare.Extent.Text))
+    $orderedVersions = @('9.8.7-1','9.8.7-alpha','9.8.7-beta.11','9.8.7-rc','9.8.7-rc.1','9.8.7-rc.2','9.8.7-rc.10','9.8.7')
+    for ($i = 1; $i -lt $orderedVersions.Count; $i++) {
+        $older, $newer = $orderedVersions[$i-1], $orderedVersions[$i]
+        Assert-SetupTest ((Test-XqClashInstallNeeded $older $newer) -and
+            -not (Test-XqClashInstallNeeded $newer $older)) "版本顺序错误 $older 与 $newer"
+    }
+    Assert-SetupTest (Test-XqClashInstallNeeded '9.8.7-beta.11' '9.8.7-rc.1') '未升级 beta.11 到 rc.1'
+    Write-Host '[PASS] 同一数字版本下按预发布标识符逐段判断升级和保留'
+    foreach ($case in @(
+        @{Version='9.8.6'; Plan='安装 Clash Verge 9\.8\.7-rc'}
+        @{Version='9.8.7-alpha'; Plan='安装 Clash Verge 9\.8\.7-rc'}
+        @{Version='9.8.7-beta.1'; Plan='安装 Clash Verge 9\.8\.7-rc'}
+        foreach ($invalid in 'v9.8.7','9.8.7rc1','9999999999.0.0') {
+            @{Version=$invalid; Plan='安装 Clash Verge 9\.8\.7-rc'}
+        }
+        @{Version='9.8.7-rc'; Plan='保留 Clash Verge 9\.8\.7-rc'}
+        @{Version='9.8.7-RC'; Plan='保留 Clash Verge 9\.8\.7-RC'}
+        @{Version='9.8.7'; Plan='(?m)保留 Clash Verge 9\.8\.7\s*$'}
+        @{Version='9.8.10-alpha'; Plan='保留 Clash Verge 9\.8\.10-alpha'}
+    )) {
+        $sim.Version = $case.Version
+        Invoke-SetupCopy 0 @{Check=$true} $case.Plan
+    }
+    & {
+        $appDir = "$work\本地包\app"
+        $sim.Version = $testVersion
+        Invoke-SetupCopy 0 @{Check=$true} '(?m)安装 Clash Verge 9\.8\.7\s*$'
+        $sim.Version = '9.8.7'
+        Invoke-SetupCopy 0 @{Check=$true} '(?m)保留 Clash Verge 9\.8\.7\s*$'
+    }
+    foreach ($oldVersion in '9.8.6-rc','9.8.7-beta.1') {
+        $sim.Version = $sim.InstalledVersion = $oldVersion
+        Invoke-SetupCopy 1 @{} 'Clash Verge 安装失败'
+        Assert-SetupTest (($events -join ',') -eq "提权1,$testInstaller" -and $sim.Version -eq $oldVersion) "安装后仍是 $oldVersion 却继续安装"
+    }
+    $sim.Remove('InstalledVersion')
+    Invoke-SetupCopy 0
+    Assert-SetupTest ($events.Contains($testInstaller) -and $sim.Version -ceq $testVersion -and $events.Contains('验收')) '未从 beta.1 升级到 rc'
+    Write-Host '[PASS] 完整版本显示、异常版本修复、提权后拦截版本未变并可重试升级'
     Write-Fixture "$dataDir\config.yaml" '运行后重写'
     Write-Fixture "$dataDir\profiles\user.yaml.bak" '备份'
-    $sim.Version='2.7.0-alpha'
+    $sim.Version='9.9.0-alpha'
     $sim.Node='自选'
     $sim.Verify='FAIL'
     $previous=Get-TestSnapshot
     Invoke-SetupCopy 0
-    Assert-SetupTest (($events -join ',') -eq '提权2,托盘,验收' -and $sim.Node -eq '自选' -and $sim.Version -eq '2.7.0-alpha' -and
+    Assert-SetupTest (($events -join ',') -eq '提权2,托盘,验收' -and $sim.Node -eq '自选' -and $sim.Version -eq '9.9.0-alpha' -and
         (Get-TestSnapshot) -eq $previous) "重跑覆盖配置或节点 $events"
     Assert-SetupOutput '端到端保护自检\s*[:：]\s*FAIL'
     Assert-SetupOutput '未能确认公网|联网后请'
     Write-Host '[PASS] 重跑保留自选节点，不重复提权恢复，不产生备份'
 
     $sim.Verify='PASS'
-    $sim.Version = '2.5.1'
+    $sim.Version = '9.8.6'
+    $sim.InstalledVersion = "$testVersion+autobuild"
     $sim.OldDll = 'vcruntime140_1.dll'
     Invoke-SetupCopy 0
-    Assert-SetupTest ($events.Contains('VC_redist.x64.exe') -and $events.Contains($clashPin.Name)) '未升级旧 DLL 或旧 Clash Verge'
+    Assert-SetupTest ($events.Contains('VC_redist.x64.exe') -and $events.Contains($testInstaller)) '未升级旧 DLL 或旧 Clash Verge'
+    Assert-SetupOutput '(?m)^\s*Clash Verge\s+9\.8\.7-rc\+autobuild\s*$'
+    Invoke-SetupCopy 0 @{Check=$true} '保留 Clash Verge 9\.8\.7-rc\+autobuild'
+    $sim.Remove('InstalledVersion')
     [IO.File]::Delete("$($sim.VergeDir)\clash-verge.exe")
     Invoke-SetupCopy 0
-    Assert-SetupTest ($events.Contains($clashPin.Name) -and -not $events.Contains('VC_redist.x64.exe')) '未修复残缺安装'
+    Assert-SetupTest ($events.Contains($testInstaller) -and -not $events.Contains('VC_redist.x64.exe')) '未修复残缺安装'
     Write-Host '[PASS] 检查旧运行库、带后缀的版本和缺失程序'
 
     $sim.TryDownload=$true
@@ -724,7 +955,7 @@ function xq_wintun {
     }
     $sim.FailStart=$true
     Invoke-SetupCopy 1 @{} 'Clash Verge|控制器'
-    Assert-SetupTest (($events -join ',') -eq "提权1,$($clashPin.Name),启动") '启动失败后未停止'
+    Assert-SetupTest (($events -join ',') -eq "提权1,$testInstaller,启动") '启动失败后未停止'
     $sim.FailStart=$false
     Invoke-SetupCopy 0
     Assert-SetupTest (($events -join ',') -eq '启动,选节点,提权2,托盘,验收') '重试未完成后续步骤'

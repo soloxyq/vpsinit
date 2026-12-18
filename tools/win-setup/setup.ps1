@@ -69,21 +69,32 @@ function Test-XqVcRuntime {
     return $true
 }
 
-function Get-XqClashInstall {
-    $entry = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Clash Verge' -ErrorAction SilentlyContinue
-    if (-not $entry.InstallLocation) { return }
-    $path = Join-Path $entry.InstallLocation.Trim('"') 'clash-verge.exe'
-    if (-not [IO.File]::Exists($path)) { return }
-    [pscustomobject]@{
-        Version = [version]($entry.DisplayVersion -split '[-+]', 2)[0]
-        Path = $path
+function Test-XqClashInstallNeeded([string]$Installed, [string]$Packaged) {
+    $current = ConvertFrom-XqClashVersion ($Installed -split '\+', 2)[0]
+    if (-not $current) { return $true }
+    $target = ConvertFrom-XqClashVersion ($Packaged -split '\+', 2)[0]
+    if ($current.Number -ne $target.Number) { return $current.Number -lt $target.Number }
+    if (-not $current.PreRelease) { return $false }
+    if (-not $target.PreRelease) { return $true }
+
+    # 逐段比较预发布标识。纯数字排在其他标识之前，相同前缀下较短的版本更早。
+    $left = $current.PreRelease.Split('.')
+    $right = $target.PreRelease.Split('.')
+    for ($i = 0; $i -lt [Math]::Min($left.Count, $right.Count); $i++) {
+        $leftNumeric = $left[$i] -match '^[0-9]+$'
+        $rightNumeric = $right[$i] -match '^[0-9]+$'
+        if ($leftNumeric -ne $rightNumeric) { return $leftNumeric }
+        $order = if ($leftNumeric) { ([bigint]$left[$i]).CompareTo([bigint]$right[$i]) }
+                 else { [StringComparer]::OrdinalIgnoreCase.Compare($left[$i], $right[$i]) }
+        if ($order) { return $order -lt 0 }
     }
+    return $left.Count -lt $right.Count
 }
 
 function Invoke-XqPrerequisites {
     $options = @{PackageDir=$packages; Stamp=$stamp}
     if ($needVc) { $options.Vc = $pins | Where-Object Name -eq 'VC_redist.x64.exe' }
-    if ($needClash) { $options.Clash = $clashPin }
+    if ($needClash) { $options.Clash = $clashPackage }
     # 提权命令不带明文配置，只传递路径和预检时的摘要。
     $temp = Join-Path $logDir ([guid]::NewGuid().ToString('N') + '.tmp')
     try {
@@ -239,7 +250,8 @@ try {
     . (Join-Path $PSScriptRoot 'package.ps1')
     $admin = Join-Path $PSScriptRoot 'setup-admin.ps1'
     $manifest = Read-XqPackageManifest -AppRoot $PSScriptRoot
-    $adminHash = $manifest['setup-admin.ps1'].sha256
+    $adminHash = $manifest.Files['setup-admin.ps1'].sha256
+    $clashPackage = $manifest.Clash
     $tunDir = Join-Path $PSScriptRoot 'xq-wintun'
     $packages = Join-Path $PSScriptRoot 'packages'
     $pins = Get-XqPinnedPackages
@@ -293,8 +305,7 @@ try {
 
     $needVc = -not (Test-XqVcRuntime)
     $clash = Get-XqClashInstall
-    $clashPin = $pins | Where-Object Name -like 'Clash.Verge_*.exe'
-    $needClash = -not $clash -or $clash.Version -lt [version]$clashPin.Version
+    $needClash = Test-XqClashInstallNeeded $clash.Version $clashPackage.Version
     $dataDir = Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev'
     # 只比较 profiles。运行时改写的 YAML、数据库和备份不参与判断。
     $profileEntries = @($dataEntries | Where-Object FullName -Like 'clash-verge/profiles/*')
@@ -325,7 +336,7 @@ try {
     if ($needConfig -and $originalHash -ne 'Missing') { $replaced.Add($configPath) }
     $installedControl = Join-Path $env:LOCALAPPDATA 'xq-wintun\xq_wintun.ps1'
     if ([IO.File]::Exists($installedControl) -and
-        (Get-FileHash -LiteralPath $installedControl).Hash -ne $manifest['xq-wintun/xq_wintun.ps1'].sha256) {
+        (Get-FileHash -LiteralPath $installedControl).Hash -ne $manifest.Files['xq-wintun/xq_wintun.ps1'].sha256) {
         $replaced.Add($installedControl)
     }
     $targets = [ordered]@{
@@ -347,7 +358,8 @@ try {
     $plan = @(
         '安装计划'
         if ($needVc) { '  安装 VC++ x64 运行库' }
-        if ($needClash) { "  安装 Clash Verge $($clashPin.Version)" }
+        if ($needClash) { "  安装 Clash Verge $($clashPackage.Version)" }
+        else { "  保留 Clash Verge $($clash.Version)" }
         if ($needData) { '  还原 Clash Verge 数据目录' }
         if ($needConfig) { '  写入 ProxiFyre 配置' }
         foreach ($file in $files) { "  还原 $($file.Path)" }

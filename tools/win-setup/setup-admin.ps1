@@ -72,7 +72,8 @@ try {
         $code = Install-XqProgram $Clash '/S'
         $hint = "Clash Verge 安装失败（退出码 $code），请检查 WebView2 和安装目录后重试。"
         $entry = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Clash Verge' -ErrorAction SilentlyContinue
-        if (-not $entry.InstallLocation -or [version]($entry.DisplayVersion -split '[-+]', 2)[0] -lt [version]$Clash.Version -or
+        $installed = ($entry.DisplayVersion -split '\+', 2)[0]
+        if (-not $entry.InstallLocation -or -not [string]::Equals($installed, $Clash.Version, [StringComparison]::OrdinalIgnoreCase) -or
             -not [IO.File]::Exists((Join-Path $entry.InstallLocation.Trim('"') 'clash-verge.exe'))) {
             throw $hint
         }

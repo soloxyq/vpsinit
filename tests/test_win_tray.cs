@@ -332,6 +332,104 @@ internal static class TrayTests
         Check(parsedIp == "203.0.113.9" && parsedLoc == "JP", "ParseCloudflareTrace must accept valid IPv4 trace");
     }
 
+    private static SessionProcess MakeProcess(int pid, int parent, string name, DateTime started, int session = 3)
+    {
+        return new SessionProcess { Pid = pid, ParentPid = parent, Name = name, StartedUtc = started, SessionId = session };
+    }
+
+    private static void CheckSessions()
+    {
+        DateTime start = new DateTime(2026, 12, 5, 10, 0, 0, DateTimeKind.Utc);
+        var processes = new[] {
+            MakeProcess(21, 0, "xq-tun-run-17002.exe", start),
+            MakeProcess(22, 21, "Code.exe", start),
+            MakeProcess(23, 22, "XQ-TUN-RUN-17001.EXE", start),
+            MakeProcess(24, 23, "pwsh.exe", DateTime.MinValue),
+            MakeProcess(25, 24, "tray.exe", start),
+            MakeProcess(31, 0, "xq-tun-run-16999.exe", DateTime.MinValue),
+            MakeProcess(32, 31, "tool.exe", start),
+            MakeProcess(41, 0, "xq-tun-run.exe", start),
+            MakeProcess(42, 41, "Code.exe", start),
+            MakeProcess(43, 41, "code.EXE", start),
+            MakeProcess(44, 43, "renderer.exe", start),
+            MakeProcess(45, 41, "old.exe", start.AddSeconds(-1)),
+            MakeProcess(46, 45, "detached.exe", start),
+            MakeProcess(47, 41, "foreign.exe", start, 4),
+            MakeProcess(48, 0, "xq-tun-run.exe", start, 4),
+            MakeProcess(49, 48, "other.exe", start),
+            MakeProcess(50, 51, "loop-a.exe", start),
+            MakeProcess(51, 50, "loop-b.exe", start),
+            MakeProcess(52, 0, "xq-tun-run-other.exe", start),
+            MakeProcess(53, 0, "xq-tun-run-99999.exe", start)
+        };
+        bool inside;
+        var routes = new[] { new RouteEntry { Name = "us", Port = 17001 }, new RouteEntry { Name = "sg", Port = 17002 } };
+        var rows = SessionDashboard.BuildRows(processes, 3, 25, 3066, routes, start.AddHours(26), out inside);
+        Check(inside && rows.Select(r => r.Pid).SequenceEqual(new[] { 41, 31, 23, 21 }), "会话排序、归属或托盘祖先判断错误");
+        Check(rows[0].Label == "主出口" && rows[0].Port == 3066 && rows[0].Duration == "26:00:00" &&
+              rows[0].Programs == "Code×2" && rows[0].Descendants == 3, "直接子进程合并、PID 复用或跨会话过滤错误");
+        Check(rows[1].Label == ":16999" && rows[1].Programs == "tool" && rows[1].Duration == "—", "未知端口或时间处理错误");
+        Check(rows[2].Label == "us" && rows[2].Programs == "pwsh" && rows[2].Descendants == 2 &&
+              rows[3].Label == "sg" && rows[3].Programs == "Code" && rows[3].Descendants == 1, "嵌套启动壳重复计数");
+        SessionDashboard.BuildRows(processes, 3, 46, 3066, routes, start, out inside);
+        Check(!inside, "PID 复用导致误报托盘处于会话中");
+        Check(SessionDashboard.BuildRows(processes, 9, 25, 3066, routes, start, out inside).Count == 0 && !inside,
+              "空会话应返回空列表");
+    }
+
+    private static void CheckVerifyOutput()
+    {
+        string json = "{\"version\":1,\"service\":\"Running\",\"inSession\":false,\"targets\":[" +
+            "{\"name\":\"main\",\"port\":3066,\"region\":\"\",\"upstreamIp\":\"203.0.113.42\",\"country\":\"US\"," +
+            "\"tunIp\":\"203.0.113.42\",\"result\":\"PASS\",\"note\":\"\"}," +
+            "{\"name\":\"\\u6d4b\\u8bd5\",\"port\":17006,\"region\":\"UK\",\"country\":\"GB\",\"result\":\"FAIL\"," +
+            "\"tunIp\":\"192.0.2.73\",\"note\":\"不同 192.0.2.73\"}]}";
+        var report = VerifyReport.Parse("{\"error\":\"旧结果\"}\r\n提示\n" + json + "\r\n无关文本", "");
+        Check(report.Error == null && report.Rows.Count == 2 && report.Rows[0][0] == "主出口" &&
+              report.Rows[0][1] == "3066" && report.Rows[0][3].Contains("203.0.*.*") &&
+              report.Rows[0][3].Contains(ConfigHelper.FormatCountryLabel("US")) &&
+              report.Rows[1][0] == "测试" && report.Rows[1][2] == "UK" && report.Rows[1][4] == "192.0.*.*" &&
+              report.Rows[1][5] == "FAIL", "自检表格字段或非 ASCII 文本解析失败");
+        string copied = report.CopyText();
+        Check(copied.Contains("主出口\t3066") && !copied.Contains("203.0.113.42") && !copied.Contains("192.0.2.73"),
+              "复制结果泄露完整 IP");
+        Check(VerifyReport.Parse("{\"version\":1,\"error\":\"目标不存在\"}", "").Error == "目标不存在", "未展示脚本错误");
+        Check(VerifyReport.Parse("{\"version\":2,\"targets\":[]}", "").Error != null, "接受了不兼容的自检格式");
+        string error = VerifyReport.Parse("garbage\n{broken}", "开头" + new string('x', 500) + "结尾 192.0.2.73").Error;
+        Check(error.Contains("结尾 192.0.*.*") && !error.Contains("开头"), "未展示已脱敏的标准错误末尾");
+    }
+
+    private static void CheckVerifyLaunch(string pwsh, string stub)
+    {
+        File.WriteAllText(stub, "# xq_wintun-tray-api: 4\nthrow '不应执行旧脚本'");
+        Check(VerifyReport.Run(pwsh, stub).Error.Contains("版本不匹配"), "自检应拒绝旧版脚本");
+        Check(VerifyReport.Run(null, stub).Error.Contains("PowerShell") &&
+              VerifyReport.Run(pwsh, stub + ".missing").Error.Contains("控制脚本"), "未正确报告缺失的脚本或程序");
+        File.WriteAllText(stub, "# xq_wintun-tray-api: 5\nfunction xq_wintun {\n" +
+            "if (($args -join ' ') -ne 'route verify -Json' -or $env:TZ -or " +
+            "(Get-ChildItem Env:XQ_WINTUN_* | Where-Object Name -notin 'XQ_WINTUN_ROUTES_FILE','XQ_WINTUN_MIHOMO_TEST') -or " +
+            "$env:XQ_WINTUN_ROUTES_FILE -cne 'test' -or $env:XQ_WINTUN_MIHOMO_TEST -cne 'test') " +
+            "{ throw '自检参数或环境错误' }\n" +
+            "'{\"version\":1,\"targets\":[{\"name\":\"main\",\"port\":3066,\"result\":\"FAIL\"}]}'\nexit 1\n}");
+        var names = new[] { "XQ_WINTUN_ACTIVE", "XQ_WINTUN_REGION", "XQ_WINTUN_ROUTE", "XQ_WINTUN_PORT",
+                            "XQ_WINTUN_ROOT_PID", "XQ_WINTUN_ROUTES_FILE", "XQ_WINTUN_MIHOMO_TEST", "TZ" };
+        string[] saved = names.Select(k => Environment.GetEnvironmentVariable(k)).ToArray();
+        try
+        {
+            foreach (string k in names) Environment.SetEnvironmentVariable(k, "test");
+            var psi = Program.BuildVerifyStartInfo(pwsh, stub);
+            Check(!psi.UseShellExecute && psi.CreateNoWindow && psi.RedirectStandardError && psi.RedirectStandardOutput &&
+                  psi.Arguments.StartsWith("-NoLogo -NoProfile -NonInteractive -Command "), "自检启动参数不完整");
+            VerifyReport report = VerifyReport.Run(pwsh, stub);
+            Check(report.Error == null && report.Rows.Count == 1 && report.Rows[0][5] == "FAIL",
+                  "自检命令行、环境清理或非零退出码解析失败。" + report.Error);
+        }
+        finally
+        {
+            for (int i = 0; i < names.Length; i++) Environment.SetEnvironmentVariable(names[i], saved[i]);
+        }
+    }
+
     // Run the exact command line the tray builds against a stub control script.
     private static void CheckShellLaunch(string realScript)
     {
@@ -346,6 +444,8 @@ internal static class TrayTests
         Check(Program.BuildShellArguments("x.ps1", "", "us").IndexOf("xq_wintun shell -Route us", StringComparison.Ordinal) >= 0,
               "Route argument missing from shell command line");
         Check(Program.IsControlScriptCompatible(realScript), "Repository xq_wintun.ps1 lacks " + Program.TrayApiMarker);
+        Check(Program.TrayApiMarker == "# xq_wintun-tray-api: 5" &&
+              File.ReadAllLines(realScript).Contains("# xq_wintun-tray-api: 4"), "仓库脚本应同时支持新旧托盘");
 
         string pwsh = Program.FindPwsh();
         Check(pwsh != null, "pwsh.exe not found");
@@ -375,6 +475,7 @@ internal static class TrayTests
             // Default launch from a plain tray keeps the inherited timezone (both "" and null region).
             Check(RunShell(pwsh, stub, "", "", false) == "ARGS|shell|||||UTC", "Default launch keeps inherited TZ");
             Check(RunShell(pwsh, stub, null, null, false) == "ARGS|shell|||||UTC", "Null-region default launch keeps inherited TZ");
+            CheckVerifyLaunch(pwsh, stub);
         }
         finally
         {
@@ -1023,6 +1124,9 @@ function Stop-Service { throw 'stop' }
             Console.WriteLine("PASS tray list edits, launcher protection, endpoint, pending edits and shell warnings");
             CheckShellLaunch(args[1]);
             Console.WriteLine("PASS tray terminal submenu command lines and environment cleanup");
+            CheckSessions();
+            CheckVerifyOutput();
+            Console.WriteLine("PASS 托盘会话树、自检命令行、环境清理、JSON 解析与脱敏");
             CheckMultiRouteAndMihomoClient(serializer);
             Console.WriteLine("PASS tray multi-route slot merge, routes.json round-trip and Mihomo Named Pipe API");
             return 0;

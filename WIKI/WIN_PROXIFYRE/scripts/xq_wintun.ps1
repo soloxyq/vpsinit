@@ -1,13 +1,15 @@
 ﻿#requires -Version 7.3
 # xq_wintun-tray-api: 4
-# (上一行供托盘确认脚本支持 shell 7国地区参数与 -Route；托盘与本脚本的调用约定变化时同步修改两处)
+# xq_wintun-tray-api: 5
+# 保留第 4 版供旧托盘确认 shell 地区参数与 -Route，第 5 版新增 route verify -Json。
 # ProxiFyre 单终端进程树透明代理与多路路由控制函数 (Windows 11 原生，PowerShell 7.3+)
 # 用法:
 #   xq_wintun on                                             # 开启后台 ProxiFyreService 与右下角托盘 (不自动进入子会话)
 #   xq_wintun off                                            # 停止后台 ProxiFyreService (不自动退出当前窗口)
 #   xq_wintun status [-Verify]                               # 免提权查看状态（加 -Verify 比对当前会话新子进程或新启动壳与上游的 IPv4 出口）
 #   xq_wintun ui                                             # 打开右下角托盘配置界面 (代理出口 + 多路路由 + 热重载)
-#   xq_wintun route [list|nodes|set|ping|alias|default|refresh|sync-pf] # 管理多端口可调路由 (Named Pipe / Clash API 免 UAC 热切换)
+#   xq_wintun route [list|nodes|set|ping|verify|alias|default|refresh|sync-pf] # 管理多端口可调路由 (Named Pipe / Clash API 免 UAC 热切换)
+#   xq_wintun route verify [<别名|端口|main> ...] [-Json]      # 比对各出口的透明代理路径与上游，并校验国家
 #   xq_wintun shell [-Route <name>|-Port <port>] [-US|-SG|-JP|-HK|-DE|-UK|-KR|-NoRegion] [-NoEnv]
 #   xq_wintun run   [-Route <name>|-Port <port>] [-NoEnv] <cmd> [args...]
 #   xq_wintun start [-Route <name>|-Port <port>] [-NoEnv] <exe> [args...]
@@ -1626,6 +1628,274 @@ function Get-XqMihomoProxiesSnapshot {
     }
 }
 
+# 一轮内先启动全部 curl，再按各自的截止时间收集。只设置子进程环境，避免干扰同一终端的其他任务。
+function Invoke-XqExitProbes {
+    param([object[]]$Probes)
+    if (-not $Probes.Count) { return }
+    $systemCurl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    $curlPath = Resolve-XqWinTunApplication $(if ([IO.File]::Exists($systemCurl)) { $systemCurl } else { 'curl.exe' })
+    $timeoutSec = 6
+    foreach ($url in 'https://api.country.is/', 'https://icanhazip.com/') {
+        $running = [Collections.Generic.List[object]]::new()
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            foreach ($probe in $Probes) {
+                if ($probe.ip) { continue }
+                $start = [Diagnostics.ProcessStartInfo]::new($curlPath)
+                $start.UseShellExecute = $false
+                $start.CreateNoWindow = $true
+                $start.RedirectStandardOutput = $true
+                $start.RedirectStandardError = $true
+                foreach ($key in 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'TZ') {
+                    [void]$start.Environment.Remove($key)
+                }
+                if ($probe.launcher) {
+                    $start.FileName = $probe.launcher
+                    $start.ArgumentList.Add('--')
+                    $start.ArgumentList.Add($curlPath)
+                }
+                foreach ($arg in '-q', '-4', '-sS', '--max-time', "$timeoutSec", '--noproxy') {
+                    $start.ArgumentList.Add($arg)
+                }
+                if ($probe.proxy) {
+                    $start.ArgumentList.Add('')
+                    $start.ArgumentList.Add('--proxy')
+                    $start.ArgumentList.Add($probe.proxy)
+                } else {
+                    $start.ArgumentList.Add('*')
+                }
+                $start.ArgumentList.Add($url)
+                try {
+                    $proc = [Diagnostics.Process]::Start($start)
+                } catch {
+                    # 例如启动壳在检查之后被移除。其余路径仍可独立验证。
+                    continue
+                }
+                $job = @{
+                    probe = $probe
+                    proc = $proc
+                    deadline = $clock.ElapsedMilliseconds + ($timeoutSec + 1) * 1000
+                }
+                $running.Add($job)
+                $job.stdout = $proc.StandardOutput.ReadToEndAsync()
+                $job.stderr = $proc.StandardError.ReadToEndAsync()
+            }
+            foreach ($job in $running) {
+                $proc = $job.proc
+                $remaining = [Math]::Max(0L, $job.deadline - $clock.ElapsedMilliseconds)
+                if (-not $proc.WaitForExit([int]$remaining)) {
+                    # 连同启动壳下的 curl 一起终止，不能对每个卡住的进程再等一轮超时。
+                    try { $proc.Kill($true) } catch { }
+                    continue
+                }
+                if ($proc.ExitCode -ne 0) { continue }
+                $remaining = [Math]::Max(0L, $job.deadline - $clock.ElapsedMilliseconds)
+                if (-not $job.stdout.Wait([int]$remaining)) { continue }
+                $raw = $job.stdout.Result.Trim()
+                $job.probe.ip = Extract-XqIpv4FromProbeOutput -Raw $raw
+                if ($job.probe.ip -and $job.probe.proxy -and $raw.StartsWith('{') -and $url -eq 'https://api.country.is/') {
+                    $country = (ConvertFrom-Json -InputObject $raw -ErrorAction Stop).country
+                    if ($country -is [string] -and $country -match '^[A-Za-z]{2}$') {
+                        $job.probe.country = $country.ToUpperInvariant()
+                    }
+                }
+            }
+        } finally {
+            foreach ($job in $running) {
+                try { if (-not $job.proc.HasExited) { $job.proc.Kill($true) } } catch { }
+                $job.proc.Dispose()
+            }
+        }
+    }
+}
+
+function Get-XqRouteVerification {
+    param([string[]]$Names, [string]$ConfigPath, [string]$LauncherPath)
+    Set-StrictMode -Off
+    # 启动壳缺失时仍需读取上游，也不能让某个启动壳的缺失影响其他槽位。
+    $cfg = Test-XqProxiFyreConfig -ConfigPath $ConfigPath -LauncherPath $LauncherPath -BeforeInstall
+    $main = [pscustomobject]@{ name = 'main'; port = [int]$cfg.Port; region = '' }
+    $routes = @($main)
+    $file = Get-XqRoutesFilePath
+    if ([IO.File]::Exists($file)) {
+        $routes += (Get-XqRoutesConfig -RoutesPath $file).routes
+    }
+    if ($Names.Count) {
+        $selected = [Collections.Generic.List[object]]::new()
+        foreach ($name in $Names) {
+            $route = $routes | Where-Object name -eq $name | Select-Object -First 1
+            if (-not $route -and $name -match '^[0-9]+$') {
+                $route = $routes | Where-Object { $_.port -and [string]$_.port -eq $name } | Select-Object -First 1
+            }
+            if (-not $route) { throw "未知自检目标 '$name'，请指定路由别名、端口或 main。" }
+            if (-not $selected.Contains($route)) { $selected.Add($route) }
+        }
+        $routes = $selected
+    }
+
+    $svc = Get-Service -Name ProxiFyreService -ErrorAction SilentlyContinue
+    $service = if ($svc) { [string]$svc.Status } else { 'Missing' }
+    $inSession = $env:XQ_WINTUN_ACTIVE -eq '1'
+    $slot = Get-XqSessionSlotPort
+    $skip = if ($service -ne 'Running') {
+        'ProxiFyreService 未运行'
+    } elseif (-not $cfg.Valid) {
+        'ProxiFyre 配置校验未通过'
+    } elseif ($null -ne $cfg.ConfigWriteUtc -and (Test-XqConfigStale $cfg.ConfigWriteUtc (Get-XqServiceStartUtc))) {
+        '磁盘配置尚未重载，请重载服务后复测'
+    }
+    $checks = foreach ($route in $routes) {
+        $port = $route.port
+        $isMain = $route -eq $main
+        $slotMatch = if (-not $isMain) { Find-XqSlotRule -ProxiFyreConfig $cfg -Port $port -BaseLauncherPath $LauncherPath }
+        $launcher = if ($isMain) { $LauncherPath } else { $slotMatch.LauncherPath }
+        $proxyHost = if ($isMain) { [string]$cfg.Host } elseif ($slotMatch.Rule) { $slotMatch.Rule.Host } else { '127.0.0.1' }
+        $expected = if ($route.region -eq 'UK') { 'GB' } else { $route.region }
+        $current = if ($isMain) { -not $env:XQ_WINTUN_ROUTE } else { $slot -eq $port }
+        $syncNote = if (-not $isMain -and -not $slotMatch.Rule) {
+            '槽位未同步，请执行 xq_wintun route sync-pf'
+        } elseif (-not [IO.File]::Exists($launcher)) {
+            if ($isMain) { '主启动壳缺失，请重新安装' } else { '槽位启动壳缺失，请执行 xq_wintun route sync-pf' }
+        }
+        # 会话内的当前出口从自身进程树探测，不经启动壳。规则缺失时照常比对，静默直连会显示为出口不一致。
+        $reason = if ($inSession -and -not $current) {
+            '当前 [TUN] 会话只能自检本出口，请使用托盘自检或普通终端'
+        } elseif ($skip) {
+            $skip
+        } elseif (-not $inSession) {
+            $syncNote
+        }
+        $up = @{ proxy = "socks5h://$($proxyHost):$port"; ip = ''; country = '' }
+        $tun = @{ launcher = if (-not $inSession) { $launcher }; ip = '' }
+        $notes = [Collections.Generic.List[string]]::new()
+        if ($reason) { $notes.Add($reason) } elseif ($syncNote -and $inSession) { $notes.Add($syncNote) }
+        @{
+            name = $route.name; host = $proxyHost; port = $port; region = $route.region; expected = $expected
+            up = $up; tun = $tun; upstream = 'SKIP'; reason = $reason; notes = $notes
+        }
+    }
+
+    # 多个端口无响应时，避免逐个累加握手超时。只传递本脚本的函数定义，地址和端口始终按参数传入。
+    $handshakeCode = ${function:Test-XqSocks5Upstream}.ToString()
+    $checks | ForEach-Object -Parallel {
+        if ($_.host -and $_.port) {
+            $handshake = & ([scriptblock]::Create($using:handshakeCode)) -ProxyHost $_.host -ProxyPort $_.port
+            $_.upstream = if ($handshake.Socks5Tcp -and $handshake.UdpAssociate) { 'PASS' } else { 'FAIL' }
+        }
+    } -ThrottleLimit 16
+
+    # 按原顺序成对启动，保证上游和透明探测尽量使用同一时刻的节点。
+    $probes = [Collections.Generic.List[object]]::new()
+    foreach ($check in $checks) {
+        if ($check.upstream -eq 'PASS') {
+            $probes.Add($check.up)
+            if (-not $check.reason) { $probes.Add($check.tun) }
+        } elseif ($check.upstream -eq 'FAIL') {
+            $check.notes.Add('上游 SOCKS5 握手或 UDP ASSOCIATE 失败，经此出口的连接会失败，不会回落直连')
+        } else {
+            $check.notes.Add('无法从配置读取主出口地址')
+        }
+    }
+    Invoke-XqExitProbes -Probes $probes
+
+    $targets = foreach ($check in $checks) {
+        $notes = $check.notes
+        $endToEnd = 'SKIP'
+        if ($check.upstream -eq 'PASS') {
+            if (-not $check.up.ip) {
+                $check.upstream = 'FAIL'
+                if (-not $check.reason -and $check.tun.ip) {
+                    # 透明路径与显式上游走同一节点。上游查不到出口而透明路径能上网，说明流量很可能没有经过上游。
+                    $endToEnd = 'FAIL'
+                    $notes.Add('上游出口探测失败，透明路径却能访问公网，可能存在 ETW 失效、规则丢失或静默直连')
+                } else {
+                    $notes.Add('上游出口探测失败，跳过端到端比对')
+                }
+            } elseif (-not $check.reason) {
+                if ($check.up.ip -eq $check.tun.ip) {
+                    $endToEnd = 'PASS'
+                } else {
+                    $endToEnd = 'FAIL'
+                    $detail = if ($check.tun.ip) { '出口不一致' } else { '透明出口探测失败' }
+                    $notes.Add("$detail，可能存在 ETW 失效、规则丢失或静默直连")
+                }
+            }
+        }
+        $countryCheck = if (-not $check.expected) {
+            'SKIP'
+        } elseif (-not $check.up.country) {
+            if ($check.up.ip) { $notes.Add('未能确定上游出口国家') }
+            'UNKNOWN'
+        } elseif ($check.expected -eq $check.up.country) {
+            'PASS'
+        } else {
+            $notes.Add("出口国家与预期 $($check.expected) 不符，请使用 xq_wintun route set $($check.name) <节点> 切换节点")
+            'FAIL'
+        }
+        # 端到端或国家检查失败为 FAIL，端到端通过为 PASS。上游不可用时匹配的连接直接失败、不会回落直连，
+        # 属于可用性问题，与其他跳过比对的情况一样为 WARN；读不到上游地址为 SKIP。
+        $result = if ('FAIL' -in $endToEnd, $countryCheck) {
+            'FAIL'
+        } elseif ($endToEnd -eq 'PASS') {
+            'PASS'
+        } elseif ($check.upstream -in 'PASS', 'FAIL') {
+            'WARN'
+        } else {
+            'SKIP'
+        }
+        [pscustomobject]@{
+            name = $check.name; host = $check.host; port = $check.port; region = $check.region
+            expectedCountry = $check.expected; upstream = $check.upstream; upstreamIp = [string]$check.up.ip
+            country = $check.up.country; tunIp = [string]$check.tun.ip; endToEnd = $endToEnd
+            countryCheck = $countryCheck; result = $result; note = $notes -join '。'
+        }
+    }
+    # 托盘 JSON v1。service 为服务状态或 Missing，inSession 为布尔值，targets 始终为上述对象数组。
+    # port 为整数（未知为 0），IP 为完整 IPv4，未知字符串为空。错误时返回 version、error。
+    [pscustomobject]@{ version = 1; service = $service; inSession = $inSession; targets = @($targets) }
+}
+
+function Invoke-XqRouteVerify {
+    param([string[]]$SubArgs, [string]$ConfigPath, [string]$LauncherPath)
+    $json = $SubArgs -contains '-Json'
+    $global:LASTEXITCODE = 1
+    try {
+        $ErrorActionPreference = 'Stop'
+        if (-not $json) { Write-Host '正在检查上游、出口国家和 [TUN] 透明代理路径…' -ForegroundColor Cyan }
+        $names = @($SubArgs | Select-Object -Skip 1 | Where-Object { $_ -ne '-Json' })
+        $report = Get-XqRouteVerification -Names $names -ConfigPath $ConfigPath -LauncherPath $LauncherPath
+        $failures = @($report.targets | Where-Object result -eq 'FAIL').Count
+        if ($json) {
+            ConvertTo-Json -InputObject $report -Depth 4 -Compress -EscapeHandling EscapeNonAscii
+        } else {
+            $rows = foreach ($t in $report.targets) {
+                [pscustomobject]@{
+                    '目标' = $t.name
+                    '端口' = if ($t.port) { $t.port } else { '-' }
+                    '地区' = if ($t.region) { $t.region } else { '-' }
+                    '上游出口' = if ($t.upstreamIp) { Format-XqMaskedIp $t.upstreamIp } else { $t.upstream }
+                    '国家' = if ($t.country) { $t.country } else { '-' }
+                    '[TUN] 出口' = if ($t.tunIp) { Format-XqMaskedIp $t.tunIp } else { $t.endToEnd }
+                    '国家校验' = $t.countryCheck
+                    '结果' = $t.result
+                    '说明' = $t.note
+                }
+            }
+            Write-Host ($rows | Format-Table -AutoSize -Wrap | Out-String -Width 240).TrimEnd()
+            $passed = @($report.targets | Where-Object result -eq 'PASS').Count
+            $count = $report.targets.Count
+            Write-Host "共 $count 个出口，通过 $passed，失败 $failures，警告或跳过 $($count - $passed - $failures)。"
+        }
+        $global:LASTEXITCODE = [int]($failures -gt 0)
+    } catch {
+        if ($json) {
+            ConvertTo-Json -InputObject ([ordered]@{ version = 1; error = $_.Exception.Message }) -Compress -EscapeHandling EscapeNonAscii
+        } else {
+            Write-Host "[X] $($_.Exception.Message)" -ForegroundColor Red
+        }
+    }
+}
+
 function Invoke-XqRouteSubcommand {
     param(
         [string[]]$SubArgs,
@@ -1634,6 +1904,10 @@ function Invoke-XqRouteSubcommand {
     )
     Set-StrictMode -Off
     $sub = if ($SubArgs.Count -ge 1) { $SubArgs[0].ToLowerInvariant() } else { "list" }
+    if ($sub -eq 'verify') {
+        Invoke-XqRouteVerify -SubArgs $SubArgs -ConfigPath $ConfigPath -LauncherPath $LauncherPath
+        return
+    }
     $routesCfg = Get-XqRoutesConfig
     switch ($sub) {
         "list" {
@@ -1930,7 +2204,7 @@ function Invoke-XqRouteSubcommand {
         }
 
         default {
-            Write-Host "[X] 未知 route 子命令 '$sub'。可用: list | nodes | set | ping | alias | default | refresh | sync-pf" -ForegroundColor Red
+            Write-Host "[X] 未知 route 子命令 '$sub'。可用: list | nodes | set | ping | verify | alias | default | refresh | sync-pf" -ForegroundColor Red
         }
     }
 }
@@ -2605,13 +2879,16 @@ Register-ArgumentCompleter -CommandName 'xq_wintun' -Native:$false -ScriptBlock 
             }
             'route' {
                 if ($rest.Count -eq 0) {
-                    $candidates = @('list', 'nodes', 'set', 'ping', 'alias', 'default', 'refresh', 'sync-pf')
+                    $candidates = @('list', 'nodes', 'set', 'ping', 'verify', 'alias', 'default', 'refresh', 'sync-pf')
                 } else {
                     $rAct = $rest[0].ToLowerInvariant()
                     if ($rest.Count -eq 1 -and $rAct -in @('set', 'alias')) {
                         $candidates = $routeNames
                     } elseif ($rest.Count -eq 1 -and $rAct -eq 'ping') {
                         $candidates = @('all') + $routeNames
+                    } elseif ($rAct -eq 'verify') {
+                        $candidates = @('main') + $routeNames + $routePorts
+                        if ($rest -notcontains '-Json') { $candidates += '-Json' }
                     } elseif ($rest.Count -eq 1 -and $rAct -eq 'default') {
                         $candidates = $routeNames + @('none')
                     } elseif ($rAct -eq 'alias' -and $prevTok -ieq '-Region') {

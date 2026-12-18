@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $scripts = Join-Path (Split-Path -Parent $PSScriptRoot) 'WIKI\WIN_PROXIFYRE\scripts'
 # Launch and status both discover controllers, including through routes.json.
 $suiteEnv = @{}
-foreach ($name in 'APPDATA','LOCALAPPDATA','ProgramFiles','XQ_WINTUN_ROUTES_FILE','XQ_WINTUN_MIHOMO_ENDPOINT','XQ_WINTUN_MIHOMO_SECRET','XQ_WINTUN_ACTIVE') {
+foreach ($name in 'APPDATA','LOCALAPPDATA','ProgramFiles','XQ_WINTUN_ROUTES_FILE','XQ_WINTUN_MIHOMO_ENDPOINT','XQ_WINTUN_MIHOMO_SECRET','XQ_WINTUN_ACTIVE','XQ_TEST_VERIFY') {
     $suiteEnv[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 $suiteDir = [IO.Directory]::CreateTempSubdirectory('xq-offline-').FullName
@@ -15,6 +15,7 @@ $env:ProgramFiles = Join-Path $suiteDir 'Program Files'
 $env:XQ_WINTUN_ROUTES_FILE = Join-Path $suiteDir 'routes.json'
 $env:XQ_WINTUN_MIHOMO_ENDPOINT = $null
 $env:XQ_WINTUN_MIHOMO_SECRET = $null
+$env:XQ_TEST_VERIFY = $null
 # Load the commands without installing a prompt in an existing regional session.
 $env:XQ_WINTUN_ACTIVE = $null
 . (Join-Path $scripts 'xq_wintun.ps1')
@@ -152,11 +153,64 @@ function Test-XqConfigCase([string]$Label, [bool]$Expected, [scriptblock]$Change
         }
         $echoCode = @'
 using System.IO;
+using System;
+using System.Diagnostics;
 class Args {
+    // 用真实启动壳的 PID 区分各条透明路径。不同端口返回不同出口，串用启动壳就会失败。
+    static int Verify(string[] args, string mode) {
+        string options = string.Join("|", args, 0, args.Length - 1);
+        const string common = "-q|-4|-sS|--max-time|6|--noproxy|";
+        const string prefix = common + "|--proxy|socks5h://";
+        bool upstream = options.StartsWith(prefix);
+        string url = args[args.Length - 1];
+        bool fallback = url == "https://icanhazip.com/";
+        if (!fallback && url != "https://api.country.is/") return 41;
+        int port = 3066;
+        if (upstream) {
+            port = int.Parse(options.Substring(options.LastIndexOf(':') + 1));
+        } else {
+            if (options != common + "*" || Environment.GetEnvironmentVariable("XQ_WINTUN_ACTIVE") != "1") return 44;
+            string root = Environment.GetEnvironmentVariable("XQ_WINTUN_ROOT_PID");
+            if (root == "test-session") {
+                if (Environment.GetEnvironmentVariable("XQ_WINTUN_ROUTE") != null)
+                    port = int.Parse(Environment.GetEnvironmentVariable("XQ_WINTUN_PORT"));
+            } else {
+                if (mode == "session") return 45;
+                using (var p = Process.GetProcessById(int.Parse(root))) {
+                    if (p.ProcessName != "xq-tun-run")
+                        port = int.Parse(p.ProcessName.Substring("xq-tun-run-".Length));
+                }
+            }
+        }
+        string dir = AppDomain.CurrentDomain.BaseDirectory;
+        string phase = fallback ? "second" : "first";
+        string key = phase + "-" + (upstream ? "proxy-" : "tun-") + port + ".probe";
+        File.WriteAllText(Path.Combine(dir, key), options);
+        if (mode == "parallel") {
+            // 同轮 4 个目标的 8 个进程都已启动才允许退出，先后串行会超时。
+            var timer = Stopwatch.StartNew();
+            while (Directory.GetFiles(dir, phase + "-*.probe").Length < 8) {
+                if (timer.ElapsedMilliseconds > 4000) return 46;
+                System.Threading.Thread.Sleep(25);
+            }
+            if (!fallback) return 7;
+        }
+        if ((mode == "no-tun" && !upstream) || (mode == "no-proxy" && upstream) || mode == "dead") return 7;
+        if (mode == "fallback" && upstream && !fallback) { Console.WriteLine("invalid"); return 0; }
+        string ip = "203.0.113." + (port % 100);
+        if (mode == "different" && !upstream) ip = "198.51.100.7";
+        string country = port == 17006 ? "GB" : "US";
+        if (mode == "wrong") country = "SG";
+        if (fallback) Console.WriteLine(ip);
+        else Console.WriteLine("{\"ip\":\"" + ip + "\",\"country\":\"" + country + "\"}");
+        return 0;
+    }
     static int Main(string[] args) {
         if (args.Length > 0 && args[0] == "-q") {
             if (System.Environment.GetEnvironmentVariable("NO_PROXY") != null ||
                 System.Environment.GetEnvironmentVariable("HTTP_PROXY") != null) return 43;
+            string mode = Environment.GetEnvironmentVariable("XQ_TEST_VERIFY");
+            if (!string.IsNullOrEmpty(mode)) return Verify(args, mode);
             string options = string.Join("|", args, 0, args.Length - 1);
             bool upstream = options == "-q|-4|-sS|--max-time|6|--noproxy||--proxy|socks5h://127.0.0.1:3066";
             if (!upstream && options != "-q|-4|-sS|--max-time|6|--noproxy|*") return 44;
@@ -231,6 +285,179 @@ class Args {
             }
             Assert-XqParentEnv
             Write-Output 'PASS native verification distinguishes current and new trees with NO_PROXY=*'
+        }
+
+        & {
+            # 所有入口都限定到本次编译的程序和临时文件。服务与握手只用替身。
+            $verifySaved = @{}
+            foreach ($name in 'XQ_TEST_VERIFY','XQ_WINTUN_ROUTES_FILE','XQ_WINTUN_ACTIVE','XQ_WINTUN_PORT','XQ_WINTUN_ROUTE','XQ_WINTUN_ROOT_PID','NO_PROXY') {
+                $verifySaved[$name] = [Environment]::GetEnvironmentVariable($name)
+            }
+            $slotDir = Join-Path $bin 'routes'
+            $null = [IO.Directory]::CreateDirectory($slotDir)
+            $verifyRules = @([pscustomobject]@{ Port=3066; Host='127.0.0.1'; AppNames=@($exe) })
+            foreach ($port in 17006,17001,16880) {
+                $slotPath = Join-Path $slotDir "xq-tun-run-$port.exe"
+                [IO.File]::Copy($exe, $slotPath)
+                $verifyRules += [pscustomobject]@{
+                    Port=$port; Host=if ($port -eq 17001) { '127.0.0.2' } else { '127.0.0.1' }
+                    AppNames=@($slotPath)
+                }
+            }
+            $verifySvc = [pscustomobject]@{ Status='Running' }
+            $started = [datetime]::UtcNow
+            $verifyPf = [pscustomobject]@{
+                Valid=$true; Host='127.0.0.1'; Port=3066; Rules=$verifyRules; ConfigWriteUtc=$started
+            }
+            $validConfig = $verifyPf
+            function Get-Service { $verifySvc }
+            function Get-XqServiceStartUtc { $started }
+            function Test-XqProxiFyreConfig { $verifyPf }
+            function Test-XqSocks5Upstream($ProxyHost, $ProxyPort) {
+                [pscustomobject]@{
+                    Socks5Tcp=$true; UdpAssociate=($env:XQ_TEST_VERIFY -ne 'no-udp')
+                    Error='UDP ASSOCIATE'
+                }
+            }
+            function Resolve-XqWinTunApplication { $echoExe }
+            function Invoke-XqServiceControl { throw '自检不能操作服务' }
+            function Start-XqTrayIfAvailable { throw '自检不能启动托盘' }
+            function Invoke-TestVerify([string]$Mode, [int]$Code, [string[]]$Targets = @()) {
+                foreach ($file in [IO.Directory]::GetFiles($bin, '*.probe')) { [IO.File]::Delete($file) }
+                $env:XQ_TEST_VERIFY = $Mode
+                $global:LASTEXITCODE = 77
+                $lines = @(xq_wintun route verify @Targets -Json *>&1)
+                if ($global:LASTEXITCODE -ne $Code -or $lines.Count -ne 1 -or $lines[0] -isnot [string] -or
+                    $lines[0] -match '[^\x20-\x7e]') {
+                    throw "自检输出或退出码错误，场景 $Mode，退出码 $global:LASTEXITCODE，输出 $lines"
+                }
+                $doc = $lines[0] | ConvertFrom-Json
+                if ($doc.version -ne 1 -or ($Mode -ne 'error' -and
+                    ($doc.targets -isnot [array] -or !$doc.targets.Count -or $doc.error -or
+                     $doc.inSession -isnot [bool] -or $doc.service -ne $verifySvc.Status))) {
+                    throw "自检 JSON 格式异常 $lines"
+                }
+                $doc
+            }
+            try {
+                $env:NO_PROXY = '*'
+                $env:XQ_WINTUN_ROUTES_FILE = Join-Path $temp 'verify.json'
+                $mainOnly = Invoke-TestVerify ok 0
+                if ($mainOnly.targets.Count -ne 1 -or $mainOnly.targets[0].name -cne 'main') {
+                    throw '没有 routes.json 时应仅检查主出口'
+                }
+                [IO.File]::WriteAllText($env:XQ_WINTUN_ROUTES_FILE, @'
+{"routes":[{"name":"london","port":17006,"region":"UK","group":"英国出口"},
+           {"name":"east","port":17001,"region":"US","group":"美国出口"},
+           {"name":"local","port":16880,"mode":"direct"}]}
+'@)
+                $all = Invoke-TestVerify ok 0
+                $main,$uk,$us,$direct = $all.targets
+                if ($all.inSession -or ($all.targets.name -join ',') -cne 'main,london,east,local' -or
+                    ($all.targets | Where-Object { $_.result -cne 'PASS' -or $_.endToEnd -cne 'PASS' -or
+                        $_.upstream -cne 'PASS' -or !$_.upstreamIp -or $_.tunIp -cne $_.upstreamIp }) -or
+                    $main.countryCheck -cne 'SKIP' -or $direct.countryCheck -cne 'SKIP' -or
+                    $uk.region -cne 'UK' -or $uk.expectedCountry -cne 'GB' -or $uk.country -cne 'GB' -or
+                    $uk.countryCheck -cne 'PASS' -or $us.countryCheck -cne 'PASS' -or
+                    $us.upstreamIp -cne '203.0.113.1' -or $us.host -cne '127.0.0.2' -or $us.port -ne 17001 -or
+                    [IO.File]::ReadAllText((Join-Path $bin 'first-proxy-17001.probe')) -notlike '*socks5h://127.0.0.2:17001' -or
+                    [IO.Directory]::GetFiles($bin, '*.probe').Count -ne 8) {
+                    throw "各出口自检结果异常 $($all | ConvertTo-Json -Depth 4)"
+                }
+                $table = xq_wintun route verify east 6>&1 | Out-String -Width 300
+                if ($table -notmatch '203\.0\.\*\.\*' -or $table -match '203\.0\.113\.1' -or $table -notmatch 'PASS') {
+                    throw "自检表格未显示脱敏出口及状态 $table"
+                }
+                $selection = Invoke-TestVerify ok 0 @('EAST','17006','main')
+                if ($selection.targets.Count -ne 3 -or ($selection.targets.name -join ',') -cne 'east,london,main') {
+                    throw '按别名、端口、主出口选择自检目标失败'
+                }
+                # 上游不可用时连接直接失败、不回落直连，只算 WARN。透明路径在上游失效时仍能上网则是泄漏，算 FAIL。
+                foreach ($mode in 'different','no-tun','no-proxy','wrong','dead','no-udp') {
+                    $leak = $mode -in 'different','no-tun','no-proxy'
+                    $down = $mode -in 'dead','no-udp'
+                    $r = (Invoke-TestVerify $mode $(if ($down) { 0 } else { 1 }) east).targets[0]
+                    if ($r.result -cne $(if ($down) { 'WARN' } else { 'FAIL' }) -or !$r.note) { throw "自检 $mode 未报告失败原因" }
+                    if ($leak -and ($r.endToEnd -cne 'FAIL' -or $r.note -notmatch 'ETW')) {
+                        throw "透明路径故障缺少诊断提示 $mode"
+                    }
+                    if ($mode -eq 'wrong' -and ($r.endToEnd -cne 'PASS' -or $r.countryCheck -cne 'FAIL' -or $r.note -notmatch 'route set east')) {
+                        throw '实际出口国家不符时应提示切换节点'
+                    }
+                    if ($mode -in 'no-proxy','dead','no-udp' -and $r.upstream -cne 'FAIL') {
+                        throw "上游失败时应标记上游 $mode"
+                    }
+                    if ($down -and ($r.endToEnd -cne 'SKIP' -or $r.note -notmatch '不会回落直连|跳过端到端比对')) {
+                        throw "上游失效且透明路径不通时应跳过比对 $mode"
+                    }
+                    if ($mode -eq 'no-udp' -and [IO.Directory]::GetFiles($bin, '*.probe').Count) {
+                        throw '握手失败时不应发起公网探测'
+                    }
+                }
+                $r = (Invoke-TestVerify fallback 0 east).targets[0]
+                if ($r.endToEnd -cne 'PASS' -or $r.countryCheck -cne 'UNKNOWN' -or $r.country -or
+                    [IO.Directory]::GetFiles($bin, 'second-*.probe').Count -ne 1) {
+                    throw '仅失败的上游应回退到无国家信息的备用接口'
+                }
+                $parallel = Invoke-TestVerify parallel 0
+                if (($parallel.targets | Where-Object endToEnd -ne 'PASS') -or
+                    [IO.Directory]::GetFiles($bin, '*.probe').Count -ne 16) {
+                    throw '两轮探测均应并发运行'
+                }
+                $usExe = $verifyRules[2].AppNames[0]
+                foreach ($case in 'stopped','stale','invalid','unsynced','missing') {
+                    switch ($case) {
+                        'stopped' { $verifySvc.Status = 'Stopped' }
+                        'stale' { $verifyPf.ConfigWriteUtc = $started.AddMinutes(1) }
+                        'invalid' { $verifyPf = [pscustomobject]@{ Valid=$false; Reason='无效配置' } }
+                        'unsynced' { $verifyRules[2].AppNames = @('other.exe') }
+                        'missing' { [IO.File]::Delete($usExe) }
+                    }
+                    $r = (Invoke-TestVerify ok 0 east).targets[0]
+                    if ($r.endToEnd -cne 'SKIP' -or $r.countryCheck -cne 'PASS' -or !$r.note -or
+                        [IO.Directory]::GetFiles($bin, '*-tun-*.probe').Count -or
+                        ($case -in 'unsynced','missing' -and $r.note -notmatch 'sync-pf')) {
+                        throw "跳过端到端时应说明原因并照常检查国家 $case $($r | ConvertTo-Json)"
+                    }
+                    $verifySvc.Status = 'Running'
+                    $verifyPf = $validConfig
+                    $verifyPf.ConfigWriteUtc = $started
+                    $verifyRules[2].AppNames = @($usExe)
+                    if ($case -eq 'missing') { [IO.File]::Copy($exe, $usExe) }
+                }
+                $env:XQ_WINTUN_ACTIVE = '1'
+                $env:XQ_WINTUN_ROOT_PID = 'test-session'
+                foreach ($alias in 'east','main') {
+                    $env:XQ_WINTUN_ROUTE = if ($alias -eq 'east') { '旧别名' } else { $null }
+                    $env:XQ_WINTUN_PORT = if ($alias -eq 'east') { '17001' } else { '3066' }
+                    $inside = Invoke-TestVerify session 0
+                    if (!$inside.inSession -or ($inside.targets | Where-Object endToEnd -eq 'PASS').name -cne $alias -or
+                        @($inside.targets | Where-Object { $_.endToEnd -ceq 'SKIP' -and $_.note -match '托盘|普通终端' }).Count -ne 3 -or
+                        $inside.targets[1].countryCheck -cne 'PASS' -or [IO.Directory]::GetFiles($bin, '*.probe').Count -ne 5) {
+                        throw "会话内只能检查本树的透明路径 $alias"
+                    }
+                }
+                # 会话内的当前出口不经启动壳，规则缺失时也要实测，泄漏才会显示为 FAIL。
+                $env:XQ_WINTUN_ROUTE = '旧别名'
+                $env:XQ_WINTUN_PORT = '17001'
+                $verifyRules[2].AppNames = @('other.exe')
+                $r = (Invoke-TestVerify session 0 east).targets[0]
+                $verifyRules[2].AppNames = @($usExe)
+                if ($r.endToEnd -cne 'PASS' -or $r.note -notmatch 'sync-pf' -or
+                    -not [IO.File]::Exists((Join-Path $bin 'first-tun-17001.probe'))) {
+                    throw "会话内当前出口在槽位未同步时应照常比对并提示同步 $($r | ConvertTo-Json)"
+                }
+                $bad = Invoke-TestVerify error 1 @('east','不存在')
+                if (!$bad.error -or [IO.Directory]::GetFiles($bin, '*.probe').Count) { throw '未知目标应在探测前报告 JSON 错误' }
+                [IO.File]::WriteAllText($env:XQ_WINTUN_ROUTES_FILE, '{')
+                if (!(Invoke-TestVerify error 1).error) { throw '路由配置损坏时应返回单行 JSON 错误' }
+            } finally {
+                foreach ($name in $verifySaved.Keys) {
+                    [Environment]::SetEnvironmentVariable($name, ($verifySaved[$name] ?? [NullString]::Value))
+                }
+            }
+            Assert-XqParentEnv
+            Write-Output 'PASS route verify 离线双轮并发、逐目标出口与国家、会话限制、跳过条件、脱敏和单行 JSON'
         }
 
         & {
@@ -1251,7 +1478,7 @@ class Probe {
         if (((Get-XqCompletions 'xq_wintun ro') -join ',') -cne 'route') {
             throw 'Prefix completion for ro failed'
         }
-        if (((Get-XqCompletions 'xq_wintun route ') -join ',') -cne 'list,nodes,set,ping,alias,default,refresh,sync-pf') {
+        if (((Get-XqCompletions 'xq_wintun route ') -join ',') -cne 'list,nodes,set,ping,verify,alias,default,refresh,sync-pf') {
             throw 'Unexpected route subcommand completions'
         }
         if (((Get-XqCompletions 'xq_wintun route default u') -join ',') -cne 'us,uk') {

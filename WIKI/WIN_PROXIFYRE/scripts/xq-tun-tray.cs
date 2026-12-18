@@ -9,6 +9,7 @@ using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
+using System.Linq;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -19,6 +20,7 @@ using System.ServiceProcess;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -50,6 +52,28 @@ namespace XqWinTunTray
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool CloseHandle(IntPtr handle);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct PROCESSENTRY32
+        {
+            public int dwSize, cntUsage, th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public int th32ModuleID, cntThreads, th32ParentProcessID, pcPriClassBase, dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr CreateToolhelp32Snapshot(uint flags, int pid);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool Process32First(IntPtr snapshot, ref PROCESSENTRY32 entry);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool Process32Next(IntPtr snapshot, ref PROCESSENTRY32 entry);
+
+        [DllImport("kernel32.dll")]
+        public static extern bool ProcessIdToSessionId(int pid, out int sessionId);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool CancelIoEx(SafeHandle hFile, IntPtr lpOverlapped);
@@ -254,9 +278,7 @@ namespace XqWinTunTray
             if (routeName == null) routeName = "";
             if (routeName != "" && !MihomoApiClient.IsValidRouteName(routeName))
                 throw new ArgumentException("Unsupported route name: " + routeName);
-            // PowerShell 把 ' ‘ ’ ‚ ‛ 都当作单引号，每个都要加倍转义。
-            string quoted = Regex.Replace(scriptPath, "['\u2018\u2019\u201A\u201B]", "$0$0");
-            string command = "$script:XqTrayShellCompleted = $false; try { . '" + quoted + "'; xq_wintun shell";
+            string command = "$script:XqTrayShellCompleted = $false; try { . " + QuoteScriptPath(scriptPath) + "; xq_wintun shell";
             if (routeName != "") command += " -Route " + routeName;
             if (region != "") command += " -" + region;
             // 启动前被脚本拒绝时保留具体报错；用户正常退出子会话时直接关窗。
@@ -265,8 +287,30 @@ namespace XqWinTunTray
             return "-NoLogo -NoProfile -Command \"" + command + "\"";
         }
 
-        // 版本 4 增加子会话已正常返回的标记。
-        public const string TrayApiMarker = "# xq_wintun-tray-api: 4";
+        private static string QuoteScriptPath(string scriptPath)
+        {
+            // PowerShell 把 ' ‘ ’ ‚ ‛ 都当作单引号，每个都要加倍转义。
+            return "'" + Regex.Replace(scriptPath, "['\u2018\u2019\u201A\u201B]", "$0$0") + "'";
+        }
+
+        // 版本 5 增加 route verify -Json。
+        public const string TrayApiMarker = "# xq_wintun-tray-api: 5";
+
+        internal static ProcessStartInfo BuildVerifyStartInfo(string pwsh, string scriptPath)
+        {
+            string args = "-NoLogo -NoProfile -NonInteractive -Command \". " +
+                          QuoteScriptPath(scriptPath) + "; xq_wintun route verify -Json\"";
+            ProcessStartInfo psi = new ProcessStartInfo(pwsh, args);
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+            // 只去掉会话标记，脚本才会经各启动壳探测。XQ_WINTUN_ROUTES_FILE 等覆盖项保留，与托盘读取同一份配置。
+            PrepareShellEnvironment(psi.EnvironmentVariables);
+            return psi;
+        }
 
         public static bool IsControlScriptCompatible(string path)
         {
@@ -290,6 +334,224 @@ namespace XqWinTunTray
             {
                 foreach (string name in new[] { "XQ_WINTUN_REGION", "TZ", "LANG", "LC_ALL", "LC_CTYPE" })
                     env.Remove(name);
+            }
+        }
+    }
+
+    internal sealed class SessionProcess
+    {
+        public int Pid, ParentPid, SessionId;
+        public string Name;
+        public DateTime StartedUtc;
+    }
+
+    internal sealed class SessionRow
+    {
+        public int Pid, Port, Descendants;
+        public string Label, Programs, Duration;
+        public bool Main;
+    }
+
+    internal static class SessionDashboard
+    {
+        private static readonly Regex Launcher = new Regex(@"\Axq-tun-run(?:-([0-9]{1,5}))?\.exe\z", RegexOptions.IgnoreCase);
+
+        // 每个普通进程只归到最近的启动壳。时间未知时保留父子关系，已知子早于父时截断。
+        internal static List<SessionRow> BuildRows(IEnumerable<SessionProcess> processes, int sessionId, int trayPid,
+            int mainPort, IEnumerable<RouteEntry> routes, DateTime nowUtc, out bool trayInside)
+        {
+            trayInside = false;
+            var current = processes.Where(p => p.SessionId == sessionId).ToDictionary(p => p.Pid);
+            var roots = new Dictionary<int, SessionRow>();
+            var programs = new Dictionary<int, List<string>>();
+            foreach (SessionProcess p in current.Values)
+            {
+                Match match = Launcher.Match(p.Name);
+                if (!match.Success) continue;
+                bool main = !match.Groups[1].Success;
+                int port = main ? mainPort : int.Parse(match.Groups[1].Value);
+                if (!main && (port < 1 || port > 65535)) continue;
+                RouteEntry route = routes.FirstOrDefault(r => r.Port == port);
+                TimeSpan age = nowUtc - p.StartedUtc;
+                roots[p.Pid] = new SessionRow {
+                    Main = main, Pid = p.Pid, Port = port,
+                    Label = main ? "主出口" : route == null ? ":" + port : route.Name,
+                    Duration = p.StartedUtc == DateTime.MinValue || age < TimeSpan.Zero ? "—" :
+                        string.Format("{0}:{1:00}:{2:00}", (int)age.TotalHours, age.Minutes, age.Seconds)
+                };
+                programs[p.Pid] = new List<string>();
+            }
+            foreach (SessionProcess p in current.Values)
+            {
+                if (roots.ContainsKey(p.Pid)) continue;
+                var seen = new HashSet<int>();
+                SessionProcess child = p, parent;
+                while (seen.Add(child.Pid) && current.TryGetValue(child.ParentPid, out parent))
+                {
+                    if (child.StartedUtc != DateTime.MinValue && child.StartedUtc < parent.StartedUtc) break;
+                    if (p.Pid == trayPid && parent.Name.StartsWith("xq-tun-run", StringComparison.OrdinalIgnoreCase)
+                        && parent.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) trayInside = true;
+                    SessionRow root;
+                    if (roots.TryGetValue(parent.Pid, out root))
+                    {
+                        root.Descendants++;
+                        if (child == p)
+                            programs[parent.Pid].Add(Regex.Replace(p.Name, @"\.exe\z", "", RegexOptions.IgnoreCase));
+                        break;
+                    }
+                    child = parent;
+                }
+            }
+            foreach (SessionRow root in roots.Values)
+            {
+                root.Programs = string.Join("、", programs[root.Pid].GroupBy(n => n, StringComparer.OrdinalIgnoreCase)
+                    .Select(g => g.Key + (g.Count() > 1 ? "×" + g.Count() : "")));
+            }
+            return roots.Values.OrderByDescending(r => r.Main).ThenBy(r => r.Port).ThenBy(r => r.Pid).ToList();
+        }
+
+        internal static List<SessionRow> Capture(out bool trayInside)
+        {
+            int sessionId, trayPid;
+            using (Process me = Process.GetCurrentProcess()) { sessionId = me.SessionId; trayPid = me.Id; }
+            var processes = new List<SessionProcess>();
+            IntPtr snapshot = NativeMethods.CreateToolhelp32Snapshot(2 /* TH32CS_SNAPPROCESS */, 0);
+            if (snapshot == new IntPtr(-1)) throw new System.ComponentModel.Win32Exception();
+            try
+            {
+                var entry = new NativeMethods.PROCESSENTRY32();
+                entry.dwSize = Marshal.SizeOf(entry);
+                if (!NativeMethods.Process32First(snapshot, ref entry)) throw new System.ComponentModel.Win32Exception();
+                do
+                {
+                    int sid;
+                    if (NativeMethods.ProcessIdToSessionId(entry.th32ProcessID, out sid) && sid == sessionId)
+                        processes.Add(new SessionProcess { Pid = entry.th32ProcessID, ParentPid = entry.th32ParentProcessID,
+                            Name = entry.szExeFile, SessionId = sid });
+                } while (NativeMethods.Process32Next(snapshot, ref entry));
+                if (Marshal.GetLastWin32Error() != 18 /* ERROR_NO_MORE_FILES */)
+                    throw new System.ComponentModel.Win32Exception();
+            }
+            finally { NativeMethods.CloseHandle(snapshot); }
+
+            var times = ConfigHelper.GetProcessCreateTimesUtc();
+            foreach (SessionProcess p in processes) times.TryGetValue(p.Pid, out p.StartedUtc);
+            int mainPort = 0;
+            string host;
+            try
+            {
+                string endpoint = ConfigHelper.ExtractPrimaryEndpoint(File.ReadAllText(Program.ConfigPath, Encoding.UTF8));
+                ConfigHelper.TrySplitEndpoint(endpoint, out host, out mainPort);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            RoutesConfig cfg;
+            string error;
+            string path = MihomoApiClient.GetRoutesFilePath();
+            var routes = File.Exists(path) && MihomoApiClient.TryLoadRoutesConfig(path, out cfg, out error)
+                ? cfg.Routes : new List<RouteEntry>();
+            return BuildRows(processes, sessionId, trayPid, mainPort, routes, DateTime.UtcNow, out trayInside);
+        }
+    }
+
+    internal sealed class VerifyReport
+    {
+        // route verify -Json 的 v1 字段按名称读取。只把脱敏后的展示行交给界面和剪贴板。
+        private sealed class Target
+        {
+            public string Name { get; set; }
+            public int Port { get; set; }
+            public string Region { get; set; }
+            public string UpstreamIp { get; set; }
+            public string Country { get; set; }
+            public string TunIp { get; set; }
+            public string Result { get; set; }
+            public string Note { get; set; }
+        }
+
+        private sealed class Envelope
+        {
+            public int Version { get; set; }
+            public string Error { get; set; }
+            public Target[] Targets { get; set; }
+        }
+
+        internal static readonly string[] Headers = { "目标", "端口", "地区", "上游出口", "[TUN] 出口", "结果", "说明" };
+        internal readonly List<string[]> Rows = new List<string[]>();
+        internal string Error;
+
+        internal static string Mask(string text)
+        {
+            return Regex.Replace(text ?? "", @"(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}", "$1.*.*");
+        }
+
+        internal string CopyText()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine(string.Join("\t", Headers));
+            foreach (string[] row in Rows) sb.AppendLine(string.Join("\t", row));
+            return sb.ToString();
+        }
+
+        internal static VerifyReport Parse(string stdout, string stderr)
+        {
+            JavaScriptSerializer serializer = new JavaScriptSerializer();
+            string[] lines = stdout.Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
+            Envelope data = null;
+            for (int i = lines.Length - 1; i >= 0; i--)
+            {
+                if (!lines[i].TrimStart().StartsWith("{", StringComparison.Ordinal)) continue;
+                try { data = serializer.Deserialize<Envelope>(lines[i]); break; }
+                catch (ArgumentException) { }
+                catch (InvalidOperationException) { }
+            }
+            if (data == null)
+            {
+                string tail = Mask(stderr).Trim();
+                if (tail.Length > 400) tail = tail.Substring(tail.Length - 400);
+                return new VerifyReport { Error = "无法解析自检输出。" + tail };
+            }
+            if (!string.IsNullOrWhiteSpace(data.Error)) return new VerifyReport { Error = Mask(data.Error) };
+            if (data.Version != 1 || data.Targets == null || data.Targets.Length == 0)
+                return new VerifyReport { Error = "自检结果格式不兼容，请更新控制脚本和托盘。" };
+
+            VerifyReport report = new VerifyReport();
+            foreach (Target t in data.Targets)
+            {
+                if (t == null || string.IsNullOrEmpty(t.Name) ||
+                    (t.Result != "PASS" && t.Result != "FAIL" && t.Result != "WARN" && t.Result != "SKIP"))
+                    return new VerifyReport { Error = "自检结果缺少目标或状态。" };
+                string country = ConfigHelper.FormatCountryLabel(t.Country);
+                string upstream = string.IsNullOrEmpty(t.UpstreamIp) ? "—" : Mask(t.UpstreamIp);
+                if (!string.IsNullOrEmpty(country)) upstream += "  " + country;
+                report.Rows.Add(new[] {
+                    t.Name == "main" ? "主出口" : t.Name, t.Port > 0 ? t.Port.ToString() : "—",
+                    string.IsNullOrEmpty(t.Region) ? "—" : t.Region, upstream,
+                    string.IsNullOrEmpty(t.TunIp) ? "—" : Mask(t.TunIp), t.Result, Mask(t.Note)
+                });
+            }
+            return report;
+        }
+
+        internal static VerifyReport Run(string pwsh, string script)
+        {
+            if (string.IsNullOrEmpty(pwsh)) return new VerifyReport { Error = "未找到 PowerShell 7（pwsh.exe）。" };
+            if (!File.Exists(script)) return new VerifyReport { Error = "未找到控制脚本 " + script };
+            if (!Program.IsControlScriptCompatible(script))
+                return new VerifyReport { Error = "控制脚本与托盘版本不匹配，请更新 xq_wintun.ps1。" };
+            using (Process child = Process.Start(Program.BuildVerifyStartInfo(pwsh, script)))
+            {
+                // 同时排空两个管道；脚本可用非零退出码报告探测失败，仍需显示整张表。
+                Task<string> stdout = child.StandardOutput.ReadToEndAsync();
+                Task<string> stderr = child.StandardError.ReadToEndAsync();
+                if (!child.WaitForExit(60000))
+                {
+                    try { child.Kill(); } catch (InvalidOperationException) { }
+                    return new VerifyReport { Error = "端到端自检超过 60 秒，已终止本次自检。" };
+                }
+                if (!Task.WaitAll(new Task[] { stdout, stderr }, 2000))
+                    return new VerifyReport { Error = "读取自检输出超时。" };
+                return Parse(stdout.Result, stderr.Result);
             }
         }
     }
@@ -2186,6 +2448,7 @@ namespace XqWinTunTray
         private int _hoverIndex = -1;
         public Func<ListViewItem, Bitmap> IconProvider;
         public int PillColumnIndex = -1;
+        public int ResultColumnIndex = -1;
 
         public ModernListView(UiTheme theme, UiFonts fonts)
         {
@@ -2380,7 +2643,11 @@ namespace XqWinTunTray
             TextFormatFlags subFlags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine;
             if (e.Header.TextAlign == HorizontalAlignment.Right) subFlags |= TextFormatFlags.Right;
             else subFlags |= TextFormatFlags.Left;
-            TextRenderer.DrawText(g, e.SubItem.Text, Font, subRect, _theme.TextSecondary, subFlags);
+            Color color = _theme.TextSecondary;
+            if (e.ColumnIndex == ResultColumnIndex)
+                color = e.SubItem.Text == "PASS" ? _theme.SuccessFg :
+                    e.SubItem.Text == "FAIL" ? _theme.DangerFg : _theme.WarningFg;
+            TextRenderer.DrawText(g, e.SubItem.Text, Font, subRect, color, subFlags);
         }
 
         protected override void Dispose(bool disposing)
@@ -2464,6 +2731,15 @@ namespace XqWinTunTray
         private readonly UiFonts _fonts = new UiFonts();
         private readonly ToolTip _toolTip = new ToolTip();
         private readonly System.Windows.Forms.Timer _copyTimer = new System.Windows.Forms.Timer();
+        private readonly System.Windows.Forms.Timer _sessionTimer = new System.Windows.Forms.Timer();
+        private readonly CardPanel _verifyCard, _sessionsCard;
+        private readonly FluentButton _verifyBtn, _copyVerifyBtn;
+        private readonly ModernListView _verifyList, _sessionList;
+        private readonly Label _verifySummary, _trayWarning, _sessionStatus;
+        private VerifyReport _verifyReport;
+        private static int _verifyRunning;
+        private bool _sessionBusy;
+        private int _sessionGeneration;
         private UiTheme _theme;
 
         // 左侧导航与状态
@@ -2773,11 +3049,9 @@ namespace XqWinTunTray
             ovStack.Dock = DockStyle.Top;
             ovStack.AutoSize = true;
             ovStack.ColumnCount = 1;
-            ovStack.RowCount = 3;
+            ovStack.RowCount = 5;
             ovStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            ovStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            ovStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            ovStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            for (int i = 0; i < ovStack.RowCount; i++) ovStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             _overviewPage.Controls.Add(ovStack);
 
             // 卡片 A：上游代理出口
@@ -2907,13 +3181,48 @@ namespace XqWinTunTray
             _probeDetailLabel.Text = "点击「立即探测」异步验证 SOCKS5 TCP / UDP ASSOCIATE、HTTP 混合能力与公网出口 IP";
             probeBody.Controls.Add(_probeDetailLabel, 0, 2);
 
-            // 卡片 C：规则摘要与快捷操作
+            // 卡片 C：独立检测已部署的所有路径，不使用未保存的上游输入。
+            FlowLayoutPanel actions = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true };
+            Label verifyTitle = MakeCardTitle("透明代理保护");
+            verifyTitle.Margin = new Padding(0, 8, 12, 0);
+            actions.Controls.Add(verifyTitle);
+            _verifyBtn = new FluentButton("端到端自检", ButtonVariant.Primary, _theme, _fonts);
+            _verifyBtn.Click += OnVerifyClicked;
+            actions.Controls.Add(_verifyBtn);
+            _copyVerifyBtn = new FluentButton("复制结果", ButtonVariant.Secondary, _theme, _fonts);
+            _copyVerifyBtn.Enabled = false;
+            _copyVerifyBtn.Click += delegate
+            {
+                try { Clipboard.SetText(_verifyReport.CopyText()); }
+                catch (ExternalException) { _footerStatus.Text = "剪贴板暂时不可用，请重试。"; }
+            };
+            actions.Controls.Add(_copyVerifyBtn);
+            _verifySummary = MakeOverviewHint("比较主出口和每个路由的上游与 [TUN] 出口，并核对地区。");
+            _trayWarning = MakeOverviewHint("托盘位于 [TUN] 进程树中，自检结果可能有误。请退出托盘并从开始菜单重新启动。");
+            _trayWarning.Visible = false;
+            _verifyList = MakeOverviewList(VerifyReport.Headers, new[] { 74, 62, 48, 184, 106, 65, 245 });
+            _verifyList.ResultColumnIndex = 5;
+            _verifyCard = MakeOverviewCard(actions, _trayWarning, _verifySummary, _verifyList);
+            ovStack.Controls.Add(_verifyCard, 0, 2);
+
+            // 卡片 D：只读进程快照
+            _sessionStatus = MakeOverviewHint("正在读取会话…");
+            _sessionList = MakeOverviewList(new[] { "出口", "端口", "启动壳 PID", "运行时长", "直接子程序", "后代数" },
+                                            new[] { 94, 64, 92, 94, 205, 70 });
+            _sessionsCard = MakeOverviewCard(MakeCardTitle("活跃 [TUN] 会话"), _sessionStatus, _sessionList);
+            ovStack.Controls.Add(_sessionsCard, 0, 3);
+            _sessionTimer.Interval = 5000;
+            _sessionTimer.Tick += delegate { RefreshSessions(); };
+            _overviewPage.VisibleChanged += delegate { UpdateSessionTimer(); };
+            Resize += delegate { UpdateSessionTimer(); };
+
+            // 卡片 E：规则摘要与快捷操作
             _summaryCard = new CardPanel(_theme);
             _summaryCard.Dock = DockStyle.Top;
             _summaryCard.AutoSize = true;
             _summaryCard.Padding = new Padding(16, 11, 16, 11);
             _summaryCard.Margin = new Padding(0);
-            ovStack.Controls.Add(_summaryCard, 0, 2);
+            ovStack.Controls.Add(_summaryCard, 0, 4);
 
             TableLayoutPanel sumBody = new TableLayoutPanel();
             sumBody.Dock = DockStyle.Top;
@@ -3290,6 +3599,32 @@ namespace XqWinTunTray
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
+        private Label MakeOverviewHint(string text)
+        {
+            return new Label { Text = text, Font = _fonts.Small, Dock = DockStyle.Top, AutoSize = true, UseMnemonic = false };
+        }
+
+        private ModernListView MakeOverviewList(string[] headers, int[] widths)
+        {
+            ModernListView list = new ModernListView(_theme, _fonts) {
+                Dock = DockStyle.Top, Visible = false, Font = _fonts.Small
+            };
+            for (int i = 0; i < headers.Length; i++) list.Columns.Add(headers[i], widths[i]);
+            return list;
+        }
+
+        private CardPanel MakeOverviewCard(params Control[] controls)
+        {
+            CardPanel card = new CardPanel(_theme) {
+                Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(16, 11, 16, 11), Margin = new Padding(0, 0, 0, 8)
+            };
+            TableLayoutPanel body = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1 };
+            body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            card.Controls.Add(body);
+            foreach (Control control in controls) body.Controls.Add(control);
+            return card;
+        }
+
         private Label MakeCardTitle(string text)
         {
             Label lbl = new Label();
@@ -3393,7 +3728,7 @@ namespace XqWinTunTray
             if (index == 0)
             {
                 _pageTitle.Text = "概览与上游";
-                _pageSubtitle.Text = "配置默认 SOCKS5 出口地址，异步测试 TCP / UDP 能力与当前公网出口 IP";
+                _pageSubtitle.Text = "配置上游、探测连通性、核对各路由出口并查看活跃 [TUN] 会话";
             }
             else if (index == 1)
             {
@@ -3483,6 +3818,15 @@ namespace XqWinTunTray
 
             _upstreamCard.ApplyTheme(theme);
             _probeCard.ApplyTheme(theme);
+            _verifyCard.ApplyTheme(theme);
+            _sessionsCard.ApplyTheme(theme);
+            _verifyBtn.ApplyTheme(theme);
+            _copyVerifyBtn.ApplyTheme(theme);
+            _verifyList.ApplyTheme(theme);
+            _sessionList.ApplyTheme(theme);
+            _trayWarning.ForeColor = theme.WarningFg;
+            _verifySummary.ForeColor = _verifyReport != null && _verifyReport.Error != null ? theme.DangerFg : theme.TextSecondary;
+            _sessionStatus.ForeColor = theme.TextSecondary;
             _summaryCard.ApplyTheme(theme);
             _appsCard.ApplyTheme(theme);
             _excludesCard.ApplyTheme(theme);
@@ -3635,6 +3979,7 @@ namespace XqWinTunTray
             if (disposing)
             {
                 SystemEvents.UserPreferenceChanged -= OnSystemPreferenceChanged;
+                _sessionTimer.Dispose();
                 _copyTimer.Dispose();
                 _toolTip.Dispose();
                 _icons.Dispose();
@@ -3998,6 +4343,100 @@ namespace XqWinTunTray
             _footerStatus.Text = "代理出口已同步至高级 JSON: " + newEp + "（尚未保存生效）";
             UpdateDirtyIndicator();
             return true;
+        }
+
+        private void ShowOverviewRows(ModernListView list, IEnumerable<string[]> rows)
+        {
+            list.BeginUpdate();
+            try
+            {
+                list.Items.Clear();
+                foreach (string[] row in rows)
+                    list.Items.Add(new ListViewItem(row) { ToolTipText = string.Join("  ", row) });
+                list.Height = GdiHelper.Scale(this, 48 + 36 * Math.Min(7, list.Items.Count));
+                list.Visible = list.Items.Count > 0;
+            }
+            finally { list.EndUpdate(); }
+        }
+
+        private void UpdateSessionTimer()
+        {
+            if (IsDisposed || Disposing) return;
+            bool active = Visible && WindowState != FormWindowState.Minimized && _overviewPage.Visible;
+            if (active == _sessionTimer.Enabled) return;
+            _sessionGeneration++;
+            _sessionTimer.Enabled = active;
+            if (active) RefreshSessions();
+        }
+
+        private void RefreshSessions()
+        {
+            if (_sessionBusy || !_sessionTimer.Enabled) return;
+            _sessionBusy = true;
+            int generation = _sessionGeneration;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<SessionRow> rows = new List<SessionRow>();
+                bool trayInside = false;
+                string error = null;
+                try { rows = SessionDashboard.Capture(out trayInside); }
+                catch (Exception ex) { error = "读取进程快照失败。" + ex.Message; }
+                if (IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new MethodInvoker(delegate
+                    {
+                        _sessionBusy = false;
+                        if (IsDisposed || !_sessionTimer.Enabled) return;
+                        if (_sessionGeneration != generation) { RefreshSessions(); return; }
+                        if (error == null) _trayWarning.Visible = trayInside;
+                        _sessionStatus.Text = error ?? "当前没有活跃的 [TUN] 会话。";
+                        _sessionStatus.Visible = rows.Count == 0;
+                        ShowOverviewRows(_sessionList, rows.Select(r => new[] {
+                            r.Label, r.Port > 0 ? r.Port.ToString() : "—", r.Pid.ToString(), r.Duration,
+                            string.IsNullOrEmpty(r.Programs) ? "—" : r.Programs, r.Descendants.ToString()
+                        }));
+                    }));
+                }
+                catch (InvalidOperationException) { }
+            });
+        }
+
+        private void OnVerifyClicked(object sender, EventArgs e)
+        {
+            // 关闭再打开窗口也只允许一个自检，释放执行权不依赖界面回调。
+            if (Interlocked.CompareExchange(ref _verifyRunning, 1, 0) != 0)
+            {
+                _verifySummary.Text = "上次自检尚未结束，请稍后重试。";
+                return;
+            }
+            _verifyBtn.Enabled = _copyVerifyBtn.Enabled = _verifyList.Visible = false;
+            _verifyReport = null;
+            _verifySummary.ForeColor = _theme.TextSecondary;
+            _verifySummary.Text = "正在比较各路由的公网出口…";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                VerifyReport report;
+                try { report = VerifyReport.Run(Program.FindPwsh(), Program.GetControlScriptPath()); }
+                catch (Exception ex) { report = new VerifyReport { Error = "端到端自检失败。" + VerifyReport.Mask(ex.Message) }; }
+                finally { Interlocked.Exchange(ref _verifyRunning, 0); }
+                if (IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new MethodInvoker(delegate
+                    {
+                        if (IsDisposed) return;
+                        _verifyBtn.Enabled = true;
+                        _verifyReport = report;
+                        _copyVerifyBtn.Enabled = report.Rows.Count > 0;
+                        _verifySummary.ForeColor = report.Error != null ? _theme.DangerFg : _theme.TextSecondary;
+                        _verifySummary.Text = DateTime.Now.ToString("HH:mm:ss") + "  " +
+                            (report.Error ?? string.Join("，", report.Rows.GroupBy(r => r[5]).Select(g => g.Key + " " + g.Count())));
+                        ShowOverviewRows(_verifyList, report.Rows);
+                    }));
+                }
+                catch (InvalidOperationException) { }
+            });
         }
 
         private void OnProbeClicked(object sender, EventArgs e)
@@ -6847,6 +7286,13 @@ namespace XqWinTunTray
         {
             createTimeUtc = DateTime.MinValue;
             if (processId <= 0) return false;
+            return GetProcessCreateTimesUtc().TryGetValue(processId, out createTimeUtc);
+        }
+
+        // 一次取完整个快照的创建时间，避免每个 PID 都枚举一遍系统进程。
+        internal static Dictionary<int, DateTime> GetProcessCreateTimesUtc()
+        {
+            var times = new Dictionary<int, DateTime>();
             int size = 512 * 1024;
             IntPtr buf = IntPtr.Zero;
             try
@@ -6863,7 +7309,7 @@ namespace XqWinTunTray
                     buf = Marshal.AllocHGlobal(size);
                     status = NativeMethods.NtQuerySystemInformation(5, buf, size, out needed);
                 }
-                if (status != 0) return false;
+                if (status != 0) return times;
 
                 int headSize = Marshal.SizeOf(typeof(NativeMethods.SYSTEM_PROCESS_INFORMATION_HEAD));
                 int validBytes = (needed > 0 && needed <= size) ? needed : size;
@@ -6875,26 +7321,20 @@ namespace XqWinTunTray
                     NativeMethods.SYSTEM_PROCESS_INFORMATION_HEAD head =
                         (NativeMethods.SYSTEM_PROCESS_INFORMATION_HEAD)Marshal.PtrToStructure(
                             cur, typeof(NativeMethods.SYSTEM_PROCESS_INFORMATION_HEAD));
-                    if (head.UniqueProcessId.ToInt64() == processId && head.CreateTime > 0)
-                    {
-                        createTimeUtc = DateTime.FromFileTimeUtc(head.CreateTime);
-                        return true;
-                    }
+                    if (head.CreateTime > 0)
+                        times[head.UniqueProcessId.ToInt32()] = DateTime.FromFileTimeUtc(head.CreateTime);
                     if (head.NextEntryOffset == 0 || head.NextEntryOffset < (uint)headSize ||
                         offset + head.NextEntryOffset > validBytes)
                         break;
                     offset += head.NextEntryOffset;
                 }
-                return false;
             }
-            catch
-            {
-                return false;
-            }
+            catch { }
             finally
             {
                 if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
             }
+            return times;
         }
 
         // 按服务 PID 与单调时间性质缓存启动时刻；若发现文件时间戳晚于缓存启动时刻，

@@ -14,6 +14,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+Set-StrictMode -Off
 
 # Start-Transcript 也会记下捕获的异常，控制器的错误正文可能含节点名。
 # 只把本脚本整理过的进度、结果和处理建议写入日志。
@@ -36,7 +37,7 @@ function Read-XqSetupArchive {
             if ($Password -or $attempt -eq 3) { throw }
             Write-Warning '密码错误或安装包损坏，请重试。'
         } finally {
-            if (-not $Password) { $key.Dispose() }
+            if (-not $Password -and $key) { $key.Dispose() }
         }
     }
 }
@@ -47,11 +48,17 @@ function Read-XqEntryJson([string]$Name) {
     finally { $reader.Dispose() }
 }
 
-function Test-XqEntryContent($Entry, [string]$Path) {
-    if (-not [IO.File]::Exists($Path) -or [IO.FileInfo]::new($Path).Length -ne $Entry.Length) { return $false }
-    $stream = $Entry.Open()
-    try { $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
-    finally { $stream.Dispose() }
+function Test-XqEntryContent($Entry, [string]$Path, [byte[]]$Bytes = $null) {
+    if (-not [IO.File]::Exists($Path)) { return $false }
+    $expectedLen = if ($null -ne $Bytes) { $Bytes.Length } else { $Entry.Length }
+    if ([IO.FileInfo]::new($Path).Length -ne $expectedLen) { return $false }
+    if ($null -ne $Bytes) {
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes))
+    } else {
+        $stream = $Entry.Open()
+        try { $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
+        finally { $stream.Dispose() }
+    }
     return $hash -eq (Get-FileHash -LiteralPath $Path).Hash
 }
 
@@ -62,8 +69,8 @@ function Test-XqVcRuntime {
         $path = Join-Path $env:WINDIR "System32\$name"
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
         if ($name -ne 'ucrtbase.dll') {
-            $version = ((Get-Item -LiteralPath $path).VersionInfo.FileVersion -split ' ')[0]
-            if ([version]$version -lt [version]'14.44.35211.0') { return $false }
+            $version = ((Get-Item -LiteralPath $path).VersionInfo.FileVersion -split ' ')[0] -as [version]
+            if (-not $version -or $version -lt [version]'14.44.35211.0') { return $false }
         }
     }
     return $true
@@ -220,7 +227,8 @@ function Restore-XqUserFile($File) {
     $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
     $temp = "$path.$([guid]::NewGuid().ToString('N')).tmp"
     try {
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($File.Entry, $temp)
+        if ($null -ne $File.Bytes) { [IO.File]::WriteAllBytes($temp, $File.Bytes) }
+        else { [IO.Compression.ZipFileExtensions]::ExtractToFile($File.Entry, $temp) }
         if ($File.Exists) { [IO.File]::Replace($temp, $path, "$path.bak-$stamp") }
         else { [IO.File]::Move($temp, $path) }
     } finally {
@@ -266,10 +274,25 @@ try {
     $mainHost, $mainPort = $config.proxies[0].socks5ProxyEndpoint -split ':'
     $mainPort = [int]$mainPort
     $selections = Read-XqEntryJson 'selections.json'
-    $routes = Read-XqEntryJson 'routes.json'
-    if (-not $routes.routes) { $routes | Add-Member -NotePropertyName routes -NotePropertyValue (Get-XqDefaultRoutesConfig).routes }
-    $ports = @($mainPort) + @($routes.routes | Where-Object mode -ne 'direct' | ForEach-Object { [int]$_.port })
-    $ports = @($ports | Sort-Object -Unique)
+    $routesEntry = $archive.GetEntry('routes.json')
+    $routeBytes = $null
+    if ($routesEntry) {
+        $routeStream = $routesEntry.Open()
+        try {
+            $routeMem = [IO.MemoryStream]::new()
+            try { $routeStream.CopyTo($routeMem); $routeBytes = Convert-XqRoutesBytes -Bytes $routeMem.ToArray() -Expand }
+            finally { $routeMem.Dispose() }
+        } finally { $routeStream.Dispose() }
+        $routes = Get-XqRoutesConfig -RoutesJson ([Text.Encoding]::UTF8.GetString($routeBytes))
+    } else {
+        $routes = Get-XqDefaultRoutesConfig
+    }
+    $hasManagedSlots = Test-XqHasManagedRouteSlots $config
+    if ($hasManagedSlots -and -not $routesEntry) { throw $hint }
+    $useRouteSlots = $hasManagedSlots
+    $slotPorts = @(if ($useRouteSlots) { $routes.routes | Where-Object mode -ne 'direct' | ForEach-Object { [int]$_.port } })
+    $ports = @(@($mainPort) + $slotPorts | Sort-Object -Unique)
+    $localPorts = @(@(if ($mainHost -in '127.0.0.1', 'localhost', '::1') { $mainPort }) + $slotPorts | Sort-Object -Unique)
     $dataEntries = @($archive.Entries | Where-Object { $_.FullName.StartsWith('clash-verge/') -and $_.Name })
     foreach ($entry in $dataEntries) {
         if ($entry.FullName -match '[:\\]|//|/(?:\.+|[^/]*[. ])(?:/|$)') { throw $hint }
@@ -285,6 +308,8 @@ try {
         if ($signature.Status -ne 'Valid') { throw $hint }
     }
     $hint = '请检查系统策略、运行库、端口占用和当前用户的文件权限。'
+    try { Assert-XqSameDesktopUser }
+    catch { $hint = $_.Exception.Message; throw $hint }
     $policy = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -ErrorAction SilentlyContinue
     if ($policy.VerifiedAndReputablePolicyState -eq 1) {
         $hint = '智能应用控制 (Smart App Control) 已开启，会阻止未签名的启动壳和托盘。请先处理系统策略。'
@@ -295,10 +320,16 @@ try {
         $hint = '请先关闭所有会话中的 [TUN] 终端，再重新安装。'
         throw $hint
     }
-    foreach ($listener in (Get-NetTCPConnection -State Listen | Where-Object LocalPort -In $ports)) {
-        $program = (Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue).ProcessName
+    $currentSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    foreach ($listener in (Get-NetTCPConnection -State Listen | Where-Object LocalPort -In $localPorts)) {
+        $proc = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
+        $program = $proc.ProcessName
         if ($program -notin 'verge-mihomo','verge-mihomo-alpha') {
             $hint = "端口 $($listener.LocalPort) 被 $program (PID $($listener.OwningProcess)) 占用，请先释放端口。"
+            throw $hint
+        }
+        if ($null -ne $proc.SessionId -and $proc.SessionId -ne $currentSession) {
+            $hint = "端口 $($listener.LocalPort) 由服务模式或其他会话的 $program (PID $($listener.OwningProcess)) 占用，请先关闭服务模式或退出后台内核。"
             throw $hint
         }
     }
@@ -314,7 +345,20 @@ try {
         Get-ChildItem -LiteralPath $profilesDir -Recurse -File -Force |
             Where-Object { [IO.Path]::GetRelativePath($profilesDir, $_.FullName) -notlike '*.bak*' }
     }
-    $needData = -not [IO.Directory]::Exists($dataDir) -or $localProfiles.Count -ne $profileEntries.Count
+    $needData = -not [IO.Directory]::Exists($dataDir) -or @($localProfiles).Count -ne $profileEntries.Count
+    if (-not $needData) {
+        foreach ($reqName in 'verge.yaml', 'config.yaml', 'profiles.yaml') {
+            if (-not [IO.File]::Exists((Join-Path $dataDir $reqName))) { $needData = $true; break }
+        }
+    }
+    if (-not $needData) {
+        foreach ($provEntry in @($dataEntries | Where-Object FullName -Like 'clash-verge/providers/*')) {
+            if (-not [IO.File]::Exists((Join-Path $dataDir $provEntry.FullName.Substring('clash-verge/'.Length)))) {
+                $needData = $true
+                break
+            }
+        }
+    }
     foreach ($entry in $profileEntries) {
         if ($needData -or -not (Test-XqEntryContent $entry (Join-Path $dataDir $entry.FullName.Substring('clash-verge/'.Length)))) {
             $needData = $true
@@ -348,10 +392,11 @@ try {
     $files = foreach ($name in $targets.Keys) {
         $entry = $archive.GetEntry($name)
         $path = $targets[$name]
-        if ($entry -and -not (Test-XqEntryContent $entry $path)) {
+        $overrideBytes = if ($name -eq 'routes.json') { $routeBytes } else { $null }
+        if ($entry -and -not (Test-XqEntryContent $entry $path $overrideBytes)) {
             $exists = [IO.File]::Exists($path)
             if ($exists) { $replaced.Add($path) }
-            [pscustomobject]@{Entry=$entry; Path=$path; Exists=$exists}
+            [pscustomobject]@{Entry=$entry; Path=$path; Exists=$exists; Bytes=$overrideBytes}
         }
     }
 
@@ -403,10 +448,12 @@ try {
     $hint = 'WIN TUN 安装失败，请检查驱动和管理员权限。若运行库尚未更新，请重启电脑后重新运行安装。'
     Write-XqSetupMessage '正在安装 WIN TUN，请确认管理员权限。'
     Install-XqWinTunOffline
-    $hint = '同步 WIN TUN 路由失败，请检查服务和配置后重试。'
-    Write-XqSetupMessage '正在同步 WIN TUN 路由。'
-    Sync-XqProxiFyreRoutes 3>&1 6>&1 |
-        ForEach-Object { Write-XqSetupMessage "$_" -Warning:($_ -is [Management.Automation.WarningRecord]) }
+    if ($useRouteSlots) {
+        $hint = '同步 WIN TUN 路由失败，请检查服务和配置后重试。'
+        Write-XqSetupMessage '正在同步 WIN TUN 路由。'
+        Sync-XqProxiFyreRoutes 3>&1 6>&1 |
+            ForEach-Object { Write-XqSetupMessage "$_" -Warning:($_ -is [Management.Automation.WarningRecord]) }
+    }
 
     $hint = 'WIN TUN 本地检查未通过，请检查端口、服务和托盘后重试。'
     $result = [ordered]@{'Clash Verge'=$clash.Version}
@@ -419,10 +466,13 @@ try {
     $result['ProxiFyreService'] = (Get-Service -Name ProxiFyreService -ErrorAction SilentlyContinue).Status
     $tray = Get-XqSessionProcess -Name 'xq-tun-tray'
     $result['托盘'] = if ($tray) { '运行中' } else { '未启动' }
-    $copies = @($routes.routes | Where-Object { [IO.File]::Exists((Get-XqRouteLauncherPath -Port $_.port)) }).Count
-    $result['启动壳副本'] = "$copies / $($routes.routes.Count)"
+    $expectedCopies = if ($useRouteSlots) { $routes.routes.Count } else { 0 }
+    $copies = if ($useRouteSlots) {
+        @($routes.routes | Where-Object { [IO.File]::Exists((Get-XqRouteLauncherPath -Port $_.port)) }).Count
+    } else { 0 }
+    if ($useRouteSlots) { $result['启动壳副本'] = "$copies / $expectedCopies" }
     Write-XqSetupMessage ($result.GetEnumerator() | Format-Table -HideTableHeaders | Out-String)
-    if (-not $healthy -or -not $tray -or $result['ProxiFyreService'] -ne 'Running' -or $copies -ne $routes.routes.Count) {
+    if (-not $healthy -or -not $tray -or $result['ProxiFyreService'] -ne 'Running' -or $copies -ne $expectedCopies) {
         throw $hint
     }
     try {
@@ -431,7 +481,9 @@ try {
         if ("$line" -notmatch '^\s*端到端保护自检\s*[:：]\s*PASS\b') { throw '联网验证未通过' }
     } catch { Write-XqSetupMessage '未能确认公网出口，联网后请运行 xq_wintun status -Verify。' -Warning }
     Write-XqSetupMessage '安装完成。重启后不会自动启动，请先打开 Clash Verge，再运行 xq_wintun on。'
-    Write-XqSetupMessage 'direct 路由（默认 v2rayn，端口 16880）需要另装对应程序，安装包未包含。'
+    if ($useRouteSlots -and ($routes.routes | Where-Object mode -eq 'direct')) {
+        Write-XqSetupMessage 'direct 路由（默认 v2rayn，端口 16880）需要另装对应程序，安装包未包含。'
+    }
     exit 0
 } catch {
     $reason = $_.Exception.Message

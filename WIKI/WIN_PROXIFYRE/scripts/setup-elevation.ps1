@@ -7,6 +7,7 @@ function New-XqSetupPipeWriterRule([Security.Principal.SecurityIdentifier]$Sid) 
 
 function Invoke-XqSetupAdmin {
     param([Parameter(Mandatory)][string]$Command, [string]$FailureHint)
+    Set-StrictMode -Off
 
     if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         & ([scriptblock]::Create($Command))

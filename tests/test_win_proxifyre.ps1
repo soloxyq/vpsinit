@@ -324,9 +324,13 @@ class Args {
                         $expected = if ($verb -eq 'on') { "上游 127.0.0.1:3066 不可用 ($refusal)，拒绝开启" } else { "上游 127.0.0.1:3066 握手失败 ($refusal)，拒绝启动" }
                     }
                     $serviceEvents.Clear()
+                    $global:LASTEXITCODE = 0
                     $log = xq_wintun @cmdArgs 6>&1 | Out-String
                     if (-not $log.Contains("[X] $expected") -or $log.Contains('[OK]') -or $serviceEvents.Count) {
                         throw "Expected $verb refusal for $refusal, events=$($serviceEvents -join ',') log=$log"
+                    }
+                    if ($verb -eq 'run' -and $LASTEXITCODE -eq 0) {
+                        throw "Expected nonzero LASTEXITCODE when run is refused for $refusal"
                     }
                 }
             }
@@ -1427,7 +1431,7 @@ class Probe {
         $httpPs = [powershell]::Create().AddScript({
             param($Listener, $ExpectedSecret, $State)
             try {
-                for ($n = 0; $n -lt 21; $n++) {
+                for ($n = 0; $n -lt 24; $n++) {
                     $cli = $Listener.AcceptTcpClient()
                     try {
                         $ns = $cli.GetStream()
@@ -1458,13 +1462,14 @@ class Probe {
                         $meth = $parts[0]; $path = $parts[1]
                         $usGrpEnc = [Uri]::EscapeDataString('美国出口')
                         $defEnc   = [Uri]::EscapeDataString('default')
+                        $jpNodeEnc = [Uri]::EscapeDataString('JP-日本-01')
                         if ($headText -notmatch ("(?i)Authorization:\s*Bearer\s+" + [regex]::Escape($ExpectedSecret))) {
                             $resp = "HTTP/1.1 401 Unauthorized`r`nConnection: close`r`n`r`n{`"message`":`"unauthorized`"}"
                         } elseif ($meth -eq 'GET' -and $path -eq '/proxies') {
-                            $json = '{"proxies":{"美国出口":{"name":"美国出口","type":"Selector","now":"' + $State.Selected + '","all":["default","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]},"default":{"name":"default","type":"Selector","now":"dmit","history":[{"delay":46}]},"JP-VLESS+Reality":{"name":"JP-VLESS+Reality","type":"Vless","history":[{"delay":55}]}}}'
+                            $json = '{"proxies":{"美国出口":{"name":"美国出口","type":"Selector","now":"' + $State.Selected + '","all":["REJECT","dmit","JP-VLESS+Reality","JP-日本-01","节点中文","v2rayN-16880"]},"日本出口":{"name":"日本出口","type":"Selector","now":"JP-日本-01","all":["REJECT","JP-日本-01"]},"default":{"name":"default","type":"Selector","now":"dmit","history":[{"delay":46}]},"JP-VLESS+Reality":{"name":"JP-VLESS+Reality","type":"Vless","history":[{"delay":55}]}}}'
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n$json"
                         } elseif ($meth -eq 'GET' -and $path -eq "/proxies/$usGrpEnc") {
-                            $json = '{"name":"美国出口","type":"Selector","now":"' + $State.Selected + '","all":["default","dmit","JP-VLESS+Reality","节点中文","v2rayN-16880"]}'
+                            $json = '{"name":"美国出口","type":"Selector","now":"' + $State.Selected + '","all":["REJECT","dmit","JP-VLESS+Reality","JP-日本-01","节点中文","v2rayN-16880"]}'
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n$json"
                         } elseif ($meth -eq 'PUT' -and $path -eq "/proxies/$usGrpEnc") {
                             $State.LastPutBody = $bodyText
@@ -1477,8 +1482,10 @@ class Probe {
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"delay`":46}"
                         } elseif ($meth -eq 'GET' -and $path -like '/providers/proxies/my-sub/dmit/healthcheck*') {
                             $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"delay`":160}"
+                        } elseif ($meth -eq 'GET' -and $path -like "/providers/proxies/my-sub/$jpNodeEnc/healthcheck*") {
+                            $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"delay`":37}"
                         } elseif ($meth -eq 'GET' -and $path -eq '/providers/proxies') {
-                            $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"providers`":{`"my-sub`":{`"name`":`"my-sub`",`"vehicleType`":`"HTTP`",`"proxies`":[{`"name`":`"dmit`",`"type`":`"Vless`",`"history`":[{`"delay`":160}]},{`"name`":`"节点中文`",`"type`":`"Vless`",`"history`":[{`"delay`":88}]}]}}}"
+                            $resp = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nConnection: close`r`n`r`n{`"providers`":{`"my-sub`":{`"name`":`"my-sub`",`"vehicleType`":`"HTTP`",`"proxies`":[{`"name`":`"dmit`",`"type`":`"Vless`",`"history`":[{`"delay`":160}]},{`"name`":`"JP-日本-01`",`"type`":`"Vless`",`"history`":[{`"delay`":37}]},{`"name`":`"节点中文`",`"type`":`"Vless`",`"history`":[{`"delay`":88}]}]}}}"
                         } elseif ($meth -eq 'PUT' -and $path -eq '/providers/proxies/my-sub') {
                             $State.Refreshed = $true
                             $resp = "HTTP/1.1 204 No Content`r`nConnection: close`r`n`r`n"
@@ -1543,12 +1550,16 @@ class Probe {
             if ($pingProvOut -notmatch '\[OK\].*dmit.*160 ms') {
                 throw "route ping provider node failed: $pingProvOut"
             }
-            # 8. route ping default (3 calls -> top-level group still uses /proxies/{urlenc}/delay)
+            # 8. route ping default (3 calls -> exact top-level group match) and substring '日本' (3 calls -> must NOT collide with top-level group '日本出口')
             $pingTopOut = xq_wintun route ping default 6>&1 | Out-String
             if ($pingTopOut -notmatch '\[OK\].*default.*46 ms') {
                 throw "route ping top-level proxy failed: $pingTopOut"
             }
-            # 9. Bare route defaults to list even with no subcommand arguments (2 calls each -> total 21).
+            $pingSubOut = xq_wintun route ping 日本 6>&1 | Out-String
+            if ($pingSubOut -notmatch '\[OK\].*JP-日本-01.*37 ms') {
+                throw "route ping substring collided with top-level group name: $pingSubOut"
+            }
+            # 9. Bare route defaults to list even with no subcommand arguments (2 calls each -> total 24).
             $env:XQ_WINTUN_ACTIVE = $null
             $listDefaultOut = xq_wintun route 6>&1 | Out-String
             & {
@@ -1711,6 +1722,32 @@ class Probe {
             [IO.File]::WriteAllText($fakeCfgFile, $fakeMerged, [Text.UTF8Encoding]::new($false))
             $fakePfRes = Test-XqProxiFyreConfig -ConfigPath $fakeCfgFile -LauncherPath $fakeBaseExe
             if (-not $fakePfRes.Valid) { throw "Fake shell route config invalid: $($fakePfRes.Reason)" }
+            & {
+                Set-StrictMode -Version Latest
+                $missingProxiesCfg = Join-Path $routeTmp 'strict-missing-proxies.json'
+                [IO.File]::WriteAllText($missingProxiesCfg, '{"bypassLan":true}')
+                $strictCheck = Test-XqProxiFyreConfig -ConfigPath $missingProxiesCfg -BeforeInstall
+                if ($strictCheck.Valid -or $strictCheck.Reason -notmatch 'proxies') {
+                    throw "Strict mode Test-XqProxiFyreConfig failed on missing proxies: $($strictCheck | ConvertTo-Json -Compress)"
+                }
+                $tmpDefaultSave = Join-Path $routeTmp 'strict-default-routes.json'
+                Save-XqRoutesConfig -RoutesConfig (Get-XqDefaultRoutesConfig) -RoutesPath $tmpDefaultSave -DefaultOnly
+                $savedEndpoint = $env:XQ_WINTUN_MIHOMO_ENDPOINT
+                try {
+                    $env:XQ_WINTUN_MIHOMO_ENDPOINT = ''
+                    $offlineRoutesCfg = [pscustomobject]@{
+                        controller = [pscustomobject]@{ clashVergeDataDir = (Join-Path $routeTmp 'no-such-cv'); httpUrl = ''; secret = '' }
+                        routes = @()
+                    }
+                    $offlineTarget = [pscustomobject]@{ Mode = 'mihomo'; Host = '127.0.0.1'; Port = 17001; Group = '美国出口' }
+                    if ((Get-XqRouteNode -Target $offlineTarget -RoutesConfig $offlineRoutesCfg) -cne '') {
+                        throw 'Expected empty node label when controller is absent in strict mode'
+                    }
+                } finally {
+                    $env:XQ_WINTUN_MIHOMO_ENDPOINT = $savedEndpoint
+                    Remove-Item -LiteralPath $missingProxiesCfg, $tmpDefaultSave -Force -ErrorAction SilentlyContinue
+                }
+            }
 
             function Get-Service { [pscustomobject]@{ Status = 'Running'; StartType = 'Manual' } }
             function Get-XqServiceStartUtc { [datetime]::UtcNow.AddMinutes(5) }
@@ -1768,12 +1805,17 @@ class Probe {
                     $entered.Clear()
                     $listenerName = 'mihomo'
                     & {
-                        # -US defers reading routes.json to the optional lookup. A missing controller must not hide REJECT.
+                        # -US defers reading routes.json to the optional lookup. A missing or corrupt routes.json must not hide REJECT.
                         function Get-Content { '{"routes":[{"name":"us","port":17001,"mode":"mihomo","group":"美国出口"}]}' }
                         Set-StrictMode -Version Latest
                         $out = xq_wintun shell -US 6>&1 | Out-String
                         if ($out -notmatch '\[X\].*美国出口.*REJECT' -or $entered.Count -or $script:XqTrayShellCompleted) {
                             throw "Strict mode bypassed the unselected group check in shell: $out"
+                        }
+                        function Get-Content { '{ broken routes json' }
+                        $corruptOut = xq_wintun shell -US 6>&1 | Out-String
+                        if ($corruptOut -notmatch '\[X\].*美国出口.*REJECT' -or $entered.Count) {
+                            throw "Corrupt routes.json bypassed main exit REJECT check in shell -US: $corruptOut"
                         }
                     }
                     $probedPorts.Clear()
@@ -2167,6 +2209,13 @@ class Probe {
                             }
                         }
                         if ($tplRule -cmatch '^MATCH,\s*(.+)$') { $tplMatch += ConvertFrom-XqYamlScalar $Matches[1] }
+                        $tplRuleNoResolve = $tplRule -replace ',\s*no-resolve\s*$', ''
+                        if ($tplRuleNoResolve -cmatch ',([^,()]+)$') {
+                            $tplTarget = ConvertFrom-XqYamlScalar $Matches[1]
+                            if ($tplTarget -cnotin (@('DIRECT','REJECT','REJECT-DROP','PASS') + $tplGroups)) {
+                                throw "Unknown target group '$tplTarget' in profile rule: $tplRule"
+                            }
+                        }
                     } elseif ($tplSection -ceq 'listeners') {
                         # Only a commented list item can take its fields from comments.
                         $tplComment = $tplLine -match '^\s*#'

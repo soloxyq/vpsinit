@@ -11,6 +11,7 @@ param(
     [int]$StartService
 )
 $ErrorActionPreference = 'Stop'
+Set-StrictMode -Off
 # 固定版本 MSI 清单（在提权上下文内二次校验并复制到管理员独占目录后才交给 msiexec，防止 UAC 等待期 %TEMP% 篡改）
 $WinpkVersion = [Version]'3.6.2.1'
 $WinpkExpected = @{
@@ -100,9 +101,11 @@ try {
 
     $ndis = Get-Service -Name "NDISRD" -ErrorAction SilentlyContinue
     $drvFile = Join-Path $env:WINDIR "System32\drivers\ndisrd.sys"
-    $needWinpk = (-not $ndis) -or (-not (Test-Path -LiteralPath $drvFile)) -or ([Version]((Get-Item -LiteralPath $drvFile).VersionInfo.FileVersion -split ' ')[0] -lt $WinpkVersion)
+    $drvVer = if (Test-Path -LiteralPath $drvFile) { ((Get-Item -LiteralPath $drvFile).VersionInfo.FileVersion -split ' ')[0] -as [Version] }
+    $needWinpk = (-not $ndis) -or (-not $drvVer) -or ($drvVer -lt $WinpkVersion)
     $pfExe = Join-Path $installDir 'ProxiFyre.exe'
-    $needPf = (-not (Test-Path -LiteralPath $pfExe)) -or ([Version]((Get-Item -LiteralPath $pfExe).VersionInfo.FileVersion -split ' ')[0] -lt $PfVersion)
+    $pfVer = if (Test-Path -LiteralPath $pfExe) { ((Get-Item -LiteralPath $pfExe).VersionInfo.FileVersion -split ' ')[0] -as [Version] }
+    $needPf = (-not $pfVer) -or ($pfVer -lt $PfVersion)
     if ($needWinpk -or $needPf) {
         $msiStageDir = Join-Path $env:ProgramFiles ("xq-wintun-msi-stage-" + [guid]::NewGuid().ToString('N'))
     }

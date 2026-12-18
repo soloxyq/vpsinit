@@ -45,6 +45,7 @@ function Test-XqSocks5Upstream {
         [int]$ProxyPort = 3066,
         [int]$TimeoutMs = 2000
     )
+    Set-StrictMode -Off
     $result = [ordered]@{
         Reachable     = $false
         Socks5Tcp     = $false
@@ -122,6 +123,7 @@ function Test-XqProxiFyreConfig {
         [string]$LauncherPath = (Join-Path $env:LOCALAPPDATA "xq-wintun\xq-tun-run.exe"),
         [switch]$BeforeInstall
     )
+    Set-StrictMode -Off
     if (-not (Test-Path -LiteralPath $ConfigPath)) {
         return [pscustomobject]@{ Valid = $false; Reason = "配置文件不存在: $ConfigPath" }
     }
@@ -146,7 +148,7 @@ function Test-XqProxiFyreConfig {
         return [pscustomobject]@{ Valid = $false; Reason = "bypassLan 必须为布尔值 true" }
     }
     if (-not $cfg.PSObject.Properties['proxies'] -or $cfg.PSObject.Properties['proxies'].Name -cne 'proxies' -or ($cfg.proxies -isnot [System.Array]) -or ($cfg.proxies.Count -lt 1)) {
-        $cnt = if ($cfg.proxies -is [System.Array]) { $cfg.proxies.Count } else { 0 }
+        $cnt = if ($cfg.PSObject.Properties['proxies'] -and $cfg.proxies -is [System.Array]) { $cfg.proxies.Count } else { 0 }
         return [pscustomobject]@{ Valid = $false; Reason = "proxies 必须为至少包含 1 条规则的非空数组 (当前: $cnt)" }
     }
     $excludes = $cfg.PSObject.Properties['excludes']
@@ -282,6 +284,7 @@ function Test-XqProxiFyreConfig {
 # 经 CIM 查询 Win32_Service.ProcessId 与 Win32_Process.CreationDate 可免提权读取服务启动时刻。
 function Get-XqServiceStartUtc {
     param([string]$ServiceName = "ProxiFyreService")
+    Set-StrictMode -Off
     try {
         $escaped = $ServiceName.Replace('\', '\\').Replace("'", "\'")
         $svcInfo = Get-CimInstance -ClassName Win32_Service -Filter "Name='$escaped'" -ErrorAction Stop
@@ -321,6 +324,7 @@ function Get-XqSessionProcess {
 # 在 [TUN] 会话里直接启动还会进入透明代理进程树并继承临时环境变量。
 function Start-XqDesktopProcess {
     param([string]$FilePath, [string]$Arguments = "", [int]$TimeoutMs = 3000)
+    Set-StrictMode -Off
     # explorer 无法启动文件时会弹窗报错，调用要等弹窗关闭才返回；相对路径它按自己的目录解释。
     # 所以只把确实存在的磁盘文件以完整路径交给它，其他情况都按启动失败处理。
     if (-not $FilePath -or -not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return $false }
@@ -417,6 +421,7 @@ function Invoke-XqRunningTray {
 
 function Start-XqTrayIfAvailable {
     param([switch]$OpenWindow)
+    Set-StrictMode -Off
     $trayExe = Join-Path $env:LOCALAPPDATA "xq-wintun\xq-tun-tray.exe"
     if (-not (Test-Path -LiteralPath $trayExe -PathType Leaf)) { return }
     if ((Invoke-XqRunningTray -OpenWindow:$OpenWindow) -or (-not $OpenWindow -and -not (Test-XqTrayServiceUp))) {
@@ -520,6 +525,7 @@ function Format-XqMaskedIp {
 
 function Extract-XqIpv4FromProbeOutput {
     param([string]$Raw)
+    Set-StrictMode -Off
     if ([string]::IsNullOrWhiteSpace($Raw)) { return $null }
     $t = $Raw.Trim()
     $candidate = $null
@@ -546,6 +552,7 @@ function Extract-XqIpv4FromProbeOutput {
 
 function Resolve-XqWinTunApplication {
     param([string]$Name)
+    Set-StrictMode -Off
     if ([string]::IsNullOrWhiteSpace($Name)) { throw '程序名不能为空。' }
     $extensions = '.exe', '.com', '.cmd', '.bat'
     $notFound = "找不到可执行程序 '$Name'，请检查 PATH 或指定完整路径。"
@@ -620,6 +627,7 @@ function Test-XqEndToEndProtection {
         [Parameter(Mandatory)][int]$ProxyPort,
         [int]$TimeoutSec = 6
     )
+    Set-StrictMode -Off
     try {
         $systemCurl = Join-Path $env:SystemRoot 'System32\curl.exe'
         $curlPath = Resolve-XqWinTunApplication $(if ([IO.File]::Exists($systemCurl)) { $systemCurl } else { 'curl.exe' })
@@ -696,9 +704,10 @@ $script:XqRegionSpecs = @{
 
 function Get-XqDefaultRoutesConfig {
     return [pscustomobject]@{
-        version      = 1
-        defaultRoute = ""
-        controller   = [pscustomobject]@{
+        version        = 1
+        defaultRoute   = ""
+        implicitRoutes = $false
+        controller     = [pscustomobject]@{
             mode              = "auto"
             clashVergeDataDir = ""
             httpUrl           = ""
@@ -723,13 +732,20 @@ function Test-XqRouteNameValid {
 }
 
 function Get-XqRoutesConfig {
-    param([string]$RoutesPath = (Get-XqRoutesFilePath))
+    param(
+        [string]$RoutesPath = (Get-XqRoutesFilePath),
+        [AllowEmptyString()][string]$RoutesJson
+    )
+    Set-StrictMode -Off
     $defaultCfg = Get-XqDefaultRoutesConfig
-    if (-not [IO.File]::Exists($RoutesPath)) {
+    $inMemory = $PSBoundParameters.ContainsKey('RoutesJson')
+    if ($inMemory) {
+        if (-not $PSBoundParameters.ContainsKey('RoutesPath')) { $RoutesPath = 'routes.json' }
+    } elseif (-not [IO.File]::Exists($RoutesPath)) {
         return $defaultCfg
     }
     try {
-        $raw = Get-Content -LiteralPath $RoutesPath -Raw -Encoding UTF8 -ErrorAction Stop
+        $raw = if ($inMemory) { ([string]$RoutesJson).TrimStart([char]0xFEFF) } else { Get-Content -LiteralPath $RoutesPath -Raw -Encoding UTF8 -ErrorAction Stop }
         if ([string]::IsNullOrWhiteSpace($raw)) { return $defaultCfg }
         $parsed = ConvertFrom-Json -InputObject $raw -NoEnumerate -ErrorAction Stop
     } catch {
@@ -808,6 +824,7 @@ function Save-XqRoutesConfig {
         [string]$RoutesPath = (Get-XqRoutesFilePath),
         [switch]$DefaultOnly
     )
+    Set-StrictMode -Off
     $dir = Split-Path -Parent $RoutesPath
     if ($dir -and -not (Test-Path -LiteralPath $dir -PathType Container)) {
         New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
@@ -860,6 +877,7 @@ function Find-XqSlotRule {
         [Parameter(Mandatory)][int]$Port,
         [Parameter(Mandatory)][string]$BaseLauncherPath
     )
+    Set-StrictMode -Off
     $slotLauncher = Get-XqRouteLauncherPath -Port $Port -BaseLauncherPath $BaseLauncherPath
     $matched = $null
     foreach ($r in @($ProxiFyreConfig.Rules)) {
@@ -944,6 +962,7 @@ function Format-XqControllerHttpUrl {
 
 function Resolve-XqMihomoController {
     param($RoutesConfig = (Get-XqRoutesConfig))
+    Set-StrictMode -Off
     if (-not [string]::IsNullOrWhiteSpace($env:XQ_WINTUN_MIHOMO_ENDPOINT)) {
         $ep = $env:XQ_WINTUN_MIHOMO_ENDPOINT.Trim()
         $sec = if ($null -ne $env:XQ_WINTUN_MIHOMO_SECRET) { $env:XQ_WINTUN_MIHOMO_SECRET } else { "" }
@@ -996,6 +1015,7 @@ function Invoke-XqMihomoApi {
         [int]$TimeoutMs = 3000,
         $Controller = $null
     )
+    Set-StrictMode -Off
     if ($null -eq $Controller) { $Controller = Resolve-XqMihomoController }
     if ($null -eq $Controller) {
         throw "未检测到 Clash Verge Rev / Mihomo 控制接口。请确认 Clash Verge 已启动，或在 routes.json 中配置 controller.httpUrl。"
@@ -1096,11 +1116,12 @@ function Invoke-XqMihomoApi {
 function Resolve-XqMihomoNodeName {
     param(
         [Parameter(Mandatory)][string]$Query,
-        [Parameter(Mandatory)][string[]]$Candidates
+        [Parameter(Mandatory)][string[]]$Candidates,
+        [string[]]$ExactOnlyCandidates = @()
     )
     $q = $Query.Trim()
-    foreach ($c in $Candidates) {
-        if ([string]::Equals($c, $q, [System.StringComparison]::OrdinalIgnoreCase)) {
+    foreach ($c in @($Candidates) + @($ExactOnlyCandidates)) {
+        if (-not [string]::IsNullOrWhiteSpace($c) -and [string]::Equals($c, $q, [System.StringComparison]::OrdinalIgnoreCase)) {
             return $c
         }
     }
@@ -1120,6 +1141,7 @@ function Resolve-XqRouteTarget {
         $ProxiFyreConfig,
         [string]$BaseLauncherPath
     )
+    Set-StrictMode -Off
     $matchedEntry = $null
     $targetPort = $RoutePort
     $displayName = ""
@@ -1193,12 +1215,15 @@ function Get-XqSessionSlotPort {
 
 function Get-XqRouteNode {
     param($Target, $RoutesConfig)
+    Set-StrictMode -Off
     $primary = $Target.Mode -eq 'default'
     if ($primary -and ($Target.Port -notin 3066,4066 -or $Target.Host -ne '127.0.0.1')) { return '' }
     if ($Target.Mode -eq 'direct') { return '' }
     $group = $Target.Group
     try {
-        if ($null -eq $RoutesConfig) { $RoutesConfig = Get-XqRoutesConfig }
+        if ($null -eq $RoutesConfig) {
+            $RoutesConfig = try { Get-XqRoutesConfig } catch { Get-XqDefaultRoutesConfig }
+        }
         if ($primary) {
             # 3066 和 4066 与 us 槽位 (17001) 绑定同一个策略组。
             $usRoute = $RoutesConfig.routes | Where-Object { $_.port -eq 17001 -and $_.mode -eq 'mihomo' } | Select-Object -First 1
@@ -1206,7 +1231,7 @@ function Get-XqRouteNode {
         } elseif ($Target.Mode -eq 'inherited') {
             # 别名和分组可在会话运行期间更改，以实际端口查询。
             $entry = $RoutesConfig.routes | Where-Object { $_.port -eq $Target.Port } | Select-Object -First 1
-            if ($entry.mode -ne 'mihomo') { return '' }
+            if (-not $entry -or $entry.mode -ne 'mihomo') { return '' }
             $group = $entry.group
         }
         if (-not $group) { return '' }
@@ -1237,6 +1262,7 @@ function Merge-XqProxiFyreRouteSlots {
         [Parameter(Mandatory)]$RoutesConfig,
         [Parameter(Mandatory)][string]$BaseLauncherPath
     )
+    Set-StrictMode -Off
     $cfg = ConvertFrom-Json -InputObject $ConfigJson -NoEnumerate -ErrorAction Stop
     if ($null -eq $cfg -or $cfg -is [array] -or -not $cfg.PSObject.Properties['proxies'] -or ($cfg.proxies -isnot [System.Array]) -or $cfg.proxies.Count -lt 1) {
         throw "当前 app-config.json 缺少有效的 proxies[0] 默认规则，无法合并槽位。"
@@ -1303,6 +1329,7 @@ function Sync-XqProxiFyreRoutes {
         [string]$BaseLauncherPath = (Join-Path $env:LOCALAPPDATA "xq-wintun\xq-tun-run.exe"),
         [string]$RoutesPath = (Get-XqRoutesFilePath)
     )
+    Set-StrictMode -Off
     if (-not (Test-Path -LiteralPath $BaseLauncherPath -PathType Leaf)) {
         throw "主启动壳不存在: $BaseLauncherPath，请先运行 install.ps1。"
     }
@@ -1471,6 +1498,7 @@ function Enter-XqWinTunSubShell {
         [string]$RouteName = "",
         [string]$NodeLabel = ""
     )
+    Set-StrictMode -Off
     $currentShell = Join-Path $PSHOME "pwsh.exe"
     $shellArgs = @("-NoLogo")
     $tunLabel = "[" + (Get-XqTunPromptTag -RouteName $RouteName -Region $Region) + "]"
@@ -1563,6 +1591,7 @@ if ($env:XQ_WINTUN_ACTIVE -eq "1") {
 
 function Get-XqMihomoProxiesSnapshot {
     param([Parameter(Mandatory)]$Controller)
+    Set-StrictMode -Off
     $allResp = Invoke-XqMihomoApi -Method GET -Path '/proxies' -Controller $Controller
     $nodes = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
     $topNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -1603,6 +1632,7 @@ function Invoke-XqRouteSubcommand {
         [string]$ConfigPath,
         [string]$LauncherPath
     )
+    Set-StrictMode -Off
     $sub = if ($SubArgs.Count -ge 1) { $SubArgs[0].ToLowerInvariant() } else { "list" }
     $routesCfg = Get-XqRoutesConfig
     switch ($sub) {
@@ -1772,8 +1802,14 @@ function Invoke-XqRouteSubcommand {
                 } else {
                     $mihomoRoute = @($routesCfg.routes | Where-Object { $_.mode -eq "mihomo" -and $_.group }) | Select-Object -First 1
                     $groupName = if ($mihomoRoute) { $mihomoRoute.group } else { "美国出口" }
-                    $cands = if ($proxiesMap.ContainsKey($groupName)) { @($proxiesMap[$groupName].all) } else { @($proxiesMap.Keys) }
-                    $nodeName = Resolve-XqMihomoNodeName -Query $target -Candidates $cands
+                    if ($proxiesMap.ContainsKey($groupName)) {
+                        $cands = @($proxiesMap[$groupName].all)
+                        $exactOnly = @($snap.TopNames)
+                    } else {
+                        $cands = @($proxiesMap.Keys)
+                        $exactOnly = @()
+                    }
+                    $nodeName = Resolve-XqMihomoNodeName -Query $target -Candidates $cands -ExactOnlyCandidates $exactOnly
                 }
                 $delayPath = if ((-not $snap.TopNames.Contains($nodeName)) -and $snap.ProviderByNode.ContainsKey($nodeName)) {
                     "/providers/proxies/{0}/{1}/healthcheck?url={2}&timeout=5000" -f [Uri]::EscapeDataString($snap.ProviderByNode[$nodeName]), [Uri]::EscapeDataString($nodeName), $testUrl
@@ -1932,6 +1968,7 @@ function xq_wintun {
     $CommandArgs = @()
 
     if ($Action -in @("run", "start")) {
+        if ($Action -eq "run") { $global:LASTEXITCODE = 1 }
         $idx = 1
         while ($idx -lt $args.Count) {
             $tok = [string]$args[$idx]
@@ -2487,6 +2524,7 @@ function xq_wintun {
                     if ($PSNativeCommandArgumentPassing -eq 'Legacy') {
                         $CommandArgs = @($CommandArgs | ForEach-Object { Format-XqWin32Arg $_ })
                     }
+                    $global:LASTEXITCODE = 126
                     & $chosenLauncher "--" @CommandArgs
                 } else {
                     $formattedArgs = (@("--") + $CommandArgs | ForEach-Object { Format-XqWin32Arg $_ }) -join " "

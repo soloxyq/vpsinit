@@ -10,6 +10,7 @@ param(
     [string]$Stamp
 )
 $ErrorActionPreference = 'Stop'
+Set-StrictMode -Off
 
 function Install-XqProgram($Package, [string]$Arguments) {
     $staged = Join-Path $stage $Package.Name

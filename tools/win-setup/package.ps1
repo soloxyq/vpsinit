@@ -16,6 +16,7 @@ function Get-XqPinnedPackages {
 }
 
 function Get-XqClashInstall {
+    Set-StrictMode -Off
     $entry = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Clash Verge' -ErrorAction SilentlyContinue
     if (-not $entry.InstallLocation) { return }
     $path = Join-Path $entry.InstallLocation.Trim('"') 'clash-verge.exe'
@@ -24,6 +25,7 @@ function Get-XqClashInstall {
 }
 
 function ConvertFrom-XqClashVersion($Version) {
+    Set-StrictMode -Off
     if ($Version -isnot [string] -or
         $Version -cnotmatch '^(?<number>[0-9]+\.[0-9]+\.[0-9]+)(?:-(?<pre>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\z') {
         return
@@ -112,30 +114,42 @@ function Unprotect-XqConfig {
     } catch { throw '密码错误或加密文件已损坏，请检查密码或重新复制安装包。' }
 }
 
-# 只改路径前缀，在目录边界匹配。其他字段即使含有相同的文字也要保留。
-function Convert-XqConfigPaths {
-    param($Config, [switch]$Expand)
+# 只改路径前缀，在目录边界匹配（同时兼容反斜杠与正斜杠）。其他字段即使含有相同的文字也要保留。
+function Convert-XqPathPrefix {
+    param([string]$Value, [switch]$Expand)
+    Set-StrictMode -Off
+    if ([string]::IsNullOrEmpty($Value)) { return $Value }
     $roots = @(
         [pscustomobject]@{ Token='%LOCALAPPDATA%'; Path=$env:LOCALAPPDATA }
         [pscustomobject]@{ Token='%APPDATA%'; Path=$env:APPDATA }
         [pscustomobject]@{ Token='%USERPROFILE%'; Path=$env:USERPROFILE }
     ) | Sort-Object { $_.Path.Length } -Descending
-    foreach ($target in @($Config) + $Config.proxies) {
+    $normValue = $Value.Replace('/', '\')
+    foreach ($root in $roots) {
+        if ([string]::IsNullOrEmpty($root.Path)) { continue }
+        $prefix = $root.Path.Replace('/', '\').TrimEnd('\')
+        $replace = $root.Token
+        if ($Expand) { $prefix, $replace = $replace, $root.Path.TrimEnd('\','/') }
+        if ($normValue.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and
+            ($normValue.Length -eq $prefix.Length -or $normValue[$prefix.Length] -eq '\')) {
+            return $replace + $Value.Substring($prefix.Length)
+        }
+    }
+    return $Value
+}
+
+function Convert-XqConfigPaths {
+    param($Config, [switch]$Expand)
+    Set-StrictMode -Off
+    foreach ($target in @($Config) + @($Config.proxies)) {
+        if ($null -eq $target) { continue }
         foreach ($field in 'appNames', 'excludes') {
-            $values = $target.$field
-            if ($values -isnot [array]) { continue }
+            $prop = $target.PSObject.Properties[$field]
+            if (-not $prop -or $prop.Value -isnot [array]) { continue }
+            $values = $prop.Value
             for ($i = 0; $i -lt $values.Length; $i++) {
-                $value = $values[$i]
-                if ($value -isnot [string]) { continue }
-                foreach ($root in $roots) {
-                    $prefix = $root.Path.TrimEnd('\','/')
-                    $replace = $root.Token
-                    if ($Expand) { $prefix, $replace = $replace, $prefix }
-                    if ($value.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and
-                        ($value.Length -eq $prefix.Length -or $value[$prefix.Length] -in '\','/')) {
-                        $values[$i] = $replace + $value.Substring($prefix.Length)
-                        break
-                    }
+                if ($values[$i] -is [string]) {
+                    $values[$i] = Convert-XqPathPrefix -Value $values[$i] -Expand:$Expand
                 }
             }
         }
@@ -146,6 +160,87 @@ function Convert-XqConfigPaths {
 function Convert-XqConfigForUser {
     param($Config)
     Convert-XqConfigPaths -Config $Config -Expand
+}
+
+function Test-XqHasManagedRouteSlots {
+    param($Config)
+    Set-StrictMode -Off
+    $proxies = @($Config.proxies)
+    for ($i = 1; $i -lt $proxies.Count; $i++) {
+        $pr = $proxies[$i]
+        if ($pr -and $pr.PSObject.Properties['id'] -and [string]$pr.id -cmatch '^(xq-slot-|xq-direct-)[0-9]+$') {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Get-XqDesktopSessionUserSid {
+    Set-StrictMode -Off
+    $curSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    if (-not ('XqSetup.WtsNative' -as [type])) {
+        Add-Type -Namespace XqSetup -Name WtsNative -MemberDefinition @'
+[DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern bool WTSQuerySessionInformation(IntPtr hServer, int sessionId, int infoClass, out IntPtr ppBuffer, out int pBytesReturned);
+[DllImport("wtsapi32.dll")]
+public static extern void WTSFreeMemory(IntPtr pMemory);
+'@
+    }
+    $readField = {
+        param([int]$InfoClass)
+        $buf = [IntPtr]::Zero
+        $bytes = 0
+        if (-not [XqSetup.WtsNative]::WTSQuerySessionInformation([IntPtr]::Zero, $curSession, $InfoClass, [ref]$buf, [ref]$bytes) -or $buf -eq [IntPtr]::Zero) {
+            return ''
+        }
+        try { [Runtime.InteropServices.Marshal]::PtrToStringUni($buf) }
+        finally { [XqSetup.WtsNative]::WTSFreeMemory($buf) }
+    }
+    $user = & $readField 5 # WTSUserName
+    if ([string]::IsNullOrWhiteSpace($user)) { return $null }
+    $domain = & $readField 7 # WTSDomainName
+    try {
+        $account = if ([string]::IsNullOrWhiteSpace($domain)) { [Security.Principal.NTAccount]::new($user) }
+                   else { [Security.Principal.NTAccount]::new($domain, $user) }
+        return $account.Translate([Security.Principal.SecurityIdentifier])
+    } catch { return $null }
+}
+
+function Assert-XqSameDesktopUser {
+    param(
+        [bool]$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator),
+        $CurrentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User,
+        $DesktopSid = $null
+    )
+    Set-StrictMode -Off
+    if (-not $IsAdmin) { return }
+    if (-not $PSBoundParameters.ContainsKey('DesktopSid')) {
+        $DesktopSid = Get-XqDesktopSessionUserSid
+    }
+    if ($DesktopSid -and $DesktopSid -ne $CurrentSid) {
+        throw '当前正以其他管理员账户运行，会把配置安装到错误的账户。请直接以当前桌面用户双击“一键安装.cmd”，安装器会在需要时自动请求管理员权限。'
+    }
+}
+
+# 仅在 routes.json 的 controller.clashVergeDataDir 实际发生跨用户前缀替换/展开时重编码，否则保留原文件字节。
+function Convert-XqRoutesBytes {
+    param([byte[]]$Bytes, [switch]$Expand)
+    Set-StrictMode -Off
+    if ($null -eq $Bytes -or $Bytes.Length -eq 0) { return ,$Bytes }
+    $raw = [Text.Encoding]::UTF8.GetString($Bytes).TrimStart([char]0xfeff)
+    if ([string]::IsNullOrWhiteSpace($raw)) { return ,$Bytes }
+    $parsed = ConvertFrom-Json -InputObject $raw -NoEnumerate
+    if ($parsed -is [pscustomobject] -and $parsed.PSObject.Properties['controller'] -and
+        $parsed.controller -is [pscustomobject] -and $parsed.controller.PSObject.Properties['clashVergeDataDir'] -and
+        $parsed.controller.clashVergeDataDir -is [string] -and $parsed.controller.clashVergeDataDir.Length -gt 0) {
+        $updated = Convert-XqPathPrefix -Value $parsed.controller.clashVergeDataDir -Expand:$Expand
+        if ($updated -cne $parsed.controller.clashVergeDataDir) {
+            $parsed.controller.clashVergeDataDir = $updated
+            $json = ConvertTo-Json -InputObject $parsed -Depth 10
+            return ,([Text.UTF8Encoding]::new($false).GetBytes($json))
+        }
+    }
+    return ,$Bytes
 }
 
 function New-XqPackageManifest {
@@ -179,6 +274,7 @@ function Move-XqDirectoryWithRetry {
 
 function Read-XqPackageManifest {
     param([string]$AppRoot)
+    Set-StrictMode -Off
     $hint = '文件可能已被杀毒软件隔离，请检查后重新复制安装包。'
     try {
         $manifest = Get-Content -LiteralPath (Join-Path $AppRoot 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json

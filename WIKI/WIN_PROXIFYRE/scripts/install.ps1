@@ -17,6 +17,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
+Set-StrictMode -Off
 # 提权子进程的工作目录是 System32，传给它和 .NET 的路径必须是绝对路径，且只能是文件系统路径。
 if ([string]::IsNullOrWhiteSpace($CacheDir)) { throw "CacheDir 不能为空。" }
 $cacheProvider = $null
@@ -64,8 +65,9 @@ foreach ($dll in @("ucrtbase.dll", "msvcp140.dll", "msvcp140_atomic_wait.dll", "
     if (-not (Test-Path -LiteralPath $dllPath)) { throw "缺少运行库文件: $dllPath" }
     if ($dll -ne "ucrtbase.dll") {
         $rawVer = ((Get-Item -LiteralPath $dllPath).VersionInfo.FileVersion -split ' ')[0]
-        if ([Version]$rawVer -lt $vcFloor) {
-            throw "$dll 版本过低 ($rawVer)，需 >= $vcFloor"
+        $parsedVer = $rawVer -as [Version]
+        if (-not $parsedVer -or $parsedVer -lt $vcFloor) {
+            throw "$dll 版本过低或无效 ($rawVer)，需 >= $vcFloor"
         }
     }
 }

@@ -7,6 +7,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+Set-StrictMode -Off
 trap {
     $message = $_.Exception.Message -replace '[\r\n]+', ' '
     Write-Host "[失败] $message" -ForegroundColor Red
@@ -137,7 +138,9 @@ function New-XqConfigZip {
 
             $json = Convert-XqConfigPaths $config | ConvertTo-Json -Depth 100 -Compress
             Add-XqZipFile 'app-config.json' ([Text.Encoding]::UTF8.GetBytes($json))
-            Add-XqZipFile 'routes.json' $routeBytes
+            if ($null -ne $routeBytes) {
+                Add-XqZipFile 'routes.json' (Convert-XqRoutesBytes -Bytes $routeBytes)
+            }
             $json = ConvertTo-Json -InputObject $selections -Compress
             Add-XqZipFile 'selections.json' ([Text.Encoding]::UTF8.GetBytes($json))
             $optional = @(
@@ -194,10 +197,17 @@ try {
     $config = [Text.Encoding]::UTF8.GetString($configBytes).TrimStart([char]0xfeff) | ConvertFrom-Json
 } catch { throw "请检查 ProxiFyre 的 app-config.json 和 WIN TUN 启动壳后重试。原因：$($_.Exception.Message)" }
 try {
-    $routeBytes = Read-XqFileBytes $routesPath
-    $routes = Get-XqRoutesConfig -RoutesPath $routesPath
-    if (-not [Linq.Enumerable]::SequenceEqual($routeBytes, (Read-XqFileBytes $routesPath))) {
-        throw '配置已改变。'
+    if ([IO.File]::Exists($routesPath)) {
+        $routeBytes = Read-XqFileBytes $routesPath
+        $routes = Get-XqRoutesConfig -RoutesPath $routesPath
+        if (-not [Linq.Enumerable]::SequenceEqual($routeBytes, (Read-XqFileBytes $routesPath))) {
+            throw '配置已改变。'
+        }
+    } elseif (Test-XqHasManagedRouteSlots $config) {
+        throw 'app-config.json 含有多路路由槽位但缺少 routes.json，请先运行 xq_wintun route sync-pf。'
+    } else {
+        $routeBytes = $null
+        $routes = Get-XqDefaultRoutesConfig
     }
 } catch { throw "无法读取 WIN TUN 路由，请检查 routes.json 后重试。原因：$($_.Exception.Message)" }
 try {

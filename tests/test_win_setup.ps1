@@ -1,4 +1,4 @@
-#requires -Version 7.4
+﻿#requires -Version 7.4
 # 在私有目录里模拟两台电脑。用脚本副本和假安装包跑完整的导出、提权、恢复与重试。
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -162,7 +162,7 @@ function Get-Process($Name, $Id, $ErrorAction) {
         if ($sim.Launcher) { [pscustomobject]@{ProcessName=$sim.Launcher; Id=101; SessionId=$session+10} }
         if ($sim.Busy) { [pscustomobject]@{ProcessName=$sim.BusyProgram; Id=102; SessionId=$session} }
         if ($sim.Tray) { [pscustomobject]@{ProcessName='xq-tun-tray'; Id=103; SessionId=$session} }
-        if ($sim.Online) { [pscustomobject]@{ProcessName='verge-mihomo'; Id=104; SessionId=$session} }
+        if ($sim.Online) { [pscustomobject]@{ProcessName='verge-mihomo'; Id=104; SessionId=($sim.MihomoSession ?? $session)} }
         foreach ($processName in $sim.Processes) {
             [pscustomobject]@{ProcessName=$processName; Id=105; SessionId=$session} |
                 Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $this.Stopped } -PassThru
@@ -270,14 +270,14 @@ function Assert-SetupOutput([string]$Pattern) {
     Assert-SetupTest ($sim.Screen -match $Pattern -and $logText -match $Pattern) "屏幕或日志缺少 $Pattern"
 }
 
-# 用假的 MSI 和安装入口走 cmd.exe，覆盖含中文、空格、括号和 & 的路径。
+# 用假的 MSI 和安装入口走 cmd.exe，覆盖含中文、空格、括号、! 和 & 的路径。
 function Test-SetupBatch {
-    $root = Join-Path $work '入口'
+    $root = Join-Path $work '入口!1'
     $batch = [IO.File]::ReadAllText("$out\一键安装.cmd")
     $batch = $batch.Replace('"%SystemRoot%\System32\msiexec.exe"', 'echo MSI-OK').Replace('/passive /norestart', '/passive /norestart & cmd.exe /d /c exit 1618')
-    $batch = $batch.Replace('%ProgramFiles%\PowerShell\7\pwsh.exe', '%XQ_TEST_PWSH%').Replace('pause','rem')
+    $batch = $batch.Replace('%ProgramFiles%\PowerShell\7\pwsh.exe', '%XQ_TEST_PWSH%').Replace('%ProgramW6432%\PowerShell\7\pwsh.exe', '%XQ_TEST_PWSH_W64%').Replace('pause','rem')
     $batch = $batch.Replace('"%SystemRoot%\System32\net.exe" use %drive%', 'cmd.exe /d /c exit 1')
-    if ($batch -match 'msiexec\.exe[" ]+\/i|%ProgramFiles%|net\.exe' -or $batch -notmatch 'echo MSI-OK /i') {
+    if ($batch -match 'msiexec\.exe[" ]+\/i|%ProgramFiles%|%ProgramW6432%|net\.exe' -or $batch -notmatch 'echo MSI-OK /i') {
         throw '未隔离批处理入口'
     }
     Write-Fixture "$root\一键安装.cmd" $batch
@@ -292,6 +292,7 @@ function Test-SetupBatch {
     $psi.RedirectStandardError = $true
     $psi.Environment['XQ_TEST_BATCH'] = $root
     $psi.Environment['PROCESSOR_ARCHITECTURE'] = 'AMD64'
+    [void]$psi.Environment.Remove('ProgramW6432')
     foreach ($case in @(
         @{Exe="$PSHOME\pwsh.exe"; Code=17; Install=$false}
         @{Exe="$env:SystemRoot\System32\whoami.exe"; Code=1; Install=$true}
@@ -308,6 +309,49 @@ function Test-SetupBatch {
             if ($case.Install) { Assert-SetupTest ($result -match '1618') '未显示 MSI 退出码' }
         } finally { $p.Dispose() }
     }
+    # 32-bit WOW64 cmd.exe: %ProgramFiles% points to x86 (missing pwsh), must find 64-bit pwsh via %ProgramW6432% without running MSI.
+    $psi.Environment['PROCESSOR_ARCHITECTURE'] = 'x86'
+    $psi.Environment['PROCESSOR_ARCHITEW6432'] = 'AMD64'
+    $psi.Environment['ProgramW6432'] = 'C:\Program Files'
+    $psi.Environment['XQ_TEST_PWSH'] = "$root\missing-x86-pwsh.exe"
+    $psi.Environment['XQ_TEST_PWSH_W64'] = "$PSHOME\pwsh.exe"
+    $pWow = [Diagnostics.Process]::Start($psi)
+    try {
+        $resWow = $pWow.StandardOutput.ReadToEnd(); $pWow.WaitForExit()
+        Assert-SetupTest ($pWow.ExitCode -eq 17 -and $resWow -notmatch 'MSI-OK') "32 位 WOW64 cmd 未通过 ProgramW6432 找到 64 位 pwsh: code=$($pWow.ExitCode) out=$resWow"
+    } finally { $pWow.Dispose() }
+    $psi.Environment['PROCESSOR_ARCHITECTURE'] = 'AMD64'
+    [void]$psi.Environment.Remove('PROCESSOR_ARCHITEW6432')
+    [void]$psi.Environment.Remove('ProgramW6432')
+
+    # Simulate cmd.exe AutoRun prefix output (including "a&b" CALL bypass, wildcards and delayed expansion tokens) before certutil output.
+    $autoRunTxt = Join-Path $root 'autorun.txt'
+    $msiHash = [regex]::Match([IO.File]::ReadAllText("$root\app\package.ps1"), "PowerShell-.*?Sha256='([0-9a-fA-F]{64})'").Groups[1].Value
+    $crafted = $msiHash.Substring(0, 1) + ';*.*' + ('.' * 59)
+    [IO.File]::WriteAllLines($autoRunTxt, @('"a&b"', '"a&&exit /b 0"', '"a"&b', '"!h!"', '.*', $crafted, 'Active code page: 65001'), [Text.Encoding]::ASCII)
+    $autoRunBatch = $batch.Replace('%SystemRoot%\System32\certutil.exe', 'type "%XQ_TEST_BATCH%\autorun.txt" ^& "%SystemRoot%\System32\certutil.exe"')
+    Write-Fixture "$root\一键安装.cmd" $autoRunBatch
+    Write-Fixture "$root\app\packages\$msi" $msi
+    $psi.Environment['XQ_TEST_PWSH'] = "$root\pwsh.exe"
+    $pOk = [Diagnostics.Process]::Start($psi)
+    try {
+        $resOk = $pOk.StandardOutput.ReadToEnd(); $pOk.WaitForExit()
+        Assert-SetupTest ($resOk -match 'MSI-OK /i ".+\.msi" /passive /norestart') "AutoRun 输出误拦了有效 MSI: $resOk"
+    } finally { $pOk.Dispose() }
+    [IO.File]::Delete("$root\app\package.ps1")
+    try {
+        $pMissing = [Diagnostics.Process]::Start($psi)
+        try {
+            $resMissing = $pMissing.StandardOutput.ReadToEnd(); $pMissing.WaitForExit()
+            Assert-SetupTest ($pMissing.ExitCode -eq 1 -and $resMissing -notmatch 'MSI-OK') "缺少 package.ps1 时未拒绝 MSI: $resMissing"
+        } finally { $pMissing.Dispose() }
+    } finally { Copy-Item -LiteralPath "$appDir\package.ps1" -Destination "$root\app" }
+    Write-Fixture "$root\app\packages\$msi" 'bad'
+    $pBad = [Diagnostics.Process]::Start($psi)
+    try {
+        $resBad = $pBad.StandardOutput.ReadToEnd(); $pBad.WaitForExit()
+        Assert-SetupTest ($pBad.ExitCode -eq 1 -and $resBad -notmatch 'MSI-OK') "AutoRun 特殊输出绕过了损坏 MSI 校验: $resBad"
+    } finally { $pBad.Dispose() }
 }
 function Invoke-ExportCopy($Destination, $Pattern, $Password=$pass) {
     # 测试临时目录本身也可能位于工作树。仅模拟两台电脑自己的 Git 标记。
@@ -653,6 +697,29 @@ function xq_wintun {
     Invoke-SetupCopy 0 @{Check=$true}
     Assert-SetupTest (-not $events.Count -and (Get-TestSnapshot) -eq $empty -and
         -not [IO.Directory]::Exists("$env:LOCALAPPDATA\xq-setup")) '预览修改了系统'
+    & {
+        $copy = Join-Path $work '缺路由表包'
+        Copy-Item -LiteralPath $out -Destination $copy -Recurse
+        $appDir = Join-Path $copy 'app'
+        $encPath = "$appDir\xq-config.enc"
+        $zipBytes = Unprotect-XqConfig -Bytes ([IO.File]::ReadAllBytes($encPath)) -Password $pass
+        $memory = [IO.MemoryStream]::new()
+        try {
+            $memory.Write($zipBytes, 0, $zipBytes.Length)
+            $memory.Position = 0
+            $zip = [IO.Compression.ZipArchive]::new($memory,'Update',$true)
+            try { $zip.GetEntry('routes.json').Delete() } finally { $zip.Dispose() }
+            $encrypted = Protect-XqConfig -Bytes $memory.ToArray() -Password $pass
+        } finally { $memory.Dispose() }
+        [IO.File]::WriteAllBytes($encPath, $encrypted)
+        $manifestPath = "$appDir\manifest.json"
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+        $entry = $manifest.files | Where-Object path -CEQ 'xq-config.enc'
+        $entry.bytes = $encrypted.Length
+        $entry.sha256 = (Get-FileHash -LiteralPath $encPath).Hash
+        Write-Fixture $manifestPath ($manifest | ConvertTo-Json -Depth 5)
+        Invoke-SetupCopy 1 @{Check=$true} '包内配置无效'
+    }
     Invoke-SetupCopy 1 @{Password=$null} '密码'
     Assert-SetupTest (-not $sim.Unblocked -and ($events -join ',') -eq '密码,密码,密码') '密码重试或只读检查不符'
     $controlFile = "$appDir\xq-wintun\xq-tun-run.cs"
@@ -960,6 +1027,157 @@ function xq_wintun {
     Invoke-SetupCopy 0
     Assert-SetupTest (($events -join ',') -eq '启动,选节点,提权2,托盘,验收') '重试未完成后续步骤'
     Write-Host '[PASS] 运行库和 Clash Verge 安装失败安全停止，启动失败可接续恢复'
+
+    # Core file missing self-heal, cross-session/Service Mode port conflict, cross-account admin guard, in-memory -Check, strict mode & single-port matrix
+    [IO.File]::Delete("$dataDir\verge.yaml")
+    Invoke-SetupCopy 0 @{Check=$true} '还原 Clash Verge 数据目录'
+    Write-Fixture "$dataDir\verge.yaml" "$sentinel-verge.yaml"
+
+    $sim.Online = $true
+    $sim.MihomoSession = [Diagnostics.Process]::GetCurrentProcess().SessionId + 1
+    Invoke-SetupCopy 1 @{Check=$true} '服务模式|其他会话'
+    $sim.Remove('MihomoSession')
+
+    # -Check must parse routes.json purely in memory without writing any temporary file to %TEMP%
+    $tempBlocker = Join-Path $work 'temp-is-a-file-blocker'
+    Write-Fixture $tempBlocker 'no-temp-writes'
+    $savedTemp = $env:TEMP; $savedTmp = $env:TMP
+    try {
+        $env:TEMP = $env:TMP = $tempBlocker
+        Invoke-SetupCopy 0 @{Check=$true}
+    } finally {
+        $env:TEMP = $savedTemp; $env:TMP = $savedTmp
+    }
+
+    # Desktop session SID lookup & cross-account administrator guard
+    $sidA = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111-222-333-1001')
+    $sidB = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111-222-333-500')
+    if ([Diagnostics.Process]::GetCurrentProcess().SessionId -ne 0) {
+        Assert-SetupTest ((Get-XqDesktopSessionUserSid) -is [Security.Principal.SecurityIdentifier]) '未取得桌面用户 SID'
+        $crossErr = try { Assert-XqSameDesktopUser -IsAdmin $true -CurrentSid $sidB; '' } catch { $_.Exception.Message }
+        Assert-SetupTest ($crossErr -match '其他管理员账户') "未通过桌面用户查询拦截跨账户管理员: $crossErr"
+    }
+    Assert-XqSameDesktopUser -IsAdmin $false -CurrentSid $sidB -DesktopSid $sidA
+    Assert-XqSameDesktopUser -IsAdmin $true -CurrentSid $sidA -DesktopSid $sidA
+    $crossErr = try { Assert-XqSameDesktopUser -IsAdmin $true -CurrentSid $sidB -DesktopSid $sidA; '' } catch { $_.Exception.Message }
+    Assert-SetupTest ($crossErr -match '其他管理员账户') "跨账户管理员未拦截: $crossErr"
+
+    & {
+        Set-StrictMode -Version Latest
+        $slashUser = $env:USERPROFILE.Replace('\', '/')
+        $strictCfg = [pscustomobject]@{
+            bypassLan = $true
+            proxies   = @([pscustomobject]@{ appNames = @("$slashUser/tool.exe") })
+        }
+        $converted = Convert-XqConfigPaths $strictCfg
+        Assert-SetupTest ($converted.proxies[0].appNames[0] -ceq '%USERPROFILE%/tool.exe') 'StrictMode 或正斜杠路径标记失败'
+        $routeDirRaw = [Text.Encoding]::UTF8.GetBytes(('{"controller":{"clashVergeDataDir":' + ("$env:APPDATA\custom-cv" | ConvertTo-Json) + '}}'))
+        $tokenizedRoute = [Text.Encoding]::UTF8.GetString((Convert-XqRoutesBytes -Bytes $routeDirRaw)) | ConvertFrom-Json
+        Assert-SetupTest ($tokenizedRoute.controller.clashVergeDataDir -ceq '%APPDATA%\custom-cv') 'routes.json clashVergeDataDir 未做路径标记转换'
+        Invoke-SetupCopy 0 @{Check=$true}
+        # Protect export.ps1 Set-StrictMode -Off (missing asset.digest property under strict mode)
+        $sim.GitHub = '无摘要'
+        $sim.Version = $testVersion
+        $strictFailParent = Join-Path $work '空父目录-严格'
+        $null = [IO.Directory]::CreateDirectory($strictFailParent)
+        [IO.File]::Delete("$cache\$testInstaller")
+        try { Invoke-ExportCopy (Join-Path $strictFailParent '严格模式失败') '未公布有效的 SHA-256' $null }
+        finally {
+            $sim.GitHub = $null
+            Write-Fixture "$cache\$testInstaller" $testInstaller
+        }
+        # Protect setup-admin.ps1 Set-StrictMode -Off ($svc is $null when ProxiFyreService is not yet installed)
+        $savedSvc = $sim.Service
+        $adminSrc = Join-Path $work 'strict-admin-cfg.json'
+        $adminBytes = [Text.Encoding]::UTF8.GetBytes('{"bypassLan":true}')
+        [IO.File]::WriteAllBytes($adminSrc, $adminBytes)
+        $adminHashVal = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($adminBytes))
+        $curOrigHash = if ([IO.File]::Exists($configFile)) { (Get-FileHash -LiteralPath $configFile).Hash } else { 'Missing' }
+        try {
+            $sim.Service = $null
+            & "$appDir\setup-admin.ps1" -ConfigSource $adminSrc -ConfigHash $adminHashVal -OriginalHash $curOrigHash -Stamp 'strict'
+        } finally {
+            $sim.Service = $savedSvc
+            Remove-Item -LiteralPath $adminSrc -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Use-TestComputer '单端口源机'
+    $sim.Version = $testVersion
+    Write-Fixture "$($sim.VergeDir)\clash-verge.exe" '测试程序'
+    $sim.Online = $true
+    $sim.Node = $sentinel
+    foreach ($file in 'verge.yaml','config.yaml','profiles.yaml','profiles/user.yaml') {
+        Write-Fixture "$dataDir\$file" "$sentinel-$file"
+    }
+    Write-Fixture "$tunDir\xq-tun-run.exe" '已安装'
+    $singleCfg = [ordered]@{
+        bypassLan = $true
+        proxies   = @([ordered]@{
+            appNames                 = @("$tunDir\xq-tun-run.exe")
+            includeChildren          = $true
+            socks5ProxyEndpoint      = '127.0.0.1:4097'
+            supportedProtocols       = @('TCP','UDP')
+            supportedAddressFamilies = @('IPv4')
+        })
+    }
+    # Managed slots in app-config.json without routes.json must be rejected on export
+    Write-Fixture $configFile (Merge-XqProxiFyreRouteSlots ($singleCfg | ConvertTo-Json -Depth 6) (Get-XqDefaultRoutesConfig) "$tunDir\xq-tun-run.exe")
+    $noRoutesFailParent = Join-Path $work '空父目录-缺路由'
+    $null = [IO.Directory]::CreateDirectory($noRoutesFailParent)
+    Invoke-ExportCopy (Join-Path $noRoutesFailParent '缺路由表失败') 'routes\.json.*xq_wintun route sync-pf'
+
+    # Single-port app-config.json without routes.json
+    Write-Fixture $configFile ($singleCfg | ConvertTo-Json -Depth 6)
+    $singleOut = Join-Path $work '输出\单端口包'
+    Invoke-ExportCopy $singleOut
+
+    # xq_wintun route default none writes the default routes when routes.json is missing.
+    Save-XqRoutesConfig -RoutesConfig (Get-XqDefaultRoutesConfig) -RoutesPath $restorePaths['routes.json'] -DefaultOnly
+    $explicitRoutes = [IO.File]::ReadAllText($restorePaths['routes.json']) | ConvertFrom-Json
+    Assert-SetupTest ($explicitRoutes.routes -is [array] -and $explicitRoutes.routes.Count -eq 8) '源机未保存显式默认路由表'
+    $explicitOut = Join-Path $work '输出\显式路由单端口包'
+    Invoke-ExportCopy $explicitOut
+
+    # Single-port app-config.json WITH controller-only routes.json (implicitRoutes = true)
+    Write-Fixture $restorePaths['routes.json'] ('{"controller":{"clashVergeDataDir":' + ("$env:APPDATA\custom-cv" | ConvertTo-Json) + '}}')
+    $ctrlOnlyOut = Join-Path $work '输出\精简控制器单端口包'
+    Invoke-ExportCopy $ctrlOnlyOut
+
+    Use-TestComputer '单端口新机'
+    & {
+        $out = $singleOut
+        $appDir = "$singleOut\app"
+        $expectedNoRoutes = $restorePaths['routes.json']
+        $restorePaths = @{}
+        Invoke-SetupCopy 0
+        Assert-SetupTest (-not [IO.File]::Exists($expectedNoRoutes) -and (Test-XqProxiFyreConfig).RuleCount -eq 1 -and
+            $sim.Screen -notmatch '16880') '无 routes.json 单端口模式不应强塞槽位规则或提示 16880'
+    }
+    Use-TestComputer '显式路由单端口新机'
+    & {
+        $out = $explicitOut
+        $appDir = "$explicitOut\app"
+        $targetRoutesFile = $restorePaths['routes.json']
+        $restorePaths = @{}
+        Invoke-SetupCopy 0
+        $restored = [IO.File]::ReadAllText($targetRoutesFile) | ConvertFrom-Json
+        Assert-SetupTest ($restored.routes.Count -eq 8 -and (Test-XqProxiFyreConfig).RuleCount -eq 1 -and
+            $sim.Screen -notmatch '16880') '显式默认路由表应恢复，单端口模式不应强塞槽位或提示 16880'
+    }
+    Use-TestComputer '精简控制器单端口新机'
+    & {
+        $out = $ctrlOnlyOut
+        $appDir = "$ctrlOnlyOut\app"
+        $targetRoutesFile = $restorePaths['routes.json']
+        $restorePaths = @{}
+        Invoke-SetupCopy 0
+        $restoredCtrlObj = [IO.File]::ReadAllText($targetRoutesFile) | ConvertFrom-Json
+        Assert-SetupTest ($restoredCtrlObj.controller.clashVergeDataDir -ceq "$env:APPDATA\custom-cv" -and
+            (Test-XqProxiFyreConfig).RuleCount -eq 1 -and
+            $sim.Screen -notmatch '16880') '仅含 controller 的 routes.json 单端口模式不应强塞 8 个槽位或提示 16880'
+    }
+    Write-Host '[PASS] 严格模式、正斜杠路径、跨账户拦截、内存预检、单端口与精简路由表换机、服务模式占用拦截与核心文件自愈'
 } catch {
     Write-Host "[FAIL] $($_.Exception.Message) $($_.ScriptStackTrace)" -ForegroundColor Red
     exit 1

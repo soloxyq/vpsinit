@@ -164,21 +164,24 @@ function Test-XqUninstall($label, $scenario, $expected, $errorPattern) {
     $productCode = '{11111111-1111-1111-1111-111111111111}'
     $driverCode = '{22222222-2222-2222-2222-222222222222}'
     function Get-ItemProperty($Path, $ErrorAction) {
+        Set-StrictMode -Off
         if ($args.Count -or $ErrorAction -ne 'SilentlyContinue' -or $Path.Count -ne 2 -or
             $Path[0] -ne 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -or
             $Path[1] -ne 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
             throw "Unexpected registry lookup $Path"
         }
+        [pscustomobject]@{PSChildName='SystemComponentWithoutDisplayName'}
         if ($scenario.Empty) { return }
         if (-not $scenario.ServiceOnly) {
             $key = if ($scenario.ExeOnly) { '{bad}' } else { $productCode }
-            @{DisplayName='ProxiFyre'; DisplayVersion='2.10.0'; PSChildName=$key}
+            [pscustomobject]@{DisplayName='ProxiFyre'; DisplayVersion='2.10.0'; PSChildName=$key}
         }
         if (-not $scenario.NoDriverKey) {
-            @{DisplayName='Windows Packet Filter'; DisplayVersion='3.6.2.1'; PSChildName=$driverCode}
+            [pscustomobject]@{DisplayName='Windows Packet Filter'; DisplayVersion='3.6.2.1'; PSChildName=$driverCode}
         }
     }
     function Get-Process($ErrorAction) {
+        Set-StrictMode -Off
         if ($args.Count -or $ErrorAction -ne 'SilentlyContinue') { throw 'Unexpected Get-Process arguments' }
         if ($scenario.Empty) { return }
         foreach ($name in 'xq-tun-tray','xq-tun-run','xq-tun-run-17001','unrelated') {
@@ -209,6 +212,7 @@ function Test-XqUninstall($label, $scenario, $expected, $errorPattern) {
     }
     $proxifier = @{Status='Stopped'}
     function Get-Service($Name, $ErrorAction) {
+        Set-StrictMode -Off
         if ($args.Count -or $Name -notin 'ProxiFyreService','NDISRD','ProxifierDrv' -or
             ($ErrorAction -ne 'SilentlyContinue' -and ($Name -ne 'ProxifierDrv' -or $ErrorAction))) {
             throw "Unexpected Get-Service $Name"
@@ -221,6 +225,7 @@ function Test-XqUninstall($label, $scenario, $expected, $errorPattern) {
         }
     }
     function Stop-Service($Name, [switch]$Force, $ErrorAction) {
+        Set-StrictMode -Off
         if ($args.Count -or $Name -ne 'ProxiFyreService' -or -not $Force -or $ErrorAction -ne 'Stop') {
             throw "Unexpected Stop-Service $Name"
         }
@@ -236,6 +241,7 @@ function Test-XqUninstall($label, $scenario, $expected, $errorPattern) {
     # Use the same in-process fakes for the decoded UAC payload and the administrator path.
     $startSetup = ${function:Start-Process}
     function Start-Process($FilePath, $ArgumentList, $Verb, $WindowStyle, [switch]$Wait, [switch]$PassThru) {
+        Set-StrictMode -Off
         if ($args.Count -or -not $Wait -or -not $PassThru) { throw "Unexpected Start-Process flags for $FilePath" }
         if ($FilePath -eq "$PSHOME\pwsh.exe" -and $Verb -eq 'RunAs' -and $WindowStyle -eq 'Hidden' -and
             $ArgumentList.Count -eq 4 -and ($ArgumentList[0..2] -join ' ') -eq '-NoProfile -NonInteractive -EncodedCommand') {
@@ -249,6 +255,7 @@ function Test-XqUninstall($label, $scenario, $expected, $errorPattern) {
         }
     }
     function Remove-Item($LiteralPath, [switch]$Recurse, [switch]$Force, $ErrorAction) {
+        Set-StrictMode -Off
         if ($args.Count -or -not $Recurse -or -not $Force -or $ErrorAction -ne 'Stop' -or
             $LiteralPath -notin $productDir,$localDir) { throw "Unexpected Remove-Item $LiteralPath" }
         if ($LiteralPath -eq $productDir) {
@@ -258,7 +265,16 @@ function Test-XqUninstall($label, $scenario, $expected, $errorPattern) {
         Microsoft.PowerShell.Management\Remove-Item -LiteralPath $LiteralPath -Recurse -Force -ErrorAction Stop
     }
     $failure = $null
-    try { & (Join-Path $root 'uninstall.ps1') -PurgeConfig -RemoveDriver -RestoreProxifier 6>$null }
+    try {
+        if ($scenario['Strict']) {
+            & {
+                Set-StrictMode -Version Latest
+                & (Join-Path $root 'uninstall.ps1') -PurgeConfig -RemoveDriver -RestoreProxifier 6>$null
+            }
+        } else {
+            & (Join-Path $root 'uninstall.ps1') -PurgeConfig -RemoveDriver -RestoreProxifier 6>$null
+        }
+    }
     catch { $failure = $_.Exception.Message }
     if (($events -join ',') -ne $expected -or ($errorPattern -and $failure -notmatch $errorPattern) -or
         ($failure -and -not $errorPattern) -or [IO.File]::Exists($settingsFile) -ne ($expected -notmatch 'Purge') -or
@@ -577,11 +593,35 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Go); $i++) { Start-Sleep -
         $sim.DriverVersion = Get-XqAdjacentVersion $driverPin 1
         $sim.PfVersion = Get-XqAdjacentVersion $pfPin 1
         Invoke-XqAdmin 'both versions newer' @{} ''
+        $sim.DriverVersion = 'corrupt'
+        $sim.PfVersion = ''
+        & {
+            Set-StrictMode -Version Latest
+            Invoke-XqAdmin 'corrupt or empty binary file versions under strict mode' @{} 'Driver,MSI,Restart'
+        }
     } finally {
         $env:WINDIR = $oldWinDir
         $sim.Remove('DriverFile')
         $sim.Remove('DriverVersion')
         $sim.PfVersion = $pfPin
+    }
+    & {
+        Set-StrictMode -Version Latest
+        & {
+            function Get-ItemProperty { $null }
+            Test-XqInstall 'missing NDP registry under strict mode' @{Check=$true} '' 'NET Framework 4\.7\.2'
+        }
+        & {
+            $outerGetItem = ${function:Get-Item}
+            function Get-Item($LiteralPath) {
+                Set-StrictMode -Off
+                if ($LiteralPath -like '*\msvcp140.dll') { return @{VersionInfo=@{FileVersion='corrupt'}} }
+                & $outerGetItem -LiteralPath $LiteralPath
+            }
+            Test-XqInstall 'corrupt VC++ DLL version under strict mode' @{Check=$true} '' 'msvcp140\.dll.*版本过低或无效'
+        }
+        . (Join-Path $root 'setup-elevation.ps1')
+        Invoke-XqSetupAdmin -Command '$x = $null; $null = $x.MissingUnderStrictMode' 6>$null
     }
     Write-Output 'PASS WinpkFilter and ProxiFyre MSI upgrades below the pinned versions, skips at or above'
 
@@ -775,6 +815,7 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Quit); $i++) { Start-Sleep
     Test-XqUninstall 'failed purge' @{FailPurge=$true} $removed 'Simulated purge failure.*已跳过.*Windows Packet Filter.*ProxifierDrv'
     Test-XqUninstall 'failed driver' @{DriverExit=1603} "$removed,Purge,Driver" 'Windows Packet Filter.*1603.*已跳过.*ProxifierDrv'
     Test-XqUninstall 'driver without key' @{NoDriverKey=$true} "$removed,Purge" '未找到有效的 MSI.*NDISRD.*已跳过.*ProxifierDrv'
+    Test-XqUninstall 'full uninstall under strict mode' @{ProductExit=0; DriverExit=0; Strict=$true} "$removed,Purge,Driver,Restore,Local"
     Write-Output 'PASS uninstall order, absent products, invalid MSI keys and skipped steps after process, service, MSI or purge failure'
 } finally {
     foreach ($key in $old.Keys) { [Environment]::SetEnvironmentVariable($key, ($old[$key] ?? [NullString]::Value)) }

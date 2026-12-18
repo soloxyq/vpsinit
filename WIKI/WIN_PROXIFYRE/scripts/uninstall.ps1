@@ -12,6 +12,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+Set-StrictMode -Off
 
 $pfDir = Join-Path $env:ProgramFiles "ProxiFyre"
 $rmDrvFlag  = if ($RemoveDriver)     { 1 } else { 0 }
@@ -24,6 +25,7 @@ $escPfDir   = $pfDir -replace "['\u2018\u2019\u201A\u201B]", '$&$&'
 # 提权脚本直接经 UTF-16LE Base64 -EncodedCommand 传递，绝不把 .ps1 写入共享 %TEMP%，消除 UAC 等待期篡改风险。
 $elevatedCore = @"
 `$ErrorActionPreference = 'Stop'
+Set-StrictMode -Off
 `$DoRemoveDriver = $rmDrvFlag
 `$DoRestoreProxifier = $resPxfFlag
 `$DoPurgeConfig = $purgeFlag

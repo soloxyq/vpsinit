@@ -13,6 +13,8 @@
 #   xq_wintun shell [-Route <name>|-Port <port>] [-US|-SG|-JP|-HK|-DE|-UK|-KR|-NoRegion] [-NoEnv]
 #   xq_wintun run   [-Route <name>|-Port <port>] [-NoEnv] <cmd> [args...]
 #   xq_wintun start [-Route <name>|-Port <port>] [-NoEnv] <exe> [args...]
+#   xq_wintun diag  [-NoNetwork]
+#   xq_wintun update [<source>] [-Check]
 
 function Format-XqWin32Arg {
     param([AllowEmptyString()][string]$Arg)
@@ -211,12 +213,15 @@ function Test-XqProxiFyreConfig {
             return [pscustomobject]@{ Valid = $false; Reason = "${prefix}appNames 必须为非空字符串数组" }
         }
         $hasLauncher = $false
+        # 诊断展示每条规则是否包含它自己的启动壳。规则 0 仍按原逻辑强制
+        # 检查主启动壳，其他规则的校验行为保持不变。
+        $expectedLauncher = if ($rIdx -eq 0) { $LauncherPath } else { Get-XqRouteLauncherPath -Port $epPort -BaseLauncherPath $LauncherPath }
         $ruleUniqueApps = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($item in $rule.appNames) {
             if (($item -isnot [string]) -or [string]::IsNullOrWhiteSpace($item)) {
                 return [pscustomobject]@{ Valid = $false; Reason = "${prefix}appNames 包含非字符串或空白项" }
             }
-            if ($rIdx -eq 0 -and [string]::Equals($item, $LauncherPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            if ([string]::Equals($item, $expectedLauncher, [System.StringComparison]::OrdinalIgnoreCase)) {
                 $hasLauncher = $true
             }
             if ($seenAcrossRules.Contains($item)) {
@@ -258,6 +263,7 @@ function Test-XqProxiFyreConfig {
             Port            = $epPort
             Endpoint        = "${epHost}:${epPort}"
             AppNames        = @($rule.appNames)
+            HasLauncher     = $hasLauncher
             AddressFamilies = ($rule.supportedAddressFamilies -join ",")
         })
     }
@@ -519,14 +525,13 @@ function Format-XqMaskedIp {
     if ($t -match '^(\d+)\.(\d+)\.\d+\.\d+$') {
         return "$($Matches[1]).$($Matches[2]).*.*"
     }
-    if (-not $t.Contains('%')) {
-        $parsed = $null
-        if ([Net.IPAddress]::TryParse($t, [ref]$parsed) -and $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
-            $bytes = $parsed.GetAddressBytes()
-            $first = ((([int]$bytes[0] -shl 8) -bor [int]$bytes[1])).ToString('x')
-            $second = ((([int]$bytes[2] -shl 8) -bor [int]$bytes[3])).ToString('x')
-            return "$first`:$second`:* (IPv6)"
-        }
+    $parsed = $null
+    if ([Net.IPAddress]::TryParse($t, [ref]$parsed) -and $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+        if ([Net.IPAddress]::IsLoopback($parsed) -or $parsed.Equals([Net.IPAddress]::IPv6Any)) { return $t }
+        $bytes = $parsed.GetAddressBytes()
+        $first = (([int]$bytes[0] -shl 8) -bor $bytes[1]).ToString('x')
+        $second = (([int]$bytes[2] -shl 8) -bor $bytes[3]).ToString('x')
+        return "$first`:$second`:* (IPv6)"
     }
     return $t
 }
@@ -2249,13 +2254,578 @@ function Invoke-XqRouteSubcommand {
     }
 }
 
+function Get-XqDiagNodeLabel {
+    param([AllowEmptyString()][string]$Name)
+    if ([string]::IsNullOrEmpty($Name)) { return "<empty>" }
+    if ($Name.Length -lt 3) { return $Name }
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Name)
+    $hex = ([Security.Cryptography.SHA256]::Create().ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -join ''
+    return "节点#$($hex.Substring(0, 8))"
+}
+
+function Invoke-XqDiag {
+    param([switch]$NoNetwork)
+    Set-StrictMode -Off
+    $root = Join-Path $env:LOCALAPPDATA 'xq-wintun'
+    $diagDir = Join-Path $root 'diag'
+    New-Item -ItemType Directory -Path $diagDir -Force -ErrorAction Stop | Out-Null
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $path = Join-Path $diagDir "xq-diag-$stamp.txt"
+    $suffix = 0
+    while (Test-Path -LiteralPath $path -PathType Leaf) {
+        $suffix++
+        $path = Join-Path $diagDir ("xq-diag-{0}-{1:D2}.txt" -f $stamp,$suffix)
+    }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $nodeNames = [System.Collections.Generic.List[string]]::new()
+    $secretValues = [System.Collections.Generic.List[string]]::new()
+    function Add-DiagLine([string]$Text) { [void]$lines.Add([string]$Text) }
+    function Add-DiagSection([string]$Title, [scriptblock]$Body) {
+        Add-DiagLine "[$Title]"
+        try { & $Body } catch { Add-DiagLine ("错误: " + $_.Exception.Message) }
+    }
+    $launcher = Join-Path $root 'xq-tun-run.exe'
+    $tray = Join-Path $root 'xq-tun-tray.exe'
+    $scriptPath = Join-Path $root 'xq_wintun.ps1'
+    $routesPath = Get-XqRoutesFilePath
+    # 即使 routes.json 损坏，也先按默认配置解析控制器，确保报告能收集密钥和管道名。
+    $diagRoutesConfig = $null
+    try { $diagRoutesConfig = Get-XqRoutesConfig -RoutesPath $routesPath } catch { try { $diagRoutesConfig = Get-XqDefaultRoutesConfig } catch { } }
+    $diagController = $null
+    try { if ($diagRoutesConfig) { $diagController = Resolve-XqMihomoController -RoutesConfig $diagRoutesConfig } } catch { }
+    if ($diagController) {
+        if ($diagController.Secret) { [void]$secretValues.Add([string]$diagController.Secret) }
+        if ($diagController.PipeName) { [void]$secretValues.Add([string]$diagController.PipeName) }
+    }
+    Add-DiagSection '概览' {
+        Add-DiagLine ("时间: " + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz'))
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+        Add-DiagLine ("Windows: {0} build {1}" -f $os.Caption,$os.BuildNumber)
+        Add-DiagLine ("PowerShell: " + $PSVersionTable.PSVersion)
+        $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        Add-DiagLine ("管理员: " + $admin)
+        Add-DiagLine ("TUN 会话: {0}, route={1}, port={2}, region={3}" -f ($env:XQ_WINTUN_ACTIVE -eq '1'),$env:XQ_WINTUN_ROUTE,$env:XQ_WINTUN_PORT,$env:XQ_WINTUN_REGION)
+        $sh = if (Test-Path -LiteralPath $scriptPath) { (Get-FileHash -LiteralPath $scriptPath -Algorithm SHA256).Hash.Substring(0,12) } else { '缺失' }
+        Add-DiagLine "脚本 SHA256 前缀: $sh"
+        if (Test-Path -LiteralPath $scriptPath) { @(Get-Content -LiteralPath $scriptPath -ErrorAction SilentlyContinue | Where-Object { $_ -match '^# xq_wintun-tray-api:' }) | ForEach-Object { Add-DiagLine "脚本标记: $_" } }
+        foreach ($p in @($tray,$launcher)) {
+            if (Test-Path -LiteralPath $p -PathType Leaf) { $i = Get-Item -LiteralPath $p; Add-DiagLine ("文件: {0}, 时间={1}" -f $p,$i.LastWriteTime.ToString('o')) } else { Add-DiagLine "文件缺失: $p" }
+        }
+        if (Test-Path -LiteralPath $tray -PathType Leaf) {
+            $m = Get-XqTrayApiMarker -Path $tray -FromExe
+            Add-DiagLine ("托盘标记: " + $(if ($m) { $m } else { '未找到' }))
+        }
+        $slots = @(Get-ChildItem -LiteralPath (Join-Path $root 'routes') -Filter 'xq-tun-run-*.exe' -File -ErrorAction SilentlyContinue)
+        $allSlotsEqual = $false
+        if (Test-Path -LiteralPath $launcher -PathType Leaf) {
+            $mainHash = Get-XqUpdateHash $launcher
+            $allSlotsEqual = $null -ne $mainHash -and @($slots | Where-Object { $h = Get-XqUpdateHash $_.FullName; $null -eq $h -or $h -ne $mainHash }).Count -eq 0
+        }
+        Add-DiagLine ("槽位启动壳: {0}, 全部等于主启动壳: {1}" -f $slots.Count,$allSlotsEqual)
+        $bi = Join-Path $root 'build-info.json'
+        if (Test-Path -LiteralPath $bi) {
+            $biRaw = Get-Content -LiteralPath $bi -Raw -ErrorAction Stop
+            try {
+                $bo = ConvertFrom-Json $biRaw -ErrorAction Stop
+                $shortHash = { param($h) if ([string]::IsNullOrWhiteSpace([string]$h)) { '空' } elseif ([string]$h.Length -gt 12) { ([string]$h).Substring(0,12) } else { [string]$h } }
+                $bl = if ($bo.PSObject.Properties['launcher']) { $bo.launcher } else { $null }
+                $bt = if ($bo.PSObject.Properties['tray']) { $bo.tray } else { $null }
+                Add-DiagLine ("build-info: source={0}, launcher={1}/{2}, tray={3}/{4}" -f $bo.source,(& $shortHash $(if($bl){$bl.sourceHash})),(& $shortHash $(if($bl){$bl.exeHash})),(& $shortHash $(if($bt){$bt.sourceHash})),(& $shortHash $(if($bt){$bt.exeHash})))
+                if ($bo.source -and (Test-Path -LiteralPath $bo.source -PathType Container)) {
+                    foreach ($c in @(@{Name='script';Source='xq_wintun.ps1';Record=$null},@{Name='launcher';Source='xq-tun-run.cs';Record=$bo.launcher},@{Name='tray';Source='xq-tun-tray.cs';Record=$bo.tray})) {
+                        $sp = Join-Path ([string]$bo.source) $c.Source
+                        $sourceMatch = $false
+                        $deployedMatch = $false
+                        if ($c.Name -eq 'script') {
+                            $sourceHash = Get-XqUpdateHash $sp
+                            $deployedHash = Get-XqUpdateHash $scriptPath
+                            $sourceMatch = $null -ne $sourceHash -and $null -ne $deployedHash -and $sourceHash -eq $deployedHash
+                            $deployedMatch = $sourceMatch
+                        } else {
+                            $sourceMatch = $c.Record -and $c.Record.sourceHash -eq (Get-XqUpdateHash $sp)
+                            $dh = if ($c.Name -eq 'launcher') { Get-XqUpdateHash $launcher } else { Get-XqUpdateHash $tray }
+                            $deployedMatch = $c.Record -and $dh -eq $c.Record.exeHash
+                        }
+                        Add-DiagLine ("build-info 匹配 {0}: source={1}, deployed={2}" -f $c.Name,$sourceMatch,$deployedMatch)
+                    }
+                }
+            } catch { Add-DiagLine ('build-info 解析失败: ' + $_.Exception.Message) }
+        } else { Add-DiagLine 'build-info: 缺失' }
+    }
+    Add-DiagSection '服务' {
+        foreach ($n in 'ProxiFyreService','NDISRD') {
+            $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+            Add-DiagLine ("{0}: {1}" -f $n, $(if ($s) { "$($s.Status) [$($s.StartType)]" } else { '未注册' }))
+        }
+        $pf = Join-Path $env:ProgramFiles 'ProxiFyre\ProxiFyre.exe'
+        if (Test-Path $pf) { Add-DiagLine ('ProxiFyre 文件版本: ' + (Get-Item $pf).VersionInfo.FileVersion) } else { Add-DiagLine 'ProxiFyre 文件版本: 未找到' }
+        $s = Get-Service -Name ProxiFyreService -ErrorAction SilentlyContinue
+        $cc = Test-XqProxiFyreConfig -ConfigPath (Join-Path $env:ProgramFiles 'ProxiFyre\app-config.json') -LauncherPath $launcher
+        $stale = $false; if ($cc.Valid -and $s -and $s.Status -eq 'Running' -and $cc.ConfigWriteUtc) { $stale = Test-XqConfigStale -ConfigWriteUtc $cc.ConfigWriteUtc -ServiceStartUtc (Get-XqServiceStartUtc) }
+        Add-DiagLine "配置晚于服务启动: $stale"
+    }
+    Add-DiagSection 'ProxiFyre 配置' {
+        $cc = Test-XqProxiFyreConfig -ConfigPath (Join-Path $env:ProgramFiles 'ProxiFyre\app-config.json') -LauncherPath $launcher
+        if (-not $cc.Valid) { Add-DiagLine "无效: $($cc.Reason)"; return }
+        Add-DiagLine ("有效: 主端口={0}, 主机={1}, 规则数={2}" -f $cc.Port,$cc.Host,$cc.RuleCount)
+        foreach ($r in @($cc.Rules)) { Add-DiagLine ("规则: 端口={0}, appNames={1}, 包含启动壳={2}" -f $r.Port,@($r.AppNames).Count,$r.HasLauncher) }
+    }
+    Add-DiagSection 'routes.json' {
+        $rc = Get-XqRoutesConfig -RoutesPath $routesPath
+        foreach ($r in @($rc.routes)) { Add-DiagLine ("路由 {0}: port={1}, mode={2}, group={3}, region={4}" -f $r.name,$r.port,$r.mode,$r.group,$r.region) }
+        Add-DiagLine "默认路由: $($rc.defaultRoute)"
+        $ctrl = if ($diagController) { $diagController } else { Resolve-XqMihomoController -RoutesConfig $rc }
+        if ($ctrl) {
+            if ($ctrl.Secret) { [void]$secretValues.Add([string]$ctrl.Secret) }
+            if ($ctrl.PipeName) { [void]$secretValues.Add([string]$ctrl.PipeName) }
+        }
+        $secretState = if ($ctrl -and $ctrl.Secret) { '已设置' } else { '空' }
+        Add-DiagLine ("控制器: {0}, secret=已隐藏, secretState={1}" -f $(if ($ctrl) { $ctrl.Transport } else { '未发现' }),$secretState)
+    }
+    $ports = [System.Collections.Generic.List[int]]::new()
+    Add-DiagSection '监听' {
+        $cc = Test-XqProxiFyreConfig -ConfigPath (Join-Path $env:ProgramFiles 'ProxiFyre\app-config.json') -LauncherPath $launcher
+        if ($cc.Valid) { [void]$ports.Add([int]$cc.Port) }
+        try { $rc = Get-XqRoutesConfig -RoutesPath $routesPath; foreach ($r in @($rc.routes)) { [void]$ports.Add([int]$r.port) } } catch { }
+        foreach ($p in @($ports | Select-Object -Unique)) {
+            $ls = @(Get-NetTCPConnection -State Listen -LocalPort $p -ErrorAction SilentlyContinue)
+            $classes = @($ls | ForEach-Object { if ($_.LocalAddress -in '127.0.0.1','::1') { '回环' } elseif ($_.LocalAddress -in '0.0.0.0','::') { '全部地址' } else { '其他' } } | Select-Object -Unique)
+            Add-DiagLine ("端口 {0}: {1} {2}" -f $p,($ls.Count -gt 0),($classes -join ','))
+        }
+    }
+    Add-DiagSection '握手' {
+        $cc = Test-XqProxiFyreConfig -ConfigPath (Join-Path $env:ProgramFiles 'ProxiFyre\app-config.json') -LauncherPath $launcher
+        $targets = @(); if ($cc.Valid) { $targets += [pscustomobject]@{Name='main';Host=$cc.Host;Port=$cc.Port} }
+        try { $rc = Get-XqRoutesConfig -RoutesPath $routesPath; foreach ($r in @($rc.routes)) { $targets += [pscustomobject]@{Name=$r.name;Host='127.0.0.1';Port=$r.port} } } catch { }
+        $handshakeCode = ${function:Test-XqSocks5Upstream}.ToString()
+        $results = @($targets | ForEach-Object -Parallel {
+            try {
+                $h = & ([scriptblock]::Create($using:handshakeCode)) -ProxyHost $_.Host -ProxyPort $_.Port
+                [pscustomobject]@{ Name=$_.Name; Reachable=$h.Reachable; Socks5Tcp=$h.Socks5Tcp; UdpAssociate=$h.UdpAssociate; Error=$h.Error }
+            } catch { [pscustomobject]@{ Name=$_.Name; Error=$_.Exception.Message } }
+        } -ThrottleLimit 16)
+        foreach ($r in $results) { Add-DiagLine ("{0}: reachable={1}, socks5={2}, udp={3}, error={4}" -f $r.Name,$r.Reachable,$r.Socks5Tcp,$r.UdpAssociate,$r.Error) }
+    }
+    Add-DiagSection 'Mihomo' {
+        $rc = if ($diagRoutesConfig) { $diagRoutesConfig } else { Get-XqRoutesConfig -RoutesPath $routesPath }; $ctrl = if ($diagController) { $diagController } else { Resolve-XqMihomoController -RoutesConfig $rc }
+        if (-not $ctrl) { Add-DiagLine '不可达: 未发现控制器'; return }
+        try {
+            $version = Invoke-XqMihomoApi -Method GET -Path '/version' -Controller $ctrl
+            $proxies = Invoke-XqMihomoApi -Method GET -Path '/proxies' -Controller $ctrl
+            Add-DiagLine ("可达: 版本={0}" -f $(if ($version.version) { $version.version } else { '未知' }))
+            try {
+                $snap = Get-XqMihomoProxiesSnapshot -Controller $ctrl
+                $groupTypes = @('Selector','URLTest','Fallback','LoadBalance','Relay')
+                $builtinTypes = @('Direct','Reject','RejectDrop','Pass','Compatible')
+                foreach ($sn in @($snap.Proxies.Keys)) {
+                    $sv = $snap.Proxies[$sn]
+                    $type = if ($sv -and $sv.PSObject.Properties['type']) { [string]$sv.type } else { '' }
+                    if ($sn.Length -ge 3 -and $type -and $type -notin $groupTypes -and $type -notin $builtinTypes) { [void]$nodeNames.Add([string]$sn) }
+                    if ($sv -and $sv.PSObject.Properties['name'] -and $sv.name -is [string] -and $sv.name.Length -ge 3 -and $type -notin $groupTypes -and $type -notin $builtinTypes) { [void]$nodeNames.Add([string]$sv.name) }
+                }
+            } catch { }
+            foreach ($r in @($rc.routes | Where-Object { $_.group })) {
+                $g = if ($snap -and $snap.Proxies.ContainsKey($r.group)) { $snap.Proxies[$r.group] } else { $null }
+                if ($g) {
+                    $sel = [string]$g.now
+                    if ($sel) {
+                        [void]$nodeNames.Add($sel)
+                        $nodeObj = if ($snap.Proxies.ContainsKey($sel)) { $snap.Proxies[$sel] } else { $null }
+                        $nodeType = if ($nodeObj -and $nodeObj.PSObject.Properties['type']) { [string]$nodeObj.type } else { '' }
+                        if ($sel.Length -lt 3 -or $nodeType -in $groupTypes -or $nodeType -in $builtinTypes) { $nodeNames.Remove($sel) | Out-Null }
+                        $delay = if ($nodeObj -and $nodeObj.history -and @($nodeObj.history).Count -gt 0) { @($nodeObj.history)[-1].delay } else { '未知' }
+                        $displayNode = if ($nodeType -in $groupTypes -or $nodeType -in $builtinTypes -or $sel.Length -lt 3) { $sel } else { Get-XqDiagNodeLabel $sel }
+                        Add-DiagLine ("{0}: 节点={1}, delay={2}" -f $r.group,$displayNode,$delay)
+                    }
+                }
+            }
+        } catch { Add-DiagLine "不可达: $($_.Exception.Message)" }
+    }
+    Add-DiagSection '端到端' {
+        if ($NoNetwork) { Add-DiagLine '跳过: -NoNetwork'; return }
+        try {
+            $v = Get-XqRouteVerification -Names @() -ConfigPath (Join-Path $env:ProgramFiles 'ProxiFyre\app-config.json') -LauncherPath $launcher
+            foreach ($row in @($v.targets)) {
+                $up = if ($row.upstreamIp) { Format-XqMaskedIp $row.upstreamIp } else { $row.upstream }
+                $tun = if ($row.tunIp) { Format-XqMaskedIp $row.tunIp } else { $row.endToEnd }
+                Add-DiagLine ("目标={0}, 端口={1}, 地区={2}, 上游={3}, 国家={4}, TUN={5}, 国家校验={6}, 结果={7}, 说明={8}" -f $row.name,$row.port,$row.region,$up,$row.country,$tun,$row.countryCheck,$row.result,$row.note)
+            }
+        } catch { Add-DiagLine "失败: $($_.Exception.Message)" }
+    }
+    Add-DiagSection '活动会话' {
+        $runProcesses = @(Get-XqSessionProcess -Name 'xq-tun-run*')
+        try {
+            $runProcesses = @($runProcesses | Group-Object Id | ForEach-Object { $_.Group[0] })
+        } catch { }
+        $routeByPort = @{}
+        try { foreach ($r in @($diagRoutesConfig.routes)) { $routeByPort[[string]$r.port] = [string]$r.name } } catch { }
+        foreach ($p in $runProcesses) {
+            try {
+                $procName = if ($p.PSObject.Properties['ProcessName']) { [string]$p.ProcessName } elseif ($p.PSObject.Properties['Name']) { [string]$p.Name } else { '' }
+                $slot = 'main'
+                if ($procName -match '^xq-tun-run-(\d+)$') {
+                    $port = $Matches[1]
+                    $slot = if ($routeByPort.ContainsKey($port)) { "$($routeByPort[$port]) (:$port)" } else { $port }
+                }
+                $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+                Add-DiagLine ("PID={0}, start={1}, slot={2}, children={3}" -f $p.Id,$p.StartTime,$slot,($kids -join ','))
+            } catch {
+                $procName = if ($p.PSObject.Properties['ProcessName']) { [string]$p.ProcessName } else { '' }
+                $slot = if ($procName -match '^xq-tun-run-(\d+)$') { $Matches[1] } else { 'main' }
+                Add-DiagLine ("PID={0}, start=无法读取, slot={1}, children=无法读取" -f $p.Id,$slot)
+            }
+        }
+    }
+    Add-DiagSection '托盘' {
+        $tp = @(Get-XqSessionProcess -Name 'xq-tun-tray' | Where-Object { $_ })
+        foreach ($p in $tp) { Add-DiagLine ("运行: PID={0}, 窗口={1}" -f $p.Id,($p.MainWindowHandle -ne 0)) }
+        if ($tp.Count -eq 0) { Add-DiagLine '未运行' }
+        $marker = ''; if (Test-Path $tray) { $marker = Get-XqTrayApiMarker -Path $tray -FromExe }
+        Add-DiagLine "脚本支持托盘标记: $([bool]($marker -and (Test-Path -LiteralPath $scriptPath -PathType Leaf) -and (Select-String -Path $scriptPath -SimpleMatch $marker -Quiet -ErrorAction SilentlyContinue)))"
+    }
+    Add-DiagSection '最新安装日志' {
+        $log = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'xq-setup') -Filter 'setup-*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($log) { Get-Content -LiteralPath $log.FullName -Tail 40 -ErrorAction Stop | ForEach-Object { Add-DiagLine ([string]$_) } } else { Add-DiagLine '未找到' }
+    }
+    # 统一脱敏。节点名最长优先，避免短名覆盖长名。
+    $allText = $lines -join "`r`n"
+    foreach ($n in @($nodeNames | Where-Object { $_ -and $_.Length -ge 3 } | Sort-Object Length -Descending -Unique)) {
+        $allText = [regex]::Replace($allText,[regex]::Escape([string]$n),[System.Text.RegularExpressions.MatchEvaluator]{ param($m) Get-XqDiagNodeLabel $m.Value },[System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    }
+    foreach ($v in @($secretValues | Sort-Object Length -Descending -Unique)) { if ($v) { $allText = $allText.Replace([string]$v,'<已隐藏>') } }
+    $pathVals = @($env:LOCALAPPDATA,$env:APPDATA,$env:USERPROFILE,[Environment]::GetFolderPath('LocalApplicationData'),[Environment]::GetFolderPath('ApplicationData'),[Environment]::GetFolderPath('UserProfile')) | Where-Object { $_ } | Sort-Object Length -Descending -Unique
+    foreach ($v in $pathVals) {
+        $label = if ([string]::Equals([string]$v,$env:LOCALAPPDATA,[StringComparison]::OrdinalIgnoreCase)) { '%LOCALAPPDATA%' } elseif ([string]::Equals([string]$v,$env:APPDATA,[StringComparison]::OrdinalIgnoreCase)) { '%APPDATA%' } else { '%USERPROFILE%' }
+        $allText = [regex]::Replace($allText,[regex]::Escape([string]$v),[System.Text.RegularExpressions.MatchEvaluator]{ param($m) $label },[System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    }
+    foreach ($v in @($env:USERNAME,[Environment]::UserName) | Where-Object { $_ } | Sort-Object Length -Descending -Unique) { $allText = [regex]::Replace($allText,[regex]::Escape([string]$v),[System.Text.RegularExpressions.MatchEvaluator]{ param($m) '用户' },[System.Text.RegularExpressions.RegexOptions]::IgnoreCase) }
+    foreach ($v in @($env:COMPUTERNAME,[Environment]::MachineName) | Where-Object { $_ } | Sort-Object Length -Descending -Unique) { $allText = [regex]::Replace($allText,[regex]::Escape([string]$v),[System.Text.RegularExpressions.MatchEvaluator]{ param($m) '计算机' },[System.Text.RegularExpressions.RegexOptions]::IgnoreCase) }
+    $allText = [regex]::Replace($allText,'(?is)(?<![A-Za-z0-9])(?:[A-Za-z][A-Za-z0-9+.-]*)://[^\s<>"'']+', { param($m)
+        try {
+            $u = [Uri]$m.Value
+            if ($u.Host -notin @('api.country.is','icanhazip.com','github.com')) { return '<URL已隐藏>' }
+            if ($u.UserInfo) { return ($m.Value -replace '^([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@','$1<已隐藏>@') }
+            return $m.Value
+        } catch { return '<URL已隐藏>' }
+    })
+    $allText = [regex]::Replace($allText,'(?i)(\\{2,4}\.\\{1,2}pipe\\)[^\s,;"'']+','${1}<已隐藏>')
+    $allText = [regex]::Replace($allText,'(?i)\b(?<scheme>bearer|basic)\s+[^\s,;]+',{ param($m) "{0} <已隐藏>" -f $m.Groups['scheme'].Value })
+    $allText = [regex]::Replace($allText,'(?i)\b(?<key>secret|token|password|authorization)\s*["'']?\s*[:=]\s*["''](?<value>.*?)["'']',{ param($m)
+        return "{0}=<已隐藏>" -f $m.Groups['key'].Value
+    })
+    $allText = [regex]::Replace($allText,'(?i)\b(?<key>secret|token|password|authorization)\s*["'']?\s*[:=]\s*["'']?(?<value>[^\s,;"'']+)["'']?',{ param($m)
+        return "{0}=<已隐藏>" -f $m.Groups['key'].Value
+    })
+    $allText = [regex]::Replace($allText,'(?<!\d)(\d{1,3}(?:\.\d{1,3}){3})(?!\d)',{ param($m)
+        try {
+            $lineStart = $allText.LastIndexOf("`n", $m.Index)
+            if ($lineStart -lt 0) { $lineStart = 0 } else { $lineStart++ }
+            $prefix = $allText.Substring($lineStart, $m.Index - $lineStart)
+            if ($prefix -match '(?is)(?:版本|(?<![A-Za-z])(?:version|fileversion|winpkfilter))\s*[:=]?\s*v?\s*$') { return $m.Value }
+            $ip = [Net.IPAddress]::Parse($m.Groups[1].Value); if ([Net.IPAddress]::IsLoopback($ip) -or $ip.Equals([Net.IPAddress]::Any)) { return $m.Value }; return (Format-XqMaskedIp $m.Value)
+        } catch { return $m.Value }
+    })
+    $allText = [regex]::Replace($allText,'(?i)(?<![0-9A-F])([0-9A-F:]{2,})(?![0-9A-F])',{ param($m)
+        try { $ip = [Net.IPAddress]::Parse($m.Value); if ($ip.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetworkV6 -or [Net.IPAddress]::IsLoopback($ip) -or $ip.Equals([Net.IPAddress]::IPv6Any)) { return $m.Value }; return (Format-XqMaskedIp $m.Value) } catch { return $m.Value }
+    })
+    [IO.File]::WriteAllText($path,$allText,[Text.UTF8Encoding]::new($false))
+    Get-ChildItem -LiteralPath $diagDir -Filter 'xq-diag-*.txt' -File | Sort-Object LastWriteTime -Descending | Select-Object -Skip 10 | Remove-Item -Force -ErrorAction SilentlyContinue
+    Write-Host ("[OK] 诊断报告已写入: {0}（共 {1} 个 section，网络检查={2}）" -f $path,($lines | Where-Object { $_ -match '^\[' }).Count,($(if($NoNetwork){'跳过'}else{'执行'}))) -ForegroundColor Green
+    return $path
+}
+
+function Assert-XqUpdateIdle {
+    param(
+        [string]$InstallMutexName = 'Global\XqWinTunInstall_v1',
+        [string]$ConfigMutexName = 'Global\XqWinTunConfig_v1'
+    )
+    $messages = @{
+        $InstallMutexName = '安装锁已被占用，请稍后重试。'
+        $ConfigMutexName = '配置锁已被占用，请稍后重试。'
+    }
+    foreach ($name in $messages.Keys) {
+        $mutex = $null
+        try {
+            if (-not [Threading.Mutex]::TryOpenExisting($name, [ref]$mutex)) { continue }
+            $free = $false
+            try { $free = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $free = $true }
+            if (-not $free) { throw $messages[$name] }
+            $mutex.ReleaseMutex()
+        } catch [UnauthorizedAccessException] { throw $messages[$name] }
+        finally { if ($mutex) { $mutex.Dispose() } }
+    }
+}
+
+function Get-XqUpdateSourcePath {
+    param([string]$Source)
+    if ([string]::IsNullOrWhiteSpace($Source)) { return $null }
+    try { $resolved = (Resolve-Path -LiteralPath $Source -ErrorAction Stop).ProviderPath } catch { throw "源目录不存在: $Source" }
+    if (Test-Path -LiteralPath (Join-Path $resolved 'scripts\xq_wintun.ps1') -PathType Leaf) {
+        $resolved = Join-Path $resolved 'scripts'
+    } elseif (Test-Path -LiteralPath (Join-Path $resolved 'WIKI\WIN_PROXIFYRE\scripts\xq_wintun.ps1') -PathType Leaf) {
+        $resolved = Join-Path $resolved 'WIKI\WIN_PROXIFYRE\scripts'
+    }
+    foreach ($name in 'xq_wintun.ps1','xq-tun-run.cs','xq-tun-tray.cs') {
+        if (-not (Test-Path -LiteralPath (Join-Path $resolved $name) -PathType Leaf)) { throw "源目录缺少 ${name}: $resolved" }
+    }
+    return $resolved
+}
+
+function Get-XqUpdateHash {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant() } catch { return $null }
+}
+
+function Get-XqTrayApiMarker {
+    param([string]$Path,[switch]$FromExe)
+    try {
+        if ($FromExe) {
+            $bytes = [IO.File]::ReadAllBytes($Path)
+            foreach ($offset in 0,1) {
+                if ($bytes.Length -le $offset) { continue }
+                $count = $bytes.Length - $offset
+                if (($count % 2) -ne 0) { $count-- }
+                if ($count -lt 2) { continue }
+                try {
+                    $text = [Text.Encoding]::Unicode.GetString($bytes, $offset, $count)
+                    $m = [regex]::Match($text,'#\s*xq_wintun-tray-api:\s*[0-9]+')
+                    if ($m.Success) { return $m.Value.Trim() }
+                } catch { }
+            }
+        } else {
+            $text = [IO.File]::ReadAllText($Path,[Text.Encoding]::UTF8)
+            $m = [regex]::Match($text,'TrayApiMarker\s*=\s*"(#\s*xq_wintun-tray-api:\s*[^\"]+)"')
+            if (-not $m.Success) { $m = [regex]::Match($text,'(?m)^\s*#?\s*xq_wintun-tray-api:\s*([^\r\n]+)\s*$') }
+            if ($m.Success) { if ($m.Groups.Count -gt 1 -and $m.Groups[1].Success) { return $m.Groups[1].Value.Trim() } return $m.Value.Trim() }
+        }
+    } catch { }
+    return $null
+}
+
+function Test-XqScriptMarkers {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    try {
+        $tokens = $null
+        $errors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($Path,[ref]$tokens,[ref]$errors)
+        if ($errors -and @($errors).Count -gt 0) { return $false }
+        return [bool]((Get-Content -LiteralPath $Path -Encoding UTF8) -match '^\s*#\s*xq_wintun-tray-api:\s*.+$')
+    } catch { return $false }
+}
+
+function Get-XqUpdateBuildInfo {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try { return ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Path,[Text.Encoding]::UTF8)) -ErrorAction Stop } catch { return $null }
+}
+
+function Test-XqLauncherInUse {
+    param([string]$Path)
+    try { $f=[IO.File]::Open($Path,'Open','Write','ReadWrite, Delete'); $f.Dispose(); return $false }
+    catch { return $_.Exception.GetBaseException().HResult -in 0x80070020,0x80070021 }
+}
+
+function Test-XqTrayProcessVisibleWindow {
+    param($Process)
+    try {
+        if (-not ('XqWinTun.TrayWindowMethods' -as [type])) {
+            Add-Type -Namespace XqWinTun -Name TrayWindowMethods -MemberDefinition '[DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr hWnd); [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, System.IntPtr lParam); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr hWnd, out uint lpdwProcessId); public delegate bool EnumWindowsProc(System.IntPtr hWnd, System.IntPtr lParam); public static bool HasVisibleWindow(int pid) { bool found=false; EnumWindows((h,l)=>{uint p; GetWindowThreadProcessId(h,out p); if(p==(uint)pid && IsWindowVisible(h)){found=true;return false;} return true;},System.IntPtr.Zero); return found; }'
+        }
+        return [XqWinTun.TrayWindowMethods]::HasVisibleWindow([int]$Process.Id)
+    } catch {
+        try { return [bool]($Process.MainWindowHandle -ne 0) } catch { return $true }
+    }
+}
+
+function Get-XqTrayUpdateState {
+    param([string]$TrayPath)
+    $same = @(); $blocked = $false; $running = $false
+    foreach ($p in @(Get-XqSessionProcess -Name 'xq-tun-tray')) {
+        $path = $null
+        try {
+            if ($p.PSObject.Properties['Path']) { $path = [string]$p.Path }
+            elseif ($p.PSObject.Properties['ExecutablePath']) { $path = [string]$p.ExecutablePath }
+            else { $path = $p.MainModule.FileName }
+            if ([string]::IsNullOrWhiteSpace($path)) { throw '路径为空' }
+        } catch { $blocked = $true; continue }
+        if ([string]::Equals($path,$TrayPath,[StringComparison]::OrdinalIgnoreCase)) {
+            $running = $true; $same += $p
+            if (Test-XqTrayProcessVisibleWindow $p) { $blocked = $true }
+        }
+    }
+    [pscustomobject]@{ Processes=@($same); Running=$running; Blocked=$blocked }
+}
+
+function Invoke-XqTrayUpdateSwap {
+    param([string]$TrayPath,[string]$NewPath)
+    $state = Get-XqTrayUpdateState $TrayPath
+    if ($state.Blocked) { return [pscustomobject]@{ Success=$false; Skipped=$true; Reason='托盘进程的路径不可读，或托盘窗口正在显示，已跳过托盘替换。' } }
+    foreach ($p in $state.Processes) {
+        try { Stop-Process -InputObject $p -Force -ErrorAction Stop; if (-not $p.WaitForExit(3000)) { throw '等待托盘退出超时' } }
+        catch { return [pscustomobject]@{ Success=$false; Skipped=$false; Reason="停止旧托盘失败: $($_.Exception.Message)" } }
+    }
+    $backup = $null
+    try {
+        if (-not (Test-Path -LiteralPath $NewPath -PathType Leaf)) { throw "新托盘文件不存在: $NewPath" }
+        if (Test-Path -LiteralPath $TrayPath) { $backup = "$TrayPath.$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff'))-$([guid]::NewGuid().ToString('N')).update.bak"; try { [IO.File]::Replace($NewPath,$TrayPath,$backup) } catch { throw "替换托盘失败: ${TrayPath}: $($_.Exception.Message)" } } else { try { Move-Item -LiteralPath $NewPath -Destination $TrayPath -Force -ErrorAction Stop } catch { throw "部署托盘失败: ${TrayPath}: $($_.Exception.Message)" } }
+        if ($state.Running -and -not (Start-XqDesktopProcess -FilePath $TrayPath -TimeoutMs 10000)) { throw '新托盘未能在 10 秒内启动' }
+        if ($backup -and (Test-Path -LiteralPath $backup)) { Remove-Item -LiteralPath $backup -Force -ErrorAction Stop }
+        return [pscustomobject]@{ Success=$true; Skipped=$false; Reason='' }
+    } catch {
+        $err=$_.Exception.Message
+        try {
+            if ($backup -and (Test-Path -LiteralPath $backup)) {
+                if (Test-Path -LiteralPath $TrayPath) { Remove-Item -LiteralPath $TrayPath -Force -ErrorAction Stop }
+                Move-Item -LiteralPath $backup -Destination $TrayPath -Force -ErrorAction Stop
+                if ($state.Running -and -not (Start-XqDesktopProcess -FilePath $TrayPath -TimeoutMs 10000)) { throw '旧托盘恢复启动失败，请从开始菜单或普通窗口运行 xq_wintun tray。' }
+            }
+            elseif ($state.Running -and -not (Start-XqDesktopProcess -FilePath $TrayPath -TimeoutMs 10000)) { throw '旧托盘恢复启动失败，请从开始菜单或普通窗口运行 xq_wintun tray。' }
+        } catch { $err += "；旧托盘恢复失败，请从开始菜单或普通窗口运行 xq_wintun tray。$($_.Exception.Message)" }
+        return [pscustomobject]@{ Success=$false; Skipped=$false; Reason=$err }
+    }
+}
+
+function Invoke-XqUpdate {
+    param(
+        [string]$Source,
+        [switch]$Check,
+        [string]$InstallMutexName = 'Global\XqWinTunInstall_v1',
+        [string]$ConfigMutexName = 'Global\XqWinTunConfig_v1',
+        [string]$UpdateMutexName = 'Local\XqWinTunUpdate_v1'
+    )
+    Set-StrictMode -Off
+    $deploy = Join-Path $env:LOCALAPPDATA 'xq-wintun'
+    $scriptPath = Join-Path $deploy 'xq_wintun.ps1'; $trayPath = Join-Path $deploy 'xq-tun-tray.exe'; $launcherPath = Join-Path $deploy 'xq-tun-run.exe'
+    $routesPath = Join-Path $deploy 'routes'; $infoPath = Join-Path $deploy 'build-info.json'
+    $info = Get-XqUpdateBuildInfo $infoPath
+    if ([string]::IsNullOrWhiteSpace($Source)) { $Source = if ($info) { [string]$info.source } else { '' } }
+    if ([string]::IsNullOrWhiteSpace($Source)) { Write-Host '[X] 未提供源目录，且没有记住的更新源。用法: xq_wintun update <仓库根目录或 scripts 目录>' -ForegroundColor Red; $global:LASTEXITCODE=1; return }
+    try { $src = Get-XqUpdateSourcePath $Source } catch { Write-Host "[X] $($_.Exception.Message)" -ForegroundColor Red; $global:LASTEXITCODE=1; return }
+    $srcScript=Join-Path $src 'xq_wintun.ps1'; $srcLauncher=Join-Path $src 'xq-tun-run.cs'; $srcTray=Join-Path $src 'xq-tun-tray.cs'
+    $newScriptHash=Get-XqUpdateHash $srcScript; $newLauncherHash=Get-XqUpdateHash $srcLauncher; $newTrayHash=Get-XqUpdateHash $srcTray
+    $oldScriptHash=Get-XqUpdateHash $scriptPath; $oldLauncherHash=Get-XqUpdateHash $launcherPath; $oldTrayHash=Get-XqUpdateHash $trayPath
+    $slots=@(); if (Test-Path -LiteralPath $routesPath -PathType Container) { $slots=@(Get-ChildItem -LiteralPath $routesPath -Filter 'xq-tun-run-*.exe' -File -ErrorAction SilentlyContinue) }
+    $slotHashes = [ordered]@{}
+    foreach ($slot in $slots) { $slotHashes[$slot.Name] = Get-XqUpdateHash $slot.FullName }
+    $allLauncherOk = ($null -ne $oldLauncherHash -and (@($slots | Where-Object { $slotHashes[$_.Name] -ne $oldLauncherHash }).Count -eq 0))
+    $recordLauncher = if ($info -and $info.launcher) { $info.launcher } else { $null }
+    $recordTray = if ($info -and $info.tray) { $info.tray } else { $null }
+    $recordSlotsOk = [bool]($recordLauncher -and $recordLauncher.slotHashes)
+    if ($recordSlotsOk) {
+        foreach ($slot in $slots) { $rp=$recordLauncher.slotHashes.PSObject.Properties[$slot.Name]; if (-not $rp -or $rp.Value -ne $slotHashes[$slot.Name]) { $recordSlotsOk=$false } }
+        if (@($recordLauncher.slotHashes.PSObject.Properties).Count -ne $slots.Count) { $recordSlotsOk = $false }
+    }
+    $needLauncher = -not ($recordLauncher -and $recordLauncher.sourceHash -eq $newLauncherHash -and $recordLauncher.exeHash -eq $oldLauncherHash -and $allLauncherOk -and $recordSlotsOk)
+    $needTray = -not ($recordTray -and $recordTray.sourceHash -eq $newTrayHash -and $recordTray.exeHash -eq $oldTrayHash)
+    $needScript = ($oldScriptHash -ne (Get-XqUpdateHash $srcScript))
+    $newMarker = Get-XqTrayApiMarker $srcTray
+    $deployedMarker = Get-XqTrayApiMarker $trayPath -FromExe
+    $oldTrayMarkerCompatibleWithNewScript = [bool]($deployedMarker -and @((Get-Content -LiteralPath $srcScript -Encoding UTF8) | Where-Object { [string]::Equals([string]$_,[string]$deployedMarker,[StringComparison]::Ordinal) }).Count -gt 0)
+    $scriptMarkersOk = Test-XqScriptMarkers $srcScript
+    if (-not $scriptMarkersOk) { Write-Host '[X] 新控制脚本解析失败或缺少托盘 API 标记，更新已停止。' -ForegroundColor Red; $global:LASTEXITCODE=1; return }
+    $trayBlockedReason=''
+    $scriptSkipReason=''
+    if ($needTray -and (-not $newMarker -or -not ((Get-Content -LiteralPath $srcScript -Encoding UTF8) -contains $newMarker))) { $trayBlockedReason='新托盘标记不在新控制脚本中' }
+    if (-not $needTray -and (-not $deployedMarker -or -not ((Get-Content -LiteralPath $srcScript -Encoding UTF8) -contains $deployedMarker))) { $trayBlockedReason='已部署托盘标记不在新控制脚本中' }
+    if ($trayBlockedReason) {
+        $needScript=$false
+        $needTray=$false
+        # 托盘不替换时，旧托盘标记不在新脚本中也会阻止脚本替换。
+        if (-not $scriptSkipReason) { $scriptSkipReason = "托盘兼容性检查失败: $trayBlockedReason" }
+    }
+    $launcherBusy = $false
+    if ($needLauncher) { foreach ($p in @($launcherPath)+@($slots|ForEach-Object FullName)) { if ((Test-Path -LiteralPath $p) -and (Test-XqLauncherInUse $p)) { $launcherBusy=$true } } }
+    $trayState = if ($needTray -and -not $trayBlockedReason) { Get-XqTrayUpdateState $trayPath } else { [pscustomobject]@{Blocked=$false;Running=$false;Processes=@()} }
+    $traySkipReason = if ($needTray -and $trayState.Blocked) { '托盘窗口正在显示，或托盘进程路径无法读取' } else { '' }
+    if ($traySkipReason -and (-not $deployedMarker -or -not ((Get-Content -LiteralPath $srcScript -Encoding UTF8) -contains $deployedMarker))) {
+        $scriptSkipReason = "托盘已跳过且旧托盘标记不在新控制脚本中"
+        $needScript = $false
+    }
+    $launcherDeployed=$false; $scriptDeployed=$false; $scriptBackupPath=$null; $trayDeployed=$false
+    $mutexHeld=$false; $updateMutex=$null
+    try {
+        $messages=@{ 'launcher' = if($launcherBusy){'将跳过启动壳：请先关闭所有 [TUN] 窗口及由 xq_wintun run/start 启动的程序。'}elseif($needLauncher){'将更新'}else{'已是最新'}; 'script' = if($scriptSkipReason){"将跳过控制脚本：$scriptSkipReason"}elseif($needScript){'将更新'}else{'已是最新'}; 'tray'=if($trayBlockedReason){"将跳过托盘：$trayBlockedReason"}elseif($traySkipReason){"将跳过托盘：$traySkipReason"}elseif($needTray){'将重编译'}else{'已是最新'} }
+        if ($Check) { Write-Host ("启动壳: {0}" -f $messages.launcher); Write-Host ("控制脚本: {0}" -f $messages.script); Write-Host ("托盘: {0}" -f $messages.tray); Write-Host '[OK] 检查完成，未作任何更改。'; $global:LASTEXITCODE=0; return }
+        Assert-XqUpdateIdle -InstallMutexName $InstallMutexName -ConfigMutexName $ConfigMutexName
+        $updateMutex=[Threading.Mutex]::new($false,$UpdateMutexName); try { $mutexHeld=$updateMutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $mutexHeld=$true }
+        if (-not $mutexHeld) { throw '另一个 update 正在运行，请稍后重试。' }
+        New-Item -ItemType Directory -Force -Path $deploy -ErrorAction Stop | Out-Null
+        $stage = $null
+        if (($needLauncher -and -not $launcherBusy) -or ($needTray -and -not $trayBlockedReason -and -not $traySkipReason)) {
+            $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+            $stage = Join-Path $deploy ('.stage-' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Force $stage -ErrorAction Stop | Out-Null
+            if ($needLauncher -and -not $launcherBusy) {
+                $out = Join-Path $stage 'xq-tun-run.exe'
+                & $csc /nologo /target:exe /optimize+ /out:$out $srcLauncher
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $out -PathType Leaf)) { throw "编译启动壳失败: $srcLauncher" }
+            }
+            if ($needTray -and -not $trayBlockedReason -and -not $traySkipReason) {
+                $out = Join-Path $stage 'xq-tun-tray.exe'
+                & $csc /nologo /target:winexe /optimize+ /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /r:System.Web.Extensions.dll /out:$out $srcTray
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $out -PathType Leaf)) { throw "编译托盘失败: $srcTray" }
+            }
+        }
+        if ($needLauncher -and -not $launcherBusy) {
+            $out = Join-Path $stage 'xq-tun-run.exe'
+            if (Test-XqLauncherInUse $launcherPath) { throw "启动壳正在使用，无法替换: $launcherPath" }
+            if (Test-Path -LiteralPath $launcherPath) { $launcherBackup = "$launcherPath.update.bak"; try { [IO.File]::Replace($out,$launcherPath,$launcherBackup) } catch { throw "替换启动壳失败: ${launcherPath}: $($_.Exception.Message)" }; if (Test-Path -LiteralPath $launcherBackup) { try { Remove-Item -LiteralPath $launcherBackup -Force -ErrorAction Stop } catch { throw "删除启动壳备份失败: ${launcherBackup}: $($_.Exception.Message)" } } } else { try { Move-Item -LiteralPath $out -Destination $launcherPath -Force -ErrorAction Stop } catch { throw "部署启动壳失败: ${launcherPath}: $($_.Exception.Message)" } }
+            foreach ($s in $slots) { if (Test-XqLauncherInUse $s.FullName) { throw "启动壳正在使用，无法复制: $($s.FullName)" }; try { Copy-Item -LiteralPath $launcherPath -Destination $s.FullName -Force -ErrorAction Stop } catch { throw "复制启动壳失败: $($s.FullName): $($_.Exception.Message)" } }
+            $launcherDeployed=$true
+            Write-Host '[OK] 已更新启动壳及路由槽位副本。'
+        } elseif ($launcherBusy) { Write-Host $messages.launcher -ForegroundColor Yellow }
+        if ($needScript) {
+            $tmp="$scriptPath.stage"; try { Copy-Item -LiteralPath $srcScript -Destination $tmp -Force -ErrorAction Stop } catch { throw "复制控制脚本失败: ${srcScript} -> ${tmp}: $($_.Exception.Message)" }; if(-not(Test-XqScriptMarkers $tmp)){throw "新控制脚本解析失败: $srcScript"}; if ((Get-XqUpdateHash $tmp) -ne $newScriptHash) { throw "控制脚本暂存文件校验失败: $tmp" }; $bak="$scriptPath.$(Get-Date -Format yyyyMMdd-HHmmss).bak"; $n=0; while(Test-Path -LiteralPath $bak){$n++;$bak="$scriptPath.$((Get-Date).AddSeconds($n).ToString('yyyyMMdd-HHmmss')).bak"}; if(Test-Path $scriptPath){try {[IO.File]::Replace($tmp,$scriptPath,$bak)} catch { throw "替换控制脚本失败: ${scriptPath}: $($_.Exception.Message)" }; $scriptBackupPath=$bak }else{try {Move-Item -LiteralPath $tmp -Destination $scriptPath -Force -ErrorAction Stop} catch { throw "部署控制脚本失败: ${scriptPath}: $($_.Exception.Message)" }}; Get-ChildItem (Split-Path $scriptPath) -File | Where-Object { $_.Name -match '^xq_wintun\.ps1\.\d{8}-\d{6}\.bak$' } | Sort-Object Name -Descending | Select-Object -Skip 5 | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop }; $scriptDeployed=$true; Write-Host '[OK] 已更新控制脚本。'
+        }
+        if ($needTray -and -not $trayBlockedReason -and -not $traySkipReason) {
+            $out = Join-Path $stage 'xq-tun-tray.exe'
+            $swap = Invoke-XqTrayUpdateSwap -TrayPath $trayPath -NewPath $out
+            if (-not $swap.Success) {
+                if ($swap.Skipped) {
+                    $traySkipReason=$swap.Reason
+                    # 交换阶段才发现托盘无法停止时，不能把不兼容的新脚本留在旧托盘旁边。
+                    if ($scriptDeployed -and -not $oldTrayMarkerCompatibleWithNewScript) {
+                        try {
+                            if ($scriptBackupPath -and (Test-Path -LiteralPath $scriptBackupPath -PathType Leaf)) {
+                                [IO.File]::Copy($scriptBackupPath,$scriptPath,$true)
+                                $scriptDeployed=$false
+                                $scriptSkipReason="托盘交换时跳过，旧托盘标记不在新控制脚本中: $($swap.Reason)"
+                            } else {
+                                # 原本没有脚本时也不能留下无法被旧托盘支持的新脚本。
+                                Remove-Item -LiteralPath $scriptPath -Force -ErrorAction Stop
+                                $scriptDeployed=$false
+                                throw '原控制脚本不存在，无法恢复本次更新前的文件'
+                            }
+                        } catch { throw "托盘交换已跳过，恢复控制脚本失败: $($_.Exception.Message)" }
+                    }
+                    Write-Host "[!] $($swap.Reason)" -ForegroundColor Yellow
+                } else { throw $swap.Reason }
+            } else { $trayDeployed=$true; Write-Host '[OK] 已更新托盘。' }
+        } elseif ($trayBlockedReason -or $traySkipReason) { Write-Host ("[!] {0}" -f $messages.tray) -ForegroundColor Yellow }
+        $slotRecord=[ordered]@{}; foreach($slot in $slots){$slotRecord[$slot.Name]=Get-XqUpdateHash $slot.FullName}
+        $newInfo=[ordered]@{version=1;source=$src}
+        if ($recordLauncher) { $newInfo.launcher = $recordLauncher }
+        if ($recordTray) { $newInfo.tray = $recordTray }
+        if ($launcherDeployed) { $newInfo.launcher = [ordered]@{sourceHash=$newLauncherHash;exeHash=(Get-XqUpdateHash $launcherPath);slotHashes=$slotRecord} }
+        if ($trayDeployed) { $newInfo.tray = [ordered]@{sourceHash=$newTrayHash;exeHash=(Get-XqUpdateHash $trayPath)} }
+        New-Item -ItemType Directory -Force $deploy -ErrorAction Stop | Out-Null; [IO.File]::WriteAllText($infoPath,($newInfo|ConvertTo-Json -Depth 6),[Text.UTF8Encoding]::new($false));
+        Write-Host ("启动壳: {0}" -f $(if($launcherDeployed){'已更新'}elseif($launcherBusy){$messages.launcher}else{'已是最新'}))
+        Write-Host ("控制脚本: {0}" -f $(if($scriptDeployed){'已更新'}elseif($scriptSkipReason){"已跳过：$scriptSkipReason"}else{'已是最新'}))
+        Write-Host ("托盘: {0}" -f $(if($trayDeployed){'已更新'}elseif($traySkipReason -or $trayBlockedReason){ if($traySkipReason){"已跳过：$traySkipReason"}else{"已跳过：$trayBlockedReason"} }else{'已是最新'}))
+        if($needScript -and $scriptDeployed){Write-Host '[i] 当前窗口仍使用旧函数，请执行 . $PROFILE 或打开新窗口。'}; Write-Host '[OK] update 完成。'; $global:LASTEXITCODE=0
+    } catch { Write-Host "[X] 更新失败: $($_.Exception.Message)" -ForegroundColor Red; $global:LASTEXITCODE=1 }
+    finally { if($stage -and (Test-Path -LiteralPath $stage)){Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}; Remove-Item -LiteralPath "$scriptPath.stage" -Force -ErrorAction SilentlyContinue; if($updateMutex -and $mutexHeld){try{$updateMutex.ReleaseMutex()}catch{}}; if($updateMutex){$updateMutex.Dispose()} }
+}
+
 function xq_wintun {
     # 仅在命令及其子作用域关闭严格模式，避免调用方的设置使策略组检查失效。
     Set-StrictMode -Off
     # 原生 $args 解析，确保 xq_wintun run/start 后的子命令 -flag 不被 PowerShell 误拦截
     $Action = if ($args.Count -ge 1) { ([string]$args[0]).ToLowerInvariant() } else { "status" }
-    if ($Action -notin @("status", "on", "off", "ui", "tray", "route", "shell", "run", "start")) {
-        Write-Host "[X] 未知子命令 '$Action'。可用: on | off | status | ui | route | shell | run | start" -ForegroundColor Red
+    if ($Action -notin @("status", "on", "off", "ui", "tray", "route", "shell", "run", "start", "diag", "update")) {
+        Write-Host "[X] 未知子命令 '$Action'。可用: on | off | status | ui | route | shell | run | start | diag | update" -ForegroundColor Red
         return
     }
 
@@ -2273,7 +2843,22 @@ function xq_wintun {
         return
     }
 
+    if ($Action -eq 'update') {
+        $source = ''
+        $check = $false
+        for ($i=1; $i -lt $args.Count; $i++) {
+            $tok=[string]$args[$i]
+            if ($tok -ieq '-Check') { $check=$true; continue }
+            if ($tok.StartsWith('-', [StringComparison]::Ordinal)) { Write-Host "[X] 未知 update 选项: $tok" -ForegroundColor Red; $global:LASTEXITCODE=1; return }
+            if ($source) { Write-Host '[X] update 只能指定一个源目录。' -ForegroundColor Red; $global:LASTEXITCODE=1; return }
+            $source=$tok
+        }
+        Invoke-XqUpdate -Source $source -Check:$check
+        return
+    }
+
     $NoEnv = $false
+    $NoNetwork = $false
     $VerifyE2E = $false
     $Region = ""
     $NoRegion = $false
@@ -2386,12 +2971,19 @@ function xq_wintun {
                 return
             }
         }
+    } elseif ($Action -eq "diag") {
+        for ($i = 1; $i -lt $args.Count; $i++) {
+            if ([string]$args[$i] -ieq '-NoNetwork') { $NoNetwork = $true } else { Write-Host '[X] 用法: xq_wintun diag [-NoNetwork]' -ForegroundColor Red; return }
+        }
     } elseif ($args.Count -gt 1) {
         Write-Host "[X] 用法: xq_wintun $Action (该子命令不接受额外参数；进入透明代理会话请用 xq_wintun shell)" -ForegroundColor Red
         return
     }
 
     switch ($Action) {
+        "diag" {
+            try { Invoke-XqDiag -NoNetwork:$NoNetwork; $global:LASTEXITCODE = 0 } catch { Write-Host "[X] 诊断报告失败: $($_.Exception.Message)" -ForegroundColor Red; $global:LASTEXITCODE = 1 }
+        }
         "status" {
             $cfgCheck = Test-XqProxiFyreConfig -ConfigPath $cfgPath -LauncherPath $launcher
             $handshake = if ($cfgCheck.Valid) {
@@ -2906,7 +3498,7 @@ Register-ArgumentCompleter -CommandName 'xq_wintun' -Native:$false -ScriptBlock 
 
     $candidates = @()
     if ($tokens.Count -eq 0) {
-        $candidates = @('status', 'on', 'off', 'ui', 'tray', 'route', 'shell', 'run', 'start')
+        $candidates = @('status', 'on', 'off', 'ui', 'tray', 'route', 'shell', 'run', 'start', 'diag', 'update')
     } else {
         $sub = $tokens[0].ToLowerInvariant()
         $rest = @(if ($tokens.Count -gt 1) { $tokens[1..($tokens.Count - 1)] })
@@ -2916,6 +3508,14 @@ Register-ArgumentCompleter -CommandName 'xq_wintun' -Native:$false -ScriptBlock 
                 if ($rest.Count -eq 0) {
                     $candidates = @('-Verify')
                 }
+            }
+            'diag' {
+                if ($rest.Count -eq 0) { $candidates = @('-NoNetwork') }
+            }
+            'update' {
+                if ($rest.Count -eq 0 -and $cleanWord.StartsWith('-', [System.StringComparison]::Ordinal)) { $candidates = @('-Check') }
+                elseif ($rest.Count -eq 1 -and $prevTok -ieq '-Check') { $candidates = @() }
+                elseif ($rest.Count -eq 1 -and $cleanWord.StartsWith('-', [System.StringComparison]::Ordinal)) { $candidates = @('-Check') }
             }
             'route' {
                 if ($rest.Count -eq 0) {

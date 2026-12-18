@@ -19,6 +19,7 @@ $env:XQ_TEST_VERIFY = $null
 # Load the commands without installing a prompt in an existing regional session.
 $env:XQ_WINTUN_ACTIVE = $null
 . (Join-Path $scripts 'xq_wintun.ps1')
+& (Join-Path $PSScriptRoot 'test_win_diag_update.ps1')
 $launcher = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'xq-wintun\xq-tun-run.exe'
 $trayCases = [System.Collections.Generic.List[object]]::new()
 
@@ -112,7 +113,8 @@ function Test-XqConfigCase([string]$Label, [bool]$Expected, [scriptblock]$Change
         if ($actual -cne $case.Expected) { throw "探测 IP 解析错误: $($case.Raw) => '$actual'" }
     }
     if ((Format-XqMaskedIp '2001:db8::9') -cne '2001:db8:* (IPv6)' -or
-        (Format-XqMaskedIp '::1') -cne '0:0:* (IPv6)') {
+        (Format-XqMaskedIp '::1') -cne '::1' -or
+        (Format-XqMaskedIp 'fe80::1%12') -cne 'fe80:0:* (IPv6)') {
         throw 'IPv6 出口脱敏错误'
     }
     Write-Output 'PASS IPv4/IPv6 探测解析、规范化比较、区域标识拒绝和脱敏'
@@ -1515,11 +1517,17 @@ class Probe {
             @($comp.CompletionMatches | Where-Object ResultType -eq 'ParameterValue' | ForEach-Object CompletionText)
         }
         $rootComps = Get-XqCompletions 'xq_wintun '
-        if (($rootComps -join ',') -cne 'status,on,off,ui,tray,route,shell,run,start') {
+        if (($rootComps -join ',') -cne 'status,on,off,ui,tray,route,shell,run,start,diag,update') {
             throw "Unexpected root completions: $($rootComps -join ',')"
         }
         if (((Get-XqCompletions 'xq_wintun sh') -join ',') -cne 'shell') {
             throw 'Prefix completion for sh failed'
+        }
+        if (((Get-XqCompletions 'xq_wintun diag ') -join ',') -cne '-NoNetwork') {
+            throw 'Diag -NoNetwork completion failed'
+        }
+        if (((Get-XqCompletions 'xq_wintun update -') -join ',') -cne '-Check') {
+            throw 'Update -Check completion failed'
         }
         if (((Get-XqCompletions 'xq_wintun ro') -join ',') -cne 'route') {
             throw 'Prefix completion for ro failed'

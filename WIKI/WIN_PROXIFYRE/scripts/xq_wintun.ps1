@@ -6,7 +6,7 @@
 # 用法:
 #   xq_wintun on                                             # 开启后台 ProxiFyreService 与右下角托盘 (不自动进入子会话)
 #   xq_wintun off                                            # 停止后台 ProxiFyreService (不自动退出当前窗口)
-#   xq_wintun status [-Verify]                               # 免提权查看状态（加 -Verify 比对当前会话新子进程或新启动壳与上游的 IPv4 出口）
+#   xq_wintun status [-Verify]                               # 免提权查看状态（加 -Verify 比对当前会话新子进程或新启动壳与上游的出口）
 #   xq_wintun ui                                             # 打开右下角托盘配置界面 (代理出口 + 多路路由 + 热重载)
 #   xq_wintun route [list|nodes|set|ping|verify|alias|default|refresh|sync-pf] # 管理多端口可调路由 (Named Pipe / Clash API 免 UAC 热切换)
 #   xq_wintun route verify [<别名|端口|main> ...] [-Json]      # 比对各出口的透明代理路径与上游，并校验国家
@@ -519,13 +519,19 @@ function Format-XqMaskedIp {
     if ($t -match '^(\d+)\.(\d+)\.\d+\.\d+$') {
         return "$($Matches[1]).$($Matches[2]).*.*"
     }
-    if ($t -match '^([0-9a-fA-F]+:[0-9a-fA-F]+):') {
-        return "$($Matches[1]):* (IPv6)"
+    if (-not $t.Contains('%')) {
+        $parsed = $null
+        if ([Net.IPAddress]::TryParse($t, [ref]$parsed) -and $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+            $bytes = $parsed.GetAddressBytes()
+            $first = ((([int]$bytes[0] -shl 8) -bor [int]$bytes[1])).ToString('x')
+            $second = ((([int]$bytes[2] -shl 8) -bor [int]$bytes[3])).ToString('x')
+            return "$first`:$second`:* (IPv6)"
+        }
     }
     return $t
 }
 
-function Extract-XqIpv4FromProbeOutput {
+function Extract-XqIpFromProbeOutput {
     param([string]$Raw)
     Set-StrictMode -Off
     if ([string]::IsNullOrWhiteSpace($Raw)) { return $null }
@@ -543,9 +549,14 @@ function Extract-XqIpv4FromProbeOutput {
         $firstLine = ($t -split "\r?\n" | Select-Object -First 1).Trim()
         $candidate = $firstLine
     }
-    if ($candidate -and $candidate -match '^\d{1,3}(\.\d{1,3}){3}$') {
-        $parsed = $null
-        if ([Net.IPAddress]::TryParse($candidate, [ref]$parsed) -and $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+    if (-not $candidate -or $candidate.Contains('%')) { return $null }
+    $parsed = $null
+    # 先限制字符和形状，避免 TryParse 接受裸数字、十六进制整数或带 zone id 的地址。
+    $isV4 = $candidate -match '\A\d{1,3}(?:\.\d{1,3}){3}\z'
+    $isV6 = $candidate -match '\A(?=[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\z)[0-9A-Fa-f:.]+\z'
+    if (($isV4 -or $isV6) -and [Net.IPAddress]::TryParse($candidate, [ref]$parsed)) {
+        if (($isV4 -and $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) -or
+            ($isV6 -and $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6)) {
             return $parsed.ToString()
         }
     }
@@ -582,7 +593,7 @@ function Resolve-XqWinTunApplication {
     throw $notFound
 }
 
-function Get-XqProbeIpv4 {
+function Get-XqProbeIp {
     param(
         [Parameter(Mandatory)][string]$CurlPath,
         [string]$ProxyUrl,
@@ -613,11 +624,11 @@ function Get-XqProbeIpv4 {
             $out = (& $program @probeArgs $url 2>&1 | Out-String).Trim()
             $box.Code = $LASTEXITCODE
             if ($LASTEXITCODE -eq 0) {
-                $box.Ip = Extract-XqIpv4FromProbeOutput -Raw $out
+                $box.Ip = Extract-XqIpFromProbeOutput -Raw $out
             }
         }
         if ($box.Ip) { return $box.Ip }
-        $lastErr = if ($box.Code -eq 0) { "无效 IPv4 响应" } else { "curl exit $($box.Code)" }
+        $lastErr = if ($box.Code -eq 0) { "无效 IP 响应" } else { "curl exit $($box.Code)" }
     }
     throw "$source 获取出口 IP 失败 ($lastErr)"
 }
@@ -634,19 +645,37 @@ function Test-XqEndToEndProtection {
         $systemCurl = Join-Path $env:SystemRoot 'System32\curl.exe'
         $curlPath = Resolve-XqWinTunApplication $(if ([IO.File]::Exists($systemCurl)) { $systemCurl } else { 'curl.exe' })
         $subject = if ($LauncherPath) { "新启动壳" } else { "当前会话新子进程" }
-        $proxyIp = Get-XqProbeIpv4 -CurlPath $curlPath -ProxyUrl "socks5h://${ProxyHost}:${ProxyPort}" -TimeoutSec $TimeoutSec
-        $tunIp   = Get-XqProbeIpv4 -CurlPath $curlPath -LauncherPath $LauncherPath -TimeoutSec $TimeoutSec
-        if ($tunIp -ceq $proxyIp) {
+        $proxyIp = Get-XqProbeIp -CurlPath $curlPath -ProxyUrl "socks5://${ProxyHost}:${ProxyPort}" -TimeoutSec $TimeoutSec
+        $tunIp   = Get-XqProbeIp -CurlPath $curlPath -LauncherPath $LauncherPath -TimeoutSec $TimeoutSec
+        $sameIp = $tunIp -ceq $proxyIp
+        $proxyParsed = $null
+        $tunParsed = $null
+        if ([Net.IPAddress]::TryParse($proxyIp, [ref]$proxyParsed) -and
+            [Net.IPAddress]::TryParse($tunIp, [ref]$tunParsed) -and
+            $proxyParsed.AddressFamily -eq $tunParsed.AddressFamily) {
+            $sameIp = [Convert]::ToBase64String($proxyParsed.GetAddressBytes()) -ceq
+                [Convert]::ToBase64String($tunParsed.GetAddressBytes())
+        }
+        if ($sameIp) {
             return [pscustomobject]@{
                 Passed  = $true
                 Status  = "PASS"
-                Summary = ("PASS ({0}与上游 {1}:{2} 本次 IPv4 出口一致: {3})" -f $subject, $ProxyHost, $ProxyPort, (Format-XqMaskedIp $tunIp))
+                Summary = ("PASS ({0}与上游 {1}:{2} 本次出口一致: {3})" -f $subject, $ProxyHost, $ProxyPort, (Format-XqMaskedIp $tunIp))
             }
+        }
+        $proxyParsed = [Net.IPAddress]::Parse($proxyIp)
+        $tunParsed = [Net.IPAddress]::Parse($tunIp)
+        $proxyFamily = if ($proxyParsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) { 'IPv6' } else { 'IPv4' }
+        $tunFamily = if ($tunParsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) { 'IPv6' } else { 'IPv4' }
+        $detail = if ($proxyFamily -ne $tunFamily) {
+            "地址族不一致（上游 $proxyFamily、透明 $tunFamily）；本机透明探测使用 curl -4 通过 IPv4 连接，若透明出口为 IPv4 而上游出口为 IPv6，最可能是透明路径未经过上游"
+        } else {
+            '出口不一致'
         }
         return [pscustomobject]@{
             Passed  = $false
             Status  = "FAIL"
-            Summary = ("FAIL ({0}实际出口 {1} != 上游 {2}:{3} 出口 {4}！可能存在 ETW 失效、规则丢失或静默直连)" -f $subject, (Format-XqMaskedIp $tunIp), $ProxyHost, $ProxyPort, (Format-XqMaskedIp $proxyIp))
+            Summary = ("FAIL ({0}实际出口 {1} != 上游 {2}:{3} 出口 {4}！{5}，可能存在 ETW 失效、规则丢失或静默直连)" -f $subject, (Format-XqMaskedIp $tunIp), $ProxyHost, $ProxyPort, (Format-XqMaskedIp $proxyIp), $detail)
         }
     } catch {
         return [pscustomobject]@{
@@ -1692,7 +1721,7 @@ function Invoke-XqExitProbes {
                 $remaining = [Math]::Max(0L, $job.deadline - $clock.ElapsedMilliseconds)
                 if (-not $job.stdout.Wait([int]$remaining)) { continue }
                 $raw = $job.stdout.Result.Trim()
-                $job.probe.ip = Extract-XqIpv4FromProbeOutput -Raw $raw
+                $job.probe.ip = Extract-XqIpFromProbeOutput -Raw $raw
                 if ($job.probe.ip -and $job.probe.proxy -and $raw.StartsWith('{') -and $url -eq 'https://api.country.is/') {
                     $country = (ConvertFrom-Json -InputObject $raw -ErrorAction Stop).country
                     if ($country -is [string] -and $country -match '^[A-Za-z]{2}$') {
@@ -1765,7 +1794,9 @@ function Get-XqRouteVerification {
         } elseif (-not $inSession) {
             $syncNote
         }
-        $up = @{ proxy = "socks5h://$($proxyHost):$port"; ip = ''; country = '' }
+        # 上游与透明路径都先在本机解析探测域名。透明路径送入 ProxiFyre 的本来就是 IP，
+        # 这里使用 socks5:// 保持两条路径的目标地址和地址族一致。
+        $up = @{ proxy = "socks5://$($proxyHost):$port"; ip = ''; country = '' }
         $tun = @{ launcher = if (-not $inSession) { $launcher }; ip = '' }
         $notes = [Collections.Generic.List[string]]::new()
         if ($reason) { $notes.Add($reason) } elseif ($syncNote -and $inSession) { $notes.Add($syncNote) }
@@ -1816,8 +1847,17 @@ function Get-XqRouteVerification {
                     $endToEnd = 'PASS'
                 } else {
                     $endToEnd = 'FAIL'
-                    $detail = if ($check.tun.ip) { '出口不一致' } else { '透明出口探测失败' }
-                    $notes.Add("$detail，可能存在 ETW 失效、规则丢失或静默直连")
+                    if ($check.tun.ip) {
+                        $upFamily = if (([Net.IPAddress]::Parse($check.up.ip)).AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) { 'IPv6' } else { 'IPv4' }
+                        $tunFamily = if (([Net.IPAddress]::Parse($check.tun.ip)).AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) { 'IPv6' } else { 'IPv4' }
+                        if ($upFamily -ne $tunFamily) {
+                            $notes.Add("上游出口为 $upFamily、透明出口为 $tunFamily，地址族不一致；本机透明探测使用 curl -4 通过 IPv4 连接，若透明出口为 IPv4 而上游出口为 IPv6，最可能是透明路径未经过上游，可能存在 ETW 失效、规则丢失或静默直连")
+                        } else {
+                            $notes.Add("出口不一致，可能存在 ETW 失效、规则丢失或静默直连")
+                        }
+                    } else {
+                        $notes.Add('透明出口探测失败，可能存在 ETW 失效、规则丢失或静默直连')
+                    }
                 }
             }
         }
@@ -1850,9 +1890,9 @@ function Get-XqRouteVerification {
             countryCheck = $countryCheck; result = $result; note = $notes -join '。'
         }
     }
-    # 托盘 JSON v1。service 为服务状态或 Missing，inSession 为布尔值，targets 始终为上述对象数组。
-    # port 为整数（未知为 0），IP 为完整 IPv4，未知字符串为空。错误时返回 version、error。
-    [pscustomobject]@{ version = 1; service = $service; inSession = $inSession; targets = @($targets) }
+    # 托盘 JSON v2。service 为服务状态或 Missing，inSession 为布尔值，targets 始终为上述对象数组。
+    # port 为整数（未知为 0），IP 为完整 IPv4 或 IPv6，未知字符串为空。错误时返回 version、error。
+    [pscustomobject]@{ version = 2; service = $service; inSession = $inSession; targets = @($targets) }
 }
 
 function Invoke-XqRouteVerify {
@@ -1889,7 +1929,7 @@ function Invoke-XqRouteVerify {
         $global:LASTEXITCODE = [int]($failures -gt 0)
     } catch {
         if ($json) {
-            ConvertTo-Json -InputObject ([ordered]@{ version = 1; error = $_.Exception.Message }) -Compress -EscapeHandling EscapeNonAscii
+            ConvertTo-Json -InputObject ([ordered]@{ version = 2; error = $_.Exception.Message }) -Compress -EscapeHandling EscapeNonAscii
         } else {
             Write-Host "[X] $($_.Exception.Message)" -ForegroundColor Red
         }

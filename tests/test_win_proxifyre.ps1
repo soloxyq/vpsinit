@@ -97,6 +97,27 @@ function Test-XqConfigCase([string]$Label, [bool]$Expected, [scriptblock]$Change
     Test-XqConfigCase 'missing apps' $false { $rule.Remove('appNames') } -Repair
 }
 
+& {
+    $parserCases = @(
+        @{ Raw = '{"ip":"203.0.113.9"}'; Expected = '203.0.113.9' }
+        @{ Raw = '{"ip":"2001:0DB8:0:0:0:0:0:9"}'; Expected = '2001:db8::9' }
+        @{ Raw = "2001:DB8::9`r`n"; Expected = '2001:db8::9' }
+        @{ Raw = '1'; Expected = $null }
+        @{ Raw = 'fe80::1%12'; Expected = $null }
+        @{ Raw = 'not an address'; Expected = $null }
+        @{ Raw = ''; Expected = $null }
+    )
+    foreach ($case in $parserCases) {
+        $actual = Extract-XqIpFromProbeOutput -Raw $case.Raw
+        if ($actual -cne $case.Expected) { throw "探测 IP 解析错误: $($case.Raw) => '$actual'" }
+    }
+    if ((Format-XqMaskedIp '2001:db8::9') -cne '2001:db8:* (IPv6)' -or
+        (Format-XqMaskedIp '::1') -cne '0:0:* (IPv6)') {
+        throw 'IPv6 出口脱敏错误'
+    }
+    Write-Output 'PASS IPv4/IPv6 探测解析、规范化比较、区域标识拒绝和脱敏'
+}
+
 & (Join-Path $PSScriptRoot 'test_win_install.ps1')
 
 # Exercise C# compilation, service-only on/off semantics, regional shells and argument passing.
@@ -160,7 +181,7 @@ class Args {
     static int Verify(string[] args, string mode) {
         string options = string.Join("|", args, 0, args.Length - 1);
         const string common = "-q|-4|-sS|--max-time|6|--noproxy|";
-        const string prefix = common + "|--proxy|socks5h://";
+        const string prefix = common + "|--proxy|socks5://";
         bool upstream = options.StartsWith(prefix);
         string url = args[args.Length - 1];
         bool fallback = url == "https://icanhazip.com/";
@@ -196,9 +217,14 @@ class Args {
             if (!fallback) return 7;
         }
         if ((mode == "no-tun" && !upstream) || (mode == "no-proxy" && upstream) || mode == "dead") return 7;
-        if (mode == "fallback" && upstream && !fallback) { Console.WriteLine("invalid"); return 0; }
-        string ip = "203.0.113." + (port % 100);
+        if ((mode == "fallback" || mode == "ipv6-fallback") && upstream && !fallback) { Console.WriteLine("invalid"); return 0; }
+        bool ipv6 = mode.StartsWith("ipv6", StringComparison.Ordinal);
+        string ip = ipv6 ? "2001:db8::1" : "203.0.113." + (port % 100);
         if (mode == "different" && !upstream) ip = "198.51.100.7";
+        if (mode == "ipv6-mismatch" && !upstream) ip = "203.0.113.7";
+        if (mode == "ipv6-compressed" && upstream) ip = "2001:0db8:0:0:0:0:0:1";
+        if (mode == "ipv6-compressed" && !upstream) ip = "2001:db8::1";
+        if (mode == "ipv6-fallback" && !upstream) ip = "2001:db8::1";
         string country = port == 17006 ? "GB" : "US";
         if (mode == "wrong") country = "SG";
         if (fallback) Console.WriteLine(ip);
@@ -212,7 +238,7 @@ class Args {
             string mode = Environment.GetEnvironmentVariable("XQ_TEST_VERIFY");
             if (!string.IsNullOrEmpty(mode)) return Verify(args, mode);
             string options = string.Join("|", args, 0, args.Length - 1);
-            bool upstream = options == "-q|-4|-sS|--max-time|6|--noproxy||--proxy|socks5h://127.0.0.1:3066";
+            bool upstream = options == "-q|-4|-sS|--max-time|6|--noproxy||--proxy|socks5://127.0.0.1:3066";
             if (!upstream && options != "-q|-4|-sS|--max-time|6|--noproxy|*") return 44;
             bool current = System.Environment.GetEnvironmentVariable("XQ_WINTUN_ROOT_PID") == "test-session";
             System.Console.WriteLine(current && !upstream ? "198.51.100.7" : "203.0.113.42");
@@ -332,7 +358,7 @@ class Args {
                     throw "自检输出或退出码错误，场景 $Mode，退出码 $global:LASTEXITCODE，输出 $lines"
                 }
                 $doc = $lines[0] | ConvertFrom-Json
-                if ($doc.version -ne 1 -or ($Mode -ne 'error' -and
+                if ($doc.version -ne 2 -or ($Mode -ne 'error' -and
                     ($doc.targets -isnot [array] -or !$doc.targets.Count -or $doc.error -or
                      $doc.inSession -isnot [bool] -or $doc.service -ne $verifySvc.Status))) {
                     throw "自检 JSON 格式异常 $lines"
@@ -360,7 +386,7 @@ class Args {
                     $uk.region -cne 'UK' -or $uk.expectedCountry -cne 'GB' -or $uk.country -cne 'GB' -or
                     $uk.countryCheck -cne 'PASS' -or $us.countryCheck -cne 'PASS' -or
                     $us.upstreamIp -cne '203.0.113.1' -or $us.host -cne '127.0.0.2' -or $us.port -ne 17001 -or
-                    [IO.File]::ReadAllText((Join-Path $bin 'first-proxy-17001.probe')) -notlike '*socks5h://127.0.0.2:17001' -or
+                    [IO.File]::ReadAllText((Join-Path $bin 'first-proxy-17001.probe')) -notlike '*socks5://127.0.0.2:17001' -or
                     [IO.Directory]::GetFiles($bin, '*.probe').Count -ne 8) {
                     throw "各出口自检结果异常 $($all | ConvertTo-Json -Depth 4)"
                 }
@@ -398,6 +424,26 @@ class Args {
                 if ($r.endToEnd -cne 'PASS' -or $r.countryCheck -cne 'UNKNOWN' -or $r.country -or
                     [IO.Directory]::GetFiles($bin, 'second-*.probe').Count -ne 1) {
                     throw '仅失败的上游应回退到无国家信息的备用接口'
+                }
+                $r = (Invoke-TestVerify ipv6 0 east).targets[0]
+                if ($r.result -cne 'PASS' -or $r.endToEnd -cne 'PASS' -or $r.countryCheck -cne 'PASS' -or
+                    $r.upstreamIp -cne '2001:db8::1' -or $r.tunIp -cne '2001:db8::1') {
+                    throw "IPv6 双路径自检应通过并校验国家: $($r | ConvertTo-Json)"
+                }
+                $r = (Invoke-TestVerify ipv6-mismatch 1 east).targets[0]
+                if ($r.result -cne 'FAIL' -or $r.endToEnd -cne 'FAIL' -or
+                    $r.note -notmatch 'IPv6.*IPv4|IPv4.*IPv6' -or $r.note -notmatch '未经过上游') {
+                    throw "IPv6/IPv4 地址族不一致时应失败并说明透明路径未经过上游: $($r | ConvertTo-Json)"
+                }
+                $r = (Invoke-TestVerify ipv6-fallback 0 east).targets[0]
+                if ($r.result -cne 'PASS' -or $r.countryCheck -cne 'UNKNOWN' -or $r.country -or
+                    $r.upstreamIp -cne '2001:db8::1') {
+                    throw "IPv6 备用接口应保留出口并将国家标为 UNKNOWN: $($r | ConvertTo-Json)"
+                }
+                $r = (Invoke-TestVerify ipv6-compressed 0 east).targets[0]
+                if ($r.result -cne 'PASS' -or $r.endToEnd -cne 'PASS' -or
+                    $r.upstreamIp -cne '2001:db8::1' -or $r.tunIp -cne '2001:db8::1') {
+                    throw "IPv6 完整与压缩形式应 canonical 后相等: $($r | ConvertTo-Json)"
                 }
                 $parallel = Invoke-TestVerify parallel 0
                 if (($parallel.targets | Where-Object endToEnd -ne 'PASS') -or
@@ -2201,23 +2247,33 @@ class Probe {
                     # Verify status -Verify end-to-end check (both PASS in slot session and FAIL on mismatch)
                     $e2eCalls = [System.Collections.Generic.List[string]]::new()
                     $testSessionIp = '203.0.113.42'
-                    function Get-XqProbeIpv4 {
+                    $testUpstreamIp = '203.0.113.42'
+                    function Get-XqProbeIp {
                         param($CurlPath, $ProxyUrl, $LauncherPath, $TimeoutSec)
                         if (![IO.Path]::IsPathFullyQualified($CurlPath)) { throw "Unresolved curl path: $CurlPath" }
-                        if ($ProxyUrl) { $e2eCalls.Add($ProxyUrl); return '203.0.113.42' }
+                        if ($ProxyUrl) { $e2eCalls.Add($ProxyUrl); return $testUpstreamIp }
                         if ($LauncherPath) { throw 'Verify started a second launcher inside the slot' }
                         $e2eCalls.Add('session')
                         $testSessionIp
                     }
                     $verifyPassOut = xq_wintun status -Verify 6>&1 | Out-String
                     if ($verifyPassOut -notmatch '端到端保护自检\s*:\s*PASS.*当前会话新子进程.*203\.0\.\*\.\*' -or
-                        ($e2eCalls -join ',') -ne 'socks5h://127.0.0.1:17001,session') {
+                        ($e2eCalls -join ',') -ne 'socks5://127.0.0.1:17001,session') {
                         throw "status -Verify PASS failed in slot session: calls=$($e2eCalls -join ',') out=$verifyPassOut"
                     }
                     $testSessionIp = '198.51.100.7'
                     $verifyFailOut = xq_wintun status -Verify 6>&1 | Out-String
                     if ($verifyFailOut -notmatch '端到端保护自检\s*:\s*FAIL.*198\.51\.\*\.\*.*203\.0\.\*\.\*') {
                         throw "status -Verify did not flag IP mismatch (ETW/rule failure): $verifyFailOut"
+                    }
+                    $testUpstreamIp = '2001:0db8:0:0:0:0:0:42'
+                    $testSessionIp = '2001:db8::42'
+                    $e2eCalls.Clear()
+                    $verifyIpv6Out = xq_wintun status -Verify 6>&1 | Out-String
+                    if ($verifyIpv6Out -notmatch '端到端保护自检\s*:\s*PASS.*2001:db8:\* \(IPv6\)' -or
+                        $verifyIpv6Out -match '2001:0db8:0:0:0:0:0:42' -or
+                        ($e2eCalls -join ',') -ne 'socks5://127.0.0.1:17001,session') {
+                        throw "status -Verify IPv6 出口未通过或未脱敏: $verifyIpv6Out"
                     }
                     # A main session records the port from launch, even after reloading another main port.
                     $env:XQ_WINTUN_ROUTE = $null
@@ -2230,7 +2286,7 @@ class Probe {
                     $null = xq_wintun run cmd.exe /c echo 6>&1
                     $oldVerify = xq_wintun status -Verify 6>&1 | Out-String
                     if ($oldMain -notmatch '\[OK\]' -or ($probedPorts -join ',') -ne '3066,3066,3066' -or
-                        ($invokedLaunchers -join ',') -ine $fakeBaseExe -or ($e2eCalls -join ',') -ne 'socks5h://127.0.0.1:3066,session') {
+                        ($invokedLaunchers -join ',') -ine $fakeBaseExe -or ($e2eCalls -join ',') -ne 'socks5://127.0.0.1:3066,session') {
                         throw "Main session tried to resolve old port as a slot: $oldMain $oldVerify"
                     }
                     Write-Output 'PASS inherited route group checks and old main port after service reload'

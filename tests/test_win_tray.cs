@@ -7,10 +7,12 @@ using System.IO.Pipes;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
+using System.Windows.Forms;
 using XqWinTunTray;
 
 internal static class TrayTests
@@ -375,6 +377,31 @@ internal static class TrayTests
         Check(!inside, "PID 复用导致误报托盘处于会话中");
         Check(SessionDashboard.BuildRows(processes, 9, 25, 3066, routes, start, out inside).Count == 0 && !inside,
               "空会话应返回空列表");
+        var tree = SessionDashboard.BuildProcessTree(processes, 41, 3);
+        Check(tree.Count == 4 && tree[0].Pid == 41 && tree.Any(n => n.Pid == 48) == false &&
+              tree.Any(n => n.Pid == 42 && n.Depth == 1) && tree.Any(n => n.Pid == 44 && n.Depth == 2),
+              "进程树未按会话、PID 重用和循环规则构建");
+        var verifyResults = new List<VerifyReport.TargetResult> {
+            new VerifyReport.TargetResult { Name = "MAIN", Port = 3066, Country = "US", Result = "PASS" },
+            new VerifyReport.TargetResult { Name = "US", Port = 17001, Country = "SG", Result = "WARN" },
+            new VerifyReport.TargetResult { Name = "unknown", Port = 19999, Result = "FAIL" }
+        };
+        var mapped = RouteVerifyMapper.Map(routes, verifyResults);
+        Check(mapped[0].Status == "WARN" && mapped[0].Country == "SG" && mapped[1].Status == "—",
+              "路由自检结果未按名称或端口映射");
+        var byPort = RouteVerifyMapper.Map(routes, new[] {
+            new VerifyReport.TargetResult { Name = "端口结果", Port = 17002, Result = "PASS" }
+        });
+        Check(byPort[1].Status == "PASS", "路由自检结果未按端口映射");
+        var recheck = new List<VerifyReport.TargetResult> {
+            new VerifyReport.TargetResult { Name = "us", Port = 17001, Result = "PASS" }
+        };
+        RouteVerifyMapper.RemoveTarget(recheck, "US", 17001);
+        Check(recheck.Count == 0, "复查开始时未清除旧槽位结果");
+        RouteVerifyMapper.UpsertTarget(recheck, new VerifyReport.TargetResult { Name = "us", Port = 17001, Result = "FAIL" });
+        Check(recheck.Count == 1 && recheck[0].Result == "FAIL", "复查结果未写回槽位");
+        Check(RouteVerifyMapper.BuildSummary(verifyResults, new DateTime(2026, 1, 1, 18, 40, 0)) ==
+              "上次自检 18:40 · 主出口 PASS（US） · 槽位 PASS 0 / WARN 1 / FAIL 1", "路由自检摘要统计错误");
     }
 
     private static void CheckVerifyOutput()
@@ -394,9 +421,232 @@ internal static class TrayTests
         Check(copied.Contains("主出口\t3066") && !copied.Contains("203.0.113.42") && !copied.Contains("192.0.2.73"),
               "复制结果泄露完整 IP");
         Check(VerifyReport.Parse("{\"version\":1,\"error\":\"目标不存在\"}", "").Error == "目标不存在", "未展示脚本错误");
-        Check(VerifyReport.Parse("{\"version\":2,\"targets\":[]}", "").Error != null, "接受了不兼容的自检格式");
+        string ipv6Json = "{\"version\":2,\"targets\":[{\"name\":\"main\",\"port\":3066,\"upstreamIp\":\"2001:0db8:0:0:0:0:0:1\",\"tunIp\":\"2001:db8::1\",\"result\":\"PASS\",\"note\":\"出口 2001:db8::1\"}]}";
+        var ipv6 = VerifyReport.Parse(ipv6Json, "");
+        Check(ipv6.Error == null && ipv6.Rows[0][3] == "2001:db8:*" && ipv6.Rows[0][4] == "2001:db8:*" &&
+              ipv6.Rows[0][6] == "出口 2001:db8:*" && ipv6.CopyText().Contains("2001:db8:*") && !ipv6.CopyText().Contains("2001:0db8"),
+              "IPv6 自检出口未正确脱敏");
+        Check(VerifyReport.Parse("{\"version\":2,\"targets\":[]}", "").Error != null, "空的 v2 自检结果未被拒绝");
+        Check(VerifyReport.Parse("{\"version\":3,\"targets\":[{\"name\":\"main\",\"result\":\"PASS\"}]}", "").Error != null,
+              "错误的自检版本未被拒绝");
+        Check(VerifyReport.Mask("时间 18:28:52，出口 2001:0db8::1") == "时间 18:28:52，出口 2001:db8:*",
+              "IPv6 脱敏错误地改动时间文本");
         string error = VerifyReport.Parse("garbage\n{broken}", "开头" + new string('x', 500) + "结尾 192.0.2.73").Error;
         Check(error.Contains("结尾 192.0.*.*") && !error.Contains("开头"), "未展示已脱敏的标准错误末尾");
+        string ipv6Error = VerifyReport.Parse("garbage", "错误 2001:0db8::2").Error;
+        Check(ipv6Error.Contains("2001:db8:*") && !ipv6Error.Contains("2001:0db8::2"), "未脱敏 stderr 中的 IPv6");
+    }
+
+    private static object GetPrivate(object instance, string name)
+    {
+        FieldInfo field = instance.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic);
+        if (field == null) throw new Exception("Missing private field " + name);
+        return field.GetValue(instance);
+    }
+
+    private static void InvokePrivate(object instance, string name, params object[] args)
+    {
+        MethodInfo method = instance.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic);
+        if (method == null) throw new Exception("Missing private method " + name);
+        method.Invoke(instance, args);
+    }
+
+    private static bool IsInside(System.Windows.Forms.Control child, System.Windows.Forms.Control parent)
+    {
+        System.Drawing.Point p = child.Location;
+        System.Windows.Forms.Control current = child.Parent;
+        while (current != null && current != parent)
+        {
+            p.Offset(current.Left, current.Top);
+            current = current.Parent;
+        }
+        return current == parent && p.X >= 0 && p.Y >= 0 &&
+            p.X + child.Width <= parent.ClientSize.Width && p.Y + child.Height <= parent.ClientSize.Height;
+    }
+
+    private static int CountFullyVisibleRows(System.Windows.Forms.ListView list)
+    {
+        int count = 0;
+        for (int i = 0; i < list.Items.Count; i++)
+        {
+            System.Drawing.Rectangle rect = list.GetItemRect(i);
+            if (rect.Top >= 0 && rect.Bottom <= list.ClientSize.Height) count++;
+        }
+        return count;
+    }
+
+    private static void CheckRouteColumnFits(System.Windows.Forms.ListView list, int index, string[] samples)
+    {
+        int padding = GdiHelper.Scale(list, 16);
+        int required = TextRenderer.MeasureText(list.Columns[index].Text, list.Font,
+            new System.Drawing.Size(int.MaxValue, int.MaxValue), TextFormatFlags.SingleLine).Width + padding;
+        foreach (string sample in samples)
+            required = Math.Max(required, TextRenderer.MeasureText(sample, list.Font,
+                new System.Drawing.Size(int.MaxValue, int.MaxValue), TextFormatFlags.SingleLine).Width + padding);
+        Check(list.Columns[index].Width >= required, "路由列宽不足 " + list.Columns[index].Text + " actual=" + list.Columns[index].Width + " required=" + required);
+    }
+
+    private static string BuildLayoutVerifyJson()
+    {
+        var targets = new List<Dictionary<string, object>>();
+        targets.Add(new Dictionary<string, object> {
+            { "name", "main" }, { "port", 3066 }, { "result", "PASS" }, { "upstreamIp", "2001:db8::1" },
+            { "tunIp", "2001:0db8:0:0:0:0:0:1" }, { "country", "US" }, { "endToEnd", "PASS" },
+            { "countryCheck", "SKIP" }, { "note", "主出口" }
+        });
+        string[] names = { "us", "sg", "jp", "hk", "de", "uk", "kr", "v2rayn" };
+        string[] results = { "PASS", "WARN", "FAIL", "PASS", "WARN", "FAIL", "PASS", "WARN" };
+        for (int i = 0; i < names.Length; i++)
+            targets.Add(new Dictionary<string, object> {
+                { "name", names[i] }, { "port", i == 7 ? 16880 : 17001 + i }, { "result", results[i] },
+                { "upstreamIp", i % 2 == 0 ? "203.0.113.42" : "2001:db8::42" },
+                { "tunIp", i % 2 == 0 ? "203.0.113.42" : "2001:0db8:0:0:0:0:0:42" },
+                { "country", i % 2 == 0 ? "US" : "GB" }, { "endToEnd", results[i] == "WARN" ? "SKIP" : results[i] },
+                { "countryCheck", results[i] == "FAIL" ? "FAIL" : "PASS" }, { "note", "节点说明" }
+            });
+        return new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
+            { "version", 2 }, { "service", "Running" }, { "inSession", true }, { "targets", targets }
+        });
+    }
+
+    private static void CheckConfigFormLayout()
+    {
+        string oldRoutes = Environment.GetEnvironmentVariable("XQ_WINTUN_ROUTES_FILE");
+        string oldEndpoint = Environment.GetEnvironmentVariable("XQ_WINTUN_MIHOMO_ENDPOINT");
+        Exception failure = null;
+        Thread sta = new Thread(new ThreadStart(delegate
+        {
+            try
+            {
+                Environment.SetEnvironmentVariable("XQ_WINTUN_ROUTES_FILE", Path.Combine(Path.GetTempPath(), "xq-missing-" + Guid.NewGuid().ToString("N") + ".json"));
+                Environment.SetEnvironmentVariable("XQ_WINTUN_MIHOMO_ENDPOINT", "http://127.0.0.1:9");
+                using (var form = new ConfigForm(null))
+                {
+                    form.CreateControl();
+                    float dpi = GdiHelper.GetDpiScale(form);
+                    Check(Math.Abs(form.Width - (int)Math.Round(1060 * dpi)) <= 1 &&
+                        Math.Abs(form.Height - (int)Math.Round(680 * dpi)) <= 1,
+                        "ConfigForm 默认尺寸错误 " + form.Size);
+                    FieldInfo loaded = form.GetType().GetField("_routesLoadedOnce", BindingFlags.Instance | BindingFlags.NonPublic);
+                    loaded.SetValue(form, true);
+                    var cfgField = form.GetType().GetField("_routesConfig", BindingFlags.Instance | BindingFlags.NonPublic);
+                    cfgField.SetValue(form, MihomoApiClient.GetDefaultRoutesConfig());
+                    InvokePrivate(form, "RenderRoutesList", "", Program.GetLauncherPath());
+                    VerifyReport report = VerifyReport.Parse(BuildLayoutVerifyJson(), "");
+                    InvokePrivate(form, "ApplyVerifyReportToUi", report, null, false);
+                    for (int page = 0; page <= 5; page++) InvokePrivate(form, "SelectPage", page);
+
+                    var routesPage = (System.Windows.Forms.Control)GetPrivate(form, "_routesPage");
+                    var header = (System.Windows.Forms.Control)GetPrivate(form, "_routesHeaderCard");
+                    var list = (System.Windows.Forms.ListView)GetPrivate(form, "_routeListView");
+                    var actions = (System.Windows.Forms.Control)GetPrivate(form, "_routesActionCard");
+                    var summary = (System.Windows.Forms.Label)GetPrivate(form, "_verifySummary");
+                    var warning = (System.Windows.Forms.Label)GetPrivate(form, "_trayWarning");
+                    var tree = (System.Windows.Forms.TextBox)GetPrivate(form, "_sessionTree");
+                    var buttons = new[] { "_routeRefreshBtn", "_routeSubRefreshBtn", "_routePingAllBtn", "_verifyBtn", "_copyVerifyBtn", "_routeSyncPfBtn" }
+                        .Select(n => (System.Windows.Forms.Control)GetPrivate(form, n)).ToArray();
+                    var rhGrid = (System.Windows.Forms.Control)((System.Windows.Forms.Control)GetPrivate(form, "_routesHeaderCard")).Controls[0];
+                    InvokePrivate(form, "SelectPage", 4);
+                    Check(ModernListView.GetResultColor(UiTheme.CreateLight(), "—") == UiTheme.CreateLight().TextSecondary &&
+                        ModernListView.GetResultColor(UiTheme.CreateLight(), "-") == UiTheme.CreateLight().TextSecondary,
+                        "自检占位符颜色错误");
+                    foreach (System.Drawing.Size size in new[] { new System.Drawing.Size(1060, 680), new System.Drawing.Size(780, 600) })
+                    {
+                        form.Size = size;
+                        foreach (bool longText in new[] { false, true })
+                        {
+                            var sync = (FluentButton)GetPrivate(form, "_routeSyncPfBtn");
+                            sync.Text = longText ? "同步槽位到 ProxiFyre (需 UAC)" : "槽位已同步 (可重检)";
+                            sync.UpdatePreferredWidth();
+                            foreach (bool showWarning in new[] { false, true })
+                            {
+                                warning.Visible = showWarning;
+                                form.GetType().GetField("_showTrayWarning", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(form, showWarning);
+                                InvokePrivate(form, "UpdateRoutesHeaderLayout");
+                                form.PerformLayout();
+                                routesPage.PerformLayout();
+                                InvokePrivate(form, "UpdateRoutesHeaderLayout");
+                                form.PerformLayout();
+                                Check(IsInside(summary, header), "自检摘要不在 header 内");
+                                if (showWarning) Check(IsInside(warning, header), "托盘警告不在 header 内 w=" + warning.Bounds + " h=" + header.ClientRectangle + " p=" + warning.Parent.Bounds);
+                                int lastBottom = rhGrid.Top + rhGrid.Controls.Cast<System.Windows.Forms.Control>()
+                                    .Where(c => c.Height > 0).Select(c => c.Bottom).DefaultIfEmpty(0).Max();
+                                Check(header.ClientSize.Height - lastBottom <= header.Padding.Bottom + GdiHelper.Scale(header, 4), "路由页 header 内容后有空白带 card=" + header.ClientSize.Height + " last=" + lastBottom + " pad=" + header.Padding.Bottom);
+                                foreach (var button in buttons) Check(IsInside(button, header), "路由页按钮被 header 裁剪");
+                                Check(summary.Height >= summary.Font.Height, "自检摘要被裁剪 " + size);
+                                CheckRouteColumnFits(list, 0, new[] { "v2rayn" });
+                                CheckRouteColumnFits(list, 1, new[] { "17001" });
+                                CheckRouteColumnFits(list, 2, new[] { "新加坡出口", "混合端口" });
+                                CheckRouteColumnFits(list, 4, new[] { "1234ms" });
+                                CheckRouteColumnFits(list, 5, new[] { "UK" });
+                                CheckRouteColumnFits(list, 6, new[] { "OK", "未同步" });
+                                CheckRouteColumnFits(list, 7, new[] { "GB", "—" });
+                                CheckRouteColumnFits(list, 8, new[] { "PASS", "WARN", "FAIL", "SKIP", "复查中" });
+                                int fixedColumns = Enumerable.Range(0, 9).Sum(i => list.Columns[i].Width);
+                                int clientWidth = list.ClientSize.Width;
+                                int scrollSlack = SystemInformation.VerticalScrollBarWidth + GdiHelper.Scale(list, 4);
+                                int minimumNode = GdiHelper.Scale(list, 110);
+                                Check(list.Columns[3].Width >= minimumNode, "节点列低于最小宽度");
+                                if (size.Width >= 1000) Check(fixedColumns <= clientWidth + scrollSlack,
+                                    "默认窗口路由列产生横向滚动 total=" + fixedColumns + " client=" + clientWidth);
+                                if (size.Width >= 1000)
+                                {
+                                    Check(fixedColumns >= clientWidth - scrollSlack,
+                                        "默认窗口节点列未填满剩余宽度 total=" + fixedColumns + " client=" + clientWidth);
+                                    Check(list.Columns[3].Width > minimumNode + GdiHelper.Scale(list, 4),
+                                        "默认窗口节点列未超过最小宽度 actual=" + list.Columns[3].Width + " minimum=" + minimumNode);
+                                }
+                                else Check(list.Columns[3].Width <= minimumNode + GdiHelper.Scale(list, 4), "最小窗口节点列未收缩");
+                                int visibleRows = CountFullyVisibleRows(list);
+                                int expected = size.Width >= 1000 ? (showWarning ? 5 : 6) : (longText ? (showWarning ? 2 : 3) : (showWarning ? 3 : 4));
+                                Console.WriteLine("PASS 路由布局 {0} text={1} warning={2} rows={3}", size, longText ? "long" : "short", showWarning, visibleRows);
+                                Check(visibleRows >= expected, "路由可见行数不足 " + size + " actual=" + visibleRows + " expected=" + expected);
+                                Check(actions.Bounds.Bottom <= routesPage.ClientSize.Height && actions.Height > 0, "节点切换卡片不可见");
+                            }
+                        }
+                    }
+                    var syncResize = (FluentButton)GetPrivate(form, "_routeSyncPfBtn");
+                    syncResize.Text = "同步槽位到 ProxiFyre (需 UAC)";
+                    syncResize.UpdatePreferredWidth();
+                    form.GetType().GetField("_showTrayWarning", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(form, false);
+                    warning.Visible = false;
+                    form.Size = new System.Drawing.Size(1060, 680);
+                    InvokePrivate(form, "UpdateRoutesHeaderLayout");
+                    form.PerformLayout();
+                    form.Size = new System.Drawing.Size(780, 600);
+                    form.PerformLayout();
+                    foreach (var button in buttons) Check(IsInside(button, header), "缩小窗口后 header 控件溢出");
+                    Check(IsInside(summary, header), "缩小窗口后摘要溢出");
+                    int resizeLast = rhGrid.Top + rhGrid.Controls.Cast<System.Windows.Forms.Control>().Where(c => c.Height > 0).Select(c => c.Bottom).DefaultIfEmpty(0).Max();
+                    Check(header.ClientSize.Height - resizeLast <= header.Padding.Bottom + GdiHelper.Scale(header, 4), "缩小窗口后 header 空白带");
+                    form.Size = new System.Drawing.Size(1060, 680);
+                    form.PerformLayout();
+                    foreach (var button in buttons) Check(IsInside(button, header), "放大窗口后 header 控件溢出");
+                    Check(IsInside(summary, header), "放大窗口后摘要溢出");
+                    Console.WriteLine("PASS 路由 resize 1060→780→1060");
+                    var sessionsPage = (System.Windows.Forms.Control)GetPrivate(form, "_sessionsPage");
+                    foreach (System.Drawing.Size sessionSize in new[] { new System.Drawing.Size(1060, 680), new System.Drawing.Size(780, 600) })
+                    {
+                        form.Size = sessionSize;
+                        InvokePrivate(form, "SelectPage", 5);
+                        form.PerformLayout();
+                        Check(IsInside(tree, sessionsPage) && tree.Height >= 150, "会话进程树区域塌缩 " + sessionSize);
+                        InvokePrivate(form, "SelectPage", 4);
+                    }
+                    ((System.Windows.Forms.Timer)GetPrivate(form, "_sessionTimer")).Stop();
+                    for (int wait = 0; wait < 100 && (bool)GetPrivate(form, "_sessionBusy"); wait++) Thread.Sleep(20);
+                    InvokePrivate(form, "SelectPage", 4);
+                }
+                Console.WriteLine("PASS ConfigForm layout constructed");
+            }
+            catch (Exception ex) { failure = ex; }
+        }));
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start();
+        sta.Join();
+        Environment.SetEnvironmentVariable("XQ_WINTUN_ROUTES_FILE", oldRoutes);
+        Environment.SetEnvironmentVariable("XQ_WINTUN_MIHOMO_ENDPOINT", oldEndpoint);
+        if (failure != null) throw new Exception("ConfigForm layout test failed", failure);
     }
 
     private static void CheckVerifyLaunch(string pwsh, string stub)
@@ -1126,6 +1376,7 @@ function Stop-Service { throw 'stop' }
             Console.WriteLine("PASS tray terminal submenu command lines and environment cleanup");
             CheckSessions();
             CheckVerifyOutput();
+            CheckConfigFormLayout();
             Console.WriteLine("PASS 托盘会话树、自检命令行、环境清理、JSON 解析与脱敏");
             CheckMultiRouteAndMihomoClient(serializer);
             Console.WriteLine("PASS tray multi-route slot merge, routes.json round-trip and Mihomo Named Pipe API");

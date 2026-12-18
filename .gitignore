@@ -4,3 +4,6 @@ v2rayn_subscription_base64.txt
 .v2rayn_links.txt-*
 .v2rayn_subscription_base64.txt-*
 xq-config.enc
+
+# 放在 tools 下的安装程序只留在本机供导出使用
+tools/*.exe

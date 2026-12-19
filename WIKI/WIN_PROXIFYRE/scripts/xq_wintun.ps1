@@ -2746,7 +2746,8 @@ function Invoke-XqUpdate {
     $launcherDeployed=$false; $scriptDeployed=$false; $scriptBackupPath=$null; $trayDeployed=$false
     $mutexHeld=$false; $updateMutex=$null
     try {
-        $messages=@{ 'launcher' = if($launcherBusy){'将跳过启动壳：请先关闭所有 [TUN] 窗口及由 xq_wintun run/start 启动的程序。'}elseif($needLauncher){'将更新'}else{'已是最新'}; 'script' = if($scriptSkipReason){"将跳过控制脚本：$scriptSkipReason"}elseif($needScript){'将更新'}else{'已是最新'}; 'tray'=if($trayBlockedReason){"将跳过托盘：$trayBlockedReason"}elseif($traySkipReason){"将跳过托盘：$traySkipReason"}elseif($needTray){'将重编译'}else{'已是最新'} }
+        $launcherBusyHint='请先关闭所有 [TUN] 窗口及由 xq_wintun run/start 启动的程序，再在普通窗口运行 update。'
+        $messages=@{ 'launcher' = if($launcherBusy){"将跳过：$launcherBusyHint"}elseif($needLauncher){'将更新'}else{'已是最新'}; 'script' = if($scriptSkipReason){"将跳过：$scriptSkipReason"}elseif($needScript){'将更新'}else{'已是最新'}; 'tray'=if($trayBlockedReason){"将跳过：$trayBlockedReason"}elseif($traySkipReason){"将跳过：$traySkipReason"}elseif($needTray){'将重编译'}else{'已是最新'} }
         if ($Check) { Write-Host ("启动壳: {0}" -f $messages.launcher); Write-Host ("控制脚本: {0}" -f $messages.script); Write-Host ("托盘: {0}" -f $messages.tray); Write-Host '[OK] 检查完成，未作任何更改。'; $global:LASTEXITCODE=0; return }
         Assert-XqUpdateIdle -InstallMutexName $InstallMutexName -ConfigMutexName $ConfigMutexName
         $updateMutex=[Threading.Mutex]::new($false,$UpdateMutexName); try { $mutexHeld=$updateMutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $mutexHeld=$true }
@@ -2775,7 +2776,7 @@ function Invoke-XqUpdate {
             foreach ($s in $slots) { if (Test-XqLauncherInUse $s.FullName) { throw "启动壳正在使用，无法复制: $($s.FullName)" }; try { Copy-Item -LiteralPath $launcherPath -Destination $s.FullName -Force -ErrorAction Stop } catch { throw "复制启动壳失败: $($s.FullName): $($_.Exception.Message)" } }
             $launcherDeployed=$true
             Write-Host '[OK] 已更新启动壳及路由槽位副本。'
-        } elseif ($launcherBusy) { Write-Host $messages.launcher -ForegroundColor Yellow }
+        } elseif ($launcherBusy) { Write-Host '[!] 已跳过启动壳：它正被 [TUN] 窗口或 xq_wintun run/start 启动的程序使用。' -ForegroundColor Yellow }
         if ($needScript) {
             $tmp="$scriptPath.stage"; try { Copy-Item -LiteralPath $srcScript -Destination $tmp -Force -ErrorAction Stop } catch { throw "复制控制脚本失败: ${srcScript} -> ${tmp}: $($_.Exception.Message)" }; if(-not(Test-XqScriptMarkers $tmp)){throw "新控制脚本解析失败: $srcScript"}; if ((Get-XqUpdateHash $tmp) -ne $newScriptHash) { throw "控制脚本暂存文件校验失败: $tmp" }; $bak="$scriptPath.$(Get-Date -Format yyyyMMdd-HHmmss).bak"; $n=0; while(Test-Path -LiteralPath $bak){$n++;$bak="$scriptPath.$((Get-Date).AddSeconds($n).ToString('yyyyMMdd-HHmmss')).bak"}; if(Test-Path $scriptPath){try {[IO.File]::Replace($tmp,$scriptPath,$bak)} catch { throw "替换控制脚本失败: ${scriptPath}: $($_.Exception.Message)" }; $scriptBackupPath=$bak }else{try {Move-Item -LiteralPath $tmp -Destination $scriptPath -Force -ErrorAction Stop} catch { throw "部署控制脚本失败: ${scriptPath}: $($_.Exception.Message)" }}; Get-ChildItem (Split-Path $scriptPath) -File | Where-Object { $_.Name -match '^xq_wintun\.ps1\.\d{8}-\d{6}\.bak$' } | Sort-Object Name -Descending | Select-Object -Skip 5 | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop }; $scriptDeployed=$true; Write-Host '[OK] 已更新控制脚本。'
         }
@@ -2803,7 +2804,7 @@ function Invoke-XqUpdate {
                     Write-Host "[!] $($swap.Reason)" -ForegroundColor Yellow
                 } else { throw $swap.Reason }
             } else { $trayDeployed=$true; Write-Host '[OK] 已更新托盘。' }
-        } elseif ($trayBlockedReason -or $traySkipReason) { Write-Host ("[!] {0}" -f $messages.tray) -ForegroundColor Yellow }
+        } elseif ($trayBlockedReason -or $traySkipReason) { Write-Host ("[!] 已跳过托盘：{0}" -f $(if($trayBlockedReason){$trayBlockedReason}else{$traySkipReason})) -ForegroundColor Yellow }
         $slotRecord=[ordered]@{}; foreach($slot in $slots){$slotRecord[$slot.Name]=Get-XqUpdateHash $slot.FullName}
         $newInfo=[ordered]@{version=1;source=$src}
         if ($recordLauncher) { $newInfo.launcher = $recordLauncher }
@@ -2811,7 +2812,7 @@ function Invoke-XqUpdate {
         if ($launcherDeployed) { $newInfo.launcher = [ordered]@{sourceHash=$newLauncherHash;exeHash=(Get-XqUpdateHash $launcherPath);slotHashes=$slotRecord} }
         if ($trayDeployed) { $newInfo.tray = [ordered]@{sourceHash=$newTrayHash;exeHash=(Get-XqUpdateHash $trayPath)} }
         New-Item -ItemType Directory -Force $deploy -ErrorAction Stop | Out-Null; [IO.File]::WriteAllText($infoPath,($newInfo|ConvertTo-Json -Depth 6),[Text.UTF8Encoding]::new($false));
-        Write-Host ("启动壳: {0}" -f $(if($launcherDeployed){'已更新'}elseif($launcherBusy){$messages.launcher}else{'已是最新'}))
+        Write-Host ("启动壳: {0}" -f $(if($launcherDeployed){'已更新'}elseif($launcherBusy){"已跳过：$launcherBusyHint"}else{'已是最新'}))
         Write-Host ("控制脚本: {0}" -f $(if($scriptDeployed){'已更新'}elseif($scriptSkipReason){"已跳过：$scriptSkipReason"}else{'已是最新'}))
         Write-Host ("托盘: {0}" -f $(if($trayDeployed){'已更新'}elseif($traySkipReason -or $trayBlockedReason){ if($traySkipReason){"已跳过：$traySkipReason"}else{"已跳过：$trayBlockedReason"} }else{'已是最新'}))
         if($needScript -and $scriptDeployed){Write-Host '[i] 当前窗口仍使用旧函数，请执行 . $PROFILE 或打开新窗口。'}; Write-Host '[OK] update 完成。'; $global:LASTEXITCODE=0

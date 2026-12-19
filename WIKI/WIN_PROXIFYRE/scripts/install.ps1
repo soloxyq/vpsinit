@@ -209,6 +209,9 @@ $installed     = $false
 try {
     New-Item -ItemType Directory -Force -Path $stageDir -ErrorAction Stop | Out-Null
 
+    # 记录编译时的源码。提权安装期间源码若有变化，下次 update 才能发现。
+    $launcherSourceHash = Get-XqUpdateHash $csSource
+    $traySourceHash = Get-XqUpdateHash $traySource
     & $cscPath /nologo /target:exe /optimize+ /out:$stageLauncher $csSource
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stageLauncher)) {
         throw "编译 xq-tun-run.exe 失败 (exit code $LASTEXITCODE)"
@@ -285,7 +288,22 @@ if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(`$bytes)) -n
     }
     Copy-Item -LiteralPath $sourceScript -Destination $controlScript -Force -ErrorAction Stop
     Write-Host "  [PASS] 已部署: $controlScript"
+
     $installed = $true
+
+    # 供 xq_wintun update 判断是否需要更新，写入失败只会让下次 update 重新编译。安装包目录不是仓库，沿用原来记住的源目录。
+    try {
+        $infoPath = Join-Path $launcherDir 'build-info.json'
+        $updateSource = if ($PSScriptRoot -like '*\WIKI\WIN_PROXIFYRE\scripts') { $PSScriptRoot }
+                        else { [string](Get-XqUpdateBuildInfo $infoPath).source }
+        $buildInfo = [ordered]@{
+            version  = 1
+            source   = $updateSource
+            launcher = [ordered]@{ sourceHash = $launcherSourceHash; exeHash = Get-XqUpdateHash $launcherExe }
+            tray     = [ordered]@{ sourceHash = $traySourceHash; exeHash = Get-XqUpdateHash $trayExe }
+        }
+        [IO.File]::WriteAllText($infoPath, ($buildInfo | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+    } catch { Write-Warning "未能写入 build-info.json，下次 xq_wintun update 会重新编译。$($_.Exception.Message)" }
 } finally {
     if (Test-Path -LiteralPath $stageDir) {
         Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue

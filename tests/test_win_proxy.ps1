@@ -21,6 +21,22 @@ foreach ($file in 'profile.ps7.ps1', 'xq_common.ps1') {
     }
 }
 
+# 只运行 $PROFILE 模板末尾的两条加载语句，避开控制台编码和 oh-my-posh 初始化
+& {
+    $tree = [Parser]::ParseFile((Join-Path $scripts 'profile.ps7.ps1'), [ref]$null, [ref]$null)
+    $dir = [IO.Directory]::CreateTempSubdirectory('xq-profile-').FullName
+    try {
+        [IO.File]::WriteAllText("$dir\profile.ps1", (($tree.EndBlock.Statements | Select-Object -Last 2).Extent.Text -join "`n"))
+        [IO.File]::WriteAllText("$dir\xq_common.ps1", "function xq_same { 'common' }")
+        foreach ($expected in 'common', 'local') {
+            if ($expected -eq 'local') { [IO.File]::WriteAllText("$dir\xq_local.ps1", "function xq_same { 'local' }") }
+            $actual = & { . "$dir\profile.ps1"; xq_same }
+            if ($actual -cne $expected) { throw "xq_local.ps1 加载顺序错误: 预期 $expected，实际 $actual" }
+        }
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force }
+    Write-Output 'PASS $PROFILE 模板最后加载 xq_local.ps1，缺少时照常运行'
+}
+
 # 1. Test proxy env / timezone / culture toggle and snapshot restore in xq_common.ps1
 & {
     . (Join-Path $scripts 'xq_common.ps1')

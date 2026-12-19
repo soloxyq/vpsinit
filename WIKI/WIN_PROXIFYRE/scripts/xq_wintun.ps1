@@ -306,26 +306,47 @@ function Get-XqServiceStartUtc {
 }
 
 # includeChildren 依赖 ETW 会话 ProxiFyreProcessTree，按 logman 的退出码判断，不需要管理员权限：
-# 0 为存在，0x80070005 为存在但当前账户无权查看，0x80300002 为不存在。
-# 其他程序启停时 logman 偶尔返回无关的错误（如 0x80071068），最多查 3 次。仍是其他值或 $null 时无法确认。
+# 0 为存在，0x80070005 为存在但当前账户无权查看，0x80300002 为不存在，其他值和 $null 为无法确认。
+# 服务启动后约 1 秒才建立会话，其他程序启停时 logman 也偶尔返回无关的错误（如 0x80071068），
+# 所以没查到会话时每 0.5 秒重查一次，共查 6 次。
 function Get-XqEtwSessionExitCode {
     param([string]$Name = 'ProxiFyreProcessTree')
     Set-StrictMode -Off
     # 会话不存在时退出码非零，不能因调用方的设置变成错误，也不能留在调用方的 LASTEXITCODE 里。
     $PSNativeCommandUseErrorActionPreference = $false
     $savedCode = $global:LASTEXITCODE
+    $result = $null
     try {
-        # 读取时必须带 global，否则会先取到调用方的同名局部变量。
-        for ($i = 0; $i -lt 3; $i++) {
+        for ($i = 0; $i -lt 6; $i++) {
+            if ($i) { Start-Sleep -Milliseconds 500 }
             $null = & logman.exe query $Name -ets 2>&1
-            if ($global:LASTEXITCODE -in 0, 0x80070005, 0x80300002) { break }
+            # 读取时必须带 global，否则会先取到调用方的同名局部变量。
+            $code = $global:LASTEXITCODE
+            if ($code -in 0, 0x80070005) { return $code }
+            # 查到过不存在之后，不能被偶发错误盖掉。
+            if ($result -ne 0x80300002) { $result = $code }
         }
-        return $global:LASTEXITCODE
     } catch {
-        return $null
     } finally {
         $global:LASTEXITCODE = $savedCode
     }
+    return $result
+}
+
+# 子进程跟踪确认中断时报错并返回 $false，无法确认时只提醒。
+function Test-XqProcessTracking {
+    param([string]$Refusal)
+    $code = Get-XqEtwSessionExitCode
+    if ($code -eq 0x80300002) {
+        # 调用方可能重定义了 Write-Host，它的输出不能混进返回值，否则检查会失效。
+        $null = Write-Host "[X] 子进程跟踪已中断，新的 [TUN] 子进程会直连$Refusal。请执行 xq_wintun off 后再 xq_wintun on，并重开 [TUN] 窗口。" -ForegroundColor Red
+        return $false
+    }
+    if ($code -notin 0, 0x80070005) {
+        # 写到标准错误，外部程序读取 run 的标准输出时不会多出这一行。
+        [Console]::Error.WriteLine('[!] 无法确认子进程跟踪是否正常，请稍后运行 xq_wintun status 查看。')
+    }
+    return $true
 }
 
 function Test-XqConfigStale {
@@ -2105,6 +2126,7 @@ function Invoke-XqRouteSubcommand {
             $resolved = Resolve-XqMihomoNodeName -Query $nodeQuery -Candidates @($grpInfo.all)
             $null = Invoke-XqMihomoApi -Method PUT -Path $grpPath -BodyObject @{ name = $resolved } -Controller $ctrl
             Write-Host ("[OK] 已热切换路由 {0} (127.0.0.1:{1}, {2}) -> {3} (免 UAC，立即生效)" -f $entry.name, $entry.port, $entry.group, $resolved) -ForegroundColor Green
+            Write-Host "[i] Clash Verge 重启后会恢复它自己记录的节点。要长期使用这个节点，请在 Clash Verge 的「代理」页选择它。" -ForegroundColor Cyan
         }
 
         "ping" {
@@ -2597,7 +2619,12 @@ function Get-XqUpdateSourcePath {
 function Get-XqUpdateHash {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
-    try { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant() } catch { return $null }
+    try {
+        if ($Path -like '*.exe') { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant() }
+        # 脚本和源码统一按 LF 计算，各台电脑检出的换行不同时不算变化。
+        $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($Path)).Replace("`r`n", "`n")
+        return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::Latin1.GetBytes($text)))
+    } catch { return $null }
 }
 
 function Get-XqTrayApiMarker {
@@ -2730,17 +2757,10 @@ function Invoke-XqUpdate {
     $newScriptHash=Get-XqUpdateHash $srcScript; $newLauncherHash=Get-XqUpdateHash $srcLauncher; $newTrayHash=Get-XqUpdateHash $srcTray
     $oldScriptHash=Get-XqUpdateHash $scriptPath; $oldLauncherHash=Get-XqUpdateHash $launcherPath; $oldTrayHash=Get-XqUpdateHash $trayPath
     $slots=@(); if (Test-Path -LiteralPath $routesPath -PathType Container) { $slots=@(Get-ChildItem -LiteralPath $routesPath -Filter 'xq-tun-run-*.exe' -File -ErrorAction SilentlyContinue) }
-    $slotHashes = [ordered]@{}
-    foreach ($slot in $slots) { $slotHashes[$slot.Name] = Get-XqUpdateHash $slot.FullName }
-    $allLauncherOk = ($null -ne $oldLauncherHash -and (@($slots | Where-Object { $slotHashes[$_.Name] -ne $oldLauncherHash }).Count -eq 0))
+    $allLauncherOk = ($null -ne $oldLauncherHash -and (@($slots | Where-Object { (Get-XqUpdateHash $_.FullName) -ne $oldLauncherHash }).Count -eq 0))
     $recordLauncher = if ($info -and $info.launcher) { $info.launcher } else { $null }
     $recordTray = if ($info -and $info.tray) { $info.tray } else { $null }
-    $recordSlotsOk = [bool]($recordLauncher -and $recordLauncher.slotHashes)
-    if ($recordSlotsOk) {
-        foreach ($slot in $slots) { $rp=$recordLauncher.slotHashes.PSObject.Properties[$slot.Name]; if (-not $rp -or $rp.Value -ne $slotHashes[$slot.Name]) { $recordSlotsOk=$false } }
-        if (@($recordLauncher.slotHashes.PSObject.Properties).Count -ne $slots.Count) { $recordSlotsOk = $false }
-    }
-    $needLauncher = -not ($recordLauncher -and $recordLauncher.sourceHash -eq $newLauncherHash -and $recordLauncher.exeHash -eq $oldLauncherHash -and $allLauncherOk -and $recordSlotsOk)
+    $needLauncher = -not ($recordLauncher -and $recordLauncher.sourceHash -eq $newLauncherHash -and $recordLauncher.exeHash -eq $oldLauncherHash -and $allLauncherOk)
     $needTray = -not ($recordTray -and $recordTray.sourceHash -eq $newTrayHash -and $recordTray.exeHash -eq $oldTrayHash)
     $needScript = ($oldScriptHash -ne (Get-XqUpdateHash $srcScript))
     $newMarker = Get-XqTrayApiMarker $srcTray
@@ -2828,11 +2848,10 @@ function Invoke-XqUpdate {
                 } else { throw $swap.Reason }
             } else { $trayDeployed=$true; Write-Host '[OK] 已更新托盘。' }
         } elseif ($trayBlockedReason -or $traySkipReason) { Write-Host ("[!] 已跳过托盘：{0}" -f $(if($trayBlockedReason){$trayBlockedReason}else{$traySkipReason})) -ForegroundColor Yellow }
-        $slotRecord=[ordered]@{}; foreach($slot in $slots){$slotRecord[$slot.Name]=Get-XqUpdateHash $slot.FullName}
         $newInfo=[ordered]@{version=1;source=$src}
         if ($recordLauncher) { $newInfo.launcher = $recordLauncher }
         if ($recordTray) { $newInfo.tray = $recordTray }
-        if ($launcherDeployed) { $newInfo.launcher = [ordered]@{sourceHash=$newLauncherHash;exeHash=(Get-XqUpdateHash $launcherPath);slotHashes=$slotRecord} }
+        if ($launcherDeployed) { $newInfo.launcher = [ordered]@{sourceHash=$newLauncherHash;exeHash=(Get-XqUpdateHash $launcherPath)} }
         if ($trayDeployed) { $newInfo.tray = [ordered]@{sourceHash=$newTrayHash;exeHash=(Get-XqUpdateHash $trayPath)} }
         New-Item -ItemType Directory -Force $deploy -ErrorAction Stop | Out-Null; [IO.File]::WriteAllText($infoPath,($newInfo|ConvertTo-Json -Depth 6),[Text.UTF8Encoding]::new($false));
         Write-Host ("启动壳: {0}" -f $(if($launcherDeployed){'已更新'}elseif($launcherBusy){"已跳过：$launcherBusyHint"}else{'已是最新'}))
@@ -3184,6 +3203,10 @@ function xq_wintun {
                 Write-Host "[X] ProxiFyreService 未处于 Running 状态，请运行 xq_wintun status 检查。" -ForegroundColor Red
                 return
             }
+            if (-not (Test-XqProcessTracking)) {
+                Write-Host "[i] ProxiFyreService 仍在运行。重启服务后还是中断时，请查看 $env:ProgramFiles\ProxiFyre\logs 中的日志。" -ForegroundColor Cyan
+                return
+            }
             $serviceText = if ($wasRunning) { "已在运行，本次未重载磁盘配置" } else { "已启动" }
             $trayText = if ($trayProc) { "托盘进程 PID $($trayProc.Id)" } else { "当前会话未检测到托盘进程" }
             Write-Host "[OK] ProxiFyreService $serviceText。$trayText。运行 xq_wintun shell 进入代理会话。" -ForegroundColor Green
@@ -3318,6 +3341,7 @@ function xq_wintun {
                     Write-Host "[X] ProxiFyreService 当前未运行，拒绝启动 (防止静默直连)。请先运行: xq_wintun on" -ForegroundColor Red
                     return
                 }
+                if (-not (Test-XqProcessTracking -Refusal '，拒绝启动')) { return }
                 $curTag = "[" + (Get-XqTunPromptTag) + "]"
                 if ($RouteName -or $RoutePort -gt 0) {
                     $reRunHint = if ($RouteName) { "xq_wintun shell -Route $($target.Name)" } else { "xq_wintun shell -Port $($target.Port)" }
@@ -3333,12 +3357,13 @@ function xq_wintun {
                 }
                 return
             }
-            # 等待桌面启动托盘可能耗时数秒，在交给启动壳前复核服务状态。
+            # 探测上游和启动托盘可能耗时数秒，交给启动壳前再核对服务状态和子进程跟踪。
             Start-XqTrayIfAvailable
             if ((Get-Service -Name "ProxiFyreService" -ErrorAction SilentlyContinue).Status -ne "Running") {
                 Write-Host "[X] ProxiFyreService 尚未就绪，已取消启动终端。" -ForegroundColor Red
                 return
             }
+            if (-not (Test-XqProcessTracking -Refusal '，拒绝启动')) { return }
             Enter-XqWinTunSubShell -LauncherPath $target.LauncherPath -ProxyHost $proxyHost -ProxyPort $proxyPort -NoEnv $NoEnv -Region $effectiveRegion -RouteName $target.Name -NodeLabel $nodeLabel
         }
 
@@ -3451,6 +3476,7 @@ function xq_wintun {
                 Write-Host "[X] ProxiFyreService 尚未就绪，已取消启动程序。" -ForegroundColor Red
                 return
             }
+            if (-not (Test-XqProcessTracking -Refusal '，拒绝启动')) { return }
 
             $runOverrides = @{}
             if ($target.IsCustom) {

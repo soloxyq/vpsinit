@@ -524,8 +524,9 @@ function xq_wintun {
     Write-Fixture $restorePaths['ui-settings.json'] '{"test":"私有"}'
     $null = [IO.Directory]::CreateDirectory($profileDir)
     foreach ($file in 'Microsoft.PowerShell_profile.ps1','xq_common.ps1') {
-        [IO.File]::WriteAllBytes($restorePaths[$file],[Text.Encoding]::Unicode.GetBytes("# $sentinel-$file"))
+        [IO.File]::WriteAllText($restorePaths[$file],"# $sentinel-$file，注释里的 xq_local.ps1 不算加载",[Text.Encoding]::Unicode)
     }
+    Write-Fixture "$profileDir\xq_local.ps1" "# $sentinel-只属于源机"
     $oldPaths = $restorePaths
     $oldData = $dataDir
     $launcher = "$tunDir\xq-tun-run.exe"
@@ -692,6 +693,7 @@ function xq_wintun {
     Write-Host '[PASS] 批处理 ASCII、CRLF、目标文件和特殊路径下的 MSI 校验'
 
     Use-TestComputer '新用户'
+    Write-Fixture "$profileDir\xq_local.ps1" '$script:localLoaded = "新用户"'
     $empty = Get-TestSnapshot
     Write-Fixture "$appDir\desktop.ini" '系统文件'
     Invoke-SetupCopy 0 @{Check=$true}
@@ -857,8 +859,35 @@ function xq_wintun {
             Assert-SetupTest ([IO.File]::GetLastWriteTimeUtc("$dataDir\$file") -ge $started) "$file 未使用本次安装的时间"
         }
     }
-    foreach ($file in $restorePaths.Keys) {
+    $profileName = 'Microsoft.PowerShell_profile.ps1'
+    foreach ($file in $restorePaths.Keys | Where-Object { $_ -ne $profileName }) {
         Assert-SetupTest ((Get-FileHash -LiteralPath $restorePaths[$file]).Hash -eq (Get-FileHash -LiteralPath $oldPaths[$file]).Hash) "用户文件不同 $file"
+    }
+    # 旧 $PROFILE 不加载 xq_local.ps1，导出时按原编码补上。目标电脑自己的 xq_local.ps1 不被覆盖，还原后仍能加载
+    $restoredProfile = [IO.File]::ReadAllText($restorePaths[$profileName])
+    . $restorePaths[$profileName]
+    Assert-SetupTest ($restoredProfile.StartsWith([IO.File]::ReadAllText($oldPaths[$profileName]) + "`n") -and
+        -not $restoredProfile.Contains([char]0) -and ([IO.File]::ReadAllBytes($restorePaths[$profileName])[0..1] -join ',') -eq '255,254' -and
+        $localLoaded -eq '新用户') '还原后的 $PROFILE 没有加载本机的 xq_local.ps1，或改变了编码'
+    # 没有 xq_local.ps1 的电脑上，补上的加载语句不能报错
+    $localText = [IO.File]::ReadAllText("$profileDir\xq_local.ps1")
+    [IO.File]::Delete("$profileDir\xq_local.ps1")
+    . $restorePaths[$profileName]
+    Write-Fixture "$profileDir\xq_local.ps1" $localText
+    # 数字签名或命名块之后追加语句会让整份文件无法解析，只能原样导出并提示
+    $addLoader = [Management.Automation.Language.Parser]::ParseFile("$kit\export.ps1",[ref]$null,[ref]$null).Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Add-XqLocalLoader'
+    },$false)
+    . ([scriptblock]::Create($addLoader.Extent.Text))
+    # 只在函数里提到不算启动时加载
+    $bytes = [Text.Encoding]::UTF8.GetBytes('function reload { . "$PSScriptRoot\xq_local.ps1" }')
+    Assert-SetupTest ((Add-XqLocalLoader $bytes).Length -gt $bytes.Length) '函数体里的加载语句被当成启动时加载'
+    foreach ($text in "'a'`n# SIG # Begin signature block`n# MII=`n# SIG # End signature block`n", "process { 'a' }`n") {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+        $result = @(Add-XqLocalLoader $bytes 3>&1)
+        Assert-SetupTest ($result.Count -eq 2 -and $result[0] -is [Management.Automation.WarningRecord] -and
+            [Linq.Enumerable]::SequenceEqual([byte[]]$result[1], $bytes)) "无法追加加载语句时应原样导出: $text"
     }
     $logs = @(Get-ChildItem -LiteralPath "$env:LOCALAPPDATA\xq-setup" -Filter 'setup-*.log')
     Assert-SetupTest ($logs.Count -gt 0 -and -not ($logs | Select-String -SimpleMatch $sentinel)) '日志缺失或泄露配置'
@@ -1130,6 +1159,8 @@ function xq_wintun {
     # Single-port app-config.json without routes.json
     Write-Fixture $configFile ($singleCfg | ConvertTo-Json -Depth 6)
     $singleOut = Join-Path $work '输出\单端口包'
+    $loadsLocal = 'if (Test-Path "$PSScriptRoot\XQ_Local.ps1") { . "$PSScriptRoot\XQ_Local.ps1" }'
+    Write-Fixture $restorePaths[$profileName] $loadsLocal
     Invoke-ExportCopy $singleOut
 
     # xq_wintun route default none writes the default routes when routes.json is missing.
@@ -1149,8 +1180,10 @@ function xq_wintun {
         $out = $singleOut
         $appDir = "$singleOut\app"
         $expectedNoRoutes = $restorePaths['routes.json']
+        $targetProfile = $restorePaths[$profileName]
         $restorePaths = @{}
         Invoke-SetupCopy 0
+        Assert-SetupTest ([IO.File]::ReadAllText($targetProfile) -ceq $loadsLocal) '已加载 xq_local.ps1 的 $PROFILE 应原样复制'
         Assert-SetupTest (-not [IO.File]::Exists($expectedNoRoutes) -and (Test-XqProxiFyreConfig).RuleCount -eq 1 -and
             $sim.Screen -notmatch '16880') '无 routes.json 单端口模式不应强塞槽位规则或提示 16880'
     }

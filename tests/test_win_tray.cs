@@ -8,6 +8,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.Serialization;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -309,6 +310,19 @@ internal static class TrayTests
         Check(!ConfigHelper.ShouldClearExpectedStop(true, false) && !ConfigHelper.ShouldClearExpectedStop(false, false),
               "ShouldClearExpectedStop must stay false while service is stopped");
 
+        // 子进程跟踪：随机名称查不到；系统自带的会话即使无权查看也算存在
+        Check(ConfigHelper.TrackingSessionName == "ProxiFyreProcessTree" &&
+              ConfigHelper.IsTraceSessionMissing("xq-test-" + Guid.NewGuid().ToString("N")) &&
+              !ConfigHelper.IsTraceSessionMissing("EventLog-System"),
+              "ETW 会话是否存在判断错误");
+        int missingPolls = 0;
+        bool trackingLost = false;
+        string tracking = "";
+        foreach (char poll in "110111101111")
+            tracking += (ConfigHelper.EvaluateTrackingState(poll == '1', ref missingPolls, ref trackingLost) ? "A" : "-") + (trackingLost ? "L" : ".");
+        Check(tracking == "-.-.-.-.-.AL-L-.-.-.AL-L",
+              "连续 3 次查不到会话才告警一次，恢复后重新计数: " + tracking);
+
         // HTTP status parsing for egress probe
         int httpStatus;
         string httpBody;
@@ -435,6 +449,62 @@ internal static class TrayTests
         Check(error.Contains("结尾 192.0.*.*") && !error.Contains("开头"), "未展示已脱敏的标准错误末尾");
         string ipv6Error = VerifyReport.Parse("garbage", "错误 2001:0db8::2").Error;
         Check(ipv6Error.Contains("2001:db8:*") && !ipv6Error.Contains("2001:0db8::2"), "未脱敏 stderr 中的 IPv6");
+    }
+
+    // 跟踪状态要反映到菜单、图标、悬停文字和窗口卡片，托盘重启服务后重新判断。
+    // 跳过构造函数，不在桌面上显示托盘图标，也不启动轮询。
+    private static void CheckTrackingWiring()
+    {
+        var ctx = (TrayApplicationContext)FormatterServices.GetUninitializedObject(typeof(TrayApplicationContext));
+        GC.SuppressFinalize(ctx);
+        MethodInfo statusText = typeof(TrayApplicationContext).GetMethod("GetStatusText", BindingFlags.Instance | BindingFlags.NonPublic);
+        using (var icon = new NotifyIcon())
+        using (var form = new ConfigForm(ctx))
+        {
+            SetPrivate(ctx, "_tray", icon);
+            SetPrivate(ctx, "_configForm", form);
+            SetPrivate(ctx, "_lastEndpoint", "127.0.0.1:3066");
+            foreach (bool lost in new[] { true, false })
+            {
+                SetPrivate(ctx, "_trackingLost", lost);
+                form.UpdateServiceStatusBanner(true, "127.0.0.1:3066", false);
+                Check(((string)statusText.Invoke(ctx, new object[] { true })).Contains("跟踪已中断") == lost &&
+                      (bool)GetPrivate(form, "_trackingLost") == lost, "菜单或窗口卡片没有反映跟踪状态: " + lost);
+            }
+
+            bool running = Program.IsServiceRunning();
+            foreach (bool restarted in new[] { false, true })
+            {
+                SetPrivate(ctx, "_missingTrackingPolls", 3);
+                SetPrivate(ctx, "_trackingLost", true);
+                SetPrivate(ctx, "_trayIconActive", true);
+                InvokePrivate(ctx, "BeginServiceOperation");
+                // 取消 UAC 时服务进程不变，原来的结论保留
+                if (restarted) SetPrivate(ctx, "_pidBeforeServiceOp", -1);
+                InvokePrivate(ctx, "EndServiceOperation", true);
+                if (!running) continue;
+                Check((bool)GetPrivate(ctx, "_trackingLost") != restarted && (int)GetPrivate(ctx, "_missingTrackingPolls") == (restarted ? 0 : 3),
+                      "服务操作结束后的跟踪状态不正确: 已重启=" + restarted);
+                if (!restarted)
+                    Check(!(bool)GetPrivate(ctx, "_trayIconActive") && icon.Text.Contains("跟踪已中断"), "图标或悬停文字没有反映跟踪中断");
+            }
+
+            // 预置为中断，轮询一次后按真实会话重新判断
+            SetPrivate(ctx, "_missingTrackingPolls", 3);
+            SetPrivate(ctx, "_trackingLost", true);
+            InvokePrivate(ctx, "OnPollTick", null, EventArgs.Empty);
+            Check((bool)GetPrivate(ctx, "_trackingLost") == (running && ConfigHelper.IsTraceSessionMissing(ConfigHelper.TrackingSessionName)),
+                  "轮询没有检查子进程跟踪");
+        }
+        Console.WriteLine("PASS 托盘菜单和窗口卡片反映子进程跟踪状态");
+        Console.WriteLine(Program.IsServiceRunning()
+            ? "PASS 托盘图标和悬停文字反映子进程跟踪状态，重启服务后重新判断"
+            : "SKIP 托盘图标、悬停文字和重启后的跟踪状态（ProxiFyreService 未运行）");
+    }
+
+    private static void SetPrivate(object instance, string name, object value)
+    {
+        instance.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic).SetValue(instance, value);
     }
 
     private static object GetPrivate(object instance, string name)
@@ -638,6 +708,7 @@ internal static class TrayTests
                     InvokePrivate(form, "SelectPage", 4);
                 }
                 Console.WriteLine("PASS ConfigForm layout constructed");
+                CheckTrackingWiring();
             }
             catch (Exception ex) { failure = ex; }
         }));

@@ -164,7 +164,7 @@ ProxiFyre版本=2.1.3.0 conversion 10.0.0.1
     $build = [ordered]@{
         version = 1
         source = (Split-Path -Parent $source)
-        launcher = [ordered]@{ sourceHash = (Get-XqUpdateHash (Join-Path $source 'xq-tun-run.cs')); exeHash = (Get-XqUpdateHash $launcher); slotHashes = [ordered]@{ 'xq-tun-run-17001.exe' = (Get-XqUpdateHash (Join-Path $slotDir 'xq-tun-run-17001.exe')) } }
+        launcher = [ordered]@{ sourceHash = (Get-XqUpdateHash (Join-Path $source 'xq-tun-run.cs')); exeHash = (Get-XqUpdateHash $launcher) }
         tray = [ordered]@{ sourceHash = (Get-XqUpdateHash (Join-Path $source 'xq-tun-tray.cs')); exeHash = (Get-XqUpdateHash $tray) }
     }
     [IO.File]::WriteAllText((Join-Path $deploy 'build-info.json'), ($build | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
@@ -201,6 +201,23 @@ ProxiFyre版本=2.1.3.0 conversion 10.0.0.1
     $rememberedOutput = Invoke-XqUpdate @updateArgs 6>&1 | Out-String
     if ($global:LASTEXITCODE -ne 0 -or $rememberedOutput -notmatch '已是最新') { throw '没有使用记忆的源目录，或第二次运行未报告最新' }
     if ((Get-XqUpdateHash (Join-Path $deploy 'build-info.json')) -ne $rememberedInfoHash) { throw '最新检查修改了 build-info' }
+    # 之后 route sync-pf 新增的槽位副本与主启动壳相同，不算需要更新；内容不同才更新。
+    $lateSlot = Join-Path $slotDir 'xq-tun-run-17003.exe'
+    Copy-Item -LiteralPath $launcher -Destination $lateSlot
+    if ((Invoke-XqUpdate -Check @updateArgs 6>&1 | Out-String) -notmatch '启动壳: 已是最新') { throw '新增的槽位副本被误报为需要更新' }
+    [IO.File]::WriteAllText($lateSlot,'stale slot')
+    if ((Invoke-XqUpdate -Check @updateArgs 6>&1 | Out-String) -notmatch '启动壳: 将更新') { throw '槽位副本与主启动壳不同时未提示更新' }
+    Remove-Item -LiteralPath $lateSlot -Force
+    # 源码只有换行不同时不算变化。
+    $launcherSource = Join-Path $source 'xq-tun-run.cs'
+    $launcherText = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($launcherSource)).Replace("`r`n","`n")
+    foreach ($eol in "`r`n","`n") {
+        [IO.File]::WriteAllBytes($launcherSource,[Text.Encoding]::Latin1.GetBytes($launcherText.Replace("`n",$eol)))
+        if ((Invoke-XqUpdate -Check @updateArgs 6>&1 | Out-String) -notmatch '启动壳: 已是最新') { throw '换行不同被误报为需要更新' }
+    }
+    # 主启动壳和副本一起被换掉时，副本仍与它相同，只能靠记录的 exeHash 发现。
+    foreach ($path in @($launcher) + @(Get-ChildItem -LiteralPath $slotDir -Filter 'xq-tun-run-*.exe' -File | ForEach-Object FullName)) { [IO.File]::WriteAllText($path,'replaced') }
+    if ((Invoke-XqUpdate -Check @updateArgs 6>&1 | Out-String) -notmatch '启动壳: 将更新') { throw '启动壳被替换后未提示更新' }
     $sourceScriptPath = Join-Path $source 'xq_wintun.ps1'
     $sourceBeforeSyntax = [IO.File]::ReadAllText($sourceScriptPath,[Text.Encoding]::UTF8)
     Add-Content -LiteralPath $sourceScriptPath -Value "`nfunction xq_test_broken {`n"

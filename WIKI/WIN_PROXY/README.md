@@ -11,9 +11,10 @@ PowerShell 7 的 `$PROFILE` 加载同目录下的 `xq_common.ps1`。代理开关
 | 仓库模板 | 本机部署路径 | 用途 |
 | --- | --- | --- |
 | [scripts/xq_common.ps1](scripts/xq_common.ps1) | `Documents\PowerShell\xq_common.ps1` | 共享变量（`$XqProxyHost`、`$XqProxyPort`、`$XqNoProxy`）、4 个代理开关函数和 `xq_codex_update` |
-| [scripts/profile.ps7.ps1](scripts/profile.ps7.ps1) | `Documents\PowerShell\Microsoft.PowerShell_profile.ps1` | PowerShell 7 入口，设置 UTF-8 编码，按需初始化 oh-my-posh 和 kiro，加载 `xq_common.ps1` |
+| [scripts/profile.ps7.ps1](scripts/profile.ps7.ps1) | `Documents\PowerShell\Microsoft.PowerShell_profile.ps1` | PowerShell 7 入口，设置 UTF-8 编码，按需初始化 oh-my-posh 和 kiro，加载 `xq_common.ps1`，最后加载 `xq_local.ps1`（如有） |
+| 无，自行创建 | `Documents\PowerShell\xq_local.ps1` | 只属于这台电脑的命令，例如跳转到本机目录的函数。同名时以它为准 |
 
-> 本机实际使用的 `xq_common.ps1` 另含若干个人本地目录跳转函数，仓库模板已剔除。
+> 本机目录跳转这类命令请写在 `xq_local.ps1`。[一键安装包](../../tools/win-setup/README.md)会整份替换另外两个文件，但不导出也不覆盖它。
 
 ## 日常命令
 
@@ -118,7 +119,7 @@ npm.cmd prefix -g
 
 ### 2. 部署脚本
 
-**升级已有配置时**，先备份 `$PROFILE` 和 `xq_common.ps1`，保留自定义代理地址、快捷函数及 `xq_wintun` 加载语句。将新版 `xq_codex_update` 合并到 `xq_common.ps1`，并确保 `$PROFILE` 中没有同名的旧函数定义（否则加载后会覆盖共享函数）。
+**升级已有配置时**，先备份 `$PROFILE` 和 `xq_common.ps1`，保留自定义代理地址及 `xq_wintun` 加载语句，把快捷函数移到 `xq_local.ps1`，并在 `$PROFILE` 末尾加上模板中的加载语句。将新版 `xq_codex_update` 合并到 `xq_common.ps1`，并确保 `$PROFILE` 中没有同名的旧函数定义（否则加载后会覆盖共享函数）。
 
 **首次部署时**，在仓库根目录执行以下命令。`Copy-Item` 会覆盖同名文件，已有配置时请按上面的步骤合并。
 

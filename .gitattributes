@@ -1,0 +1,5 @@
+# 各台电脑检出的脚本和源码统一使用 LF
+*.ps1 text eol=lf
+*.cs  text eol=lf
+# cmd.exe 需要 CRLF，按仓库里的原样保存
+*.cmd -text

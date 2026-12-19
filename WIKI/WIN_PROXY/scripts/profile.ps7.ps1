@@ -23,3 +23,6 @@ if ($env:TERM_PROGRAM -eq "kiro") { . "$(kiro --locate-shell-integration-path pw
 
 # 加载本地代理配置与 Codex 更新命令
 . (Join-Path $PSScriptRoot "xq_common.ps1")
+
+# 只属于这台电脑的命令写在 xq_local.ps1，安装包不导出也不覆盖它。最后加载，同名时以它为准
+if (Test-Path -LiteralPath "$PSScriptRoot\xq_local.ps1") { . "$PSScriptRoot\xq_local.ps1" }

@@ -110,6 +110,7 @@ proxy-groups:
 
 listeners:
   # 7 路国家独立路由槽位端口（每个端口绑定各自中文策略组，listen: 0.0.0.0 同时开放本机与局域网/WSL，支持 TCP + UDP + HTTP Mixed）
+  # Windows 上 0.0.0.0 是双栈监听，也包括公网 IPv6 地址，来源限制见 README 中的防火墙命令
   - name: route-us
     type: mixed
     port: 17001

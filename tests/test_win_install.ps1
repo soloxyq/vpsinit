@@ -61,6 +61,7 @@ function Start-Process($FilePath, $ArgumentList, $Verb, $WindowStyle, [switch]$W
     }
     if ($ArgumentList -match 'ProxiFyre-') {
         $events.Add('MSI')
+        if ($sim.EditSource) { [IO.File]::AppendAllText((Join-Path $root 'xq-tun-run.cs'), "`n// 编译之后的改动") }
         if ($sim.MsiDeletes) { [IO.File]::Delete($config) } else { [IO.File]::WriteAllText($config, 'MSI defaults') }
         if ($sim.MsiLocksConfig) { [IO.File]::SetAttributes($config, 'ReadOnly') }
         if ($sim.MsiStops) { $sim.Service = 'Stopped' }
@@ -407,6 +408,16 @@ function xq_wintun { $events.Add('Status') }
     }
     if ($first.excludes -notcontains 'verge-mihomo-alpha.exe') { throw 'Missing alpha kernel exclusion' }
     if ((Get-FileHash $deployed).Hash -ne (Get-FileHash $control).Hash) { throw 'Control script not deployed' }
+    # 安装后 update -Check 不应误报；安装包目录不是仓库，不记作更新源
+    $infoPath = Join-Path (Split-Path -Parent $deployed) 'build-info.json'
+    $plan = & { . $control; Invoke-XqUpdate -Source $root -Check 6>&1 | Out-String }
+    $info = Get-Content -Raw -LiteralPath $infoPath | ConvertFrom-Json
+    if ([regex]::Matches($plan, '(?m): 已是最新\s*$').Count -ne 3 -or $info.source -cne '') {
+        throw "安装后的 build-info.json 不正确: $plan $($info | ConvertTo-Json -Compress)"
+    }
+    $info.source = 'X:\仓库'
+    $info.launcher.exeHash = 'old'
+    [IO.File]::WriteAllText($infoPath, ($info | ConvertTo-Json))
     Write-Output 'PASS read-only preflight, first install over MSI defaults and control script deployment'
 
     # 旧版本的排除列表没有 Alpha 内核，重装时应仍能保留原配置。
@@ -433,9 +444,18 @@ function xq_wintun { $events.Add('Status') }
     [IO.File]::Delete($exe)
     # Download again: the packages must also come through the preserved upstream.
     Get-ChildItem -LiteralPath $cache -Filter '*.msi' | Remove-Item
+    $launcherSourceHash = & { . $control; Get-XqUpdateHash (Join-Path $root 'xq-tun-run.cs') }
+    $sim.EditSource = $true
     Test-XqInstall 'reinstall' @{} 'Probe,StopTray,MSI,Restart,Tray,Status'
+    $sim.EditSource = $false
     if ((Get-FileHash -LiteralPath $slotExe).Hash -ne (Get-FileHash -LiteralPath $exe).Hash) {
         throw 'Reinstall did not refresh route slot launcher copy'
+    }
+    $info = Get-Content -Raw -LiteralPath $infoPath | ConvertFrom-Json
+    # 源码哈希要对应实际编译的内容，安装期间的改动留给下次 update 发现
+    if ($info.source -cne 'X:\仓库' -or $info.launcher.exeHash -ne (Get-FileHash -LiteralPath $exe).Hash -or
+        $info.launcher.sourceHash -ne $launcherSourceHash) {
+        throw "重装应更新哈希并保留更新源: $($info | ConvertTo-Json -Compress)"
     }
     if ([IO.File]::ReadAllText($config) -cne $custom -or [IO.File]::ReadAllText("$config.bak") -ne 'prior backup' -or
         [IO.File]::ReadAllText("$deployed.bak") -ne 'old script' -or (Get-FileHash $deployed).Hash -ne (Get-FileHash $control).Hash) {
@@ -467,7 +487,11 @@ function xq_wintun { $events.Add('Status') }
     $sim.MsiExit = 0
     $sim.MsiDeletes = $true
     $sim.MsiStops = $true
-    Test-XqInstall 'MSI removed config and stopped service' @{} 'Probe,StopTray,MSI,Start,Tray,Status'
+    # build-info.json 写不进去不影响已经完成的安装
+    [IO.File]::SetAttributes($infoPath, 'ReadOnly')
+    try { $warning = Test-XqInstall 'MSI removed config and stopped service' @{} 'Probe,StopTray,MSI,Start,Tray,Status' 3>&1 | Out-String }
+    finally { [IO.File]::SetAttributes($infoPath, 'Normal') }
+    if ($warning -notmatch 'build-info\.json') { throw "未提醒 build-info.json 写入失败: $warning" }
     if ([IO.File]::ReadAllText($config) -cne $custom) { throw 'Config removed by MSI was not restored' }
     $sim.MsiDeletes = $false
     $sim.MsiStops = $false
@@ -626,7 +650,16 @@ for ($i = 0; $i -lt 1500 -and -not [IO.File]::Exists($Go); $i++) { Start-Sleep -
     Write-Output 'PASS WinpkFilter and ProxiFyre MSI upgrades below the pinned versions, skips at or above'
 
     $before = [IO.File]::GetLastWriteTimeUtc($config)
+    # 从仓库目录安装时，把该目录记作更新源
+    $packageInstaller = $installer
+    $repoScripts = Join-Path $root 'repo\WIKI\WIN_PROXIFYRE\scripts'
+    $null = [IO.Directory]::CreateDirectory($repoScripts)
+    Copy-Item -Path "$root\*.ps1","$root\*.cs" -Destination $repoScripts
+    $installer = Join-Path $repoScripts 'install.ps1'
     Test-XqInstall 'scripts only' @{} 'Probe,StopTray,Tray,Status'
+    $installer = $packageInstaller
+    $info = Get-Content -Raw -LiteralPath $infoPath | ConvertFrom-Json
+    if ($info.source -cne $repoScripts) { throw "从仓库安装未记录更新源: $($info.source)" }
     if ([IO.File]::GetLastWriteTimeUtc($config) -ne $before -or [IO.File]::ReadAllText("$config.bak") -ne 'prior backup') {
         throw 'Updating only scripts modified config or backup'
     }

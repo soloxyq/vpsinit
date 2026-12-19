@@ -114,6 +114,25 @@ function Add-XqZipFile {
     finally { $stream.Dispose() }
 }
 
+# 旧的 $PROFILE 不会加载 xq_local.ps1。导出时补上，否则目标电脑还原后会丢掉自己的命令。
+function Add-XqLocalLoader([byte[]]$Bytes) {
+    $reader = [IO.StreamReader]::new([IO.MemoryStream]::new($Bytes), [Text.UTF8Encoding]::new($false), $true)
+    $text = $reader.ReadToEnd()
+    # 只认启动时执行的点源语句，注释、提示文字和函数体里的不算。
+    $isLoader = { $args[0] -is [Management.Automation.Language.CommandAst] -and $args[0].InvocationOperator -eq 'Dot' -and
+        $args[0].CommandElements[0].Extent.Text -like '*xq_local.ps1*' }
+    if ([Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$null).Find($isLoader, $false)) { return ,$Bytes }
+    $loader = "`n`n# 加载只属于这台电脑的命令`nif (Test-Path -LiteralPath `"`$PSScriptRoot\xq_local.ps1`") { . `"`$PSScriptRoot\xq_local.ps1`" }`n"
+    # 末尾是数字签名或 begin/process/end 块时不能再追加语句，否则整个 $PROFILE 都无法加载。
+    $errors = $null
+    $null = [Management.Automation.Language.Parser]::ParseInput($text + $loader, [ref]$null, [ref]$errors)
+    if ($errors) {
+        Write-Warning '无法在 $PROFILE 末尾加上 xq_local.ps1 的加载语句，已原样导出。另一台电脑安装后需要手动加上。'
+        return ,$Bytes
+    }
+    return ,[byte[]]($Bytes + $reader.CurrentEncoding.GetBytes($loader))
+}
+
 function New-XqConfigZip {
     $memory = [IO.MemoryStream]::new()
     try {
@@ -150,7 +169,10 @@ function New-XqConfigZip {
             )
             foreach ($path in $optional) {
                 if ([IO.File]::Exists($path)) {
-                    Add-XqZipFile ([IO.Path]::GetFileName($path)) (Read-XqFileBytes $path)
+                    $name = [IO.Path]::GetFileName($path)
+                    $bytes = Read-XqFileBytes $path
+                    if ($name -eq 'Microsoft.PowerShell_profile.ps1') { $bytes = Add-XqLocalLoader $bytes }
+                    Add-XqZipFile $name $bytes
                 }
             }
         } finally { $zip.Dispose() }

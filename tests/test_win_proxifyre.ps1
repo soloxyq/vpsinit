@@ -19,6 +19,18 @@ $env:XQ_TEST_VERIFY = $null
 # Load the commands without installing a prompt in an existing regional session.
 $env:XQ_WINTUN_ACTIVE = $null
 . (Join-Path $scripts 'xq_wintun.ps1')
+# 真实 logman：不存在的会话返回 0x80300002。调用方把非零退出码当错误、或有同名局部变量时结果不变，全局 LASTEXITCODE 不变
+& {
+    $PSNativeCommandUseErrorActionPreference = $true
+    $global:LASTEXITCODE = 77
+    $LASTEXITCODE = 0
+    $missingCode = Get-XqEtwSessionExitCode -Name ('xq-test-' + [guid]::NewGuid().ToString('N'))
+    if ($missingCode -ne 0x80300002 -or $global:LASTEXITCODE -ne 77) {
+        throw "不存在的 ETW 会话判断错误: code=$missingCode LASTEXITCODE=$global:LASTEXITCODE"
+    }
+}
+# 其余测试不查真实会话，结果不取决于本机服务是否在运行。
+function logman.exe { $global:LASTEXITCODE = 0 }
 & (Join-Path $PSScriptRoot 'test_win_diag_update.ps1')
 $launcher = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'xq-wintun\xq-tun-run.exe'
 $trayCases = [System.Collections.Generic.List[object]]::new()
@@ -576,7 +588,7 @@ class Args {
                 [pscustomobject]@{ Valid = $refusal -ne 'Invalid'; Reason = 'bad config'; Host = '127.0.0.1'; Port = 3066 }
             }
             function Test-XqSocks5Upstream($ProxyHost, $ProxyPort) {
-                if ($ProxyHost -ne '127.0.0.1' -or $ProxyPort -ne 3066 -or $refusal -notin 'TCP','UDP ASSOCIATE') {
+                if ($ProxyHost -ne '127.0.0.1' -or $ProxyPort -ne 3066 -or $refusal -notin 'TCP','UDP ASSOCIATE','Tracking') {
                     throw "Unexpected probe of $($ProxyHost):$ProxyPort for $refusal"
                 }
                 # Fail each check independently so ignoring either one is observable.
@@ -584,15 +596,26 @@ class Args {
             }
             function Enter-XqWinTunSubShell { $serviceEvents.Add('Shell') }
             function Invoke-XqWinTunProcess { $serviceEvents.Add('Program') }
+            # 会话可能在准备期间才消失，所以必须在探测上游和启动托盘之后检查。
+            function logman.exe {
+                if ($null -eq $trackingCode) { throw 'logman 不可用' }
+                $global:LASTEXITCODE = if ($serviceEvents.Contains('Tray')) { $trackingCode } else { 0 }
+            }
+            function Start-Sleep {}
             foreach ($verb in 'on','shell','run','start') {
                 $cmdArgs = @($verb)
                 if ($verb -in 'run','start') { $cmdArgs += 'args.exe' }
-                foreach ($refusal in 'Missing','Stopped','StartPending','Invalid','TCP','UDP ASSOCIATE') {
+                foreach ($refusal in 'Missing','Stopped','StartPending','Invalid','Tracking','TCP','UDP ASSOCIATE') {
                     $svcState.Status = if ($verb -eq 'on') { 'Stopped' } else { 'Running' }
+                    $trackingCode = if ($refusal -eq 'Tracking') { 0x80300002 } else { 0 }
                     if ($refusal -in 'Missing','Stopped','StartPending') {
                         if ($verb -eq 'on') { continue }
                         $svcState.Status = $refusal
                         $expected = 'ProxiFyreService 当前未运行，拒绝启动'
+                    } elseif ($refusal -eq 'Tracking') {
+                        # on 先启动服务再检查跟踪，在下面单独测试
+                        if ($verb -eq 'on') { continue }
+                        $expected = '子进程跟踪已中断，新的 [TUN] 子进程会直连，拒绝启动。请执行 xq_wintun off 后再 xq_wintun on，并重开 [TUN] 窗口'
                     } elseif ($refusal -eq 'Invalid') {
                         $expected = if ($verb -eq 'on') { '配置校验未通过，拒绝开启: bad config' } else { '配置校验失败，拒绝启动: bad config' }
                     } else {
@@ -601,7 +624,8 @@ class Args {
                     $serviceEvents.Clear()
                     $global:LASTEXITCODE = 0
                     $log = xq_wintun @cmdArgs 6>&1 | Out-String
-                    if (-not $log.Contains("[X] $expected") -or $log.Contains('[OK]') -or $serviceEvents.Count) {
+                    $prepared = if ($refusal -eq 'Tracking') { 'Tray' } else { '' }
+                    if (-not $log.Contains("[X] $expected") -or $log.Contains('[OK]') -or ($serviceEvents -join ',') -ne $prepared) {
                         throw "Expected $verb refusal for $refusal, events=$($serviceEvents -join ',') log=$log"
                     }
                     if ($verb -eq 'run' -and $LASTEXITCODE -eq 0) {
@@ -609,7 +633,50 @@ class Args {
                     }
                 }
             }
-            Write-Output 'PASS launch and service gates for missing/inactive service, bad config, TCP and UDP ASSOCIATE failures'
+            & {
+                function Test-XqSocks5Upstream { [pscustomobject]@{ Socks5Tcp = $true; UdpAssociate = $true } }
+                $refusal = ''
+                $svcState.Status = 'Running'
+                $savedError = [Console]::Error
+                # 提醒写到标准错误，不能混进 run 的标准输出
+                foreach ($case in @(@{ Code = 0; Warn = $false }, @{ Code = 0x80070005; Warn = $false }, @{ Code = 0x80071068; Warn = $true }, @{ Code = $null; Warn = $true })) {
+                    $trackingCode = $case.Code
+                    foreach ($verb in 'shell','run','start') {
+                        $cmdArgs = @($verb)
+                        if ($verb -ne 'shell') { $cmdArgs += 'args.exe' }
+                        $serviceEvents.Clear()
+                        $stderr = [IO.StringWriter]::new()
+                        [Console]::SetError($stderr)
+                        try { $log = xq_wintun @cmdArgs 6>&1 | Out-String } finally { [Console]::SetError($savedError) }
+                        $launched = if ($verb -eq 'shell') { 'Tray,Shell' } else { 'Tray,Program' }
+                        if (($serviceEvents -join ',') -ne $launched -or $log -match '\[X\]|无法确认' -or
+                            $stderr.ToString().Contains('[!] 无法确认子进程跟踪是否正常') -ne $case.Warn) {
+                            throw "跟踪查询返回 $($case.Code) 时 $verb 应照常启动: events=$($serviceEvents -join ',') log=$log stderr=$stderr"
+                        }
+                    }
+                }
+                # 在 [TUN] 窗口内或调用方重定义了 Write-Host 时，中断后同样不能启动
+                function logman.exe { $global:LASTEXITCODE = 0x80300002 }
+                $savedActive = $env:XQ_WINTUN_ACTIVE
+                try {
+                    $env:XQ_WINTUN_ACTIVE = '1'
+                    foreach ($cmdArgs in @('shell','-NoEnv'), @('run','args.exe'), @('start','args.exe')) {
+                        $serviceEvents.Clear()
+                        $log = xq_wintun @cmdArgs 6>&1 | Out-String
+                        if (-not $log.Contains('[X] 子进程跟踪已中断') -or $log.Contains('[OK]') -or ($serviceEvents -join ',') -notin '', 'Tray') {
+                            throw "会话内跟踪中断时 $($cmdArgs -join ' ') 应拒绝启动: events=$($serviceEvents -join ',') log=$log"
+                        }
+                    }
+                    $env:XQ_WINTUN_ACTIVE = $null
+                    function Write-Host { param($Object, $ForegroundColor) Write-Output $Object }
+                    foreach ($cmdArgs in @('shell', '-NoEnv'), @('run','args.exe'), @('start','args.exe')) {
+                        $serviceEvents.Clear()
+                        $null = xq_wintun @cmdArgs
+                        if (($serviceEvents -join ',') -ne 'Tray') { throw "重定义 Write-Host 后 $($cmdArgs -join ' ') 仍启动了程序" }
+                    }
+                } finally { $env:XQ_WINTUN_ACTIVE = $savedActive }
+            }
+            Write-Output 'PASS launch and service gates for missing/inactive service, bad config, lost child tracking, TCP and UDP ASSOCIATE failures'
         }
 
         # Verify on/off strictly control the background service without entering or exiting shells.
@@ -624,6 +691,21 @@ class Args {
                 $onLog = xq_wintun on 6>&1 | Out-String
                 if (($serviceEvents -join ',') -ne 'Start,Tray' -or $onLog -notmatch '\[OK\]') {
                     throw "Unexpected xq_wintun on behavior: events=$($serviceEvents -join ',') log=$onLog"
+                }
+                # 服务已启动但跟踪没有建立时，不能报告 [OK]
+                & {
+                    function logman.exe { $global:LASTEXITCODE = 0x80300002 }
+                    function Start-Sleep {}
+                    foreach ($before in 'Stopped','Running') {
+                        $svcState.Status = $before
+                        $serviceEvents.Clear()
+                        $lostLog = xq_wintun on 6>&1 | Out-String
+                        $wantEvents = if ($before -eq 'Stopped') { 'Start,Tray' } else { 'Tray' }
+                        if (($serviceEvents -join ',') -ne $wantEvents -or $lostLog -notmatch '\[X\] 子进程跟踪已中断' -or
+                            $lostLog -notmatch 'ProxiFyre\\logs' -or $lostLog -match '\[OK\]') {
+                            throw "on 未报告跟踪中断: before=$before events=$($serviceEvents -join ',') log=$lostLog"
+                        }
+                    }
                 }
 
                 $env:XQ_WINTUN_ACTIVE = '1'
@@ -997,6 +1079,15 @@ class Args {
             if (($calls -join ',') -ne 'Desktop[]' -or $log -notmatch '\[X\] ProxiFyreService' -or $log -match '\[OK\]') {
                 throw "Service stopped while waiting for the tray during $command, got $log"
             }
+        }
+        # 已在会话内时 shell 不会启动程序，但跟踪中断时也不能报告 [OK]。
+        & {
+            function logman.exe { $global:LASTEXITCODE = 0x80300002 }
+            function Start-Sleep {}
+            $env:XQ_WINTUN_ACTIVE = '1'
+            $state = @{ Service='Running'; Exists=$false }
+            $log = xq_wintun shell 6>&1 | Out-String
+            if ($log -notmatch '\[X\] 子进程跟踪已中断' -or $log -match '\[OK\]') { throw "会话内 shell 未报告跟踪中断: $log" }
         }
     } finally {
         $env:XQ_WINTUN_ACTIVE = $savedActive
@@ -1440,16 +1531,6 @@ class Probe {
         Remove-Item -LiteralPath $tmpCfg, $tmpLauncher -Force -ErrorAction SilentlyContinue
     }
 
-    # 真实 logman：不存在的会话返回 0x80300002。调用方把非零退出码当错误、或有同名局部变量时结果不变，全局 LASTEXITCODE 不变
-    & {
-        $PSNativeCommandUseErrorActionPreference = $true
-        $global:LASTEXITCODE = 77
-        $LASTEXITCODE = 0
-        $missingCode = Get-XqEtwSessionExitCode -Name ('xq-test-' + [guid]::NewGuid().ToString('N'))
-        if ($missingCode -ne 0x80300002 -or $global:LASTEXITCODE -ne 77) {
-            throw "不存在的 ETW 会话判断错误: code=$missingCode LASTEXITCODE=$global:LASTEXITCODE"
-        }
-    }
 
     & {
         $mockSvcStatus = 'Running'
@@ -1473,6 +1554,8 @@ class Probe {
             # 多个退出码依次对应每次查询，用完后重复最后一个
             $global:LASTEXITCODE = @($mockEtwCode)[[Math]::Min($etwQueries.Count, @($mockEtwCode).Count) - 1]
         }
+        $etwWaits = [System.Collections.Generic.List[int]]::new()
+        function Start-Sleep { param($Milliseconds) $etwWaits.Add($Milliseconds) }
         function Get-XqSessionProcess {}
         function Start-XqTrayIfAvailable {}
         function Get-XqServiceStartUtc { $mockSvcStart }
@@ -1522,15 +1605,16 @@ class Probe {
         }
 
         # ETW 会话按 logman 退出码判断，不需要管理员权限。只在服务运行时查询，不改动调用方的 LASTEXITCODE
-        # 0x80071068 是其他程序启停时的偶发错误，需要重查，连续 3 次仍失败才算无法确认
+        # 服务刚启动时会话还没建立，0x80071068 是其他程序启停时的偶发错误，都要重查
         $lostText = 'Not running .*新的 \[TUN\] 子进程会直连.*xq_wintun off 后再 xq_wintun on'
         foreach ($case in @(
             @{ Svc = 'Running';      Queries = 1; Red = $false; Code = 0;                      Text = 'Running$' }
             @{ Svc = 'Running';      Queries = 1; Red = $false; Code = 0x80070005;             Text = 'Running \(当前账户无权查看' }
-            @{ Svc = 'Running';      Queries = 1; Red = $true;  Code = 0x80300002;             Text = $lostText }
-            @{ Svc = 'Running';      Queries = 2; Red = $false; Code = 0x80071068, 0;          Text = 'Running$' }
-            @{ Svc = 'Running';      Queries = 3; Red = $true;  Code = 0x80071068, 0x80071068, 0x80300002; Text = $lostText }
-            @{ Svc = 'Running';      Queries = 3; Red = $false; Code = 0x80071068;             Text = 'UNVERIFIED \(' }
+            @{ Svc = 'Running';      Queries = 3; Red = $false; Code = 0x80300002, 0x80071068, 0; Text = 'Running$' }
+            @{ Svc = 'Running';      Queries = 6; Red = $true;  Code = 0x80300002;             Text = $lostText }
+            @{ Svc = 'Running';      Queries = 6; Red = $true;  Code = 0x80300002, 0x80071068; Text = $lostText }
+            @{ Svc = 'Running';      Queries = 6; Red = $true;  Code = 0x80071068, 0x80300002; Text = $lostText }
+            @{ Svc = 'Running';      Queries = 6; Red = $false; Code = 0x80071068;             Text = 'UNVERIFIED \(' }
             @{ Svc = 'Running';      Queries = 1; Red = $false; Code = $null;                  Text = 'UNVERIFIED \(' }
             @{ Svc = 'StartPending'; Queries = 0; Red = $false; Code = 0x80300002;             Text = 'SKIP \(ProxiFyreService 未运行\)$' }
             @{ Svc = 'Stopped';      Queries = 0; Red = $false; Code = 0x80300002;             Text = 'SKIP \(ProxiFyreService 未运行\)$' }
@@ -1538,13 +1622,16 @@ class Probe {
             $mockSvcStatus = $case.Svc
             $mockEtwCode = $case.Code
             $etwQueries.Clear()
+            $etwWaits.Clear()
             $global:LASTEXITCODE = 77
             $etwLine = @(xq_wintun status 6>&1 | Where-Object { "$_" -match '^\s*ETW 进程树会话\s*:' })
             $expectedQueries = @('query ProxiFyreProcessTree -ets') * $case.Queries
+            $expectedWaits = @(500) * [Math]::Max($case.Queries - 1, 0)
             if ($etwLine.Count -ne 1 -or "$($etwLine[0])" -cnotmatch ":\s*$($case.Text)" -or
                 ($etwLine[0].MessageData.ForegroundColor -eq 'Red') -ne $case.Red -or
-                ($etwQueries -join ',') -cne ($expectedQueries -join ',') -or $global:LASTEXITCODE -ne 77) {
-                throw "status 的 ETW 状态错误: svc=$($case.Svc) code=$($case.Code) line=$etwLine query=$($etwQueries -join ',') LASTEXITCODE=$global:LASTEXITCODE"
+                ($etwQueries -join ',') -cne ($expectedQueries -join ',') -or ($etwWaits -join ',') -cne ($expectedWaits -join ',') -or
+                $global:LASTEXITCODE -ne 77) {
+                throw "status 的 ETW 状态错误: svc=$($case.Svc) code=$($case.Code) line=$etwLine query=$($etwQueries -join ',') wait=$($etwWaits -join ',') LASTEXITCODE=$global:LASTEXITCODE"
             }
         }
         Write-Output 'PASS status 在普通权限下区分 ETW 会话存在、中断、无法确认和服务未运行'
@@ -1843,7 +1930,7 @@ class Probe {
 
             # 1. route set with '+' node name (2 calls)
             $setOut = xq_wintun route set us JP-VLESS 6>&1 | Out-String
-            if ($setOut -notmatch 'JP-VLESS\+Reality' -or $httpState.Selected -cne 'JP-VLESS+Reality') {
+            if ($setOut -notmatch 'JP-VLESS\+Reality' -or $setOut -notmatch 'Clash Verge 重启后会恢复' -or $httpState.Selected -cne 'JP-VLESS+Reality') {
                 throw "route set via HTTP failed: $setOut (selected=$($httpState.Selected))"
             }
             # 2. route set with multibyte UTF-8 Chinese node name (2 calls)
@@ -2076,7 +2163,6 @@ class Probe {
             }
 
             function Get-Service { [pscustomobject]@{ Status = 'Running'; StartType = 'Manual' } }
-            function logman.exe { $global:LASTEXITCODE = 0 }
             function Get-XqServiceStartUtc { [datetime]::UtcNow.AddMinutes(5) }
             function Start-XqTrayIfAvailable {}
             function Test-XqProxiFyreConfig { $fakePfRes }
@@ -2101,6 +2187,16 @@ class Probe {
                 $env:XQ_WINTUN_ACTIVE = $null
                 # Avoid contacting a real controller even if Clash Verge is running during these tests.
                 function Invoke-XqMihomoApi { $null }
+                # 子进程跟踪中断时，指定路由或端口同样不能启动
+                & {
+                    function logman.exe { $global:LASTEXITCODE = 0x80300002 }
+                    function Start-Sleep {}
+                    function Invoke-XqWinTunProcess { throw '跟踪中断后仍启动了程序' }
+                    foreach ($cmdArgs in @('shell','-Route','claude-us'), @('shell','-Port','3066'), @('run','-Port','3066','pwsh.exe'), @('start','-Route','claude-us','pwsh.exe')) {
+                        $out = xq_wintun @cmdArgs 6>&1 | Out-String
+                        if ($out -notmatch '\[X\] 子进程跟踪已中断' -or $entered.Count) { throw "跟踪中断时 $($cmdArgs -join ' ') 应拒绝启动: $out" }
+                    }
+                }
                 & {
                     function Resolve-XqMihomoController { 'stub' }
                     # The main exits 3066 and 4066 share the us slot's group. Only that group is unselected here,

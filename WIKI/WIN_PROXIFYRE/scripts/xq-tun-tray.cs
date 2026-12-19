@@ -129,6 +129,26 @@ namespace XqWinTunTray
         [DllImport("advapi32.dll", SetLastError = true)]
         public static extern bool CloseServiceHandle(IntPtr hSCObject);
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct EVENT_TRACE_PROPERTIES
+        {
+            public uint BufferSize;
+            public uint ProviderId;
+            public ulong HistoricalContext;
+            public long TimeStamp;
+            public Guid SessionGuid;
+            public uint ClientContext;
+            public uint Flags;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 14)]
+            public uint[] Settings;
+            public IntPtr LoggerThreadId;
+            public uint LogFileNameOffset;
+            public uint LoggerNameOffset;
+        }
+
+        [DllImport("advapi32.dll", EntryPoint = "ControlTraceW", CharSet = CharSet.Unicode)]
+        public static extern uint ControlTrace(ulong traceHandle, string instanceName, IntPtr properties, uint controlCode);
+
         [DllImport("ntdll.dll")]
         public static extern int NtQuerySystemInformation(int systemInformationClass, IntPtr systemInformation, int systemInformationLength, out int returnLength);
 
@@ -844,6 +864,11 @@ namespace XqWinTunTray
         private ConfigForm _configForm;
         private string _lastEndpoint = "127.0.0.1:3066";
         private bool _configStale;
+        private int _pidBeforeServiceOp;
+        private int _missingTrackingPolls;
+        private bool _trackingLost;
+
+        internal bool TrackingLost { get { return _trackingLost; } }
 
         public TrayApplicationContext(bool openNow, string showEventName, string stopNoticeEventName)
         {
@@ -994,7 +1019,8 @@ namespace XqWinTunTray
 
         internal void BeginServiceOperation()
         {
-            _serviceOpDepth++;
+            if (_serviceOpDepth++ == 0)
+                ConfigHelper.TryGetServiceProcessId(Program.ServiceName, out _pidBeforeServiceOp);
         }
 
         internal void EndServiceOperation(bool clearExpectedStopOnRunning = true)
@@ -1015,6 +1041,14 @@ namespace XqWinTunTray
                 _wasServiceRunning = false;
                 _consecutiveStoppedPolls = 0;
                 _unexpectedStopLatched = !IsExpectedStopWindow() && ConfigHelper.CountActiveSessionLaunchers() > 0;
+            }
+            // 服务已停止或换了进程，重新判断跟踪状态。用户取消 UAC 时进程没变，保留原来的结论。
+            int pid;
+            ConfigHelper.TryGetServiceProcessId(Program.ServiceName, out pid);
+            if (pid != _pidBeforeServiceOp)
+            {
+                _missingTrackingPolls = 0;
+                _trackingLost = false;
             }
             RefreshCurrentEndpoint();
         }
@@ -1076,6 +1110,7 @@ namespace XqWinTunTray
         {
             if (running)
             {
+                if (_trackingLost) return "⚠ xq_wintun: 子进程跟踪已中断 (新子进程会直连)";
                 return _configStale
                     ? string.Format("● xq_wintun: 运行中 ({0} · 配置待重载)", _lastEndpoint)
                     : string.Format("● xq_wintun: 运行中 ({0})", _lastEndpoint);
@@ -1110,14 +1145,18 @@ namespace XqWinTunTray
                 _statusItem.Text = GetStatusText(running);
             if (_tray != null)
             {
-                bool showActiveIcon = running && !_configStale;
+                bool showActiveIcon = running && !_configStale && !_trackingLost;
                 if (showActiveIcon != _trayIconActive)
                 {
                     _trayIconActive = showActiveIcon;
                     _tray.Icon = showActiveIcon ? _activeIcon : _stoppedIcon;
                 }
                 string tip;
-                if (running)
+                if (running && _trackingLost)
+                {
+                    tip = "xq_wintun: 子进程跟踪已中断 (新子进程会直连)";
+                }
+                else if (running)
                 {
                     tip = _configStale
                         ? ("xq_wintun: 配置待重载 (" + _lastEndpoint + ")")
@@ -1168,7 +1207,21 @@ namespace XqWinTunTray
             if (running) _wasServiceRunning = true;
             else if (!holdTray || _unexpectedStopLatched) _wasServiceRunning = false;
 
+            bool trackingAlert = ConfigHelper.EvaluateTrackingState(
+                running && ConfigHelper.IsTraceSessionMissing(ConfigHelper.TrackingSessionName),
+                ref _missingTrackingPolls,
+                ref _trackingLost);
+
             RefreshCurrentEndpoint();
+
+            if (trackingAlert && _tray != null)
+            {
+                _tray.ShowBalloonTip(
+                    5000,
+                    "xq_wintun 子进程跟踪已中断",
+                    "服务仍在运行，但新启动的 [TUN] 子进程会直连。请在托盘菜单选择“刷新重加载配置”重启服务，再重开 [TUN] 窗口。",
+                    ToolTipIcon.Warning);
+            }
 
             if (triggerAlert && _tray != null)
             {
@@ -1302,14 +1355,17 @@ namespace XqWinTunTray
                 return;
             }
 
-            if (ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath))
+            if (_trackingLost || ConfigHelper.IsRunningServiceConfigStale(Program.ConfigPath))
             {
                 DialogResult dr = MessageBox.Show(
-                    "检测到 app-config.json 在服务启动后已修改，运行中的服务尚未重载最新配置。\n\n是否立即重启服务重载配置后再打开终端？",
-                    "xq_wintun 配置待重载",
+                    _trackingLost
+                        ? "子进程跟踪已中断，新启动的 [TUN] 子进程会直连。\n\n是否立即重启服务后再打开终端？已打开的 [TUN] 窗口也需要重开。"
+                        : "检测到 app-config.json 在服务启动后已修改，运行中的服务尚未重载最新配置。\n\n是否立即重启服务重载配置后再打开终端？",
+                    _trackingLost ? "xq_wintun 子进程跟踪已中断" : "xq_wintun 配置待重载",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question);
-                if (dr != DialogResult.Yes) return;
+                // 弹窗期间托盘若已退出，系统会自动返回默认的“是”。
+                if (dr != DialogResult.Yes || _disposing) return;
                 if (!TryAcquireElevatedOp())
                 {
                     MessageBox.Show("当前已有管理员操作正在进行中，请等待完成后再打开终端。", "xq_wintun", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -3068,6 +3124,7 @@ namespace XqWinTunTray
         private bool _serviceBannerInitialized;
         private bool _serviceRunning;
         private bool _serviceConfigStale;
+        private bool _trackingLost;
         private string _liveEndpoint = "127.0.0.1:3066";
         private string _lastEgressIp;
         private string _lastEgressCountry;
@@ -4213,7 +4270,7 @@ namespace XqWinTunTray
 
             float pad = 4f * s;
             RectangleF rect = new RectangleF(pad, pad, _serviceCard.Width - pad * 2f - 1f, _serviceCard.Height - pad * 2f - 1f);
-            bool healthy = _serviceRunning && !_serviceConfigStale;
+            bool healthy = _serviceRunning && !_serviceConfigStale && !_trackingLost;
             Color fillCol = healthy ? _theme.SuccessBg : _theme.WarningBg;
             Color accentCol = healthy ? _theme.SuccessFg : _theme.WarningFg;
             using (GraphicsPath path = GdiHelper.CreateRoundRect(rect, 9f * s))
@@ -4228,8 +4285,8 @@ namespace XqWinTunTray
             using (SolidBrush dot = new SolidBrush(accentCol))
                 g.FillEllipse(dot, (int)Math.Round(16 * s), (int)Math.Round(17 * s), dotSize, dotSize);
 
-            string title = !_serviceRunning ? "服务已停止" : (_serviceConfigStale ? "配置待重载" : "服务运行中");
-            string sub = !_serviceRunning ? "点击“启动服务”或保存重载" : (_serviceConfigStale ? "磁盘已更改 · 点重启生效" : _liveEndpoint);
+            string title = !_serviceRunning ? "服务已停止" : _trackingLost ? "子进程跟踪中断" : (_serviceConfigStale ? "配置待重载" : "服务运行中");
+            string sub = !_serviceRunning ? "点击“启动服务”或保存重载" : _trackingLost ? "新子进程直连 · 点重启恢复" : (_serviceConfigStale ? "磁盘已更改 · 点重启生效" : _liveEndpoint);
             int titleLeft = (int)Math.Round(29 * s);
             TextRenderer.DrawText(g, title, _fonts.BodyBold, new Rectangle(titleLeft, (int)Math.Round(11 * s), Math.Max(20, _serviceCard.Width - titleLeft - (int)Math.Round(11 * s)), (int)Math.Round(20 * s)), accentCol,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
@@ -4335,12 +4392,14 @@ namespace XqWinTunTray
         {
             string nextEp = string.IsNullOrEmpty(endpoint) ? _liveEndpoint : endpoint;
             bool nextStale = running && configStale;
+            bool nextLost = running && _ctx != null && _ctx.TrackingLost;
             if (_serviceBannerInitialized && running == _serviceRunning && nextStale == _serviceConfigStale &&
-                string.Equals(nextEp, _liveEndpoint, StringComparison.Ordinal))
+                nextLost == _trackingLost && string.Equals(nextEp, _liveEndpoint, StringComparison.Ordinal))
                 return;
             _serviceBannerInitialized = true;
             _serviceRunning = running;
             _serviceConfigStale = nextStale;
+            _trackingLost = nextLost;
             _liveEndpoint = nextEp;
             _toggleServiceBtn.Text = running ? "停止服务" : "启动服务";
             _toggleServiceBtn.Variant = running ? ButtonVariant.Danger : ButtonVariant.Primary;
@@ -5371,7 +5430,7 @@ namespace XqWinTunTray
                         SetRoutesButtonsEnabled(true);
                         if (ok)
                         {
-                            _footerStatus.Text = string.Format("已热切换路由 {0} (:{1}) -> {2}（免 UAC，立即生效）", routeName, port, node);
+                            _footerStatus.Text = string.Format("已切换 {0} (:{1}) -> {2}；Clash Verge 重启后恢复其记录的节点", routeName, port, node);
                             RefreshRoutesAsync(false);
                             RequestRouteRecheck(routeName, port);
                         }
@@ -7969,6 +8028,39 @@ namespace XqWinTunTray
                 finally { p.Dispose(); }
             }
             return count;
+        }
+
+        // includeChildren 依赖这个 ETW 会话，会话不存在时新的 [TUN] 子进程会直连。
+        public const string TrackingSessionName = "ProxiFyreProcessTree";
+
+        // 普通权限即可查询：4201（ERROR_WMI_INSTANCE_NOT_FOUND）为会话不存在，5（无权查看）也说明会话存在。
+        public static bool IsTraceSessionMissing(string name)
+        {
+            const int nameBytes = 2048;
+            int headerSize = Marshal.SizeOf(typeof(NativeMethods.EVENT_TRACE_PROPERTIES));
+            int size = headerSize + 2 * nameBytes;
+            IntPtr buffer = Marshal.AllocHGlobal(size);
+            try
+            {
+                Marshal.Copy(new byte[size], 0, buffer, size);
+                var properties = new NativeMethods.EVENT_TRACE_PROPERTIES();
+                properties.BufferSize = (uint)size;
+                properties.Settings = new uint[14];
+                properties.LoggerNameOffset = (uint)headerSize;
+                properties.LogFileNameOffset = (uint)(headerSize + nameBytes);
+                Marshal.StructureToPtr(properties, buffer, false);
+                return NativeMethods.ControlTrace(0, name, buffer, 0) == 4201;
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+
+        // 服务启动后约 1 秒才建立会话，连续 3 次轮询都查不到才算中断。返回 true 时弹一次告警。
+        public static bool EvaluateTrackingState(bool missing, ref int missingPolls, ref bool lost)
+        {
+            missingPolls = missing ? Math.Min(missingPolls + 1, 3) : 0;
+            bool alert = missingPolls == 3 && !lost;
+            lost = missingPolls == 3;
+            return alert;
         }
 
         // 仅在服务从非运行恢复为运行状态时清除“预期停服”标记；服务仍未停下时绝不提前清零（避免 xq_wintun off 弹 UAC 期间误报崩溃）。

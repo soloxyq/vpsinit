@@ -305,6 +305,29 @@ function Get-XqServiceStartUtc {
     }
 }
 
+# includeChildren 依赖 ETW 会话 ProxiFyreProcessTree，按 logman 的退出码判断，不需要管理员权限：
+# 0 为存在，0x80070005 为存在但当前账户无权查看，0x80300002 为不存在。
+# 其他程序启停时 logman 偶尔返回无关的错误（如 0x80071068），最多查 3 次。仍是其他值或 $null 时无法确认。
+function Get-XqEtwSessionExitCode {
+    param([string]$Name = 'ProxiFyreProcessTree')
+    Set-StrictMode -Off
+    # 会话不存在时退出码非零，不能因调用方的设置变成错误，也不能留在调用方的 LASTEXITCODE 里。
+    $PSNativeCommandUseErrorActionPreference = $false
+    $savedCode = $global:LASTEXITCODE
+    try {
+        # 读取时必须带 global，否则会先取到调用方的同名局部变量。
+        for ($i = 0; $i -lt 3; $i++) {
+            $null = & logman.exe query $Name -ets 2>&1
+            if ($global:LASTEXITCODE -in 0, 0x80070005, 0x80300002) { break }
+        }
+        return $global:LASTEXITCODE
+    } catch {
+        return $null
+    } finally {
+        $global:LASTEXITCODE = $savedCode
+    }
+}
+
 function Test-XqConfigStale {
     param($ConfigWriteUtc, $ServiceStartUtc)
     if ($null -eq $ConfigWriteUtc -or $null -eq $ServiceStartUtc) { return $false }
@@ -3005,11 +3028,21 @@ function xq_wintun {
             $drvFile = Join-Path $env:WINDIR "System32\drivers\ndisrd.sys"
             $drvVer = if (Test-Path $drvFile) { (Get-Item $drvFile).VersionInfo.FileVersion } else { "未安装" }
 
-            $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-            $etwText = "UNVERIFIED (需管理员权限查询 ETW)"
-            if ($isAdmin) {
-                $null = & logman.exe query "ProxiFyreProcessTree" -ets 2>&1
-                $etwText = if ($LASTEXITCODE -eq 0) { "Running" } else { "Not running" }
+            # 服务停止时会话本就不存在，被强杀后又可能残留，所以只在服务运行时判断。
+            $etwStyle = @{}
+            $etwText = "SKIP (ProxiFyreService 未运行)"
+            if ($svc -and $svc.Status -eq "Running") {
+                $etwCode = Get-XqEtwSessionExitCode
+                if ($etwCode -eq 0) {
+                    $etwText = "Running"
+                } elseif ($etwCode -eq 0x80070005) {
+                    $etwText = "Running (当前账户无权查看会话详情)"
+                } elseif ($etwCode -eq 0x80300002) {
+                    $etwText = "Not running - 子进程跟踪已中断，新的 [TUN] 子进程会直连。请执行 xq_wintun off 后再 xq_wintun on，并重开 [TUN] 窗口"
+                    $etwStyle.ForegroundColor = "Red"
+                } else {
+                    $etwText = "UNVERIFIED (查询 ETW 会话失败，请稍后重试)"
+                }
             }
 
             $inSession = ($env:XQ_WINTUN_ACTIVE -eq "1")
@@ -3046,7 +3079,7 @@ function xq_wintun {
             Write-Host ("  NDISRD 驱动     : {0} (ndisrd.sys: {1})" -f $(if ($ndis) { "$($ndis.Status) [$($ndis.StartType)]" } else { "未注册" }), $drvVer)
             Write-Host ("  ProxiFyreService: {0}" -f $(if ($svc) { "$($svc.Status) [$($svc.StartType)]" } else { "未安装" }))
             Write-Host ("  右下角状态托盘  : {0}" -f $(if ($trayProc) { "Running (PID $($trayProc.Id))" } else { "未运行" }))
-            Write-Host ("  ETW 进程树会话  : {0}" -f $etwText)
+            Write-Host ("  ETW 进程树会话  : {0}" -f $etwText) @etwStyle
             Write-Host ("  启动壳          : {0} ({1})" -f $launcher, $(if (Test-Path $launcher) { "已就绪" } else { "缺失" }))
             if ($cfgCheck.Valid -and $configStale) {
                 Write-Host ("  规则配置        : WARN ({0}, Rules={1}, Addr={2}, DNS={3}, Apps={4}) - 磁盘配置晚于服务启动时间，需重启服务重载" -f $cfgCheck.Endpoint, $cfgCheck.RuleCount, $cfgCheck.AddressFamilies, $cfgCheck.DnsMode, $cfgCheck.AppCount) -ForegroundColor Yellow

@@ -815,7 +815,6 @@ class Args {
         if ($found.Count -ne 1 -or $found[0].Id -ne 2) { throw 'Processes from other sessions were not ignored' }
 
         function Get-Service {}
-        function logman.exe {}
         function Test-XqProxiFyreConfig { [pscustomobject]@{Valid=$true; Host='proxy.test'; Port=16789; Endpoint='proxy.test:16789'} }
         function Test-XqSocks5Upstream($ProxyHost, $ProxyPort) {
             [pscustomobject]@{Socks5Tcp=($ProxyHost -eq 'proxy.test' -and $ProxyPort -eq 16789); UdpAssociate=$true; Error='wrong upstream'}
@@ -1441,6 +1440,17 @@ class Probe {
         Remove-Item -LiteralPath $tmpCfg, $tmpLauncher -Force -ErrorAction SilentlyContinue
     }
 
+    # 真实 logman：不存在的会话返回 0x80300002。调用方把非零退出码当错误、或有同名局部变量时结果不变，全局 LASTEXITCODE 不变
+    & {
+        $PSNativeCommandUseErrorActionPreference = $true
+        $global:LASTEXITCODE = 77
+        $LASTEXITCODE = 0
+        $missingCode = Get-XqEtwSessionExitCode -Name ('xq-test-' + [guid]::NewGuid().ToString('N'))
+        if ($missingCode -ne 0x80300002 -or $global:LASTEXITCODE -ne 77) {
+            throw "不存在的 ETW 会话判断错误: code=$missingCode LASTEXITCODE=$global:LASTEXITCODE"
+        }
+    }
+
     & {
         $mockSvcStatus = 'Running'
         $mockSvcStart = $t0
@@ -1455,7 +1465,14 @@ class Probe {
             }
             $null
         }
-        function logman.exe {}
+        $mockEtwCode = 0
+        $etwQueries = [System.Collections.Generic.List[string]]::new()
+        function logman.exe {
+            $etwQueries.Add($args -join ' ')
+            if ($null -eq $mockEtwCode) { throw 'logman 不可用' }
+            # 多个退出码依次对应每次查询，用完后重复最后一个
+            $global:LASTEXITCODE = @($mockEtwCode)[[Math]::Min($etwQueries.Count, @($mockEtwCode).Count) - 1]
+        }
         function Get-XqSessionProcess {}
         function Start-XqTrayIfAvailable {}
         function Get-XqServiceStartUtc { $mockSvcStart }
@@ -1503,6 +1520,34 @@ class Probe {
         if ($stoppedStatus -notmatch '规则配置\s*:\s*PASS') {
             throw "status flagged stale config while service is Stopped: $stoppedStatus"
         }
+
+        # ETW 会话按 logman 退出码判断，不需要管理员权限。只在服务运行时查询，不改动调用方的 LASTEXITCODE
+        # 0x80071068 是其他程序启停时的偶发错误，需要重查，连续 3 次仍失败才算无法确认
+        $lostText = 'Not running .*新的 \[TUN\] 子进程会直连.*xq_wintun off 后再 xq_wintun on'
+        foreach ($case in @(
+            @{ Svc = 'Running';      Queries = 1; Red = $false; Code = 0;                      Text = 'Running$' }
+            @{ Svc = 'Running';      Queries = 1; Red = $false; Code = 0x80070005;             Text = 'Running \(当前账户无权查看' }
+            @{ Svc = 'Running';      Queries = 1; Red = $true;  Code = 0x80300002;             Text = $lostText }
+            @{ Svc = 'Running';      Queries = 2; Red = $false; Code = 0x80071068, 0;          Text = 'Running$' }
+            @{ Svc = 'Running';      Queries = 3; Red = $true;  Code = 0x80071068, 0x80071068, 0x80300002; Text = $lostText }
+            @{ Svc = 'Running';      Queries = 3; Red = $false; Code = 0x80071068;             Text = 'UNVERIFIED \(' }
+            @{ Svc = 'Running';      Queries = 1; Red = $false; Code = $null;                  Text = 'UNVERIFIED \(' }
+            @{ Svc = 'StartPending'; Queries = 0; Red = $false; Code = 0x80300002;             Text = 'SKIP \(ProxiFyreService 未运行\)$' }
+            @{ Svc = 'Stopped';      Queries = 0; Red = $false; Code = 0x80300002;             Text = 'SKIP \(ProxiFyreService 未运行\)$' }
+        )) {
+            $mockSvcStatus = $case.Svc
+            $mockEtwCode = $case.Code
+            $etwQueries.Clear()
+            $global:LASTEXITCODE = 77
+            $etwLine = @(xq_wintun status 6>&1 | Where-Object { "$_" -match '^\s*ETW 进程树会话\s*:' })
+            $expectedQueries = @('query ProxiFyreProcessTree -ets') * $case.Queries
+            if ($etwLine.Count -ne 1 -or "$($etwLine[0])" -cnotmatch ":\s*$($case.Text)" -or
+                ($etwLine[0].MessageData.ForegroundColor -eq 'Red') -ne $case.Red -or
+                ($etwQueries -join ',') -cne ($expectedQueries -join ',') -or $global:LASTEXITCODE -ne 77) {
+                throw "status 的 ETW 状态错误: svc=$($case.Svc) code=$($case.Code) line=$etwLine query=$($etwQueries -join ',') LASTEXITCODE=$global:LASTEXITCODE"
+            }
+        }
+        Write-Output 'PASS status 在普通权限下区分 ETW 会话存在、中断、无法确认和服务未运行'
     }
     Write-Output 'PASS stale-config detection in status/on and stop-notice signaling in off'
 
@@ -2031,6 +2076,7 @@ class Probe {
             }
 
             function Get-Service { [pscustomobject]@{ Status = 'Running'; StartType = 'Manual' } }
+            function logman.exe { $global:LASTEXITCODE = 0 }
             function Get-XqServiceStartUtc { [datetime]::UtcNow.AddMinutes(5) }
             function Start-XqTrayIfAvailable {}
             function Test-XqProxiFyreConfig { $fakePfRes }
